@@ -147,9 +147,10 @@ curl -fsSL https://raw.githubusercontent.com/benouarets-dev/opngw/main/install.s
 ```
 
 The consoles are then at `app.<domain>` (tenants) and `admin.<domain>` (operators); the installer
-prints the one-time setup token for the first administrator. The images are built from source on
-the server (control and gateway from this repository, the consoles and the node agent from their
-tagged repositories), which needs several GB of memory; `./install.sh --help` lists every option,
+prints the one-time setup token for the first administrator. The installer fetches the latest
+release and pulls its images (`ghcr.io/benouarets-dev/opngw/…`, amd64 and arm64); `--build`
+builds them from source instead, which needs several GB of memory. `./install.sh --help` lists
+every option,
 the [operations guide](docs/guides/operations.md) covers hardening, backups and upgrades.
 
 ## Quick start

@@ -17,13 +17,25 @@
 
 set -euo pipefail
 
+# The release to install: OPNGW_REF, else the latest GitHub release (its images are published),
+# else main.
+release_ref() {
+  if [[ -n "${OPNGW_REF:-}" ]]; then
+    echo "$OPNGW_REF"
+    return
+  fi
+  local latest
+  latest="$(curl -fsSL https://api.github.com/repos/benouarets-dev/opngw/releases/latest 2>/dev/null \
+    | sed -n 's/.*"tag_name": *"\([^"]*\)".*/\1/p' | head -n 1 || true)"
+  echo "${latest:-main}"
+}
+
 # Started without a checkout, e.g.
 #   curl -fsSL https://raw.githubusercontent.com/benouarets-dev/opngw/main/install.sh | bash -s -- --domain example.com
-# fetch the repository (OPNGW_DIR, default ~/opngw; OPNGW_REF, default main) and continue from there.
+# fetch the repository (OPNGW_DIR, default ~/opngw; the release from release_ref) and continue there.
 SELF_DIR="$(dirname "${BASH_SOURCE[0]:-.}")"
 if [[ ! -f "${SELF_DIR}/docker-compose.yml" || ! -f "${SELF_DIR}/deploy/docker/Dockerfile" ]]; then
   OPNGW_DIR="${OPNGW_DIR:-${HOME}/opngw}"
-  OPNGW_REF="${OPNGW_REF:-main}"
   as_root() { if [[ $EUID -eq 0 ]]; then "$@"; else sudo "$@"; fi; }
   if ! command -v git >/dev/null 2>&1; then
     if command -v apt-get >/dev/null 2>&1; then
@@ -33,6 +45,7 @@ if [[ ! -f "${SELF_DIR}/docker-compose.yml" || ! -f "${SELF_DIR}/deploy/docker/D
       exit 1
     fi
   fi
+  OPNGW_REF="$(release_ref)"
   if [[ -d "${OPNGW_DIR}/.git" ]]; then
     echo "Updating ${OPNGW_DIR} (${OPNGW_REF})..."
     git -C "$OPNGW_DIR" fetch -q --depth 1 origin "$OPNGW_REF"
@@ -54,7 +67,7 @@ ENV_FILE="${ROOT_DIR}/.env"
 # Settings of an earlier run (.env) are the defaults of this one; the environment and flags win.
 SETTINGS=(BASE_DOMAIN CONSOLE_DOMAIN PLATFORM_DOMAIN STORAGE_DOMAIN DATABASE_DOMAIN SYNC_HOST
   ACME_EMAIL REGION CONSOLE_LETSENCRYPT PLATFORM_LETSENCRYPT CONSOLE_BIND PLATFORM_BIND SYNC_BIND
-  EDGE_LISTENER_BIND OPNGW_REGISTRY OPNGW_TAG OPNGW_SUBNET OPNGW_BRIDGE_ADDRESS
+  EDGE_LISTENER_BIND BUILD_IMAGES OPNGW_SUBNET OPNGW_BRIDGE_ADDRESS
   OPNGW_TENANT_SUBNETS OPNGW_ALLOW_REGISTRIES ACME_STAGING)
 if [[ -f "$ENV_FILE" ]]; then
   while IFS='=' read -r key value; do
@@ -90,9 +103,10 @@ CONSOLE_BIND="${CONSOLE_BIND:-127.0.0.1:3000}"
 PLATFORM_BIND="${PLATFORM_BIND:-127.0.0.1:3001}"
 SYNC_BIND="${SYNC_BIND:-0.0.0.0:8444}"
 EDGE_LISTENER_BIND="${EDGE_LISTENER_BIND:-0.0.0.0:8445}"
-OPNGW_REGISTRY="${OPNGW_REGISTRY:-opngw}"
-OPNGW_TAG="${OPNGW_TAG:-local}"
-BUILD_IMAGES="${BUILD_IMAGES:-true}"
+# Images: the published ones of this release (default), or built from source with --build.
+OPNGW_REGISTRY="${OPNGW_REGISTRY:-}"
+OPNGW_TAG="${OPNGW_TAG:-}"
+BUILD_IMAGES="${BUILD_IMAGES:-false}"
 NON_INTERACTIVE="${NON_INTERACTIVE:-false}"
 UPDATE="${UPDATE:-false}"
 INSTALL_DOCKER="${INSTALL_DOCKER:-false}"
@@ -121,9 +135,12 @@ Options:
   --platform-bind <ip:port>       Host bind for platform console (default: 127.0.0.1:3001)
   --sync-bind <ip:port>           Host bind for Sync API (default: 0.0.0.0:8444)
   --edge-listener-bind <ip:port>  Host bind for gateway edge listener (default: 0.0.0.0:8445)
-  --registry <prefix>             Container image registry prefix (default: opngw)
-  --tag <tag>                     Container image tag (default: local)
-  --no-build                      Pull images from registry instead of building locally
+  --build                         Build the images from source instead of pulling the published
+                                  ones (slower; needs several GB of memory)
+  --no-build                      Pull the published images (default)
+  --registry <prefix>             Image registry prefix (default: ghcr.io/benouarets-dev/opngw,
+                                  with --build: opngw)
+  --tag <tag>                     Image tag (default: this release's version, with --build: local)
   --acme-staging                  Use Let's Encrypt staging directory (testing)
   --install-docker                Install Docker Engine (Ubuntu/Debian) without asking
   --allow-registries <list>       Image repositories the runner may pull from, comma separated
@@ -153,6 +170,7 @@ while [[ $# -gt 0 ]]; do
     --edge-listener-bind) EDGE_LISTENER_BIND="$2"; shift 2 ;;
     --registry) OPNGW_REGISTRY="$2"; shift 2 ;;
     --tag) OPNGW_TAG="$2"; shift 2 ;;
+    --build) BUILD_IMAGES="true"; shift ;;
     --no-build) BUILD_IMAGES="false"; shift ;;
     --acme-staging) ACME_STAGING="true"; shift ;;
     --install-docker) INSTALL_DOCKER="true"; shift ;;
@@ -164,15 +182,26 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
+# The version of this checkout names the published images (scripts/publish.sh).
+if [[ "$BUILD_IMAGES" == "true" ]]; then
+  OPNGW_REGISTRY="${OPNGW_REGISTRY:-opngw}"
+  OPNGW_TAG="${OPNGW_TAG:-local}"
+else
+  OPNGW_REGISTRY="${OPNGW_REGISTRY:-ghcr.io/benouarets-dev/opngw}"
+  OPNGW_TAG="${OPNGW_TAG:-$(sed -n 's/^version = "\(.*\)"$/\1/p' "${ROOT_DIR}/Cargo.toml" | head -n 1)}"
+fi
+
 if [[ "$UPDATE" == "true" ]]; then
   if [[ ! -f "$ENV_FILE" ]]; then
     echo "Error: no installation in ${ROOT_DIR} (.env is missing); run without --update first." >&2
     exit 1
   fi
-  # A checkout started directly: fetch the latest opngw and continue with its installer.
+  # A checkout started directly: fetch the latest release and continue with its installer.
   if [[ -z "${OPNGW_FETCHED:-}" && -d "${ROOT_DIR}/.git" ]]; then
-    echo "Updating ${ROOT_DIR}..."
-    git -C "$ROOT_DIR" pull -q --ff-only
+    OPNGW_REF="$(release_ref)"
+    echo "Updating ${ROOT_DIR} (${OPNGW_REF})..."
+    git -C "$ROOT_DIR" fetch -q --depth 1 origin "$OPNGW_REF"
+    git -C "$ROOT_DIR" checkout -q FETCH_HEAD
     OPNGW_FETCHED=1 exec bash "${ROOT_DIR}/install.sh" "$@"
   fi
   echo "Updating the installation for ${BASE_DOMAIN:-?} with the settings of the last run."
@@ -335,6 +364,7 @@ cat >"$ENV_FILE" <<EOF
 # run (./install.sh --update).
 OPNGW_REGISTRY=${OPNGW_REGISTRY}
 OPNGW_TAG=${OPNGW_TAG}
+BUILD_IMAGES=${BUILD_IMAGES}
 
 BASE_DOMAIN=${BASE_DOMAIN}
 ACME_EMAIL=${ACME_EMAIL}
@@ -633,8 +663,12 @@ if [[ "$BUILD_IMAGES" == "true" ]]; then
     docker compose build "${services[@]}"
   fi
 else
-  echo "Pulling opngw container images from ${OPNGW_REGISTRY}..."
-  docker compose pull
+  echo "Pulling opngw ${OPNGW_TAG} from ${OPNGW_REGISTRY}..."
+  if ! docker compose pull; then
+    echo "Error: the images of opngw ${OPNGW_TAG} could not be pulled from ${OPNGW_REGISTRY}." >&2
+    echo "       Build them from source instead: add --build." >&2
+    exit 1
+  fi
 fi
 
 # The `opngw` network needs a fixed subnet (published ports of hosted applications); an older

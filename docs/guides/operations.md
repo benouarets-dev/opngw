@@ -206,9 +206,10 @@ Periodically test restores on an isolated host:
 
 ### Single-host installation
 
-An installation made with `install.sh` updates with the same script: it fetches the latest opngw,
-keeps every setting, key and certificate of the last run and the pinned PostgreSQL images,
-rebuilds the images and restarts the changed containers.
+An installation made with `install.sh` updates with the same script: it fetches the latest release,
+keeps every setting, key and certificate of the last run and the pinned PostgreSQL images, pulls
+the release's images (or builds them, if the installation was made with `--build`) and restarts
+the changed containers. Releases are made with `scripts/publish.sh` (ADR-0075).
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/benouarets-dev/opngw/main/install.sh | bash -s -- --update

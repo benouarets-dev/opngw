@@ -1290,7 +1290,7 @@ checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
 
 [[package]]
 name = "opngw-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "base64 0.22.1",
  "ring",
@@ -1319,7 +1319,7 @@ dependencies = [
 
 [[package]]
 name = "opngw-identity"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "base64 0.22.1",
  "ring",
@@ -1330,7 +1330,7 @@ dependencies = [
 
 [[package]]
 name = "opngw-pki"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "base64 0.22.1",
  "p12-keystore",
@@ -1345,7 +1345,7 @@ dependencies = [
 
 [[package]]
 name = "opngw-proto"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "prost",
  "prost-build",
@@ -1357,7 +1357,7 @@ dependencies = [
 
 [[package]]
 name = "opngw-proxy"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "arc-swap",
  "base64 0.22.1",
@@ -1399,7 +1399,7 @@ dependencies = [
 
 [[package]]
 name = "opngw-saml"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "base64 0.22.1",
  "ring",
@@ -1410,7 +1410,7 @@ dependencies = [
 
 [[package]]
 name = "opngw-waf"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "http",
  "regex",
