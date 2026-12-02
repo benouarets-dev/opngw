@@ -565,7 +565,22 @@ cd "$ROOT_DIR"
 if [[ "$BUILD_IMAGES" == "true" ]]; then
   echo "Building opngw container images (control, gateway, runner, console, platform, login; the last four from their repositories on GitHub)..."
   # The storage and database nodes use the runner's (agent) image.
-  docker compose build control gateway runner console platform login
+  services=(control gateway runner console platform login)
+  mem_mib="$(awk '/MemTotal/ {print int($2 / 1024)}' /proc/meminfo 2>/dev/null || echo 0)"
+  if [[ "$mem_mib" -gt 0 && "$mem_mib" -lt 8192 ]]; then
+    # Building everything at once with full LTO needs more memory than small servers have (the
+    # compiler gets killed): one image at a time, two jobs, no cross-crate LTO.
+    echo "  ${mem_mib} MiB of memory: building one image at a time with a lighter release profile."
+    for service in "${services[@]}"; do
+      docker compose build \
+        --build-arg CARGO_PROFILE_RELEASE_LTO=false \
+        --build-arg CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 \
+        --build-arg CARGO_BUILD_JOBS="${OPNGW_BUILD_JOBS:-2}" \
+        "$service"
+    done
+  else
+    docker compose build "${services[@]}"
+  fi
 else
   echo "Pulling opngw container images from ${OPNGW_REGISTRY}..."
   docker compose pull
