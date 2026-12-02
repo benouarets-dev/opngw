@@ -28,6 +28,10 @@ pub(super) fn routes() -> Router<AppStateRef> {
         .route("/tenants/{tenant}/applications/{id}/secrets", get(secrets))
         .route("/tenants/{tenant}/applications/{id}/inputs", get(inputs))
         .route(
+            "/tenants/{tenant}/applications/{id}/sign-in/{environment}/{resource}",
+            put(set_sign_in),
+        )
+        .route(
             "/tenants/{tenant}/applications/{id}/source",
             get(source).put(set_source).delete(delete_source),
         )
@@ -201,6 +205,40 @@ pub struct InputsView {
     pub variables: Vec<VariableInputView>,
     /// Inputs without a value; a deployment is refused until they are set.
     pub missing: Vec<crate::hosting::MissingInput>,
+    /// Sign-in resources: the user directory and client they use (ADR-0076).
+    pub sign_in: Vec<SignInView>,
+}
+
+/// The user directory and client of a sign-in resource in an environment.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct SignInView {
+    pub resource: String,
+    /// Directory the manifest names, used while none is chosen.
+    pub wanted: String,
+    /// Domain of the sign-in pages if opngw creates that directory.
+    pub domain: Option<String>,
+    /// Chosen directory; `None` until the first deployment or a choice in the settings.
+    pub directory: Option<Named>,
+    /// Chosen client; `None`: the next deployment creates one.
+    pub client: Option<Named>,
+}
+
+/// Something with an id and a name.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct Named {
+    pub id: Uuid,
+    pub name: String,
+}
+
+/// The directory (and optionally an existing client) a sign-in resource uses.
+#[derive(Debug, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SignInInput {
+    pub directory: Uuid,
+    /// An existing web client of that directory; its secret is replaced at the next deployment.
+    /// Without it the next deployment creates a client.
+    #[serde(default)]
+    pub client: Option<Uuid>,
 }
 
 /// A variable value.
@@ -674,6 +712,9 @@ fn prepare_error(error: crate::hosting::PrepareError) -> ApiError {
                 .join("\n"),
         ),
         PrepareError::NoVault => ApiError::unavailable("the vault is not configured"),
+        PrepareError::Refused(message) => {
+            ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, "cannot_prepare", message)
+        }
         PrepareError::Internal(e) => ApiError::internal(&e),
     }
 }
@@ -1088,11 +1129,162 @@ pub async fn inputs(
         )
         .collect();
     Ok(Json(InputsView {
+        sign_in: sign_in_views(&state, tenant, &manifest, &values).await?,
         environment,
         secrets,
         variables,
         missing,
     }))
+}
+
+/// The user directory and client each sign-in resource uses in the environment of `values`.
+async fn sign_in_views(
+    state: &super::AppState,
+    tenant: Uuid,
+    manifest: &opngw_core::manifest::Manifest,
+    values: &BTreeMap<String, String>,
+) -> ApiResult<Vec<SignInView>> {
+    let mut sign_in = Vec::new();
+    for (resource, spec) in &manifest.resources {
+        let Some(wanted) = &spec.sign_in else {
+            continue;
+        };
+        let bound = |suffix: &str| {
+            values
+                .get(&format!("{resource}-{suffix}"))
+                .and_then(|v| Uuid::parse_str(v).ok())
+        };
+        let realm = match bound("directory-id") {
+            Some(realm) => state
+                .realms
+                .realm(realm)
+                .await?
+                .filter(|r| r.tenant_id == tenant),
+            None => None,
+        };
+        let client = match (&realm, bound("client-id")) {
+            (Some(realm), Some(client)) => state.realms.realm_client(realm.id, client).await?,
+            _ => None,
+        };
+        sign_in.push(SignInView {
+            resource: resource.clone(),
+            wanted: wanted.directory.clone(),
+            domain: wanted.domain.clone(),
+            directory: realm.map(|r| Named {
+                id: r.id,
+                name: r.name,
+            }),
+            client: client.map(|c| Named {
+                id: c.id,
+                name: c.name,
+            }),
+        });
+    }
+    Ok(sign_in)
+}
+
+/// Chooses the user directory (and optionally an existing client) of a sign-in resource; the next
+/// deployment uses them (ADR-0076).
+#[utoipa::path(put, path = "/api/v1/tenants/{tenant}/applications/{id}/sign-in/{environment}/{resource}",
+    tag = "applications", request_body = SignInInput,
+    params(("tenant" = Uuid, Path), ("id" = Uuid, Path), ("environment" = String, Path),
+        ("resource" = String, Path)),
+    responses((status = 204)))]
+pub async fn set_sign_in(
+    State(state): State<AppStateRef>,
+    authed: Authed,
+    Path((tenant, id, environment, resource)): Path<(Uuid, Uuid, String, String)>,
+    Json(input): Json<SignInInput>,
+) -> ApiResult<StatusCode> {
+    let (org, scope) = tenant_scope(&state, &authed, tenant).await?;
+    authed.require(Permission::ConfigWrite, scope)?;
+    let app = application(&state, tenant, id).await?;
+    let manifest = opngw_core::manifest::parse(&app.manifest).ok();
+    if manifest
+        .as_ref()
+        .and_then(|m| m.resources.get(&resource))
+        .is_none_or(|r| r.sign_in.is_none())
+    {
+        return Err(ApiError::not_found());
+    }
+    if !environments(&app).contains(&environment) {
+        return Err(ApiError::bad_request(format!(
+            "no environment {environment:?} in the manifest"
+        )));
+    }
+    let realm = state
+        .realms
+        .realm(input.directory)
+        .await?
+        .filter(|r| r.tenant_id == tenant)
+        .ok_or_else(|| ApiError::bad_request("no such user directory in this tenant"))?;
+    if let Some(client) = input.client {
+        let client = state
+            .realms
+            .realm_client(realm.id, client)
+            .await?
+            .ok_or_else(|| ApiError::bad_request("no such application in that directory"))?;
+        if client.kind != crate::realm::ClientKind::Web {
+            return Err(ApiError::bad_request(
+                "sign-in needs a web application (with a secret)",
+            ));
+        }
+    }
+    let entry = || {
+        audit(
+            &authed,
+            org,
+            tenant,
+            "application.sign_in.set",
+            format!("application:{id}"),
+        )
+        .after(
+            serde_json::json!({ "environment": environment, "resource": resource,
+            "directory": realm.id, "client": input.client }),
+        )
+    };
+    let directory_var = format!("{resource}-directory-id");
+    let client_var = format!("{resource}-client-id");
+    state
+        .hosting
+        .set_app_variable(
+            id,
+            &environment,
+            &directory_var,
+            &realm.id.to_string(),
+            entry(),
+        )
+        .await?;
+    match input.client {
+        Some(client) => {
+            state
+                .hosting
+                .set_app_variable(id, &environment, &client_var, &client.to_string(), entry())
+                .await?;
+        }
+        None => ignore_missing(
+            state
+                .hosting
+                .delete_app_variable(id, &environment, &client_var, entry())
+                .await,
+        )?,
+    }
+    // The secret belongs to the former client: the next deployment issues or creates one.
+    let secret = format!("{resource}-{}", opngw_core::manifest::OIDC_SECRET);
+    ignore_missing(
+        state
+            .hosting
+            .delete_app_secret(id, &environment, &secret, entry())
+            .await,
+    )?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+fn ignore_missing(result: Result<(), crate::store::StoreError>) -> ApiResult<()> {
+    match result {
+        Ok(()) | Err(crate::store::StoreError::NotFound) => Ok(()),
+        Err(e) => Err(e.into()),
+    }
 }
 
 /// Sets a variable of one environment.

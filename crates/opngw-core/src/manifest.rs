@@ -211,6 +211,9 @@ pub enum ResourceKind {
     Postgres,
     /// A MySQL database elsewhere (`provider: external` only).
     Mysql,
+    /// Sign-in through a user directory of the tenant: an OpenID Connect client for the
+    /// application, created (with the directory, if needed) at the first deployment (ADR-0076).
+    Oidc,
 }
 
 /// Who provides a resource.
@@ -241,6 +244,7 @@ impl ResourceKind {
             Self::Sqlite => &SQLITE_VARIABLES,
             Self::Postgres => &POSTGRES_VARIABLES,
             Self::Mysql => &MYSQL_VARIABLES,
+            Self::Oidc => &OIDC_VARIABLES,
         }
     }
 
@@ -252,6 +256,7 @@ impl ResourceKind {
             Self::Sqlite => &[SQLITE_SECRET],
             Self::Postgres => &POSTGRES_SECRETS,
             Self::Mysql => &MYSQL_SECRETS,
+            Self::Oidc => &[OIDC_SECRET],
         }
     }
 }
@@ -268,7 +273,33 @@ pub struct ResourceSpec {
     /// Rights of the application role on what the owner creates (PostgreSQL run by opngw).
     #[serde(default, skip_serializing_if = "Grants::is_default")]
     pub grants: Grants,
+    /// The client of a `kind: oidc` resource.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sign_in: Option<SignIn>,
 }
+
+/// The OpenID Connect client a `kind: oidc` resource asks for.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SignIn {
+    /// Name of the user directory; created when the tenant has none of that name.
+    pub directory: String,
+    /// Host of the sign-in pages of a directory opngw creates, e.g. `id.example.com`.
+    pub domain: Option<String>,
+    /// Component people return to: its route hosts with `redirect` are the redirect URIs.
+    pub component: String,
+    /// Path of the redirect URI.
+    pub redirect: String,
+    /// API scopes the client may ask for, besides the OpenID Connect ones.
+    pub scopes: Vec<String>,
+}
+
+/// Values a sign-in resource provides as variables: the issuer (the directory's sign-in pages),
+/// the `client_id`, and the directory's id.
+pub const OIDC_VARIABLES: [&str; 3] = ["issuer", "client-id", "directory-id"];
+/// The secret a sign-in resource provides, `<resource>-client-secret`.
+pub const OIDC_SECRET: &str = "client-secret";
+/// Redirect path of a sign-in resource without `redirect`.
+pub const OIDC_REDIRECT: &str = "/auth/callback";
 
 /// What the application role of a PostgreSQL resource may do with the owner's objects.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -498,7 +529,7 @@ fn external_secrets(
                     );
                 }
             }
-            ResourceKind::Sqlite => {}
+            ResourceKind::Sqlite | ResourceKind::Oidc => {}
         }
     }
 }
@@ -913,6 +944,20 @@ struct RawResource {
     version: Option<Spanned<String>>,
     provider: Option<Spanned<ResourceProvider>>,
     grants: Option<Spanned<Grants>>,
+    directory: Option<Spanned<String>>,
+    domain: Option<Spanned<String>>,
+    component: Option<Spanned<String>>,
+    redirect: Option<Spanned<String>>,
+    scopes: Option<Spanned<Vec<String>>>,
+}
+
+/// The sign-in fields of a resource, taken apart from the rest.
+struct RawSignIn {
+    directory: Option<Spanned<String>>,
+    domain: Option<Spanned<String>>,
+    component: Option<Spanned<String>>,
+    redirect: Option<Spanned<String>>,
+    scopes: Option<Spanned<Vec<String>>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1077,7 +1122,7 @@ impl Check {
         if !is_label(&raw.name.value) {
             self.at(&raw.name.referenced, "name", LABEL);
         }
-        let resources = self.declared_resources(raw.resources);
+        let mut resources = self.declared_resources(raw.resources, &raw.name.value);
         let mut names: BTreeSet<String> = raw.components.value.keys().cloned().collect();
         if names.is_empty() {
             self.at(
@@ -1108,6 +1153,7 @@ impl Check {
             .collect();
         self.cycles(&components, &raw.components.referenced);
         let environments = self.environments(raw.environments, &components);
+        self.sign_in_component(&mut resources, &components, &raw.components.referenced);
         let mut variables = self.declared_variables(raw.variables);
         self.external_variables(&resources, &mut variables, &raw.components.referenced);
         let mut components = components;
@@ -1159,6 +1205,7 @@ impl Check {
     fn declared_resources(
         &mut self,
         raw: BTreeMap<String, Spanned<RawResource>>,
+        application: &str,
     ) -> BTreeMap<String, ResourceSpec> {
         if raw.len() > MAX_RESOURCES
             && let Some(first) = raw.values().next()
@@ -1180,6 +1227,7 @@ impl Check {
                     );
                 }
                 let kind = resource.value.kind.value;
+                let provider_at = resource.value.provider.as_ref().map(|p| p.referenced);
                 let provider = resource.value.provider.map_or_else(
                     ResourceProvider::default,
                     |p| {
@@ -1203,39 +1251,7 @@ impl Check {
                         "opngw runs no MySQL; use provider: external",
                     );
                 }
-                let version = match (kind, resource.value.version) {
-                    (ResourceKind::Postgres, Some(v)) if provider == ResourceProvider::External => {
-                        self.at(
-                            &v.referenced,
-                            format!("resources.{name}.version"),
-                            "an external database has the version it has",
-                        );
-                        None
-                    }
-                    (ResourceKind::Postgres, None) if provider == ResourceProvider::External => {
-                        None
-                    }
-                    (ResourceKind::Postgres, Some(v)) => {
-                        if !POSTGRES_VERSIONS.contains(&v.value.as_str()) {
-                            self.at(
-                                &v.referenced,
-                                format!("resources.{name}.version"),
-                                format!("one of {}", POSTGRES_VERSIONS.join(", ")),
-                            );
-                        }
-                        Some(v.value)
-                    }
-                    (ResourceKind::Postgres, None) => Some(POSTGRES_DEFAULT.to_owned()),
-                    (_, Some(v)) => {
-                        self.at(
-                            &v.referenced,
-                            format!("resources.{name}.version"),
-                            "only PostgreSQL resources have a version",
-                        );
-                        None
-                    }
-                    (_, None) => None,
-                };
+                let version = self.resource_version(&name, kind, provider, resource.value.version);
                 let grants = resource.value.grants.map_or(Grants::Default, |g| {
                     if kind != ResourceKind::Postgres || provider != ResourceProvider::Opngw {
                         self.at(
@@ -1246,6 +1262,14 @@ impl Check {
                     }
                     g.value
                 });
+                let raw = RawSignIn {
+                    directory: resource.value.directory,
+                    domain: resource.value.domain,
+                    component: resource.value.component,
+                    redirect: resource.value.redirect,
+                    scopes: resource.value.scopes,
+                };
+                let sign_in = self.sign_in(&name, kind, (provider, provider_at), raw, application);
                 (
                     name,
                     ResourceSpec {
@@ -1253,10 +1277,182 @@ impl Check {
                         version,
                         provider,
                         grants,
+                        sign_in,
                     },
                 )
             })
             .collect()
+    }
+
+    /// The major version of a resource: PostgreSQL run by opngw only.
+    fn resource_version(
+        &mut self,
+        name: &str,
+        kind: ResourceKind,
+        provider: ResourceProvider,
+        version: Option<Spanned<String>>,
+    ) -> Option<String> {
+        match (kind, version) {
+            (ResourceKind::Postgres, Some(v)) if provider == ResourceProvider::External => {
+                self.at(
+                    &v.referenced,
+                    format!("resources.{name}.version"),
+                    "an external database has the version it has",
+                );
+                None
+            }
+            (ResourceKind::Postgres, None) if provider == ResourceProvider::External => None,
+            (ResourceKind::Postgres, Some(v)) => {
+                if !POSTGRES_VERSIONS.contains(&v.value.as_str()) {
+                    self.at(
+                        &v.referenced,
+                        format!("resources.{name}.version"),
+                        format!("one of {}", POSTGRES_VERSIONS.join(", ")),
+                    );
+                }
+                Some(v.value)
+            }
+            (ResourceKind::Postgres, None) => Some(POSTGRES_DEFAULT.to_owned()),
+            (_, Some(v)) => {
+                self.at(
+                    &v.referenced,
+                    format!("resources.{name}.version"),
+                    "only PostgreSQL resources have a version",
+                );
+                None
+            }
+            (_, None) => None,
+        }
+    }
+
+    /// The client of a `kind: oidc` resource; its fields are refused on other kinds. An empty
+    /// component is chosen once the components are known (`sign_in_component`).
+    fn sign_in(
+        &mut self,
+        name: &str,
+        kind: ResourceKind,
+        (provider, provider_at): (ResourceProvider, Option<Location>),
+        raw: RawSignIn,
+        application: &str,
+    ) -> Option<SignIn> {
+        let path = |field: &str| format!("resources.{name}.{field}");
+        if kind != ResourceKind::Oidc {
+            for (field, at) in [
+                ("directory", raw.directory.map(|v| v.referenced)),
+                ("domain", raw.domain.map(|v| v.referenced)),
+                ("component", raw.component.map(|v| v.referenced)),
+                ("redirect", raw.redirect.map(|v| v.referenced)),
+                ("scopes", raw.scopes.map(|v| v.referenced)),
+            ] {
+                if let Some(at) = at {
+                    self.at(
+                        &at,
+                        path(field),
+                        "only sign-in resources (kind: oidc) have it",
+                    );
+                }
+            }
+            return None;
+        }
+        if provider != ResourceProvider::Opngw
+            && let Some(at) = &provider_at
+        {
+            self.at(
+                at,
+                path("provider"),
+                "sign-in uses a user directory of this tenant",
+            );
+        }
+        let directory = raw.directory.map_or_else(
+            || application.to_owned(),
+            |d| {
+                let value = d.value.trim().to_owned();
+                if value.is_empty() || value.chars().count() > 100 {
+                    self.at(&d.referenced, path("directory"), "1–100 characters");
+                }
+                value
+            },
+        );
+        let domain = raw.domain.map(|d| {
+            let host = crate::config::normalize_host(d.value.trim())
+                .filter(|h| !h.starts_with("*.") && h.contains('.'));
+            if host.is_none() {
+                self.at(
+                    &d.referenced,
+                    path("domain"),
+                    "a host name like id.example.com",
+                );
+            }
+            host.unwrap_or(d.value)
+        });
+        let redirect = raw.redirect.map_or_else(
+            || OIDC_REDIRECT.to_owned(),
+            |r| {
+                if normalize_prefix(&r.value).is_none() || r.value.contains(['?', '#']) {
+                    self.at(&r.referenced, path("redirect"), "a path starting with '/'");
+                }
+                r.value
+            },
+        );
+        let scopes = raw.scopes.map_or_else(Vec::new, |list| {
+            let valid = list.value.len() <= 20
+                && list.value.iter().all(|scope| {
+                    (1..=100).contains(&scope.len())
+                        && scope
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b":._-/".contains(&b))
+                });
+            if !valid {
+                self.at(
+                    &list.referenced,
+                    path("scopes"),
+                    "at most 20 scopes of letters, digits and : . _ - /",
+                );
+            }
+            list.value
+        });
+        Some(SignIn {
+            directory,
+            domain,
+            component: raw.component.map_or_else(String::new, |c| c.value),
+            redirect,
+            scopes,
+        })
+    }
+
+    /// The component people return to after signing in: named, or the only one with routes.
+    fn sign_in_component(
+        &mut self,
+        resources: &mut BTreeMap<String, ResourceSpec>,
+        components: &[Component],
+        at: &Location,
+    ) {
+        let routed: Vec<&Component> = components
+            .iter()
+            .filter(|c| c.routes.iter().any(|r| !r.host.starts_with("*.")))
+            .collect();
+        for (name, spec) in resources.iter_mut() {
+            let Some(sign_in) = spec.sign_in.as_mut() else {
+                continue;
+            };
+            let path = format!("resources.{name}.component");
+            if sign_in.component.is_empty() {
+                match routed.as_slice() {
+                    [only] => sign_in.component.clone_from(&only.name),
+                    _ => self.at(
+                        at,
+                        path,
+                        "name the component people return to after signing in",
+                    ),
+                }
+            } else if !routed.iter().any(|c| c.name == sign_in.component) {
+                self.at(
+                    at,
+                    path,
+                    "must be a component with a route on a host (not only `*.`)",
+                );
+            }
+        }
     }
 
     /// The connection details of an external bucket are asked for as variables

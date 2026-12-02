@@ -2,6 +2,7 @@
 //! and SQLite databases an environment declares are created on first use, with credentials that
 //! reach only them, and their values are handed to the components. External resources (ADR-0073)
 //! are not created; their connection details are asked for and handed on under the same names.
+//! Sign-in resources (ADR-0076) get an OpenID Connect client in a user directory of the tenant.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -27,6 +28,7 @@ pub(crate) async fn resources(
     variables.extend(databases(state, scope, manifest, present, audit).await?);
     variables.extend(postgres(state, scope, manifest, present, audit).await?);
     variables.extend(external(state, scope, manifest, present, audit).await?);
+    variables.extend(sign_in(state, scope, manifest, present, audit).await?);
     Ok(variables)
 }
 
@@ -524,6 +526,250 @@ async fn external(
         variables.insert(format!("{resource}-user"), c.user);
     }
     Ok(variables)
+}
+
+/// The binding of a sign-in resource in an environment, kept as variables of the application:
+/// `<resource>-directory-id` and `<resource>-client-id`.
+fn binding_names(resource: &str) -> (String, String) {
+    (
+        format!("{resource}-directory-id"),
+        format!("{resource}-client-id"),
+    )
+}
+
+/// Redirect, sign-out and home addresses of a sign-in resource: the component's route hosts
+/// (wildcard hosts cannot be exact redirect URIs).
+fn sign_in_addresses(
+    manifest: &Manifest,
+    sign_in: &opngw_core::manifest::SignIn,
+) -> (Vec<String>, Vec<String>) {
+    let mut hosts: Vec<&str> = manifest
+        .components
+        .iter()
+        .filter(|c| c.name == sign_in.component)
+        .flat_map(|c| c.routes.iter())
+        .map(|r| r.host.as_str())
+        .filter(|h| !h.starts_with("*."))
+        .collect();
+    hosts.sort_unstable();
+    hosts.dedup();
+    (
+        hosts
+            .iter()
+            .map(|h| format!("https://{h}{}", sign_in.redirect))
+            .collect(),
+        hosts.iter().map(|h| format!("https://{h}/")).collect(),
+    )
+}
+
+/// Provides the sign-in resources of an environment (ADR-0076): the bound user directory, else
+/// the one named in the manifest, else a new one on the manifest's `domain`; the bound client,
+/// else a new web client whose redirect URIs are the component's hosts. The client's secret is
+/// stored like an application secret (a bound client without it gets a new one). Returns the
+/// issuer, the `client_id` and the directory's id.
+async fn sign_in(
+    state: &AppState,
+    (tenant, application, environment): (Uuid, Uuid, &str),
+    manifest: &Manifest,
+    present: &BTreeSet<String>,
+    audit: &(dyn Fn(&'static str) -> crate::audit::AuditEntry + Sync),
+) -> Result<BTreeMap<String, String>, PrepareError> {
+    let internal = |e: &dyn std::fmt::Display| PrepareError::Internal(e.to_string());
+    let mut variables = BTreeMap::new();
+    let resources: Vec<(&String, &opngw_core::manifest::SignIn)> = manifest
+        .resources
+        .iter()
+        .filter_map(|(name, spec)| spec.sign_in.as_ref().map(|s| (name, s)))
+        .collect();
+    if resources.is_empty() {
+        return Ok(variables);
+    }
+    let vault = state.vault.as_ref().ok_or(PrepareError::NoVault)?;
+    let stored: BTreeMap<String, String> = state
+        .hosting
+        .app_variables(application)
+        .await
+        .map_err(|e| internal(&e))?
+        .into_iter()
+        .filter(|(env, ..)| env == environment)
+        .map(|(_, name, value)| (name, value))
+        .collect();
+    for (resource, spec) in resources {
+        let (directory_var, client_var) = binding_names(resource);
+        let bound = |name: &str| stored.get(name).and_then(|v| Uuid::parse_str(v).ok());
+        let realm = match bound(&directory_var) {
+            Some(id) => state
+                .realms
+                .realm(id)
+                .await
+                .map_err(|e| internal(&e))?
+                .filter(|r| r.tenant_id == tenant),
+            None => None,
+        };
+        let realm = match realm {
+            Some(realm) => realm,
+            None => directory(state, tenant, resource, spec, audit).await?,
+        };
+        let (redirect_uris, logout_uris) = sign_in_addresses(manifest, spec);
+        let client = match bound(&client_var) {
+            Some(id) => state
+                .realms
+                .realm_client(realm.id, id)
+                .await
+                .map_err(|e| internal(&e))?,
+            None => None,
+        };
+        let secret_name = format!("{resource}-{}", opngw_core::manifest::OIDC_SECRET);
+        let (client, secret) = if let Some(client) = client {
+            let fresh = !present.contains(&secret_name);
+            update_client(
+                state,
+                client,
+                spec,
+                (&redirect_uris, &logout_uris),
+                fresh,
+                audit,
+            )
+            .await?
+        } else {
+            let input = client_input(&manifest.name, resource, spec, redirect_uris, logout_uris)?;
+            crate::api::realms::new_client(state, &realm, input, audit).await?
+        };
+        if let Some(secret) = secret {
+            crate::hosting::store_secret(
+                state,
+                vault,
+                (application, environment, &secret_name),
+                &secret,
+                audit("application.secret.generate"),
+            )
+            .await?;
+        }
+        for (name, value) in [
+            (&directory_var, realm.id.to_string()),
+            (&client_var, client.id.to_string()),
+        ] {
+            if stored.get(name) != Some(&value) {
+                state
+                    .hosting
+                    .set_app_variable(
+                        application,
+                        environment,
+                        name,
+                        &value,
+                        audit("application.variable.set"),
+                    )
+                    .await
+                    .map_err(|e| internal(&e))?;
+            }
+        }
+        variables.insert(format!("{resource}-issuer"), realm.issuer.clone());
+        variables.insert(client_var, client.id.to_string());
+        variables.insert(directory_var, realm.id.to_string());
+    }
+    Ok(variables)
+}
+
+/// A bound client: the component's hosts and the manifest's scopes are added (nothing is
+/// removed); a new secret when the application has none for it.
+async fn update_client(
+    state: &AppState,
+    mut client: crate::realm::Client,
+    spec: &opngw_core::manifest::SignIn,
+    (redirect_uris, logout_uris): (&[String], &[String]),
+    new_secret: bool,
+    audit: &(dyn Fn(&'static str) -> crate::audit::AuditEntry + Sync),
+) -> Result<(crate::realm::Client, Option<String>), PrepareError> {
+    let mut changed = false;
+    for (list, wanted) in [
+        (&mut client.redirect_uris, redirect_uris),
+        (&mut client.logout_uris, logout_uris),
+        (&mut client.scopes, spec.scopes.as_slice()),
+    ] {
+        for value in wanted {
+            if !list.contains(value) {
+                list.push(value.clone());
+                changed = true;
+            }
+        }
+    }
+    if changed {
+        let entry = audit("realm.client_update").after(serde_json::json!({
+            "client": client.id, "redirect_uris": client.redirect_uris, "scopes": client.scopes }));
+        state
+            .realms
+            .save_realm_client(&client, entry)
+            .await
+            .map_err(|e| PrepareError::Internal(e.to_string()))?;
+    }
+    let secret = if new_secret {
+        Some(crate::api::realms::issue_secret(state, &client, audit("realm.client_secret")).await?)
+    } else {
+        None
+    };
+    Ok((client, secret))
+}
+
+/// The web client opngw registers for a sign-in resource.
+fn client_input(
+    application: &str,
+    resource: &str,
+    spec: &opngw_core::manifest::SignIn,
+    redirect_uris: Vec<String>,
+    logout_uris: Vec<String>,
+) -> Result<crate::realm::ClientInput, PrepareError> {
+    if redirect_uris.is_empty() {
+        return Err(PrepareError::Refused(format!(
+            "resources.{resource}: component {} has no route on a host",
+            spec.component
+        )));
+    }
+    Ok(crate::realm::ClientInput {
+        name: application.to_owned(),
+        kind: crate::realm::ClientKind::Web,
+        home_url: logout_uris.first().cloned(),
+        redirect_uris,
+        logout_uris,
+        scopes: spec.scopes.clone(),
+        organizations: crate::realm::org::OrganizationMode::default(),
+    })
+}
+
+/// The user directory a sign-in resource names: the tenant's of that name, else a new one on the
+/// manifest's domain.
+async fn directory(
+    state: &AppState,
+    tenant: Uuid,
+    resource: &str,
+    spec: &opngw_core::manifest::SignIn,
+    audit: &(dyn Fn(&'static str) -> crate::audit::AuditEntry + Sync),
+) -> Result<crate::realm::Realm, PrepareError> {
+    let existing = state
+        .realms
+        .realms(tenant)
+        .await
+        .map_err(|e| PrepareError::Internal(e.to_string()))?
+        .into_iter()
+        .find(|r| r.name == spec.directory);
+    if let Some(realm) = existing {
+        return Ok(realm);
+    }
+    let Some(domain) = &spec.domain else {
+        return Err(PrepareError::Refused(format!(
+            "resources.{resource}: the tenant has no user directory “{}”; create it, choose \
+             another in the application's settings, or set `domain` so opngw creates it",
+            spec.directory
+        )));
+    };
+    let input = crate::api::realms::RealmInput {
+        name: spec.directory.clone(),
+        domain: Some(domain.clone()),
+        audience: None,
+        sign_up: false,
+        passwords: true,
+        require_mfa: None,
+    };
+    Ok(crate::api::realms::new_realm(state, tenant, input, |_| audit("realm.create")).await?)
 }
 
 /// Hands requested PostgreSQL restores of an environment to its instances' workloads (ADR-0070).

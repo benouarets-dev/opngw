@@ -79,7 +79,7 @@ services:
     image: ${OPNGW_REGISTRY:-opngw}/console:${OPNGW_TAG:-local}
     build:
       # Built from a tagged release of its own repository.
-      context: https://github.com/benouarets-dev/opngw-console.git#${OPNGW_CONSOLE_REF:-v0.1.4}
+      context: https://github.com/benouarets-dev/opngw-console.git#${OPNGW_CONSOLE_REF:-v0.1.5}
     read_only: true
     restart: unless-stopped
     depends_on: [control]

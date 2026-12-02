@@ -256,6 +256,22 @@ pub async fn create(
 ) -> ApiResult<Response> {
     let (org, scope) = tenant_scope(&state, &authed, tenant).await?;
     authed.require(Permission::ConfigWrite, scope)?;
+    let realm = new_realm(&state, tenant, input, |id| {
+        entry(&authed, org, tenant, "realm.create", id)
+    })
+    .await?;
+    Ok((StatusCode::CREATED, Json(realm)).into_response())
+}
+
+/// Creates a user directory (API and application provisioning, ADR-0076): checks name, domain and
+/// limits, generates its key; the domain counts as verified when the tenant's organization has
+/// verified it or a parent domain.
+pub(crate) async fn new_realm(
+    state: &AppState,
+    tenant: Uuid,
+    input: RealmInput,
+    audit: impl FnOnce(Uuid) -> crate::audit::AuditEntry,
+) -> ApiResult<Realm> {
     if !state.login.enabled {
         return Err(ApiError::bad_request(
             "sign-in pages need [login] in control.toml",
@@ -267,7 +283,7 @@ pub async fn create(
         )));
     }
     let name = name(&input.name)?;
-    check_name(&state, tenant, &name, None).await?;
+    check_name(state, tenant, &name, None).await?;
     let domain = normalize_domain(
         input.domain.as_deref().unwrap_or_default(),
         state.login.allow_localhost,
@@ -276,6 +292,8 @@ pub async fn create(
     let id = Uuid::now_v7();
     let now = clock::now();
     let domain_token = crate::sso::oidc::random();
+    let verified =
+        crate::realm::is_localhost(&domain) || org_verified(state, tenant, &domain).await?;
     let realm = Realm {
         id,
         tenant_id: tenant,
@@ -283,7 +301,7 @@ pub async fn create(
         issuer: origin(&domain),
         record_name: crate::domains::record_name(&domain),
         record_value: crate::domains::record_value(&domain_token),
-        domain_verified_at: crate::realm::is_localhost(&domain).then_some(now),
+        domain_verified_at: verified.then_some(now),
         domain,
         audience: audience(input.audience.as_deref(), format!("urn:opngw:realm:{id}"))?,
         sign_up: input.sign_up,
@@ -293,17 +311,36 @@ pub async fn create(
         created_at: now,
         updated_at: now,
     };
-    let key = new_key(&state)?;
-    let audit = entry(&authed, org, tenant, "realm.create", id).after(
+    let key = new_key(state)?;
+    let audit = audit(id).after(
         serde_json::json!({ "name": realm.name, "domain": realm.domain,
-            "require_mfa": realm.require_mfa }),
+        "require_mfa": realm.require_mfa, "domain_verified": verified }),
     );
     state
         .realms
         .create_realm(&realm, &domain_token, &key, audit)
         .await?;
-    republish(&state, None).await?;
-    Ok((StatusCode::CREATED, Json(realm)).into_response())
+    republish(state, None).await?;
+    Ok(realm)
+}
+
+/// Whether the organization of `tenant` has verified `domain` or one of its parent domains.
+async fn org_verified(state: &AppState, tenant: Uuid, domain: &str) -> ApiResult<bool> {
+    let Some(org) = state.store.tenant(tenant).await?.map(|t| t.organization_id) else {
+        return Ok(false);
+    };
+    let mut candidate = domain;
+    loop {
+        if let Some(found) = state.store.verified_domain(candidate).await?
+            && found.organization_id == org
+        {
+            return Ok(true);
+        }
+        match candidate.split_once('.') {
+            Some((_, parent)) if parent.contains('.') => candidate = parent,
+            _ => return Ok(false),
+        }
+    }
 }
 
 /// A user directory with the kinds of its pictures.
@@ -698,7 +735,7 @@ pub async fn create_client(
     State(state): State<AppStateRef>,
     authed: Authed,
     Path((tenant, realm)): Path<(Uuid, Uuid)>,
-    Json(mut input): Json<ClientInput>,
+    Json(input): Json<ClientInput>,
 ) -> ApiResult<Response> {
     let (org, realm) = find(
         &state,
@@ -708,6 +745,21 @@ pub async fn create_client(
         Some(Permission::ConfigWrite),
     )
     .await?;
+    let (client, secret) = new_client(&state, &realm, input, |action| {
+        entry(&authed, org, tenant, action, realm.id)
+    })
+    .await?;
+    Ok((StatusCode::CREATED, Json(ClientCreated { client, secret })).into_response())
+}
+
+/// Registers an application of a user directory (API and application provisioning); returns the
+/// secret of a confidential one, once.
+pub(crate) async fn new_client(
+    state: &AppState,
+    realm: &Realm,
+    mut input: ClientInput,
+    audit: impl Fn(&'static str) -> crate::audit::AuditEntry,
+) -> ApiResult<(Client, Option<String>)> {
     input.check().map_err(ApiError::bad_request)?;
     if state.realms.realm_clients(realm.id).await?.len() >= MAX_CLIENTS {
         return Err(ApiError::bad_request(format!(
@@ -730,30 +782,28 @@ pub async fn create_client(
         created_at: now,
         updated_at: now,
     };
-    let audit = entry(&authed, org, tenant, "realm.client_create", realm.id).after(
+    let entry = audit("realm.client_create").after(
         serde_json::json!({ "client": client.id, "name": client.name, "kind": client.kind,
             "redirect_uris": client.redirect_uris }),
     );
-    state.realms.save_realm_client(&client, audit).await?;
+    state.realms.save_realm_client(&client, entry).await?;
     let secret = if client.kind.confidential() {
         client.has_secret = true;
-        Some(issue_secret(&state, &authed, org, tenant, &client).await?)
+        Some(issue_secret(state, &client, audit("realm.client_secret")).await?)
     } else {
         None
     };
-    Ok((StatusCode::CREATED, Json(ClientCreated { client, secret })).into_response())
+    Ok((client, secret))
 }
 
-async fn issue_secret(
+/// Replaces the secret of a confidential application; the new one is returned once.
+pub(crate) async fn issue_secret(
     state: &AppState,
-    authed: &Authed,
-    org: Uuid,
-    tenant: Uuid,
     client: &Client,
+    audit: crate::audit::AuditEntry,
 ) -> ApiResult<String> {
     let secret = format!("opngw_cs_{}", Token::generate().secret);
-    let audit = entry(authed, org, tenant, "realm.client_secret", client.realm_id)
-        .after(serde_json::json!({ "client": client.id }));
+    let audit = audit.after(serde_json::json!({ "client": client.id }));
     state
         .realms
         .set_realm_client_secret(
@@ -826,7 +876,8 @@ pub async fn new_secret(
     if !client.kind.confidential() {
         return Err(ApiError::bad_request("this application has no secret"));
     }
-    let secret = Some(issue_secret(&state, &authed, org, tenant, &client).await?);
+    let audit = entry(&authed, org, tenant, "realm.client_secret", client.realm_id);
+    let secret = Some(issue_secret(&state, &client, audit).await?);
     Ok((StatusCode::CREATED, Json(ClientCreated { client, secret })).into_response())
 }
 

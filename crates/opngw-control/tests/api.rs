@@ -6997,6 +6997,236 @@ async fn applications_are_validated_paged_and_audited() {
 
 #[tokio::test]
 #[allow(clippy::too_many_lines)]
+async fn sign_in_resources_create_a_directory_and_a_client() {
+    let h = harness(true).await;
+    let base = format!("/api/v1/tenants/{}/applications", h.tenant);
+    let realms = format!("/api/v1/tenants/{}/realms", h.tenant);
+    // The organization owns shop.example, so the directory's domain needs no TXT record.
+    let domains = format!("/api/v1/organizations/{}/domains", h.org);
+    let (status, domain) = call(
+        &h.app,
+        "POST",
+        &domains,
+        Some(&h.admin),
+        Some(json!({ "domain": "shop.example" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{domain}");
+    h.dns.set(
+        domain["record_name"].as_str().unwrap(),
+        &[domain["record_value"].as_str().unwrap()],
+    );
+    let (status, _) = call(
+        &h.app,
+        "POST",
+        &format!("{domains}/shop.example/verify"),
+        Some(&h.admin),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let digest = format!("@sha256:{}", "a".repeat(64));
+    let manifest = |name: &str, auth: &str| {
+        format!(
+            "version: 1\nname: {name}\nresources:\n  auth: {{ kind: oidc{auth} }}\ncomponents:\n  web:\n    kind: application\n    image: ghcr.io/acme/web{digest}\n    port: 3000\n    env:\n      OIDC_ISSUER: \"${{auth-issuer}}\"\n      OIDC_CLIENT_ID: \"${{auth-client-id}}\"\n    secrets:\n      OIDC_CLIENT_SECRET: auth-client-secret\n    routes:\n      - {{ host: shop.example, access: {{ public: true }} }}\n      - {{ host: \"*.shop.example\", access: {{ public: true }} }}\n"
+        )
+    };
+    let (status, app) = call(
+        &h.app,
+        "POST",
+        &base,
+        Some(&h.admin),
+        Some(json!({ "manifest": manifest(
+            "shop",
+            ", directory: Shop, domain: id.shop.example, scopes: [\"shop:api\"]",
+        ) })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{app}");
+    let id = app["id"].as_str().unwrap();
+    let deploy = || async {
+        call(
+            &h.app,
+            "POST",
+            &format!("{base}/{id}/deployments"),
+            Some(&h.admin),
+            Some(json!({ "environment": "production" })),
+        )
+        .await
+    };
+    // Nothing to enter: the deployment gets past preparation (no runner exists here).
+    let (status, error) = deploy().await;
+    assert_eq!(status, StatusCode::CONFLICT, "{error}");
+    assert_eq!(error["error"], "no_runner");
+
+    let (_, list) = call(&h.app, "GET", &realms, Some(&h.admin), None).await;
+    let list = list.as_array().unwrap();
+    assert_eq!(list.len(), 1, "{list:?}");
+    let realm = &list[0];
+    assert_eq!(realm["name"], "Shop");
+    assert_eq!(realm["domain"], "id.shop.example");
+    assert!(realm["domain_verified_at"].is_string(), "{realm}");
+    let realm_id = realm["id"].as_str().unwrap();
+    let clients = format!("{realms}/{realm_id}/clients");
+    let (_, created) = call(&h.app, "GET", &clients, Some(&h.admin), None).await;
+    let created = created.as_array().unwrap();
+    assert_eq!(created.len(), 1);
+    assert_eq!(created[0]["name"], "shop");
+    assert_eq!(created[0]["kind"], "web");
+    assert_eq!(
+        created[0]["redirect_uris"],
+        json!(["https://shop.example/auth/callback"])
+    );
+    assert_eq!(created[0]["logout_uris"], json!(["https://shop.example/"]));
+    assert_eq!(created[0]["scopes"], json!(["shop:api"]));
+    let client_id = created[0]["id"].as_str().unwrap().to_owned();
+
+    let app_id = Uuid::parse_str(id).unwrap();
+    let vault = opngw_pki::vault::Vault::from_key(&[9; 32]).unwrap();
+    let secret = || {
+        let store = Arc::clone(&h.store);
+        let vault = &vault;
+        async move {
+            let (sealed, _) = opngw_control::store::HostingStore::app_secret_value(
+                store.as_ref(),
+                app_id,
+                "production",
+                "auth-client-secret",
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            String::from_utf8(
+                opngw_control::hosting::open_secret(
+                    vault,
+                    app_id,
+                    "production",
+                    "auth-client-secret",
+                    &sealed,
+                )
+                .unwrap(),
+            )
+            .unwrap()
+        }
+    };
+    let first = secret().await;
+    assert!(first.starts_with("opngw_cs_"));
+    let inputs = || async {
+        call(
+            &h.app,
+            "GET",
+            &format!("{base}/{id}/inputs"),
+            Some(&h.admin),
+            None,
+        )
+        .await
+        .1
+    };
+    let view = inputs().await;
+    assert_eq!(view["missing"], json!([]));
+    assert_eq!(view["sign_in"][0]["directory"]["name"], "Shop");
+    assert_eq!(view["sign_in"][0]["client"]["id"], client_id.as_str());
+
+    // Again: the same directory, client and secret.
+    deploy().await;
+    let (_, again) = call(&h.app, "GET", &clients, Some(&h.admin), None).await;
+    assert_eq!(again.as_array().unwrap().len(), 1);
+    assert_eq!(secret().await, first);
+
+    // Choose another directory and an existing client: its secret is replaced, the redirect URI
+    // added.
+    let other = call(
+        &h.app,
+        "POST",
+        &realms,
+        Some(&h.admin),
+        Some(json!({ "name": "Other", "domain": "localhost:3999" })),
+    )
+    .await
+    .1;
+    let other_id = other["id"].as_str().unwrap();
+    let (status, existing) = call(
+        &h.app,
+        "POST",
+        &format!("{realms}/{other_id}/clients"),
+        Some(&h.admin),
+        Some(json!({ "name": "Legacy", "kind": "web",
+            "redirect_uris": ["https://legacy.example/callback"] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{existing}");
+    let existing_id = existing["client"]["id"].as_str().unwrap();
+    let choose = format!("{base}/{id}/sign-in/production/auth");
+    let (status, body) = call(
+        &h.app,
+        "PUT",
+        &choose,
+        Some(&h.admin),
+        Some(json!({ "directory": other_id, "client": existing_id })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    deploy().await;
+    let (_, legacy) = call(
+        &h.app,
+        "GET",
+        &format!("{realms}/{other_id}/clients/{existing_id}"),
+        Some(&h.admin),
+        None,
+    )
+    .await;
+    assert_eq!(
+        legacy["redirect_uris"],
+        json!([
+            "https://legacy.example/callback",
+            "https://shop.example/auth/callback"
+        ])
+    );
+    let replaced = secret().await;
+    assert_ne!(replaced, first);
+    assert_eq!(inputs().await["sign_in"][0]["directory"]["name"], "Other");
+    // A directory of another tenant or a missing client is refused.
+    let (status, _) = call(
+        &h.app,
+        "PUT",
+        &choose,
+        Some(&h.admin),
+        Some(json!({ "directory": Uuid::now_v7() })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // A directory that does not exist, without a domain to create it: a clear refusal.
+    let (status, app) = call(
+        &h.app,
+        "POST",
+        &base,
+        Some(&h.admin),
+        Some(json!({ "manifest": manifest("blog", ", directory: Missing") })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{app}");
+    let (status, error) = call(
+        &h.app,
+        "POST",
+        &format!("{base}/{}/deployments", app["id"].as_str().unwrap()),
+        Some(&h.admin),
+        Some(json!({ "environment": "production" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{error}");
+    assert!(
+        error["message"]
+            .as_str()
+            .unwrap()
+            .contains("no user directory “Missing”"),
+        "{error}"
+    );
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
 async fn external_resources_are_asked_for_and_handed_on() {
     let h = harness(true).await;
     let base = format!("/api/v1/tenants/{}/applications", h.tenant);

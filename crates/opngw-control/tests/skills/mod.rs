@@ -34,6 +34,13 @@ fn root() -> PathBuf {
 /// Whether the skills are checked out; tests skip without them.
 fn present() -> bool {
     let found = root().join("opngw/SKILL.md").is_file();
+    // A set but wrong directory (a relative path resolves from this crate) is a mistake, not a
+    // reason to skip.
+    assert!(
+        found || std::env::var_os("OPNGW_SKILLS_DIR").is_none(),
+        "OPNGW_SKILLS_DIR has no skills: {} (use an absolute path)",
+        root().display()
+    );
     if !found {
         eprintln!("skipped: no opngw-skills checkout (set OPNGW_SKILLS_DIR)");
     }

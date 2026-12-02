@@ -247,6 +247,36 @@ and `{"at": "2026-12-01T10:15:00Z"}` (ADR-0070): the environment is rolled out a
 stops, its data is rebuilt from the backups as of that time, and it continues from there. Every
 change after that time is lost.
 
+### Sign-in through a user directory
+
+A resource of `kind: oidc` signs people in through a user directory of the tenant (ADR-0076):
+
+```yaml
+resources:
+  auth:
+    kind: oidc
+    directory: Shop            # default: the application's name; created if the tenant has none
+    domain: id.shop.example    # sign-in pages of a directory opngw creates
+    component: web             # default: the only component with a route on a host
+    redirect: /auth/callback   # default
+    scopes: [shop:api]         # API scopes the client may ask for
+components:
+  web:
+    env:
+      OIDC_ISSUER: "${auth-issuer}"
+      OIDC_CLIENT_ID: "${auth-client-id}"
+    secrets:
+      OIDC_CLIENT_SECRET: auth-client-secret
+```
+
+At the first deployment opngw takes the tenant's directory of that name or creates it on `domain`
+(verified at once when the organization has verified that domain or a parent, otherwise with the
+TXT record shown in the console), registers a web client with `https://<host><redirect>` for every
+route host of the component (not `*.` hosts) and keeps its secret. Nothing has to be entered. Later
+deployments add new hosts and scopes to the client. In the application's settings another directory,
+with a new or an existing web client, can be chosen; an existing client then gets a new secret.
+`${auth-directory-id}` is the directory's id.
+
 ### External resources
 
 A bucket or database elsewhere (Supabase, a self-hosted PostgreSQL or MySQL, any S3) takes

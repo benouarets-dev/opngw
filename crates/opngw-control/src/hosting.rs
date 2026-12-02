@@ -114,7 +114,19 @@ pub struct MissingInput {
 pub enum PrepareError {
     Missing(Vec<MissingInput>),
     NoVault,
+    /// The tenant's settings stand in the way (a name is taken, sign-in pages are not set up).
+    Refused(String),
     Internal(String),
+}
+
+impl From<crate::api::ApiError> for PrepareError {
+    fn from(error: crate::api::ApiError) -> Self {
+        if error.status().is_client_error() {
+            Self::Refused(error.message().to_owned())
+        } else {
+            Self::Internal(error.message().to_owned())
+        }
+    }
 }
 
 /// Secrets the components reference without declaring them: asked for like declared inputs.
@@ -1251,7 +1263,7 @@ async fn built(
             return Err(format!("missing inputs: {}", names.join(", ")));
         }
         Err(PrepareError::NoVault) => return Err("the vault is not configured".into()),
-        Err(PrepareError::Internal(e)) => return Err(e),
+        Err(PrepareError::Internal(e) | PrepareError::Refused(e)) => return Err(e),
     };
     let secrets: BTreeMap<String, OffsetDateTime> = state
         .hosting

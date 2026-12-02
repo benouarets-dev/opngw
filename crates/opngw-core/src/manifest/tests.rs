@@ -928,3 +928,72 @@ fn postgres_grants_can_be_left_to_the_migrations() {
         );
     }
 }
+
+#[test]
+fn sign_in_resources_name_a_directory_and_a_component() {
+    let text = |auth: &str| {
+        format!(
+            "version: 1\nname: shop\nresources:\n  auth: {{ kind: oidc{auth} }}\ncomponents:\n  web:\n    kind: application\n    image: ghcr.io/acme/web:1\n    port: 3000\n    env:\n      OIDC_ISSUER: \"${{auth-issuer}}\"\n      OIDC_CLIENT_ID: \"${{auth-client-id}}\"\n    secrets:\n      OIDC_CLIENT_SECRET: auth-client-secret\n    routes:\n      - {{ host: shop.example.com, access: {{ public: true }} }}\n      - {{ host: \"*.shop.example.com\", access: {{ public: true }} }}\n"
+        )
+    };
+    // Defaults: the application's name, the only component with routes, /auth/callback.
+    let plain = parse(&text("")).unwrap();
+    let sign_in = plain.resources["auth"].sign_in.clone().unwrap();
+    assert_eq!(
+        sign_in,
+        SignIn {
+            directory: "shop".into(),
+            domain: None,
+            component: "web".into(),
+            redirect: "/auth/callback".into(),
+            scopes: Vec::new(),
+        }
+    );
+    assert!(plain.resource_secrets().contains("auth-client-secret"));
+    let full = parse(&text(
+        ", directory: Shop, domain: ID.Example.com, component: web, redirect: /login/done, scopes: [\"shop:api\"]",
+    ))
+    .unwrap();
+    let sign_in = full.resources["auth"].sign_in.clone().unwrap();
+    assert_eq!(
+        (
+            sign_in.directory.as_str(),
+            sign_in.domain.as_deref(),
+            sign_in.redirect.as_str()
+        ),
+        ("Shop", Some("id.example.com"), "/login/done")
+    );
+    assert_eq!(sign_in.scopes, ["shop:api"]);
+    for (auth, expected) in [
+        (", component: api", "must be a component with a route"),
+        (", redirect: done", "a path starting with '/'"),
+        (
+            ", domain: \"*.example.com\"",
+            "a host name like id.example.com",
+        ),
+        (", scopes: [\"a b\"]", "at most 20 scopes"),
+        (
+            ", provider: external",
+            "sign-in uses a user directory of this tenant",
+        ),
+        (
+            ", version: \"18\"",
+            "only PostgreSQL resources have a version",
+        ),
+    ] {
+        let found = problems(&text(auth));
+        assert!(
+            found.iter().any(|p| p.contains(expected)),
+            "{auth}: missing {expected:?} in {found:#?}"
+        );
+    }
+    let bucket = problems(&text("").replace(
+        "auth: { kind: oidc }",
+        "auth: { kind: oidc }\n  files: { kind: bucket, directory: x }",
+    ));
+    assert!(
+        bucket
+            .iter()
+            .any(|p| p.contains("only sign-in resources (kind: oidc) have it"))
+    );
+}

@@ -30,7 +30,7 @@ mod privacy;
 mod realm_attributes;
 mod realm_federation;
 mod realm_orgs;
-mod realms;
+pub(crate) mod realms;
 mod retention;
 mod scim;
 mod scripts;
@@ -181,6 +181,16 @@ struct ErrorBody {
 }
 
 impl ApiError {
+    /// The HTTP status.
+    pub(crate) fn status(&self) -> StatusCode {
+        self.status
+    }
+
+    /// The message for people.
+    pub(crate) fn message(&self) -> &str {
+        &self.message
+    }
+
     pub(crate) fn new(status: StatusCode, code: &'static str, message: impl Into<String>) -> Self {
         Self {
             status,
@@ -482,7 +492,7 @@ async fn require_api_version(request: Request, next: Next) -> Response {
         hosting::inputs,
         hosting::set_variable, hosting::delete_variable,
         hosting::source, hosting::set_source, hosting::delete_source, hosting::import,
-        hosting::logs, hosting::managed_routes, github::app, github::manifest, github::conversion, github::delete_app,
+        hosting::logs, hosting::managed_routes, hosting::set_sign_in, github::app, github::manifest, github::conversion, github::delete_app,
         github::connection, github::bind, github::unbind, github::repositories,
         storage::buckets, storage::create_bucket, storage::delete_bucket, storage::keys,
         storage::create_key, storage::delete_key,
