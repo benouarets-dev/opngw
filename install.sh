@@ -577,14 +577,17 @@ cat >"$BUILDKIT_DIR/buildkitd.toml" <<EOT
   ca = ["/etc/buildkit/certs/ca.crt"]
 EOT
 chmod 600 "$BUILDKIT_DIR/buildkit.key"
-as_owner 1000 "$BUILDKIT_DIR"/*
+# The directories as well: they are created under umask 077 (root only), and the containers run
+# as these users, so they could not even open them.
+as_owner 1000 "$BUILDKIT_DIR" "$BUILDKIT_DIR"/*
 
 # Runner (uid 65532): registry login for pulls and pushes, and its BuildKit client certificate.
 printf '{"localhost:5000":{"username":"opngw","password":"%s"},"registry:5000":{"username":"opngw","password":"%s"}}\n' \
   "$OPNGW_REGISTRY_PASSWORD" "$OPNGW_REGISTRY_PASSWORD" >"$RUNNER_DIR/registry-auth.json"
 cp "$LOCAL_PKI/ca.crt" "$LOCAL_PKI/runner.crt" "$LOCAL_PKI/runner.key" "$RUNNER_DIR/buildkit/"
 chmod 600 "$RUNNER_DIR/registry-auth.json" "$RUNNER_DIR/buildkit/runner.key"
-as_owner 65532 "$RUNNER_DIR/registry-auth.json" "$RUNNER_DIR/buildkit"/*
+as_owner 65532 "$RUNNER_DIR" "$RUNNER_DIR/registry-auth.json" "$RUNNER_DIR/buildkit" \
+  "$RUNNER_DIR/buildkit"/*
 
 # 5. Rootless BuildKit creates user namespaces. Ubuntu 23.10+ restricts that for unconfined
 #    processes; a dedicated AppArmor profile allows it for the BuildKit container only instead of
