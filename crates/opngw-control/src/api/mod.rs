@@ -31,6 +31,7 @@ mod realm_attributes;
 mod realm_federation;
 mod realm_orgs;
 pub(crate) mod realms;
+mod registry;
 mod retention;
 mod scim;
 mod scripts;
@@ -38,7 +39,7 @@ mod secrets;
 mod simulate;
 mod sso;
 mod storage;
-mod tokens;
+pub(crate) mod tokens;
 mod traffic;
 mod transfer;
 mod versions;
@@ -160,6 +161,10 @@ pub struct AppState {
     pub surface: Surface,
     /// Session lifetimes.
     pub sessions: SessionConfig,
+    /// The organizations' registry (ADR-0077); `None` without `[registry]`.
+    pub registry: Option<Arc<crate::registry::Registry>>,
+    /// Logins at the registry.
+    pub registry_store: Arc<dyn crate::store::RegistryStore>,
 }
 
 pub(crate) type AppStateRef = Arc<AppState>;
@@ -212,7 +217,7 @@ impl ApiError {
     fn forbidden() -> Self {
         Self::new(StatusCode::FORBIDDEN, "forbidden", "missing permission")
     }
-    fn not_found() -> Self {
+    pub(crate) fn not_found() -> Self {
         Self::new(StatusCode::NOT_FOUND, "not_found", "not found")
     }
     fn sign_in_failed() -> Self {
@@ -514,6 +519,9 @@ async fn require_api_version(request: Request, next: Next) -> Response {
         discovery::list, discovery::schema, scripts::inventory, traffic::traffic,
         retention::retention, retention::set_retention, exports::list, exports::create,
         exports::update, exports::delete, live::live, live::live_ws,
+        registry::info, registry::repositories, registry::tags, registry::delete_manifest,
+        registry::device, registry::approve, registry::deny, registry::logins,
+        registry::revoke_login,
     ),
     components(schemas(ErrorBody)),
     tags((name = "account", description = "Setup, sign-in and own account"),
@@ -524,6 +532,7 @@ async fn require_api_version(request: Request, next: Next) -> Response {
          (name = "applications", description = "Hosted applications and their manifests"),
          (name = "storage", description = "Object storage buckets and access keys"),
          (name = "databases", description = "SQLite databases and their tokens"),
+         (name = "registry", description = "Image registries of the organizations"),
          (name = "logs", description = "Traffic log, retention periods and log export"))
 )]
 pub struct ApiDoc;
@@ -1092,7 +1101,9 @@ pub fn router(state: AppStateRef) -> Router {
             .merge(github::platform_routes());
     } else {
         // Tenant members see their organizations; creating them is a platform task.
-        api = api.route("/organizations", get(organizations::list));
+        api = api
+            .route("/organizations", get(organizations::list))
+            .merge(registry::routes());
     }
     let mut router = Router::new()
         // New canonical management API: resources have stable paths and version is a query value,

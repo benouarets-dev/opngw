@@ -23,6 +23,7 @@ pub mod providers;
 mod provision;
 pub mod realm;
 pub mod regional;
+pub mod registry;
 pub mod retention;
 pub mod runner;
 pub mod scim;

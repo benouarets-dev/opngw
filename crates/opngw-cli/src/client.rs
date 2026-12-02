@@ -59,39 +59,10 @@ impl Client {
                 "OPNGW_TOKEN must be a management token (opngw_pat_…)".into(),
             ));
         }
-        let mut roots = rustls::RootCertStore {
-            roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
-        };
-        if let Some(path) = ca_file {
-            let pem = std::fs::read(path).map_err(|e| Error::Io(path.into(), e))?;
-            let mut found = false;
-            for cert in CertificateDer::pem_slice_iter(&pem) {
-                let cert = cert.map_err(|e| Error::Usage(format!("{path}: {e}")))?;
-                roots
-                    .add(cert)
-                    .map_err(|e| Error::Usage(format!("{path}: {e}")))?;
-                found = true;
-            }
-            if !found {
-                return Err(Error::Usage(format!("{path}: no certificate")));
-            }
-        }
-        let tls = rustls::ClientConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
-        ))
-        .with_safe_default_protocol_versions()
-        .map_err(|e| Error::Usage(e.to_string()))?
-        .with_root_certificates(roots)
-        .with_no_client_auth();
-        let connector = HttpsConnectorBuilder::new()
-            .with_tls_config(tls)
-            .https_or_http()
-            .enable_http1()
-            .build();
         Ok(Self {
             base,
             token: token.to_owned(),
-            http: HttpClient::builder(TokioExecutor::new()).build(connector),
+            http: http_client(ca_file)?,
         })
     }
 
@@ -173,6 +144,42 @@ impl Client {
         }
         Ok(bytes)
     }
+}
+
+/// An HTTP client that trusts the public roots and, if given, the PEM file `ca_file`.
+pub(crate) fn http_client(
+    ca_file: Option<&str>,
+) -> Result<HttpClient<HttpsConnector<HttpConnector>, Full<Bytes>>, Error> {
+    let mut roots = rustls::RootCertStore {
+        roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
+    };
+    if let Some(path) = ca_file {
+        let pem = std::fs::read(path).map_err(|e| Error::Io(path.into(), e))?;
+        let mut found = false;
+        for cert in CertificateDer::pem_slice_iter(&pem) {
+            let cert = cert.map_err(|e| Error::Usage(format!("{path}: {e}")))?;
+            roots
+                .add(cert)
+                .map_err(|e| Error::Usage(format!("{path}: {e}")))?;
+            found = true;
+        }
+        if !found {
+            return Err(Error::Usage(format!("{path}: no certificate")));
+        }
+    }
+    let tls = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .map_err(|e| Error::Usage(e.to_string()))?
+    .with_root_certificates(roots)
+    .with_no_client_auth();
+    let connector = HttpsConnectorBuilder::new()
+        .with_tls_config(tls)
+        .https_or_http()
+        .enable_http1()
+        .build();
+    Ok(HttpClient::builder(TokioExecutor::new()).build(connector))
 }
 
 /// The message of an error answer (`{"error": …, "message": …}`).

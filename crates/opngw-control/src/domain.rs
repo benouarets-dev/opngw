@@ -224,21 +224,40 @@ pub enum TokenScope {
     /// Invite, change and delete them, and give roles.
     #[serde(rename = "people:manage")]
     PeopleManage,
+    /// Pull images of the token's organization from its registry (ADR-0077).
+    #[serde(rename = "registry:pull")]
+    RegistryPull,
+    /// Push images to it (and pull them).
+    #[serde(rename = "registry:push")]
+    RegistryPush,
 }
 
 impl TokenScope {
-    /// The permission the scope stands for.
+    /// The permission of the management API the scope stands for; `None` for the registry
+    /// scopes, which only count at the registry's token endpoint.
     #[must_use]
-    pub const fn permission(self) -> Permission {
+    pub const fn permission(self) -> Option<Permission> {
         match self {
-            Self::ConfigRead => Permission::ConfigRead,
-            Self::ConfigWrite => Permission::ConfigWrite,
-            Self::ConfigDeploy => Permission::ConfigDeploy,
-            Self::AuditRead => Permission::AuditRead,
-            Self::PeopleRead => Permission::PeopleRead,
-            Self::PeopleManage => Permission::PeopleManage,
+            Self::ConfigRead => Some(Permission::ConfigRead),
+            Self::ConfigWrite => Some(Permission::ConfigWrite),
+            Self::ConfigDeploy => Some(Permission::ConfigDeploy),
+            Self::AuditRead => Some(Permission::AuditRead),
+            Self::PeopleRead => Some(Permission::PeopleRead),
+            Self::PeopleManage => Some(Permission::PeopleManage),
+            Self::RegistryPull | Self::RegistryPush => None,
         }
     }
+}
+
+/// What a user may do in the registry of one organization (ADR-0077).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RegistryRights {
+    /// Pull images.
+    pub pull: bool,
+    /// Push images.
+    pub push: bool,
+    /// Delete manifests.
+    pub delete: bool,
 }
 
 /// The tenant and scopes a management token is limited to; the user's own rights still apply.
@@ -267,7 +286,10 @@ impl TokenGrant {
                     && (permission == Permission::OrgRead
                         || (permission == Permission::PeopleRead
                             && self.scopes.contains(&TokenScope::PeopleManage))
-                        || self.scopes.iter().any(|s| s.permission() == permission))
+                        || self
+                            .scopes
+                            .iter()
+                            .any(|s| s.permission() == Some(permission)))
             }
         }
     }
@@ -329,6 +351,42 @@ impl Actor {
                         .is_some_and(|r| r.grants(permission))
             }
         }
+    }
+
+    /// Rights in the registry of an organization: everyone who sees it pulls; org owners and
+    /// admins and tenant admins, editors and operators of any of its tenants push; org owners and
+    /// admins delete. A management token adds its limits: its organization only, `registry:pull`
+    /// for pulling, `registry:push` for pushing (and pulling) and deleting.
+    #[must_use]
+    pub fn registry_rights(&self, org: Uuid) -> RegistryRights {
+        let role = self.org_role(org);
+        let admin = role.is_some_and(OrgRole::implies_tenant_admin);
+        let mut tenant_roles = self
+            .tenants
+            .iter()
+            .filter(|m| m.organization_id == org)
+            .map(|m| m.role);
+        let mut rights = RegistryRights {
+            pull: role.is_some() || self.tenants.iter().any(|m| m.organization_id == org),
+            push: admin
+                || tenant_roles.any(|r| {
+                    matches!(
+                        r,
+                        TenantRole::Admin | TenantRole::Editor | TenantRole::Operator
+                    )
+                }),
+            delete: admin,
+        };
+        if let Some(grant) = &self.grant {
+            if grant.org != org {
+                return RegistryRights::default();
+            }
+            let push = grant.scopes.contains(&TokenScope::RegistryPush);
+            rights.pull &= push || grant.scopes.contains(&TokenScope::RegistryPull);
+            rights.push &= push;
+            rights.delete &= push;
+        }
+        rights
     }
 
     /// Whether the actor may see the organization at all (any membership in it).
@@ -452,6 +510,74 @@ mod tests {
         assert!(a.can(Permission::AuditRead, scope));
         assert!(a.can(Permission::ConfigRead, scope));
         assert!(!a.can(Permission::ConfigWrite, scope));
+    }
+
+    #[test]
+    fn registry_rights_follow_roles_and_token_scopes() {
+        let (org, tenant, other) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
+        let with = |org_role: Option<OrgRole>, tenant_role: Option<TenantRole>| {
+            actor(
+                org_role
+                    .map(|role| OrgMembership {
+                        organization_id: org,
+                        role,
+                    })
+                    .into_iter()
+                    .collect(),
+                tenant_role
+                    .map(|role| TenantMembership {
+                        tenant_id: tenant,
+                        organization_id: org,
+                        role,
+                    })
+                    .into_iter()
+                    .collect(),
+            )
+        };
+        let rights = |pull, push, delete| RegistryRights { pull, push, delete };
+        for (org_role, tenant_role, expected) in [
+            (Some(OrgRole::Owner), None, rights(true, true, true)),
+            (Some(OrgRole::Admin), None, rights(true, true, true)),
+            (Some(OrgRole::Compliance), None, rights(true, false, false)),
+            (Some(OrgRole::Member), None, rights(true, false, false)),
+            (None, Some(TenantRole::Viewer), rights(true, false, false)),
+            (None, Some(TenantRole::Auditor), rights(true, false, false)),
+            (None, Some(TenantRole::Editor), rights(true, true, false)),
+            (
+                Some(OrgRole::Member),
+                Some(TenantRole::Operator),
+                rights(true, true, false),
+            ),
+            (None, None, RegistryRights::default()),
+        ] {
+            let a = with(org_role, tenant_role);
+            assert_eq!(
+                a.registry_rights(org),
+                expected,
+                "{org_role:?} {tenant_role:?}"
+            );
+            assert_eq!(a.registry_rights(other), RegistryRights::default());
+        }
+
+        // A token limits the owner's rights to its organization and scopes.
+        let mut owner = with(Some(OrgRole::Owner), None);
+        let grant = |scopes: Vec<TokenScope>, org| TokenGrant {
+            token: Uuid::now_v7(),
+            org,
+            tenant,
+            scopes,
+        };
+        owner.grant = Some(grant(vec![TokenScope::RegistryPull], org));
+        assert_eq!(owner.registry_rights(org), rights(true, false, false));
+        owner.grant = Some(grant(vec![TokenScope::RegistryPush], org));
+        assert_eq!(owner.registry_rights(org), rights(true, true, true));
+        owner.grant = Some(grant(vec![TokenScope::ConfigRead], org));
+        assert_eq!(owner.registry_rights(org), RegistryRights::default());
+        owner.grant = Some(grant(vec![TokenScope::RegistryPush], other));
+        assert_eq!(owner.registry_rights(org), RegistryRights::default());
+        let mut viewer = with(None, Some(TenantRole::Viewer));
+        viewer.grant = Some(grant(vec![TokenScope::RegistryPush], org));
+        assert_eq!(viewer.registry_rights(org), rights(true, false, false));
     }
 
     #[test]

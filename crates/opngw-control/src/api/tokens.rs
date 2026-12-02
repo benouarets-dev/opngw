@@ -35,7 +35,7 @@ pub struct TokenInfo {
     /// The only tenant the token works for.
     pub tenant_id: Uuid,
     /// `config:read`, `config:write`, `config:deploy`, `audit:read`, `people:read`,
-    /// `people:manage`.
+    /// `people:manage`, `registry:pull`, `registry:push`.
     pub scopes: Vec<TokenScope>,
     /// Creation time.
     #[serde(with = "time::serde::rfc3339")]
@@ -107,6 +107,61 @@ fn reachable(path: &str, tenant: Uuid) -> bool {
     }
 }
 
+/// The owner of a management token, limited by the token's tenant and scopes; `None` if the
+/// tenant or the owner no longer exist.
+pub(crate) async fn token_actor(
+    state: &AppStateRef,
+    token: &ManagementToken,
+) -> ApiResult<Option<Actor>> {
+    let Some(tenant) = state.store.tenant(token.tenant_id).await? else {
+        return Ok(None);
+    };
+    let Some((user, orgs, tenants)) = state.store.user_with_memberships(token.user_id).await?
+    else {
+        return Ok(None);
+    };
+    Ok(Some(Actor {
+        platform: false,
+        user,
+        orgs,
+        tenants,
+        grant: Some(TokenGrant {
+            token: token.id,
+            org: tenant.organization_id,
+            tenant: tenant.id,
+            scopes: token.scopes.clone(),
+        }),
+    }))
+}
+
+/// A management token by its secret, if it exists and has not expired; records its use.
+pub(crate) async fn valid_token(
+    state: &AppStateRef,
+    secret: &str,
+) -> ApiResult<Option<ManagementToken>> {
+    if !secret.starts_with(PREFIX) {
+        return Ok(None);
+    }
+    let Some(token) = state
+        .store
+        .management_token(&auth::hash_token(secret))
+        .await?
+    else {
+        return Ok(None);
+    };
+    let now = clock::now();
+    if token.expires_at <= now {
+        return Ok(None);
+    }
+    if token
+        .last_used_at
+        .is_none_or(|at| now - at > Duration::minutes(1))
+    {
+        state.store.touch_management_token(token.id, now).await?;
+    }
+    Ok(Some(token))
+}
+
 /// Resolves a bearer token to its owner, limited by the token's tenant and scopes.
 pub(super) async fn authenticate(
     state: &AppStateRef,
@@ -117,16 +172,9 @@ pub(super) async fn authenticate(
     if state.surface != Surface::Tenant || !secret.starts_with(PREFIX) {
         return Err(ApiError::unauthorized());
     }
-    let token_hash = auth::hash_token(secret);
-    let token = state
-        .store
-        .management_token(&token_hash)
+    let token = valid_token(state, secret)
         .await?
         .ok_or_else(ApiError::unauthorized)?;
-    let now = clock::now();
-    if token.expires_at <= now {
-        return Err(ApiError::unauthorized());
-    }
     if !reachable(path, token.tenant_id) {
         return Err(ApiError::new(
             StatusCode::FORBIDDEN,
@@ -134,36 +182,12 @@ pub(super) async fn authenticate(
             "management tokens only reach the configuration of their tenant",
         ));
     }
-    if token
-        .last_used_at
-        .is_none_or(|at| now - at > Duration::minutes(1))
-    {
-        state.store.touch_management_token(token.id, now).await?;
-    }
-    let tenant = state
-        .store
-        .tenant(token.tenant_id)
-        .await?
-        .ok_or_else(ApiError::unauthorized)?;
-    let (user, orgs, tenants) = state
-        .store
-        .user_with_memberships(token.user_id)
+    let actor = token_actor(state, &token)
         .await?
         .ok_or_else(ApiError::unauthorized)?;
     Ok(Authed {
-        actor: Actor {
-            platform: false,
-            user,
-            orgs,
-            tenants,
-            grant: Some(TokenGrant {
-                token: token.id,
-                org: tenant.organization_id,
-                tenant: tenant.id,
-                scopes: token.scopes,
-            }),
-        },
-        token_hash,
+        actor,
+        token_hash: token.token_hash,
     })
 }
 
@@ -215,10 +239,12 @@ pub async fn create(
         tenant: tenant.id,
     };
     // A token never grants more than its owner holds.
-    if let Some(missing) = scopes
-        .iter()
-        .find(|s| !authed.actor.can(s.permission(), scope))
-    {
+    let registry = authed.actor.registry_rights(tenant.organization_id);
+    if let Some(missing) = scopes.iter().find(|s| match (s, s.permission()) {
+        (_, Some(permission)) => !authed.actor.can(permission, scope),
+        (TokenScope::RegistryPush, None) => !registry.push,
+        (_, None) => !registry.pull,
+    }) {
         let missing = serde_json::to_value(missing).unwrap_or_default();
         return Err(ApiError::new(
             StatusCode::FORBIDDEN,

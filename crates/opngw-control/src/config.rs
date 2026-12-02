@@ -69,6 +69,80 @@ pub struct ControlConfig {
     pub platform_routes: Vec<PlatformRoute>,
     /// Builds of hosted applications (ADR-0058); without it, deployments need ready images.
     pub hosting: Option<HostingConfig>,
+    /// Image registries of the organizations (ADR-0077): an authenticating proxy in front of the
+    /// internal registry; without it there is none.
+    pub registry: Option<RegistryConfig>,
+}
+
+/// The public registry listener and the internal registry behind it (ADR-0077).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RegistryConfig {
+    /// Listener; registries need the root path `/v2/`, so it gets its own, e.g. `0.0.0.0:5080`
+    /// behind the gateway.
+    pub address: SocketAddr,
+    /// TLS of the listener; without it plain HTTP (behind the gateway, which terminates TLS).
+    pub tls: Option<TlsFiles>,
+    /// Host the docker CLI uses, e.g. `registry.example.com`; images are named
+    /// `<public_host>/<organization>/<path>`.
+    pub public_host: String,
+    /// The internal registry, e.g. `https://registry:5000`.
+    pub upstream: Url,
+    /// PEM file with the CA of the internal registry's certificate.
+    pub upstream_ca: Option<PathBuf>,
+    /// Login at the internal registry.
+    #[serde(default = "default_registry_user")]
+    pub upstream_username: String,
+    /// File with the password of that login.
+    pub upstream_password_file: Option<PathBuf>,
+    /// Environment variable with the password of that login.
+    pub upstream_password_env: Option<String>,
+    /// Lifetime of the access tokens in seconds (60–3600).
+    #[serde(default = "default_registry_token_seconds")]
+    pub token_seconds: i64,
+}
+
+fn default_registry_user() -> String {
+    "opngw".into()
+}
+
+const fn default_registry_token_seconds() -> i64 {
+    300
+}
+
+impl RegistryConfig {
+    /// The password of the internal registry's login, if one is configured.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if both or an unreadable source are set.
+    pub fn upstream_password(&self) -> Result<Option<String>, String> {
+        let password = match (&self.upstream_password_file, &self.upstream_password_env) {
+            (None, None) => return Ok(None),
+            (Some(path), None) => std::fs::read_to_string(path)
+                .map_err(|e| format!("registry.upstream_password_file {}: {e}", path.display()))?,
+            (None, Some(var)) => std::env::var(var)
+                .map_err(|_| format!("registry.upstream_password_env: ${var} is not set"))?,
+            (Some(_), Some(_)) => {
+                return Err(
+                    "registry: set at most one of upstream_password_file and upstream_password_env"
+                        .into(),
+                );
+            }
+        };
+        Ok(Some(password.trim().to_owned()))
+    }
+
+    /// Whether the public host is local (development): the token realm then uses plain HTTP.
+    #[must_use]
+    pub fn local(&self) -> bool {
+        let host = self
+            .public_host
+            .rsplit_once(':')
+            .filter(|(_, port)| port.bytes().all(|b| b.is_ascii_digit()))
+            .map_or(self.public_host.as_str(), |(host, _)| host);
+        host == "localhost" || host == "127.0.0.1"
+    }
 }
 
 /// Where built images go and where runners pull them from.
@@ -410,6 +484,7 @@ impl ControlConfig {
         Ok(config)
     }
 
+    #[allow(clippy::too_many_lines)]
     fn validate(&self) -> Result<(), ConfigError> {
         let invalid = |m: &str| Err(ConfigError::Invalid(m.to_owned()));
         if self.listener.tls.is_none() && !self.listener.address.ip().is_loopback() {
@@ -484,6 +559,9 @@ impl ControlConfig {
         {
             return invalid("hosting registries are host[:port] without a path");
         }
+        if let Some(registry) = &self.registry {
+            check_registry(registry, self)?;
+        }
         for key in &self.setup_keys {
             if key.max_uses < 1 || key.valid_days < 1 {
                 return invalid("setup_key: max_uses and valid_days must be positive");
@@ -524,6 +602,45 @@ impl ControlConfig {
     pub fn platform_origin(&self) -> String {
         self.platform.public_origin.origin().ascii_serialization()
     }
+}
+
+/// The registry: a lowercase host (with an optional port), an HTTP(S) upstream, its own listener.
+fn check_registry(registry: &RegistryConfig, config: &ControlConfig) -> Result<(), ConfigError> {
+    let invalid = |m: &str| Err(ConfigError::Invalid(m.to_owned()));
+    let host = &registry.public_host;
+    let valid_host = !host.is_empty()
+        && host.len() <= 253
+        && host.bytes().all(|b| {
+            b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'-' | b':')
+        })
+        && !host.starts_with(['.', '-', ':']);
+    if !valid_host {
+        return invalid("registry.public_host must be a lowercase host[:port] without a scheme");
+    }
+    if !matches!(registry.upstream.scheme(), "http" | "https")
+        || registry.upstream.host_str().is_none()
+        || registry.upstream.path() != "/"
+        || registry.upstream.query().is_some()
+    {
+        return invalid("registry.upstream must be an http(s) URL without a path");
+    }
+    if [config.listener.address, config.platform.address].contains(&registry.address)
+        || config
+            .login
+            .as_ref()
+            .is_some_and(|l| l.address == registry.address)
+    {
+        return invalid("registry.address must differ from the other listeners");
+    }
+    if !(60..=3600).contains(&registry.token_seconds) {
+        return invalid("registry.token_seconds must be between 60 and 3600");
+    }
+    if registry.upstream_password_file.is_some() && registry.upstream_password_env.is_some() {
+        return invalid(
+            "registry: set at most one of upstream_password_file and upstream_password_env",
+        );
+    }
+    Ok(())
 }
 
 /// Platform hosts: lowercase, fully qualified, unique, with `host:port` upstreams.
@@ -590,6 +707,38 @@ mod tests {
             config(l, "https://console.example.com").unwrap().origin(),
             "https://console.example.com"
         );
+    }
+
+    #[test]
+    fn registry_section_is_checked() {
+        let base = "public_origin = \"http://localhost:3000\"\nsigning_key = \"k.pk8\"\n[listener]\naddress = \"127.0.0.1:8080\"\n[database]\nurl = \"sqlite::memory:\"\n[registry]\n";
+        // As install.sh writes it.
+        let ok = ControlConfig::from_toml(&format!(
+            "{base}address = \"0.0.0.0:5080\"\npublic_host = \"registry.example.com\"\nupstream = \"https://registry:5000\"\nupstream_ca = \"/etc/opngw/registry-ca.crt\"\nupstream_password_env = \"OPNGW_REGISTRY_PASSWORD\"\n"
+        ))
+        .unwrap();
+        let registry = ok.registry.unwrap();
+        assert_eq!(registry.upstream_username, "opngw");
+        assert_eq!(registry.token_seconds, 300);
+        assert!(!registry.local());
+        for bad in [
+            "address = \"0.0.0.0:5080\"\npublic_host = \"https://registry.example.com\"\nupstream = \"https://registry:5000\"\n",
+            "address = \"0.0.0.0:5080\"\npublic_host = \"Registry.example.com\"\nupstream = \"https://registry:5000\"\n",
+            "address = \"127.0.0.1:8080\"\npublic_host = \"registry.example.com\"\nupstream = \"https://registry:5000\"\n",
+            "address = \"0.0.0.0:5080\"\npublic_host = \"registry.example.com\"\nupstream = \"https://registry:5000/v2\"\n",
+            "address = \"0.0.0.0:5080\"\npublic_host = \"registry.example.com\"\nupstream = \"https://registry:5000\"\ntoken_seconds = 10\n",
+            "address = \"0.0.0.0:5080\"\npublic_host = \"registry.example.com\"\nupstream = \"https://registry:5000\"\nupstream_password_env = \"A\"\nupstream_password_file = \"b\"\n",
+        ] {
+            assert!(
+                ControlConfig::from_toml(&format!("{base}{bad}")).is_err(),
+                "{bad}"
+            );
+        }
+        let local = ControlConfig::from_toml(&format!(
+            "{base}address = \"127.0.0.1:5080\"\npublic_host = \"localhost:5080\"\nupstream = \"http://127.0.0.1:5000\"\n"
+        ))
+        .unwrap();
+        assert!(local.registry.unwrap().local());
     }
 
     #[test]

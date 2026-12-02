@@ -4,7 +4,7 @@
 > Tick an item (`[x]`) in the same commit that completes it. A milestone is done when all items and its
 > outcome are ticked and `scripts/check.sh` passes.
 >
-> Last updated: 2026-11-30
+> Last updated: 2026-12-02
 
 | Milestone | Status |
 |---|---|
@@ -26,7 +26,7 @@
 | [M15 – Infrastructure providers & internal DNS](#m15--infrastructure-providers--internal-dns) | 🟡 in progress |
 | [M16 – Kubernetes](#m16--kubernetes) | ⚪ not started |
 | [M17 – User directory](#m17--user-directory) | 🟢 done |
-| [M18 – Application hosting](#m18--application-hosting) | 🟡 in progress (5/21) |
+| [M18 – Application hosting](#m18--application-hosting) | 🟡 in progress (7/23) |
 | [M19 – Data services](#m19--data-services) | 🟡 in progress (4/12) |
 | [M20 – Enterprise SSO for applications](#m20--enterprise-sso-for-applications) | ⚪ not started |
 | [M21 – Usage & billing](#m21--usage--billing) | ⚪ not started |
@@ -492,6 +492,11 @@ DNS) and, for Kubernetes, M16.
   - [x] Role `runner`, runner API with signed assignments and container reports, `opngw-agent run`
     with the Docker Engine backend (ADR-0053, [guide](docs/guides/runners.md))
   - [ ] containerd backend, gVisor, runwasi
+- [x] Image registry per organization: `docker push`/`pull` of `registry.<domain>/<org>/…` with
+  token authentication (management tokens with `registry:pull`/`registry:push`, OAuth2 refresh
+  tokens, device login via `opngw registry login`), rights from organization and tenant roles,
+  console API for repositories, tags and deletion, own images deployable by digest (ADR-0077,
+  [guide](docs/guides/registry.md))
 - [ ] Single-host installation (`install.sh`, Ubuntu/Debian amd64+arm64): control plane, consoles,
   sign-in pages, gateway, runner, internal registry and BuildKit on one server, all nodes joined
   automatically, expandable with setup keys

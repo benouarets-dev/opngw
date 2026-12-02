@@ -28,6 +28,7 @@ use uuid::Uuid;
 use webauthn_rs::WebauthnBuilder;
 
 mod realms;
+mod registry;
 mod skills;
 
 const ORIGIN: &str = "http://localhost:3000";
@@ -48,6 +49,8 @@ struct Harness {
     dns: Arc<opngw_control::domains::StaticDns>,
     /// Mails to people of user directories.
     mails: Arc<opngw_control::mail::Recorder>,
+    /// Listener of the organizations' registry (404 without `[registry]`).
+    registry: Router,
 }
 
 fn user(email: &str, super_admin: bool) -> User {
@@ -109,6 +112,17 @@ async fn harness_full(
     github: Option<&str>,
     backup_endpoint: Option<String>,
 ) -> Harness {
+    harness_registry(setup_done, github, backup_endpoint, None).await
+}
+
+/// Harness with the organizations' registry in front of `registry`'s upstream.
+async fn harness_registry(
+    setup_done: bool,
+    github: Option<&str>,
+    backup_endpoint: Option<String>,
+    registry: Option<opngw_control::config::RegistryConfig>,
+) -> Harness {
+    let registry = registry.map(|c| opngw_control::registry::Registry::new(&c).unwrap());
     let store = Arc::new(SqliteStore::open("sqlite::memory:").await.unwrap());
     let admin = user("admin@example.com", true);
     let org = Organization {
@@ -155,20 +169,21 @@ async fn harness_full(
             applications: store.clone(),
             hosting: store.clone(),
             github: store.clone(),
-            hosting_config: (github.is_some() || backup_endpoint.is_some()).then(|| {
-                let url = github.unwrap_or("http://127.0.0.1:9");
-                opngw_control::config::HostingConfig {
-                    build_registry: "registry:5000".into(),
-                    pull_registry: "localhost:5000".into(),
-                    storage_endpoint: None,
-                    database_endpoint: None,
-                    backup_endpoint: backup_endpoint.clone(),
-                    storage_quota_bytes: None,
-                    postgres_images: std::collections::BTreeMap::new(),
-                    github_api: url.into(),
-                    github_web: url.into(),
-                }
-            }),
+            hosting_config: (github.is_some() || backup_endpoint.is_some() || registry.is_some())
+                .then(|| {
+                    let url = github.unwrap_or("http://127.0.0.1:9");
+                    opngw_control::config::HostingConfig {
+                        build_registry: "registry:5000".into(),
+                        pull_registry: "localhost:5000".into(),
+                        storage_endpoint: None,
+                        database_endpoint: None,
+                        backup_endpoint: backup_endpoint.clone(),
+                        storage_quota_bytes: None,
+                        postgres_images: std::collections::BTreeMap::new(),
+                        github_api: url.into(),
+                        github_web: url.into(),
+                    }
+                }),
             runners: store.clone(),
             runner_hub: Arc::default(),
             storage: store.clone(),
@@ -213,11 +228,14 @@ async fn harness_full(
             tenant_origin: ORIGIN.into(),
             surface,
             sessions: SessionConfig::default(),
+            registry: registry.clone(),
+            registry_store: store.clone(),
         })
     };
     Harness {
         app: api::router(state(Surface::Platform)),
         tenant_app: api::router(state(Surface::Tenant)),
+        registry: opngw_control::registry::router(state(Surface::Tenant)),
         login: api::login::router(state(Surface::Tenant)),
         store,
         hub,

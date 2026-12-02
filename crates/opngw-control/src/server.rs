@@ -50,6 +50,9 @@ pub enum StartError {
     /// Declared setup keys, CA setup or the sync API certificate failed.
     #[error("bootstrap: {0}")]
     Bootstrap(String),
+    /// The registry section cannot be used (password, CA file).
+    #[error("registry: {0}")]
+    Registry(String),
 }
 
 /// Application states of the two API surfaces (ADR-0017). Stores, signer, hub and vault are
@@ -113,6 +116,7 @@ fn rp_id(config: &ControlConfig) -> Result<String, StartError> {
 /// # Errors
 ///
 /// Returns an error if the database or the WebAuthn configuration is invalid.
+#[allow(clippy::too_many_lines)]
 pub async fn state(config: &ControlConfig) -> Result<States, StartError> {
     let store = Arc::new(SqliteStore::open(&config.database.url).await?);
     let signer =
@@ -141,6 +145,12 @@ pub async fn state(config: &ControlConfig) -> Result<States, StartError> {
     let runner_hub = Arc::<crate::runner::RunnerHub>::default();
     let storage_hub = Arc::<crate::storage::StorageHub>::default();
     let database_hub = Arc::<crate::databases::DatabaseHub>::default();
+    let registry = config
+        .registry
+        .as_ref()
+        .map(crate::registry::Registry::new)
+        .transpose()
+        .map_err(StartError::Registry)?;
     let make = |surface: Surface, origin: String, webauthn, setup_token| {
         Arc::new(AppState {
             config: store.clone(),
@@ -194,6 +204,8 @@ pub async fn state(config: &ControlConfig) -> Result<States, StartError> {
             tenant_origin: config.origin(),
             surface,
             sessions: config.sessions.clone(),
+            registry: registry.clone(),
+            registry_store: store.clone(),
         })
     };
     Ok(States {
@@ -440,6 +452,7 @@ pub async fn serve(
     )
     .await?;
     let login_task = spawn_login(config, &states.tenant, &stop_rx).await?;
+    let registry_task = spawn_registry(config, &states.tenant, &stop_rx).await?;
     let tenant_task = tokio::spawn(serve_http(
         tenant.0,
         tenant.1,
@@ -457,7 +470,7 @@ pub async fn serve(
     let _ = stop_tx.send(true);
     let _ = tenant_task.await;
     let _ = platform_task.await;
-    if let Some(task) = login_task {
+    for task in [login_task, registry_task].into_iter().flatten() {
         let _ = task.await;
     }
     if let Some(task) = renew_task {
@@ -487,6 +500,24 @@ async fn spawn_login(
         listener,
         acceptor,
         api::login::router(Arc::clone(state)),
+        stop_rx.clone(),
+    ))))
+}
+
+/// The registry listener (ADR-0077), if it is configured.
+async fn spawn_registry(
+    config: &ControlConfig,
+    state: &Arc<AppState>,
+    stop_rx: &watch::Receiver<bool>,
+) -> Result<Option<tokio::task::JoinHandle<()>>, StartError> {
+    let Some(registry) = &config.registry else {
+        return Ok(None);
+    };
+    let (listener, acceptor) = listen(registry.address, registry.tls.as_ref(), "registry").await?;
+    Ok(Some(tokio::spawn(serve_http(
+        listener,
+        acceptor,
+        crate::registry::router(Arc::clone(state)),
         stop_rx.clone(),
     ))))
 }

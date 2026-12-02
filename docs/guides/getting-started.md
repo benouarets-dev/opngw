@@ -104,6 +104,7 @@ See [declarative-configuration.md](declarative-configuration.md).
 | [application-manifest.md](application-manifest.md) | Describing hosted applications in `opngw.yaml` and checking it with `opngw app validate` |
 | [deployments.md](deployments.md) | Secrets, deployments, rollback and routes of hosted applications |
 | [runners.md](runners.md) | Joining runner nodes and running hosted applications with `opngw-agent run` |
+| [registry.md](registry.md) | The organizations' image registry: `docker login`, `opngw registry login`, push, pull, deploy |
 | [log-export.md](log-export.md) | Exporting traffic and security logs to webhooks, syslog/TLS, and OTLP |
 | [saml.md](saml.md) | Configuring SAML 2.0 single sign-on for platform and tenant consoles |
 | [scim.md](scim.md) | Provisioning users and groups automatically with SCIM 2.0 |

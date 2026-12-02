@@ -13,11 +13,13 @@
 //! opngw app push -f opngw.yaml
 //! printf %s "$DATABASE_URL" | opngw app secret set shop production database-url
 //! opngw app deploy shop --environment production --image api=ghcr.io/acme/api@sha256:… --wait
+//! opngw registry login registry.example.com
 //! ```
 
 mod app;
 pub mod client;
 pub mod node;
+mod registry;
 
 use std::ffi::OsString;
 use std::io::Write;
@@ -83,6 +85,35 @@ enum Command {
     /// Applications hosted on opngw (PLAN §6.9).
     #[command(subcommand)]
     App(AppCommand),
+    /// Image registry of the organizations: sign the docker CLI in and out (ADR-0077).
+    #[command(subcommand)]
+    Registry(RegistryCommand),
+}
+
+#[derive(Debug, Subcommand)]
+enum RegistryCommand {
+    /// Sign the docker CLI in with a login confirmed in the browser; only a revocable refresh
+    /// token is kept (in the docker credential helper, else `~/.docker/config.json`).
+    Login {
+        /// Registry host, e.g. `registry.example.com`.
+        #[arg(env = "OPNGW_REGISTRY_HOST")]
+        host: String,
+        /// Only print the address to open.
+        #[arg(long)]
+        no_browser: bool,
+        /// Configuration directory of the docker CLI (default `~/.docker`).
+        #[arg(long, env = "DOCKER_CONFIG")]
+        docker_config: Option<PathBuf>,
+    },
+    /// Revoke the login and remove it from the docker CLI.
+    Logout {
+        /// Registry host, e.g. `registry.example.com`.
+        #[arg(env = "OPNGW_REGISTRY_HOST")]
+        host: String,
+        /// Configuration directory of the docker CLI (default `~/.docker`).
+        #[arg(long, env = "DOCKER_CONFIG")]
+        docker_config: Option<PathBuf>,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -280,6 +311,33 @@ where
     if let Command::App(AppCommand::Validate { file }) = &cli.command {
         return validate_manifest(file, out);
     }
+    if let Command::Registry(command) = cli.command {
+        let ca_file = cli.ca_file.as_deref();
+        return match command {
+            RegistryCommand::Login {
+                host,
+                no_browser,
+                docker_config,
+            } => {
+                let dir = registry::docker_dir(docker_config)?;
+                registry::login(
+                    &registry::Target::parse(&host)?,
+                    !no_browser,
+                    &dir,
+                    ca_file,
+                    out,
+                )
+                .await
+            }
+            RegistryCommand::Logout {
+                host,
+                docker_config,
+            } => {
+                let dir = registry::docker_dir(docker_config)?;
+                registry::logout(&registry::Target::parse(&host)?, &dir, ca_file, out).await
+            }
+        };
+    }
     let url = cli
         .url
         .ok_or_else(|| Error::Usage("set OPNGW_URL or --url".into()))?;
@@ -300,7 +358,9 @@ where
             return save(output.as_deref(), &lines, out);
         }
         Command::App(command) => return app::run(&client, &tenant, command, out).await,
-        Command::Audit(AuditCommand::Verify { .. }) => unreachable!("handled above"),
+        Command::Audit(AuditCommand::Verify { .. }) | Command::Registry(_) => {
+            unreachable!("handled above")
+        }
     };
     let path = format!("/tenants/{tenant}/config");
     match command {

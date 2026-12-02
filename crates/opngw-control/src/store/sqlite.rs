@@ -246,7 +246,7 @@ macro_rules! user_columns {
 }
 
 #[derive(FromRow)]
-struct OrgRow {
+pub(super) struct OrgRow {
     id: String,
     name: String,
     slug: String,
@@ -254,7 +254,7 @@ struct OrgRow {
 }
 
 impl OrgRow {
-    fn into_org(self) -> StoreResult<Organization> {
+    pub(super) fn into_org(self) -> StoreResult<Organization> {
         Ok(Organization {
             id: uuid(&self.id)?,
             name: self.name,

@@ -802,6 +802,46 @@ fn postgres_images(
     Ok(images)
 }
 
+/// Images of the organization's own registry are pulled from the internal registry by the runners
+/// (ADR-0077); images of other organizations' registries are refused.
+async fn organization_images(
+    state: &AppStateRef,
+    tenant: Uuid,
+    images: BTreeMap<String, String>,
+) -> ApiResult<Result<BTreeMap<String, String>, Vec<String>>> {
+    let (Some(registry), Some(hosting)) = (&state.registry, &state.hosting_config) else {
+        return Ok(Ok(images));
+    };
+    let org = match state.store.tenant(tenant).await? {
+        Some(tenant) => state.store.organization(tenant.organization_id).await?,
+        None => None,
+    }
+    .ok_or_else(ApiError::not_found)?;
+    let mut problems = Vec::new();
+    let mut pulled = BTreeMap::new();
+    for (component, image) in images {
+        match crate::registry::runner_image(
+            &image,
+            &registry.public_host,
+            &hosting.pull_registry,
+            (org.id, &org.slug),
+        ) {
+            Some(image) => {
+                pulled.insert(component, image);
+            }
+            None => problems.push(format!(
+                "images.{component}: {image:?} belongs to another organization's registry"
+            )),
+        }
+    }
+    Ok(if problems.is_empty() {
+        Ok(pulled)
+    } else {
+        Err(problems)
+    })
+}
+
+#[allow(clippy::too_many_lines)]
 async fn start(
     state: &AppStateRef,
     deployer: &Deployer<'_>,
@@ -820,6 +860,9 @@ async fn start(
         .map_err(|problems| invalid(problems.iter().map(ToString::to_string).collect()))?;
     let requested = postgres_images(state, &manifest, &input.images).map_err(invalid)?;
     let (images, unbuilt) = crate::hosting::plan_images(&manifest, &requested).map_err(invalid)?;
+    let images = organization_images(state, app.tenant_id, images)
+        .await?
+        .map_err(invalid)?;
     let tenant = app.tenant_id;
     let subject = format!("application:{}", app.id);
     let entry = |action: &'static str| deployer.audit(tenant, action, subject.clone());

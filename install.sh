@@ -65,7 +65,7 @@ ROOT_DIR="$(cd "$SELF_DIR" && pwd)"
 ENV_FILE="${ROOT_DIR}/.env"
 
 # Settings of an earlier run (.env) are the defaults of this one; the environment and flags win.
-SETTINGS=(BASE_DOMAIN CONSOLE_DOMAIN PLATFORM_DOMAIN STORAGE_DOMAIN DATABASE_DOMAIN SYNC_HOST
+SETTINGS=(BASE_DOMAIN CONSOLE_DOMAIN PLATFORM_DOMAIN STORAGE_DOMAIN DATABASE_DOMAIN REGISTRY_DOMAIN SYNC_HOST
   ACME_EMAIL REGION CONSOLE_LETSENCRYPT PLATFORM_LETSENCRYPT CONSOLE_BIND PLATFORM_BIND SYNC_BIND
   EDGE_LISTENER_BIND BUILD_IMAGES OPNGW_SUBNET OPNGW_BRIDGE_ADDRESS
   OPNGW_TENANT_SUBNETS OPNGW_ALLOW_REGISTRIES ACME_STAGING)
@@ -94,6 +94,7 @@ CONSOLE_DOMAIN="${CONSOLE_DOMAIN:-}"
 PLATFORM_DOMAIN="${PLATFORM_DOMAIN:-}"
 STORAGE_DOMAIN="${STORAGE_DOMAIN:-}"
 DATABASE_DOMAIN="${DATABASE_DOMAIN:-}"
+REGISTRY_DOMAIN="${REGISTRY_DOMAIN:-}"
 SYNC_HOST="${SYNC_HOST:-}"
 ACME_EMAIL="${ACME_EMAIL:-}"
 REGION="${REGION:-eu}"
@@ -126,6 +127,7 @@ Options:
   --platform-domain <fqdn>        Platform console (admin) domain (default: admin.<domain>)
   --storage-domain <fqdn>         S3 endpoint of the object storage (default: s3.<domain>)
   --database-domain <fqdn>        Query API of the SQLite databases (default: db.<domain>)
+  --registry-domain <fqdn>        Image registry of the organizations (default: registry.<domain>)
   --sync-host <host-or-ip>        External hostname or IP for external nodes to reach Sync (:8444)
   --acme-email <email>            Email for Let's Encrypt (required when ACME/LE is enabled)
   --region <name>                 Region label for this host's gateway (default: eu)
@@ -159,6 +161,7 @@ while [[ $# -gt 0 ]]; do
     --platform-domain) PLATFORM_DOMAIN="$2"; shift 2 ;;
     --storage-domain) STORAGE_DOMAIN="$2"; shift 2 ;;
     --database-domain) DATABASE_DOMAIN="$2"; shift 2 ;;
+    --registry-domain) REGISTRY_DOMAIN="$2"; shift 2 ;;
     --sync-host) SYNC_HOST="$2"; shift 2 ;;
     --acme-email) ACME_EMAIL="$2"; shift 2 ;;
     --region) REGION="$2"; shift 2 ;;
@@ -287,6 +290,7 @@ prompt_value CONSOLE_DOMAIN "Tenant console domain" "app.${BASE_DOMAIN}"
 prompt_value PLATFORM_DOMAIN "Platform console (admin) domain" "admin.${BASE_DOMAIN}"
 prompt_value STORAGE_DOMAIN "S3 endpoint of the object storage" "s3.${BASE_DOMAIN}"
 prompt_value DATABASE_DOMAIN "Query API of the SQLite databases" "db.${BASE_DOMAIN}"
+prompt_value REGISTRY_DOMAIN "Image registry of the organizations" "registry.${BASE_DOMAIN}"
 prompt_value SYNC_HOST "Public or NetBird hostname/IP for external nodes (Sync API :8444)" "control.${BASE_DOMAIN}"
 prompt_value REGION "Gateway region name" "eu"
 
@@ -348,6 +352,8 @@ fi
 PLATFORM_ROUTES+=$'\n[[platform_route]]\n'"host = \"${STORAGE_DOMAIN}\""$'\nupstream = ["storage:9000"]\nmax_body_bytes = 5905580032\ntimeout_ms = 300000\n'
 # SQLite query API: requests up to 4 MiB, 30 s per request on the node (ADR-0066).
 PLATFORM_ROUTES+=$'\n[[platform_route]]\n'"host = \"${DATABASE_DOMAIN}\""$'\nupstream = ["database:9100"]\ntimeout_ms = 60000\n'
+# Organizations' registry: image layers up to 10 GiB per request, 5 minutes to the answer (ADR-0077).
+PLATFORM_ROUTES+=$'\n[[platform_route]]\n'"host = \"${REGISTRY_DOMAIN}\""$'\nupstream = ["control:5080"]\nmax_body_bytes = 10737418240\ntimeout_ms = 300000\n'
 
 if [[ "$ACME_STAGING" == "true" ]]; then
   ACME_DIRECTORY="https://acme-staging-v02.api.letsencrypt.org/directory"
@@ -376,6 +382,7 @@ CONSOLE_DOMAIN=${CONSOLE_DOMAIN}
 PLATFORM_DOMAIN=${PLATFORM_DOMAIN}
 STORAGE_DOMAIN=${STORAGE_DOMAIN}
 DATABASE_DOMAIN=${DATABASE_DOMAIN}
+REGISTRY_DOMAIN=${REGISTRY_DOMAIN}
 CONSOLE_ORIGIN=${CONSOLE_ORIGIN}
 PLATFORM_ORIGIN=${PLATFORM_ORIGIN}
 CONSOLE_LETSENCRYPT=${CONSOLE_LETSENCRYPT}
@@ -468,6 +475,15 @@ backup_endpoint = "http://storage:9000"
 # Bytes each tenant may keep in buckets (objects and unfinished uploads), e.g. 100 GiB:
 # storage_quota_bytes = 107374182400
 postgres_images = { ${POSTGRES_IMAGES} }
+
+# Image registries of the organizations (ADR-0077): docker push/pull ${REGISTRY_DOMAIN}/<org>/…,
+# signed in with a management token or \`opngw registry login\`; forwarded to the internal registry.
+[registry]
+address = "0.0.0.0:5080"
+public_host = "${REGISTRY_DOMAIN}"
+upstream = "https://registry:5000"
+upstream_ca = "/etc/opngw/registry-ca.crt"
+upstream_password_env = "OPNGW_REGISTRY_PASSWORD"
 ${PLATFORM_ROUTES}
 # Local single-host gateway joins automatically.
 [[setup_key]]
@@ -564,6 +580,8 @@ issue_cert runner runner "DNS:runner" clientAuth
 
 # Registry: certificate, key and the runner's login (bcrypt, generated with Apache's tool).
 cp "$LOCAL_PKI/registry.crt" "$LOCAL_PKI/registry.key" "$LOCAL_PKI/ca.crt" "$REGISTRY_DIR/"
+# The CA certificate is public; control (non-root) reads it to trust the internal registry.
+chmod 644 "$REGISTRY_DIR/ca.crt"
 # The password goes in on standard input, never as an argument visible in the process list.
 printf '%s' "$OPNGW_REGISTRY_PASSWORD" \
   | docker run --rm -i --entrypoint htpasswd httpd:2.4.62-alpine -nBi opngw \
@@ -722,6 +740,8 @@ if [[ "$PLATFORM_LETSENCRYPT" == "false" ]]; then
 fi
 echo " Object storage:   https://${STORAGE_DOMAIN} (S3, path-style; buckets and keys in the console)"
 echo " SQLite databases: https://${DATABASE_DOMAIN} (query API; databases and tokens in the console)"
+echo " Image registry:   ${REGISTRY_DOMAIN} (docker push ${REGISTRY_DOMAIN}/<organization>/<image>;"
+echo "                   sign in with: opngw registry login ${REGISTRY_DOMAIN})"
 echo ""
 if [[ -n "$SETUP_TOKEN" ]]; then
   echo " First-time setup token (open ${PLATFORM_ORIGIN}/setup):"

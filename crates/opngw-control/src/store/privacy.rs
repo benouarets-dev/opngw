@@ -68,6 +68,7 @@ pub(super) async fn erase_user(
         "DELETE FROM sso_requests WHERE user_id = ?",
         "DELETE FROM scim_users WHERE user_id = ?",
         "DELETE FROM management_tokens WHERE user_id = ?",
+        "DELETE FROM registry_logins WHERE user_id = ?",
         "DELETE FROM tenant_memberships WHERE user_id = ?",
         "DELETE FROM org_memberships WHERE user_id = ?",
     ] {

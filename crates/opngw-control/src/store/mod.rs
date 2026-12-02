@@ -20,6 +20,7 @@ mod realm;
 mod realm_attributes;
 mod realm_federation;
 mod realm_org;
+mod registry;
 mod retention;
 mod runners;
 mod scim;
@@ -39,6 +40,7 @@ pub use realm::{
 pub use realm_attributes::RealmAttributeStore;
 pub use realm_federation::{FederationRequest, RealmFederationStore};
 pub use realm_org::RealmOrgStore;
+pub use registry::{RegistryLogin, RegistryStore};
 pub use runners::{ContainerState, RunnerStore};
 pub use scim::{AccountChange, GroupFilter, ScimAccount, ScimStore, ScimToken, UserFilter};
 pub use secrets::SecretStore;

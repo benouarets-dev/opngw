@@ -17,6 +17,7 @@ lifetime (1–365 days). The token (`opngw_pat_…`) is shown once.
 | `config:deploy` | `apply --deploy` |
 | `audit:read` | the tenant's audit log |
 | `people:read`, `people:manage` | people and organizations of user directories |
+| `registry:pull`, `registry:push` | the organization's image registry ([registry guide](registry.md)) |
 
 A token works for its tenant only and never beyond its owner's rights: creating a token with
 `config:deploy` needs a role that may deploy (tenant admin or operator). Members, single sign-on and

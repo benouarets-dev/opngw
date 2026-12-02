@@ -240,6 +240,8 @@ async fn control_inner(
         tenant_origin: ORIGIN.into(),
         surface: opngw_control::domain::Surface::Platform,
         sessions: SessionConfig::default(),
+        registry: None,
+        registry_store: store.clone(),
     });
 
     // Sync API with a self-signed certificate; the gateway trusts exactly this certificate.

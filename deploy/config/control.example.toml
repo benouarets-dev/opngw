@@ -85,3 +85,14 @@ master_key = "data/pki-master.key"
 # [[platform_route]]
 # host = "console.example.com"
 # upstream = ["control:3000"]
+
+# Image registries of the organizations (ADR-0077): the docker CLI pushes and pulls
+# <public_host>/<organization>/<path>; the control plane checks tokens and forwards to the internal
+# registry. Needs its own listener (the registry API lives at /v2/).
+# [registry]
+# address = "0.0.0.0:5080"
+# public_host = "registry.example.com"
+# upstream = "https://registry:5000"
+# upstream_ca = "certs/registry-ca.crt"
+# upstream_password_env = "OPNGW_REGISTRY_PASSWORD"   # or upstream_password_file
+# token_seconds = 300
