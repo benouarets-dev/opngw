@@ -265,6 +265,28 @@ pub struct ResourceSpec {
     pub version: Option<String>,
     #[serde(default, skip_serializing_if = "ResourceProvider::is_opngw")]
     pub provider: ResourceProvider,
+    /// Rights of the application role on what the owner creates (PostgreSQL run by opngw).
+    #[serde(default, skip_serializing_if = "Grants::is_default")]
+    pub grants: Grants,
+}
+
+/// What the application role of a PostgreSQL resource may do with the owner's objects.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Grants {
+    /// Read and write every table, use every sequence and run every function the owner creates.
+    #[default]
+    Default,
+    /// Nothing beyond connecting and the schema: the migrations grant each right themselves
+    /// (applications with append-only tables or functions that must stay private).
+    Explicit,
+}
+
+impl Grants {
+    #[allow(clippy::trivially_copy_pass_by_ref)] // serde's skip_serializing_if passes a reference
+    fn is_default(&self) -> bool {
+        *self == Self::Default
+    }
 }
 
 impl ResourceSpec {
@@ -324,8 +346,20 @@ pub fn postgres_names(application: &str) -> (String, String, String) {
 /// The worker component that runs a PostgreSQL resource: the official image of the version
 /// (pinned by the control plane at deployment), data in a volume, and an init script that creates
 /// the owner and application roles on the first start.
-fn postgres_component(application: &str, name: &str, version: &str) -> Component {
+fn postgres_component(application: &str, name: &str, version: &str, grants: Grants) -> Component {
     let (database, owner, app) = postgres_names(application);
+    let defaults = if grants == Grants::Explicit {
+        String::new()
+    } else {
+        format!(
+            "ALTER DEFAULT PRIVILEGES FOR ROLE {owner} IN SCHEMA public \
+               GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO {app};\n\
+             ALTER DEFAULT PRIVILEGES FOR ROLE {owner} IN SCHEMA public \
+               GRANT USAGE, SELECT ON SEQUENCES TO {app};\n\
+             ALTER DEFAULT PRIVILEGES FOR ROLE {owner} IN SCHEMA public \
+               GRANT EXECUTE ON FUNCTIONS TO {app};\n"
+        )
+    };
     let script = format!(
         "set -e\n\
          cat > /docker-entrypoint-initdb.d/10-opngw.sh <<'INIT'\n\
@@ -338,12 +372,7 @@ fn postgres_component(application: &str, name: &str, version: &str) -> Component
          REVOKE ALL ON DATABASE {database} FROM PUBLIC;\n\
          GRANT CONNECT ON DATABASE {database} TO {app};\n\
          GRANT USAGE ON SCHEMA public TO {app};\n\
-         ALTER DEFAULT PRIVILEGES FOR ROLE {owner} IN SCHEMA public \
-           GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO {app};\n\
-         ALTER DEFAULT PRIVILEGES FOR ROLE {owner} IN SCHEMA public \
-           GRANT USAGE, SELECT ON SEQUENCES TO {app};\n\
-         ALTER DEFAULT PRIVILEGES FOR ROLE {owner} IN SCHEMA public \
-           GRANT EXECUTE ON FUNCTIONS TO {app};\n\
+         {defaults}\
          SQL\n\
          INIT\n\
          mkdir -p {archive}\n\
@@ -883,6 +912,7 @@ struct RawResource {
     kind: Spanned<ResourceKind>,
     version: Option<Spanned<String>>,
     provider: Option<Spanned<ResourceProvider>>,
+    grants: Option<Spanned<Grants>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1097,6 +1127,7 @@ impl Check {
                 &raw.name.value,
                 name,
                 spec.version.as_deref().unwrap_or(POSTGRES_DEFAULT),
+                spec.grants,
             ));
         }
         let provided = (provided_variables(&resources), provided_secrets(&resources));
@@ -1205,12 +1236,23 @@ impl Check {
                     }
                     (_, None) => None,
                 };
+                let grants = resource.value.grants.map_or(Grants::Default, |g| {
+                    if kind != ResourceKind::Postgres || provider != ResourceProvider::Opngw {
+                        self.at(
+                            &g.referenced,
+                            format!("resources.{name}.grants"),
+                            "only PostgreSQL resources that opngw runs have grants",
+                        );
+                    }
+                    g.value
+                });
                 (
                     name,
                     ResourceSpec {
                         kind,
                         version,
                         provider,
+                        grants,
                     },
                 )
             })

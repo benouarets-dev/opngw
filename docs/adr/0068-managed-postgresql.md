@@ -49,3 +49,10 @@ every manifest, and the roles are easy to get wrong.
 - Not yet included: base backups and WAL archiving to the object storage, connection pooling,
   rolling minor upgrades (a new digest replaces the container; the data volume stays), password
   rotation (roles are created only on the first start).
+
+## Addendum 2026-12-02: explicit grants
+
+`resources.<name>.grants: explicit` leaves out the default privileges (tables, sequences,
+functions of the owner for the application role): applications whose migrations grant narrow
+rights themselves (append-only audit tables, private `SECURITY DEFINER` functions) would
+otherwise have them widened silently. Without it the init script is unchanged.

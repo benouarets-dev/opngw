@@ -233,6 +233,12 @@ Variables: `${db-host}`, `${db-port}`, `${db-database}`, `${db-user}`, `${db-own
 `public` schema; tables, sequences and functions it creates are usable by the application role
 (which has no `BYPASSRLS`). Data lives in a volume of the environment.
 
+With `grants: explicit` (`db: { kind: postgres, grants: explicit }`) the application role gets no
+rights on what the owner creates, only the connection and the `public` schema; the migrations
+grant each right (`GRANT SELECT, INSERT ON audit_events TO <app>_app`). Use it when tables must be
+append-only for the application or functions (`SECURITY DEFINER`) must stay private. It applies
+when the instance is created; an existing instance keeps its rights.
+
 The runner keeps backups in the object storage (ADR-0069): every finished WAL segment (at least
 every five minutes when something was written) and a base backup a day, kept for seven days.
 Restore an environment's instance to a point in time in the application's settings in the console

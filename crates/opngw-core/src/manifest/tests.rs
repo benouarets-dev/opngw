@@ -881,3 +881,50 @@ fn external_resources_ask_for_their_connection_details() {
         );
     }
 }
+
+#[test]
+fn postgres_grants_can_be_left_to_the_migrations() {
+    let text = |grants: &str| {
+        format!(
+            "version: 1\nname: shop\nresources:\n  db: {{ kind: postgres{grants} }}\ncomponents:\n  api:\n    kind: worker\n    image: ghcr.io/acme/api:1\n    secrets:\n      DATABASE_URL: db-url\n"
+        )
+    };
+    let script = |manifest: &Manifest| {
+        manifest
+            .components
+            .iter()
+            .find(|c| c.name == "db")
+            .unwrap()
+            .command[2]
+            .clone()
+    };
+    let default = parse(&text("")).unwrap();
+    assert_eq!(default.resources["db"].grants, Grants::Default);
+    assert_eq!(
+        script(&default).matches("ALTER DEFAULT PRIVILEGES").count(),
+        3
+    );
+    let explicit = parse(&text(", grants: explicit")).unwrap();
+    assert_eq!(explicit.resources["db"].grants, Grants::Explicit);
+    let explicit = script(&explicit);
+    assert!(!explicit.contains("ALTER DEFAULT PRIVILEGES"), "{explicit}");
+    // Connecting and the schema stay; everything else is up to the migrations.
+    assert!(explicit.contains("GRANT CONNECT ON DATABASE shop TO shop_app;"));
+    assert!(explicit.contains("GRANT USAGE ON SCHEMA public TO shop_app;"));
+    for (resource, expected) in [
+        (
+            "files: { kind: bucket, grants: explicit }",
+            "only PostgreSQL resources that opngw runs",
+        ),
+        (
+            "db: { kind: postgres, provider: external, grants: explicit }",
+            "only PostgreSQL resources that opngw runs",
+        ),
+    ] {
+        let found = problems(&text("").replace("db: { kind: postgres }", resource));
+        assert!(
+            found.iter().any(|p| p.contains(expected)),
+            "missing {expected:?} in {found:#?}"
+        );
+    }
+}
