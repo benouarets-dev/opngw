@@ -189,11 +189,19 @@ jobs:
         if: matrix.kind == 'web'
         run: mkdir -p stage && tar -C stage -xf web-${{ matrix.name }}.tar
       - uses: docker/setup-buildx-action@v3
-      - uses: docker/login-action@v3
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
+      # ghcr.io answers EOF now and then; a few attempts instead of a failed release.
+      - name: Log in to ghcr.io
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          for attempt in 1 2 3 4 5; do
+            if echo "$TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin; then
+              exit 0
+            fi
+            echo "login attempt $attempt failed; retrying" >&2
+            sleep $((attempt * 10))
+          done
+          exit 1
       # Only COPY steps: both platforms build without emulation. The annotation on the index links
       # the package to its repository.
       - uses: docker/build-push-action@v6
