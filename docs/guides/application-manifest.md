@@ -332,6 +332,12 @@ starter manifest with one component; **Import opngw.yaml** takes an existing man
 can be edited on the application's page; every save is checked like `opngw app validate`, and the
 name follows the manifest.
 
+An application with a connected repository follows its `opngw.yaml`: every deployment (by hand or
+on a push) reads the manifest of the branch again and stores it when it changed (audited as
+`application.update`); an unreadable or invalid manifest refuses the deployment. Edits in the
+console are replaced by the repository's version at the next deployment. A redeploy of an earlier
+deployment (rollback) keeps that deployment's manifest.
+
 | Endpoint (`?api-version=1`) | Purpose |
 |---|---|
 | `GET /api/tenants/{tenant}/applications?q=&offset=&limit=` | page of applications with components and environments |

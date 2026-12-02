@@ -7536,7 +7536,11 @@ fn rsa_key() -> (String, Vec<u8>) {
 
 /// A fake GitHub: app creation, installation tokens (checks the app's RS256 JWT), OAuth,
 /// installations, repositories and contents of `acme/shop`.
-async fn fake_github(pem: String, public_key: Vec<u8>, manifest: String) -> String {
+async fn fake_github(
+    pem: String,
+    public_key: Vec<u8>,
+    manifest: std::sync::Arc<std::sync::Mutex<String>>,
+) -> String {
     use axum::extract::Path as AxumPath;
     use axum::http::HeaderMap;
     use axum::routing::{get, post};
@@ -7641,7 +7645,7 @@ async fn fake_github(pem: String, public_key: Vec<u8>, manifest: String) -> Stri
         .route(
             "/repos/acme/shop/contents/opngw.yaml",
             get(move |headers: HeaderMap| {
-                let manifest = manifest.clone();
+                let manifest = manifest.lock().unwrap().clone();
                 async move {
                     if bearer(&headers) == "ghs_installation" {
                         (StatusCode::OK, manifest)
@@ -7687,7 +7691,8 @@ async fn github_event(app: &Router, event: &str, body: &str, signature: &str) ->
 async fn github_app_installations_and_push_deployments() {
     let (pem, public_key) = rsa_key();
     let manifest = "version: 1\nname: shop\ncomponents:\n  web:\n    kind: application\n    build: { context: ., dockerfile: Dockerfile }\n    port: 3000\n    routes:\n      - { host: shop.example.com, access: { public: true } }\n";
-    let github = fake_github(pem, public_key, manifest.into()).await;
+    let served = std::sync::Arc::new(std::sync::Mutex::new(manifest.to_owned()));
+    let github = fake_github(pem, public_key, std::sync::Arc::clone(&served)).await;
     let h = harness_with(true, Some(&github)).await;
     let tenant = format!("/api/v1/tenants/{}", h.tenant);
 
@@ -7857,6 +7862,37 @@ async fn github_app_installations_and_push_deployments() {
     assert_eq!(page["total"], 1, "{page}");
     assert_eq!(page["deployments"][0]["status"], "building");
     assert_eq!(page["deployments"][0]["created_by"], Value::Null);
+
+    // A push deploys the opngw.yaml of the branch, not the one stored at the import.
+    *served.lock().unwrap() =
+        manifest.replace("port: 3000", "port: 3000\n    env: { MODE: pushed }");
+    assert_eq!(
+        github_event(
+            &h.tenant_app,
+            "push",
+            &push,
+            &github_signature("webhook-secret", &push)
+        )
+        .await,
+        StatusCode::NO_CONTENT
+    );
+    let (_, stored) = call(
+        &h.app,
+        "GET",
+        &format!("{tenant}/applications/{app_id}"),
+        Some(&h.admin),
+        None,
+    )
+    .await;
+    assert!(
+        stored["manifest"]
+            .as_str()
+            .unwrap()
+            .contains("MODE: pushed"),
+        "{stored}"
+    );
+    let (_, page) = call(&h.app, "GET", &deployments, Some(&h.admin), None).await;
+    assert_eq!(page["total"], 2, "{page}");
 
     // Uninstalling the app on GitHub unbinds it and stops automatic deployments.
     let deleted = json!({ "action": "deleted", "installation": { "id": 7 } }).to_string();

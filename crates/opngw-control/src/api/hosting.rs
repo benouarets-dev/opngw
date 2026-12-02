@@ -973,7 +973,7 @@ async fn builds(
     }
 }
 
-/// Deploys the stored manifest to an environment.
+/// Deploys the manifest to an environment (read again from the connected repository).
 #[utoipa::path(post, path = "/api/v1/tenants/{tenant}/applications/{id}/deployments",
     tag = "applications", request_body = DeployInput,
     params(("tenant" = Uuid, Path), ("id" = Uuid, Path)),
@@ -986,13 +986,12 @@ pub async fn deploy(
 ) -> ApiResult<(StatusCode, Json<DeploymentView>)> {
     let (org, scope) = tenant_scope(&state, &authed, tenant).await?;
     authed.require(Permission::ConfigDeploy, scope)?;
-    let app = application(&state, tenant, id).await?;
-    let manifest = app.manifest.clone();
     let deployer = Deployer::Person {
         authed: &authed,
         org,
     };
-    let deployment = start(&state, &deployer, &app, &manifest, input).await?;
+    let app = synced(&state, &deployer, application(&state, tenant, id).await?).await?;
+    let deployment = start(&state, &deployer, &app, &app.manifest, input).await?;
     Ok((StatusCode::CREATED, Json(view(deployment))))
 }
 
@@ -1477,6 +1476,57 @@ pub async fn delete_source(
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// The application with the `opngw.yaml` of its connected repository: a deployment follows the
+/// branch, so a changed manifest is stored (audited) before it is deployed. Applications without a
+/// source keep the stored manifest; an unreadable or invalid manifest refuses the deployment.
+async fn synced(
+    state: &AppStateRef,
+    deployer: &Deployer<'_>,
+    mut app: Application,
+) -> ApiResult<Application> {
+    let Some(source) = state.hosting.app_source(app.id).await? else {
+        return Ok(app);
+    };
+    let token = match (&source.sealed_token, source.installation_id) {
+        (Some(sealed), None) => {
+            let vault = state
+                .vault
+                .as_ref()
+                .ok_or_else(|| ApiError::unavailable("the vault is not configured"))?;
+            Some(
+                crate::hosting::open_source_token(vault, app.id, sealed)
+                    .map_err(|e| ApiError::internal(&e))?,
+            )
+        }
+        _ => None,
+    };
+    let input = SourceInput {
+        repository: source.repository,
+        branch: source.branch,
+        path: source.path,
+        token,
+        installation_id: source.installation_id,
+        auto_deploy: source.auto_deploy,
+    };
+    let (text, manifest) = read_manifest(state, &input, source.installation_id).await?;
+    if text == app.manifest {
+        return Ok(app);
+    }
+    let entry = deployer
+        .audit(
+            app.tenant_id,
+            "application.update",
+            format!("application:{}", app.id),
+        )
+        .before(serde_json::json!({ "name": app.name }))
+        .after(serde_json::json!({ "name": manifest.name, "from": input.repository }));
+    app.name = manifest.name;
+    app.manifest = text;
+    app.updated_at = crate::clock::now();
+    state.applications.update_application(&app, entry).await?;
+    Ok(app)
+}
+
 /// Reads and parses `opngw.yaml` of a GitHub repository (through the installation if given).
 async fn read_manifest(
     state: &AppStateRef,
@@ -1714,6 +1764,14 @@ pub(super) async fn deploy_push(
         else {
             continue;
         };
+        let deployer = Deployer::Push { delivery };
+        let app = match synced(state, &deployer, app).await {
+            Ok(app) => app,
+            Err(err) => {
+                tracing::warn!(application = %source.application_id, error = ?err, "push deployment refused");
+                continue;
+            }
+        };
         let Ok(manifest) = opngw_core::manifest::parse(&app.manifest) else {
             continue;
         };
@@ -1735,7 +1793,6 @@ pub(super) async fn deploy_push(
             environment,
             images: BTreeMap::new(),
         };
-        let deployer = Deployer::Push { delivery };
         match start(state, &deployer, &app, &app.manifest, input).await {
             Ok(d) => {
                 tracing::info!(application = %app.id, deployment = %d.id, branch, "push deployed");
