@@ -7,6 +7,8 @@
 # to a local address.
 #
 # Usage:
+#   curl -fsSL https://raw.githubusercontent.com/benouarets-dev/opngw/main/install.sh | bash -s -- \
+#     --domain example.com --acme-email ops@example.com   # fetches the repository first
 #   ./install.sh                                  # interactive setup
 #   ./install.sh --non-interactive \
 #     --domain example.com \
@@ -15,7 +17,38 @@
 
 set -euo pipefail
 
-ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# Started without a checkout, e.g.
+#   curl -fsSL https://raw.githubusercontent.com/benouarets-dev/opngw/main/install.sh | bash -s -- --domain example.com
+# fetch the repository (OPNGW_DIR, default ~/opngw; OPNGW_REF, default main) and continue from there.
+SELF_DIR="$(dirname "${BASH_SOURCE[0]:-.}")"
+if [[ ! -f "${SELF_DIR}/docker-compose.yml" || ! -f "${SELF_DIR}/deploy/docker/Dockerfile" ]]; then
+  OPNGW_DIR="${OPNGW_DIR:-${HOME}/opngw}"
+  OPNGW_REF="${OPNGW_REF:-main}"
+  as_root() { if [[ $EUID -eq 0 ]]; then "$@"; else sudo "$@"; fi; }
+  if ! command -v git >/dev/null 2>&1; then
+    if command -v apt-get >/dev/null 2>&1; then
+      as_root apt-get update -qq && as_root apt-get install -y -qq git ca-certificates curl openssl
+    else
+      echo "Error: git is required to fetch opngw." >&2
+      exit 1
+    fi
+  fi
+  if [[ -d "${OPNGW_DIR}/.git" ]]; then
+    echo "Updating ${OPNGW_DIR} (${OPNGW_REF})..."
+    git -C "$OPNGW_DIR" fetch -q --depth 1 origin "$OPNGW_REF"
+    git -C "$OPNGW_DIR" checkout -q FETCH_HEAD
+  else
+    echo "Fetching opngw (${OPNGW_REF}) into ${OPNGW_DIR}..."
+    git clone -q --depth 1 --branch "$OPNGW_REF" https://github.com/benouarets-dev/opngw.git "$OPNGW_DIR"
+  fi
+  # Piped into bash, standard input is the script: questions read from the terminal instead.
+  if [[ ! -t 0 ]] && { : </dev/tty; } 2>/dev/null; then
+    exec bash "${OPNGW_DIR}/install.sh" "$@" </dev/tty
+  fi
+  exec bash "${OPNGW_DIR}/install.sh" "$@"
+fi
+
+ROOT_DIR="$(cd "$SELF_DIR" && pwd)"
 CONFIG_DIR="${ROOT_DIR}/.opngw/config"
 ENV_FILE="${ROOT_DIR}/.env"
 

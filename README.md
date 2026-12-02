@@ -135,9 +135,12 @@ plane, consoles, sign-in pages, object storage, SQLite databases and the runner 
 applications. Point `<domain>` and `*.<domain>` at the server, then:
 
 ```bash
-git clone https://github.com/benouarets-dev/opngw && cd opngw
-./install.sh --domain example.com --acme-email ops@example.com --install-docker
+curl -fsSL https://raw.githubusercontent.com/benouarets-dev/opngw/main/install.sh | bash -s -- \
+  --domain example.com --acme-email ops@example.com --install-docker
 ```
+
+The script fetches the repository into `~/opngw` (`OPNGW_DIR`) and runs from there; in a checkout,
+`./install.sh` takes the same options.
 
 The consoles are then at `app.<domain>` (tenants) and `admin.<domain>` (operators); the installer
 prints the one-time setup token for the first administrator. The images are built from source on
