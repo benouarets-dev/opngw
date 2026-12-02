@@ -7769,7 +7769,7 @@ async fn tenants_move_between_installations() {
             ))
             .header(header::COOKIE, format!("{SESSION_COOKIE}={}", target.admin))
             .header(header::ORIGIN, ORIGIN)
-            .header("x-opngw-passphrase", passphrase)
+            .header("x-transfer-passphrase", passphrase)
             .body(Body::from(archive.clone()))
             .unwrap()
     };

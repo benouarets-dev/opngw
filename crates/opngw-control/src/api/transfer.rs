@@ -41,8 +41,11 @@ fn busy() -> ApiError {
     )
 }
 /// Header that carries the passphrase of an import, percent-encoded UTF-8 (a header value cannot
-/// carry every character; `%` itself is `%25`).
-const PASSPHRASE_HEADER: &str = "x-opngw-passphrase";
+/// carry every character; `%` itself is `%25`). Not `x-opngw-…`: gateways drop client headers of
+/// that prefix, so the API behind one would never see it.
+const PASSPHRASE_HEADER: &str = "x-transfer-passphrase";
+/// The former name, still accepted where no gateway is in between.
+const LEGACY_PASSPHRASE_HEADER: &str = "x-opngw-passphrase";
 
 pub(super) fn routes() -> Router<AppStateRef> {
     Router::new()
@@ -213,6 +216,7 @@ pub async fn import(
     authed.require(Permission::OrgManage, Scope::Org(org))?;
     let passphrase = headers
         .get(PASSPHRASE_HEADER)
+        .or_else(|| headers.get(LEGACY_PASSPHRASE_HEADER))
         .and_then(|v| v.to_str().ok())
         .and_then(|v| percent_encoding::percent_decode_str(v).decode_utf8().ok())
         .unwrap_or_default()

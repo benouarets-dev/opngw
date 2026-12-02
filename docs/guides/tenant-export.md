@@ -40,7 +40,7 @@ storage, the archive holds the configuration only.
 ```sh
 curl -X POST "$OPNGW/api/v1/organizations/$ORG/tenants/import?slug=shop" \
   -H "cookie: __Host-opngw_session=$SESSION" -H "origin: $CONSOLE_ORIGIN" \
-  -H 'x-opngw-passphrase: a long passphrase you keep' \
+  -H 'x-transfer-passphrase: a long passphrase you keep' \
   --data-binary @shop.opngw-tenant
 ```
 
