@@ -56,3 +56,13 @@ every manifest, and the roles are easy to get wrong.
 functions of the owner for the application role): applications whose migrations grant narrow
 rights themselves (append-only audit tables, private `SECURITY DEFINER` functions) would
 otherwise have them widened silently. Without it the init script is unchanged.
+
+## Addendum 2026-12-02: owner bypassing row-level security
+
+`resources.<name>.owner: bypass-rls` gives the owner role `BYPASSRLS`. Applications that force
+row-level security on every table run their cross-tenant administration (creating a tenant,
+`SECURITY DEFINER` functions such as a self-service sign-up) as an owner that a superuser used to
+be; a plain owner fails with "new row violates row-level security policy". The start script
+retries `ALTER ROLE … BYPASSRLS` on the local socket until it succeeds, so the option reaches
+instances created before it. The application role stays `NOBYPASSRLS`; without the option the
+start script is unchanged.

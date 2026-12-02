@@ -930,6 +930,46 @@ fn postgres_grants_can_be_left_to_the_migrations() {
 }
 
 #[test]
+fn the_owner_role_may_bypass_row_level_security() {
+    let text = |owner: &str| {
+        format!(
+            "version: 1\nname: shop\nresources:\n  db: {{ kind: postgres{owner} }}\ncomponents:\n  api:\n    kind: worker\n    image: ghcr.io/acme/api:1\n    secrets:\n      DATABASE_URL: db-url\n"
+        )
+    };
+    let script = |manifest: &Manifest| {
+        manifest
+            .components
+            .iter()
+            .find(|c| c.name == "db")
+            .unwrap()
+            .command[2]
+            .clone()
+    };
+    let default = parse(&text("")).unwrap();
+    assert_eq!(default.resources["db"].owner, Owner::Default);
+    assert!(!script(&default).contains("BYPASSRLS'"));
+    let bypass = parse(&text(", owner: bypass-rls")).unwrap();
+    assert_eq!(bypass.resources["db"].owner, Owner::BypassRls);
+    let bypass = script(&bypass);
+    // Applied on every start (also to a database created before), never to the application role.
+    assert!(
+        bypass.contains("psql -q -U postgres -d shop -c 'ALTER ROLE shop_owner BYPASSRLS'"),
+        "{bypass}"
+    );
+    assert!(bypass.contains("CREATE ROLE shop_app LOGIN NOBYPASSRLS"));
+    let found = problems(&text("").replace(
+        "db: { kind: postgres }",
+        "db: { kind: postgres, provider: external, owner: bypass-rls }",
+    ));
+    assert!(
+        found
+            .iter()
+            .any(|p| p.contains("only PostgreSQL resources that opngw runs")),
+        "{found:#?}"
+    );
+}
+
+#[test]
 fn sign_in_resources_name_a_directory_and_a_component() {
     let text = |auth: &str| {
         format!(

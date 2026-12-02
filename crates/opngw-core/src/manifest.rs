@@ -273,6 +273,9 @@ pub struct ResourceSpec {
     /// Rights of the application role on what the owner creates (PostgreSQL run by opngw).
     #[serde(default, skip_serializing_if = "Grants::is_default")]
     pub grants: Grants,
+    /// Whether the owner role is subject to row-level security (PostgreSQL run by opngw).
+    #[serde(default, skip_serializing_if = "Owner::is_default")]
+    pub owner: Owner,
     /// The client of a `kind: oidc` resource.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sign_in: Option<SignIn>,
@@ -314,6 +317,25 @@ pub enum Grants {
 }
 
 impl Grants {
+    #[allow(clippy::trivially_copy_pass_by_ref)] // serde's skip_serializing_if passes a reference
+    fn is_default(&self) -> bool {
+        *self == Self::Default
+    }
+}
+
+/// The owner role of a PostgreSQL resource.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Owner {
+    /// A plain role: row-level security applies to it as to the application role.
+    #[default]
+    Default,
+    /// The owner bypasses row-level security (migrations and administrative commands that work
+    /// across tenants, as with a superuser elsewhere). The application role never does.
+    BypassRls,
+}
+
+impl Owner {
     #[allow(clippy::trivially_copy_pass_by_ref)] // serde's skip_serializing_if passes a reference
     fn is_default(&self) -> bool {
         *self == Self::Default
@@ -377,7 +399,12 @@ pub fn postgres_names(application: &str) -> (String, String, String) {
 /// The worker component that runs a PostgreSQL resource: the official image of the version
 /// (pinned by the control plane at deployment), data in a volume, and an init script that creates
 /// the owner and application roles on the first start.
-fn postgres_component(application: &str, name: &str, version: &str, grants: Grants) -> Component {
+fn postgres_component(
+    application: &str,
+    name: &str,
+    version: &str,
+    (grants, owner_role): (Grants, Owner),
+) -> Component {
     let (database, owner, app) = postgres_names(application);
     let defaults = if grants == Grants::Explicit {
         String::new()
@@ -390,6 +417,16 @@ fn postgres_component(application: &str, name: &str, version: &str, grants: Gran
              ALTER DEFAULT PRIVILEGES FOR ROLE {owner} IN SCHEMA public \
                GRANT EXECUTE ON FUNCTIONS TO {app};\n"
         )
+    };
+    // Also for a database created before: retried until the owner role exists (the init script
+    // creates it on the first start) and the server answers on its socket.
+    let bypass = if owner_role == Owner::BypassRls {
+        format!(
+            "(until psql -q -U postgres -d {database} -c 'ALTER ROLE {owner} BYPASSRLS' \
+             >/dev/null 2>&1; do sleep 2; done) &\n"
+        )
+    } else {
+        String::new()
     };
     let script = format!(
         "set -e\n\
@@ -406,6 +443,7 @@ fn postgres_component(application: &str, name: &str, version: &str, grants: Gran
          {defaults}\
          SQL\n\
          INIT\n\
+         {bypass}\
          mkdir -p {archive}\n\
          chown postgres:postgres {archive}\n\
          exec docker-entrypoint.sh postgres -c wal_level=replica -c archive_mode=on \
@@ -944,6 +982,7 @@ struct RawResource {
     version: Option<Spanned<String>>,
     provider: Option<Spanned<ResourceProvider>>,
     grants: Option<Spanned<Grants>>,
+    owner: Option<Spanned<Owner>>,
     directory: Option<Spanned<String>>,
     domain: Option<Spanned<String>>,
     component: Option<Spanned<String>>,
@@ -1173,7 +1212,7 @@ impl Check {
                 &raw.name.value,
                 name,
                 spec.version.as_deref().unwrap_or(POSTGRES_DEFAULT),
-                spec.grants,
+                (spec.grants, spec.owner),
             ));
         }
         let provided = (provided_variables(&resources), provided_secrets(&resources));
@@ -1262,6 +1301,16 @@ impl Check {
                     }
                     g.value
                 });
+                let owner = resource.value.owner.map_or(Owner::Default, |o| {
+                    if kind != ResourceKind::Postgres || provider != ResourceProvider::Opngw {
+                        self.at(
+                            &o.referenced,
+                            format!("resources.{name}.owner"),
+                            "only PostgreSQL resources that opngw runs have an owner role",
+                        );
+                    }
+                    o.value
+                });
                 let raw = RawSignIn {
                     directory: resource.value.directory,
                     domain: resource.value.domain,
@@ -1277,6 +1326,7 @@ impl Check {
                         version,
                         provider,
                         grants,
+                        owner,
                         sign_in,
                     },
                 )

@@ -2450,7 +2450,7 @@ checksum = "7e036b411754132fd6b74e94b74e9a13c5cf606fa93d1885c35860d3060820b1"
 
 [[package]]
 name = "opngw-cli"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "clap",
  "http",
@@ -2471,7 +2471,7 @@ dependencies = [
 
 [[package]]
 name = "opngw-control"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "arc-swap",
  "argon2 0.6.0",
@@ -2524,7 +2524,7 @@ dependencies = [
 
 [[package]]
 name = "opngw-core"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "base64 0.22.1",
  "ring",
@@ -2563,7 +2563,7 @@ dependencies = [
 
 [[package]]
 name = "opngw-edge"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "clap",
  "opngw-core",
@@ -2575,7 +2575,7 @@ dependencies = [
 
 [[package]]
 name = "opngw-gateway"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -2613,7 +2613,7 @@ dependencies = [
 
 [[package]]
 name = "opngw-identity"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "base64 0.22.1",
  "ring",
@@ -2624,7 +2624,7 @@ dependencies = [
 
 [[package]]
 name = "opngw-pki"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "base64 0.22.1",
  "p12-keystore",
@@ -2642,7 +2642,7 @@ dependencies = [
 
 [[package]]
 name = "opngw-proto"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "prost",
  "prost-build",
@@ -2654,7 +2654,7 @@ dependencies = [
 
 [[package]]
 name = "opngw-proxy"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "arc-swap",
  "base64 0.22.1",
@@ -2697,7 +2697,7 @@ dependencies = [
 
 [[package]]
 name = "opngw-saml"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "base64 0.22.1",
  "ring",
@@ -2732,7 +2732,7 @@ dependencies = [
 
 [[package]]
 name = "opngw-waf"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "http",
  "regex",

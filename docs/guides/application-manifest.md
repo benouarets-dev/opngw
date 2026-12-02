@@ -243,6 +243,12 @@ grant each right (`GRANT SELECT, INSERT ON audit_events TO <app>_app`). Use it w
 append-only for the application or functions (`SECURITY DEFINER`) must stay private. It applies
 when the instance is created; an existing instance keeps its rights.
 
+With `owner: bypass-rls` the owner role bypasses row-level security, like the superuser an
+application uses elsewhere for migrations and administrative commands across tenants (creating a
+tenant, `SECURITY DEFINER` functions that insert for another tenant). The application role never
+does. It is applied on every start, so it also reaches an existing instance; removing the option
+does not take the right back (`ALTER ROLE <app>_owner NOBYPASSRLS` does).
+
 The runner keeps backups in the object storage (ADR-0069): every finished WAL segment (at least
 every five minutes when something was written) and a base backup a day, kept for seven days.
 Restore an environment's instance to a point in time in the application's settings in the console
