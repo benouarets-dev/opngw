@@ -1,0 +1,49 @@
+// Database API between opngw-control and database nodes (M19, ADR-0065).
+syntax = "proto3";
+
+package opngw.database.v1;
+
+// Authenticated like the sync API ("authorization: Bearer <node token>" over TLS) by a node in the
+// role `database`. Enrollment, token rotation and the node certificate use the sync API (Join,
+// Rotate, Certify); database nodes cannot call the other sync methods.
+service Database {
+  // Streams the complete state once a version newer than `known_version` exists, and every later
+  // version. Databases the state no longer lists are deleted with their files.
+  rpc Watch(WatchRequest) returns (stream DatabaseState);
+}
+
+message WatchRequest {
+  uint64 known_version = 1;
+  string software_version = 2;
+}
+
+message DatabaseState {
+  uint64 version = 1;
+  repeated HostedDatabase databases = 2;
+  // Where commits are shipped (ADR-0067); absent: no backups.
+  Backup backup = 3;
+}
+
+// The platform backup bucket. Its secret travels only over this authenticated stream; the node
+// keeps it in memory.
+message Backup {
+  // http(s)://host[:port] of an S3 API, e.g. opngw's own object storage.
+  string endpoint = 1;
+  string bucket = 2;
+  string region = 3;
+  string access_key_id = 4;
+  string secret_access_key = 5;
+}
+
+message HostedDatabase {
+  string id = 1;
+  string tenant = 2;
+  // Largest database file in bytes.
+  uint64 max_bytes = 3;
+  // SHA-256 of each token that may query the database (32 bytes each); never the tokens.
+  repeated bytes token_hashes = 4;
+  // The last requested point-in-time restore; the node applies each id once (ADR-0067).
+  string restore_id = 5;
+  // Unix milliseconds to restore to.
+  uint64 restore_at_ms = 6;
+}

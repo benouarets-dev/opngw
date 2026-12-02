@@ -1,0 +1,493 @@
+//! Storage API (M19, ADR-0061): streams storage nodes the buckets with their data keys and the
+//! access keys with their secrets. Served next to the sync API on the same listener.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use opngw_core::NodeRole;
+use opngw_pki::vault::Vault;
+use opngw_proto::storage::storage_server::Storage;
+use opngw_proto::storage::{AccessKey, Bucket, StorageState, WatchRequest};
+use ring::rand::{SecureRandom, SystemRandom};
+use tokio::sync::{mpsc, watch};
+use tokio_stream::wrappers::ReceiverStream;
+use tonic::{Request, Response, Status};
+use uuid::Uuid;
+
+use crate::auth::hash_token;
+use crate::gateway::Node;
+use crate::store::{ConfigStore, StorageStore};
+
+/// Without a change notification the version is still read this often, so a change made by
+/// another control-plane instance (or a removed tenant) arrives as well.
+const POLL: Duration = Duration::from_secs(30);
+/// Characters of generated access key ids (no look-alikes).
+const KEY_ALPHABET: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+
+/// Vault context of a bucket's data key.
+fn bucket_context(id: Uuid) -> String {
+    format!("storage-bucket:{id}")
+}
+
+/// Vault context of an access key's secret.
+fn key_context(id: &str) -> String {
+    format!("storage-key:{id}")
+}
+
+fn random(bytes: &mut [u8]) -> Result<(), String> {
+    SystemRandom::new()
+        .fill(bytes)
+        .map_err(|_| "the system random number generator failed".to_owned())
+}
+
+/// A new data key for a bucket, sealed for the store.
+///
+/// # Errors
+///
+/// The random number generator or the vault failed.
+pub fn new_data_key(vault: &Vault, bucket: Uuid) -> Result<Vec<u8>, String> {
+    let mut key = [0u8; 32];
+    random(&mut key)?;
+    vault
+        .seal(&bucket_context(bucket), &key)
+        .map_err(|e| e.to_string())
+}
+
+/// A new access key: its id (`OGW` and 17 characters, like AWS key ids), the secret (40
+/// characters) and the secret sealed for the store.
+///
+/// # Errors
+///
+/// The random number generator or the vault failed.
+pub fn new_access_key(vault: &Vault) -> Result<(String, String, Vec<u8>), String> {
+    let mut raw = [0u8; 17];
+    random(&mut raw)?;
+    let id: String =
+        std::iter::once("OGW".to_owned())
+            .chain(raw.iter().map(|b| {
+                char::from(KEY_ALPHABET[usize::from(*b) % KEY_ALPHABET.len()]).to_string()
+            }))
+            .collect();
+    let mut secret = [0u8; 30];
+    random(&mut secret)?;
+    let secret = URL_SAFE_NO_PAD.encode(secret);
+    let sealed = vault
+        .seal(&key_context(&id), secret.as_bytes())
+        .map_err(|e| e.to_string())?;
+    Ok((id, secret, sealed))
+}
+
+/// Whether `name` is a valid bucket name (the DNS-safe subset of S3's rules).
+#[must_use]
+pub fn valid_bucket_name(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    (3..=63).contains(&bytes.len())
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
+        && bytes[0].is_ascii_alphanumeric()
+        && bytes[bytes.len() - 1].is_ascii_alphanumeric()
+        && !name.contains("--")
+        && !name.starts_with("opngw-")
+}
+
+/// The platform bucket of database backups (ADR-0067); tenant bucket names never begin with
+/// `opngw-`.
+pub const BACKUP_BUCKET: &str = "opngw-backups";
+/// Access key of the backup bucket (database nodes only).
+pub const BACKUP_KEY_ID: &str = "OGWBACKUPS0000000000";
+/// Id of the backup bucket.
+const BACKUP_BUCKET_ID: Uuid = Uuid::from_u128(0x6f70_6e67_7762_6163_6b75_7073_0000_0001);
+
+/// The platform bucket of PostgreSQL backups (ADR-0069), with its own key for runners.
+pub const POSTGRES_BACKUP_BUCKET: &str = "opngw-postgres-backups";
+/// Access key of the PostgreSQL backup bucket (runners only).
+pub const POSTGRES_BACKUP_KEY_ID: &str = "OGWPGBACKUPS00000000";
+/// Id of the PostgreSQL backup bucket.
+const POSTGRES_BACKUP_BUCKET_ID: Uuid = Uuid::from_u128(0x6f70_6e67_7762_6163_6b75_7073_0000_0002);
+
+/// Which platform backup bucket.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BackupBucket {
+    /// SQLite databases (database nodes).
+    Databases,
+    /// PostgreSQL instances (runners).
+    Postgres,
+}
+
+impl BackupBucket {
+    /// Bucket name and access key id.
+    #[must_use]
+    pub const fn names(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Databases => (BACKUP_BUCKET, BACKUP_KEY_ID),
+            Self::Postgres => (POSTGRES_BACKUP_BUCKET, POSTGRES_BACKUP_KEY_ID),
+        }
+    }
+
+    const fn id(self) -> Uuid {
+        match self {
+            Self::Databases => BACKUP_BUCKET_ID,
+            Self::Postgres => POSTGRES_BACKUP_BUCKET_ID,
+        }
+    }
+
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Databases => "",
+            Self::Postgres => "postgres-",
+        }
+    }
+}
+
+/// Data key and secret of a backup bucket, derived from a sealed random seed.
+pub struct BackupCredentials {
+    pub data_key: Vec<u8>,
+    pub secret: String,
+}
+
+impl std::fmt::Debug for BackupCredentials {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BackupCredentials").finish_non_exhaustive()
+    }
+}
+
+/// The backup bucket's credentials; the seed is created on first use.
+///
+/// # Errors
+///
+/// The store, the random number generator or the vault failed.
+pub async fn backup_credentials(
+    store: &dyn StorageStore,
+    vault: &Vault,
+    bucket: BackupBucket,
+) -> Result<BackupCredentials, String> {
+    const CONTEXT: &str = "storage-backup";
+    let stored = store.backup_seed().await.map_err(|e| e.to_string())?;
+    let sealed = if let Some(sealed) = stored {
+        sealed
+    } else {
+        let mut seed = [0u8; 32];
+        random(&mut seed)?;
+        let sealed = vault.seal(CONTEXT, &seed).map_err(|e| e.to_string())?;
+        store
+            .init_backup_seed(&sealed)
+            .await
+            .map_err(|e| e.to_string())?;
+        // Another instance may have stored its seed first; use whatever is stored.
+        store
+            .backup_seed()
+            .await
+            .map_err(|e| e.to_string())?
+            .ok_or("the backup seed was not stored")?
+    };
+    let seed = vault.open(CONTEXT, &sealed).map_err(|e| e.to_string())?;
+    let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, &seed);
+    let derive = |label: &str| {
+        let label = format!("{}{label}", bucket.label());
+        ring::hmac::sign(&key, label.as_bytes()).as_ref().to_vec()
+    };
+    let secret: String = URL_SAFE_NO_PAD
+        .encode(derive("secret"))
+        .chars()
+        .take(40)
+        .collect();
+    Ok(BackupCredentials {
+        data_key: derive("data-key"),
+        secret,
+    })
+}
+
+/// Wakes the connected storage nodes when buckets or keys change.
+#[derive(Debug)]
+pub struct StorageHub {
+    changed: watch::Sender<u64>,
+}
+
+impl Default for StorageHub {
+    fn default() -> Self {
+        Self {
+            changed: watch::channel(0).0,
+        }
+    }
+}
+
+impl StorageHub {
+    /// Tells every connected storage node to check the version.
+    pub fn notify(&self) {
+        self.changed.send_modify(|n| *n = n.wrapping_add(1));
+    }
+}
+
+/// gRPC service for storage nodes.
+#[derive(Debug, Clone)]
+pub struct StorageService {
+    nodes: Arc<dyn ConfigStore>,
+    store: Arc<dyn StorageStore>,
+    hub: Arc<StorageHub>,
+    vault: Option<Arc<Vault>>,
+    quota: Option<u64>,
+}
+
+impl StorageService {
+    /// Limits every tenant to `quota` bytes (`[hosting] storage_quota_bytes`).
+    #[must_use]
+    pub const fn with_quota(mut self, quota: Option<u64>) -> Self {
+        self.quota = quota;
+        self
+    }
+
+    /// Creates the service; without the vault no state can be handed out.
+    #[must_use]
+    pub fn new(
+        nodes: Arc<dyn ConfigStore>,
+        store: Arc<dyn StorageStore>,
+        hub: Arc<StorageHub>,
+        vault: Option<Arc<Vault>>,
+    ) -> Self {
+        Self {
+            nodes,
+            store,
+            hub,
+            vault,
+            quota: None,
+        }
+    }
+
+    /// The approved storage node behind the node token.
+    async fn authenticate<T>(&self, request: &Request<T>) -> Result<Node, Status> {
+        let token = request
+            .metadata()
+            .get("authorization")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.strip_prefix("Bearer "))
+            .ok_or_else(|| Status::unauthenticated("node token required"))?;
+        match self.nodes.node_by_token(&hash_token(token)).await {
+            Ok(Some(node)) if !node.approved => Err(Status::failed_precondition(
+                "the node waits for approval in the console",
+            )),
+            Ok(Some(node)) if node.role != NodeRole::Storage => Err(Status::permission_denied(
+                "only storage nodes receive buckets and access keys",
+            )),
+            Ok(Some(node)) => Ok(node),
+            Ok(None) => Err(Status::unauthenticated("unknown node token")),
+            Err(err) => {
+                tracing::error!(error = %err, "node lookup failed");
+                Err(Status::internal("internal error"))
+            }
+        }
+    }
+}
+
+/// The state with data keys and secrets opened. A key restricted to buckets of which none is
+/// left reaches nothing and is left out (an empty list would mean every bucket on the node).
+///
+/// # Errors
+///
+/// The store failed or a sealed value could not be opened.
+pub async fn opened(
+    store: &dyn StorageStore,
+    vault: &Vault,
+    quota: Option<u64>,
+) -> Result<StorageState, Status> {
+    let state = store.storage_state().await.map_err(|err| {
+        tracing::error!(error = %err, "cannot read the storage state");
+        Status::internal("internal error")
+    })?;
+    let sealed = |err: opngw_pki::PkiError| {
+        tracing::error!(error = %err, "cannot open a sealed storage secret");
+        Status::internal("internal error")
+    };
+    let buckets = state
+        .buckets
+        .into_iter()
+        .map(|b| {
+            Ok(Bucket {
+                data_key: vault
+                    .open(&bucket_context(b.id), &b.sealed_key)
+                    .map_err(sealed)?,
+                id: b.id.to_string(),
+                name: b.name,
+                tenant: b.tenant_id.to_string(),
+            })
+        })
+        .collect::<Result<_, Status>>()?;
+    let keys = state
+        .keys
+        .into_iter()
+        .filter(|k| k.all_buckets || !k.buckets.is_empty())
+        .map(|k| {
+            let secret = vault
+                .open(&key_context(&k.id), &k.sealed_secret)
+                .map_err(sealed)?;
+            Ok(AccessKey {
+                secret: String::from_utf8(secret)
+                    .map_err(|_| Status::internal("internal error"))?,
+                id: k.id,
+                tenant: k.tenant_id.to_string(),
+                buckets: k.buckets,
+                all_buckets: k.all_buckets,
+                write: k.write,
+            })
+        })
+        .collect::<Result<_, Status>>()?;
+    let (mut buckets, mut keys): (Vec<Bucket>, Vec<AccessKey>) = (buckets, keys);
+    for kind in [BackupBucket::Databases, BackupBucket::Postgres] {
+        let backup = backup_credentials(store, vault, kind)
+            .await
+            .map_err(|error| {
+                tracing::error!(error, "cannot derive the backup credentials");
+                Status::internal("internal error")
+            })?;
+        let (bucket, key) = kind.names();
+        buckets.push(Bucket {
+            id: kind.id().to_string(),
+            name: bucket.to_owned(),
+            tenant: Uuid::nil().to_string(),
+            data_key: backup.data_key,
+        });
+        keys.push(AccessKey {
+            id: key.to_owned(),
+            secret: backup.secret,
+            tenant: Uuid::nil().to_string(),
+            buckets: vec![bucket.to_owned()],
+            all_buckets: false,
+            write: true,
+        });
+    }
+    // The same limit for every tenant with buckets; the platform's backup buckets have none.
+    let quotas = quota.map_or_else(Default::default, |bytes| {
+        buckets
+            .iter()
+            .filter(|b| b.tenant != Uuid::nil().to_string())
+            .map(|b| (b.tenant.clone(), bytes))
+            .collect()
+    });
+    Ok(StorageState {
+        version: state.version,
+        buckets,
+        keys,
+        quotas,
+    })
+}
+
+#[tonic::async_trait]
+impl Storage for StorageService {
+    type WatchStream = ReceiverStream<Result<StorageState, Status>>;
+
+    async fn watch(
+        &self,
+        request: Request<WatchRequest>,
+    ) -> Result<Response<Self::WatchStream>, Status> {
+        let node = self.authenticate(&request).await?;
+        let vault = self
+            .vault
+            .clone()
+            .ok_or_else(|| Status::failed_precondition("the vault is not configured"))?;
+        let request = request.into_inner();
+        let _ = self
+            .nodes
+            .node_seen(node.id, &request.software_version)
+            .await;
+        tracing::info!(node = %node.name, known_version = request.known_version, "storage node watching");
+        let nodes = Arc::clone(&self.nodes);
+        let store = Arc::clone(&self.store);
+        let quota = self.quota;
+        let mut changed = self.hub.changed.subscribe();
+        let (tx, rx) = mpsc::channel(2);
+        tokio::spawn(async move {
+            // Every new stream starts with the state: settings that are not versioned (quotas)
+            // may have changed while the node was away.
+            let mut sent: Option<u64> = None;
+            loop {
+                // A removed node stops receiving secrets on its open stream.
+                match nodes.node(node.id).await {
+                    Ok(Some(current)) if current.approved => {}
+                    Ok(_) => {
+                        let _ = tx.send(Err(Status::unauthenticated("node removed"))).await;
+                        return;
+                    }
+                    Err(err) => tracing::warn!(error = %err, "node lookup failed"),
+                }
+                match store.storage_version().await {
+                    Ok(version) if sent.is_none_or(|sent| version > sent) => {
+                        match opened(store.as_ref(), &vault, quota).await {
+                            Ok(state) => {
+                                sent = Some(state.version);
+                                if tx.send(Ok(state)).await.is_err() {
+                                    return;
+                                }
+                            }
+                            Err(status) => {
+                                let _ = tx.send(Err(status)).await;
+                                return;
+                            }
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(err) => tracing::warn!(error = %err, "cannot read the storage version"),
+                }
+                tokio::select! {
+                    result = changed.changed() => if result.is_err() { return },
+                    () = tokio::time::sleep(POLL) => {}
+                    () = tx.closed() => return,
+                }
+            }
+        });
+        Ok(Response::new(ReceiverStream::new(rx)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn access_keys_and_data_keys() {
+        let dir = std::env::temp_dir().join(format!("opngw-storage-vault-{}", Uuid::new_v4()));
+        let vault = Vault::load_or_create(&dir.join("master.key")).unwrap();
+        let (id, secret, sealed) = new_access_key(&vault).unwrap();
+        assert_eq!(id.len(), 20);
+        assert!(id.starts_with("OGW") && id.bytes().all(|b| b.is_ascii_alphanumeric()));
+        assert_eq!(secret.len(), 40);
+        assert_eq!(
+            vault.open(&key_context(&id), &sealed).unwrap(),
+            secret.as_bytes()
+        );
+        assert!(vault.open(&key_context("OGWOTHER"), &sealed).is_err());
+        let bucket = Uuid::new_v4();
+        let sealed = new_data_key(&vault, bucket).unwrap();
+        assert_eq!(
+            vault.open(&bucket_context(bucket), &sealed).unwrap().len(),
+            32
+        );
+        assert!(
+            vault
+                .open(&bucket_context(Uuid::new_v4()), &sealed)
+                .is_err()
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn bucket_names() {
+        for good in ["abc", "my-bucket-1", "0ab", &"a".repeat(63)] {
+            assert!(valid_bucket_name(good), "{good}");
+        }
+        for bad in [
+            "ab",
+            "-abc",
+            "abc-",
+            "ABC",
+            "a.b.c",
+            "a--b",
+            "a_b",
+            "opngw-backups",
+            &"a".repeat(64),
+        ] {
+            assert!(!valid_bucket_name(bad), "{bad}");
+        }
+    }
+}

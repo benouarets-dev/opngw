@@ -1,0 +1,604 @@
+#!/usr/bin/env bash
+# Complete single-host installer for opngw (expandable to external gateway & edge nodes).
+#
+# The opngw gateway owns ports 80 and 443 and serves the consoles on their domains with
+# certificates from opngw's own ACME client; no other reverse proxy is involved. Per console you
+# can opt out (for example when exposing it through NetBird Reverse Proxy); it is then only bound
+# to a local address.
+#
+# Usage:
+#   ./install.sh                                  # interactive setup
+#   ./install.sh --non-interactive \
+#     --domain example.com \
+#     --acme-email ops@example.com \
+#     --no-platform-letsencrypt                   # opt out of Let's Encrypt for platform console
+
+set -euo pipefail
+
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+CONFIG_DIR="${ROOT_DIR}/.opngw/config"
+ENV_FILE="${ROOT_DIR}/.env"
+
+# Defaults (override via flags or environment variables)
+BASE_DOMAIN="${BASE_DOMAIN:-}"
+CONSOLE_DOMAIN="${CONSOLE_DOMAIN:-}"
+PLATFORM_DOMAIN="${PLATFORM_DOMAIN:-}"
+STORAGE_DOMAIN="${STORAGE_DOMAIN:-}"
+DATABASE_DOMAIN="${DATABASE_DOMAIN:-}"
+SYNC_HOST="${SYNC_HOST:-}"
+ACME_EMAIL="${ACME_EMAIL:-}"
+REGION="${REGION:-eu}"
+CONSOLE_LETSENCRYPT="${CONSOLE_LETSENCRYPT:-true}"
+PLATFORM_LETSENCRYPT="${PLATFORM_LETSENCRYPT:-true}"
+CONSOLE_BIND="${CONSOLE_BIND:-127.0.0.1:3000}"
+PLATFORM_BIND="${PLATFORM_BIND:-127.0.0.1:3001}"
+SYNC_BIND="${SYNC_BIND:-0.0.0.0:8444}"
+EDGE_LISTENER_BIND="${EDGE_LISTENER_BIND:-0.0.0.0:8445}"
+OPNGW_REGISTRY="${OPNGW_REGISTRY:-opngw}"
+OPNGW_TAG="${OPNGW_TAG:-local}"
+BUILD_IMAGES="${BUILD_IMAGES:-true}"
+NON_INTERACTIVE="${NON_INTERACTIVE:-false}"
+INSTALL_DOCKER="${INSTALL_DOCKER:-false}"
+OPNGW_SUBNET="${OPNGW_SUBNET:-10.233.0.0/24}"
+OPNGW_BRIDGE_ADDRESS="${OPNGW_BRIDGE_ADDRESS:-10.233.0.1}"
+OPNGW_TENANT_SUBNETS="${OPNGW_TENANT_SUBNETS:-10.234.0.0/16}"
+OPNGW_ALLOW_REGISTRIES="${OPNGW_ALLOW_REGISTRIES:-localhost:5000,docker.io/library}"
+ACME_STAGING="${ACME_STAGING:-false}"
+
+usage() {
+  cat <<'EOF'
+opngw single-host installer
+
+Options:
+  --domain <domain>               Base parent domain (sets app.<d>, admin.<d>, rp_id)
+  --console-domain <fqdn>         Tenant console domain (default: app.<domain>)
+  --platform-domain <fqdn>        Platform console (admin) domain (default: admin.<domain>)
+  --storage-domain <fqdn>         S3 endpoint of the object storage (default: s3.<domain>)
+  --database-domain <fqdn>        Query API of the SQLite databases (default: db.<domain>)
+  --sync-host <host-or-ip>        External hostname or IP for external nodes to reach Sync (:8444)
+  --acme-email <email>            Email for Let's Encrypt (required when ACME/LE is enabled)
+  --region <name>                 Region label for this host's gateway (default: eu)
+  --no-console-letsencrypt        Do not serve the tenant console through the gateway (e.g. NetBird)
+  --no-platform-letsencrypt       Do not serve the platform console through the gateway (e.g. NetBird)
+  --console-bind <ip:port>        Host bind for tenant console (default: 127.0.0.1:3000)
+  --platform-bind <ip:port>       Host bind for platform console (default: 127.0.0.1:3001)
+  --sync-bind <ip:port>           Host bind for Sync API (default: 0.0.0.0:8444)
+  --edge-listener-bind <ip:port>  Host bind for gateway edge listener (default: 0.0.0.0:8445)
+  --registry <prefix>             Container image registry prefix (default: opngw)
+  --tag <tag>                     Container image tag (default: local)
+  --no-build                      Pull images from registry instead of building locally
+  --acme-staging                  Use Let's Encrypt staging directory (testing)
+  --install-docker                Install Docker Engine (Ubuntu/Debian) without asking
+  --allow-registries <list>       Image repositories the runner may pull from, comma separated
+                                  (default: localhost:5000,docker.io/library)
+  --non-interactive               Fail instead of prompting for missing required values
+  -h, --help                      Show this help
+EOF
+}
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --domain) BASE_DOMAIN="$2"; shift 2 ;;
+    --console-domain) CONSOLE_DOMAIN="$2"; shift 2 ;;
+    --platform-domain) PLATFORM_DOMAIN="$2"; shift 2 ;;
+    --storage-domain) STORAGE_DOMAIN="$2"; shift 2 ;;
+    --database-domain) DATABASE_DOMAIN="$2"; shift 2 ;;
+    --sync-host) SYNC_HOST="$2"; shift 2 ;;
+    --acme-email) ACME_EMAIL="$2"; shift 2 ;;
+    --region) REGION="$2"; shift 2 ;;
+    --no-console-letsencrypt) CONSOLE_LETSENCRYPT="false"; shift ;;
+    --no-platform-letsencrypt) PLATFORM_LETSENCRYPT="false"; shift ;;
+    --console-bind) CONSOLE_BIND="$2"; shift 2 ;;
+    --platform-bind) PLATFORM_BIND="$2"; shift 2 ;;
+    --sync-bind) SYNC_BIND="$2"; shift 2 ;;
+    --edge-listener-bind) EDGE_LISTENER_BIND="$2"; shift 2 ;;
+    --registry) OPNGW_REGISTRY="$2"; shift 2 ;;
+    --tag) OPNGW_TAG="$2"; shift 2 ;;
+    --no-build) BUILD_IMAGES="false"; shift ;;
+    --acme-staging) ACME_STAGING="true"; shift ;;
+    --install-docker) INSTALL_DOCKER="true"; shift ;;
+    --allow-registries) OPNGW_ALLOW_REGISTRIES="$2"; shift 2 ;;
+    --non-interactive) NON_INTERACTIVE="true"; shift ;;
+    -h|--help) usage; exit 0 ;;
+    *) echo "Unknown option: $1" >&2; usage >&2; exit 1 ;;
+  esac
+done
+
+require_cmd() {
+  if ! command -v "$1" >/dev/null 2>&1; then
+    echo "Error: required command '$1' is not installed." >&2
+    exit 1
+  fi
+}
+
+# Docker Engine with Compose v2; on Ubuntu/Debian the installer can set it up.
+if ! command -v docker >/dev/null 2>&1; then
+  if [[ -r /etc/os-release ]] && grep -qE '^ID(_LIKE)?=.*(debian|ubuntu)' /etc/os-release; then
+    if [[ "$INSTALL_DOCKER" == "true" ]] || { [[ "$NON_INTERACTIVE" != "true" ]] && \
+        read -r -p "Docker is not installed. Install Docker Engine from docker.com now? [y/N]: " reply && \
+        [[ "${reply,,}" == y* ]]; }; then
+      require_cmd curl
+      curl -fsSL https://get.docker.com | sh
+    fi
+  fi
+fi
+require_cmd docker
+require_cmd openssl
+# The consoles and the node agent are built from their tagged repositories.
+require_cmd git
+if ! docker compose version >/dev/null 2>&1; then
+  echo "Error: Docker Compose v2 ('docker compose') is required." >&2
+  exit 1
+fi
+
+prompt_value() {
+  local var_name="$1"
+  local prompt_text="$2"
+  local default_val="$3"
+  local current="${!var_name}"
+  if [[ -n "$current" ]]; then
+    return
+  fi
+  if [[ "$NON_INTERACTIVE" == "true" ]]; then
+    if [[ -n "$default_val" ]]; then
+      printf -v "$var_name" '%s' "$default_val"
+      return
+    fi
+    echo "Error: ${var_name} is required in --non-interactive mode." >&2
+    exit 1
+  fi
+  local reply=""
+  if [[ -n "$default_val" ]]; then
+    read -r -p "${prompt_text} [${default_val}]: " reply
+    printf -v "$var_name" '%s' "${reply:-$default_val}"
+  else
+    while [[ -z "$reply" ]]; do
+      read -r -p "${prompt_text}: " reply
+    done
+    printf -v "$var_name" '%s' "$reply"
+  fi
+}
+
+prompt_bool() {
+  local var_name="$1"
+  local prompt_text="$2"
+  local default_val="${!var_name}"
+  if [[ "$NON_INTERACTIVE" == "true" ]]; then
+    return
+  fi
+  local hint="Y/n"
+  [[ "$default_val" == "false" ]] && hint="y/N"
+  local reply=""
+  read -r -p "${prompt_text} [${hint}]: " reply
+  case "${reply,,}" in
+    y|yes) printf -v "$var_name" 'true' ;;
+    n|no)  printf -v "$var_name" 'false' ;;
+    "")    ;;
+    *)     echo "Please answer y or n." >&2; prompt_bool "$var_name" "$prompt_text" ;;
+  esac
+}
+
+echo "=== opngw Single-Host Installer ==="
+prompt_value BASE_DOMAIN "Base domain (e.g. example.com)" ""
+prompt_value CONSOLE_DOMAIN "Tenant console domain" "app.${BASE_DOMAIN}"
+prompt_value PLATFORM_DOMAIN "Platform console (admin) domain" "admin.${BASE_DOMAIN}"
+prompt_value STORAGE_DOMAIN "S3 endpoint of the object storage" "s3.${BASE_DOMAIN}"
+prompt_value DATABASE_DOMAIN "Query API of the SQLite databases" "db.${BASE_DOMAIN}"
+prompt_value SYNC_HOST "Public or NetBird hostname/IP for external nodes (Sync API :8444)" "control.${BASE_DOMAIN}"
+prompt_value REGION "Gateway region name" "eu"
+
+prompt_bool CONSOLE_LETSENCRYPT "Serve the tenant console (${CONSOLE_DOMAIN}) through the gateway with Let's Encrypt? (Answer 'n' for NetBird)"
+prompt_bool PLATFORM_LETSENCRYPT "Serve the platform console (${PLATFORM_DOMAIN}) through the gateway with Let's Encrypt? (Answer 'n' for NetBird)"
+
+if [[ "$CONSOLE_LETSENCRYPT" == "false" && "$NON_INTERACTIVE" != "true" ]]; then
+  read -r -p "Host bind address for tenant console [${CONSOLE_BIND}]: " reply
+  CONSOLE_BIND="${reply:-$CONSOLE_BIND}"
+fi
+if [[ "$PLATFORM_LETSENCRYPT" == "false" && "$NON_INTERACTIVE" != "true" ]]; then
+  read -r -p "Host bind address for platform console [${PLATFORM_BIND}]: " reply
+  PLATFORM_BIND="${reply:-$PLATFORM_BIND}"
+fi
+
+prompt_value ACME_EMAIL "Contact email for Let's Encrypt (used for gateway routes and enabled consoles)" "ops@${BASE_DOMAIN}"
+
+# Load existing secrets from .env if present so re-runs are idempotent.
+EXISTING_SETUP_KEY=""
+EXISTING_EXT_GW_KEY=""
+EXISTING_EXT_EDGE_KEY=""
+EXISTING_RUNNER_KEY=""
+EXISTING_STORAGE_KEY=""
+EXISTING_DATABASE_KEY=""
+EXISTING_REGISTRY_PASSWORD=""
+if [[ -f "$ENV_FILE" ]]; then
+  EXISTING_RUNNER_KEY="$(grep -E '^OPNGW_RUNNER_KEY=' "$ENV_FILE" | cut -d= -f2- || true)"
+  EXISTING_STORAGE_KEY="$(grep -E '^OPNGW_STORAGE_KEY=' "$ENV_FILE" | cut -d= -f2- || true)"
+  EXISTING_DATABASE_KEY="$(grep -E '^OPNGW_DATABASE_KEY=' "$ENV_FILE" | cut -d= -f2- || true)"
+  EXISTING_REGISTRY_PASSWORD="$(grep -E '^OPNGW_REGISTRY_PASSWORD=' "$ENV_FILE" | cut -d= -f2- || true)"
+  EXISTING_SETUP_KEY="$(grep -E '^OPNGW_SETUP_KEY=' "$ENV_FILE" | cut -d= -f2- || true)"
+  EXISTING_EXT_GW_KEY="$(grep -E '^OPNGW_EXTERNAL_GATEWAY_KEY=' "$ENV_FILE" | cut -d= -f2- || true)"
+  EXISTING_EXT_EDGE_KEY="$(grep -E '^OPNGW_EXTERNAL_EDGE_KEY=' "$ENV_FILE" | cut -d= -f2- || true)"
+fi
+
+OPNGW_SETUP_KEY="${EXISTING_SETUP_KEY:-$(openssl rand -hex 32)}"
+OPNGW_EXTERNAL_GATEWAY_KEY="${EXISTING_EXT_GW_KEY:-$(openssl rand -hex 32)}"
+OPNGW_EXTERNAL_EDGE_KEY="${EXISTING_EXT_EDGE_KEY:-$(openssl rand -hex 32)}"
+OPNGW_RUNNER_KEY="${EXISTING_RUNNER_KEY:-$(openssl rand -hex 32)}"
+OPNGW_STORAGE_KEY="${EXISTING_STORAGE_KEY:-$(openssl rand -hex 32)}"
+OPNGW_DATABASE_KEY="${EXISTING_DATABASE_KEY:-$(openssl rand -hex 32)}"
+OPNGW_REGISTRY_PASSWORD="${EXISTING_REGISTRY_PASSWORD:-$(openssl rand -hex 24)}"
+DOCKER_GID="$(stat -c %g /var/run/docker.sock 2>/dev/null || stat -f %g /var/run/docker.sock)"
+
+CONSOLE_ORIGIN="https://${CONSOLE_DOMAIN}"
+PLATFORM_ORIGIN="https://${PLATFORM_DOMAIN}"
+
+# The gateway owns 80/443; consoles with Let's Encrypt are platform routes of the gateway.
+GATEWAY_HTTP_BIND="0.0.0.0:80"
+GATEWAY_HTTPS_BIND="0.0.0.0:443"
+PLATFORM_ROUTES=""
+if [[ "$CONSOLE_LETSENCRYPT" == "true" ]]; then
+  PLATFORM_ROUTES+=$'\n[[platform_route]]\n'"host = \"${CONSOLE_DOMAIN}\""$'\nupstream = ["control:3000"]\n'
+fi
+if [[ "$PLATFORM_LETSENCRYPT" == "true" ]]; then
+  PLATFORM_ROUTES+=$'\n[[platform_route]]\n'"host = \"${PLATFORM_DOMAIN}\""$'\nupstream = ["control:3001"]\n'
+fi
+# Object storage: uploads up to 5 GiB per request plus the framing of signed chunks (ADR-0062).
+PLATFORM_ROUTES+=$'\n[[platform_route]]\n'"host = \"${STORAGE_DOMAIN}\""$'\nupstream = ["storage:9000"]\nmax_body_bytes = 5905580032\ntimeout_ms = 300000\n'
+# SQLite query API: requests up to 4 MiB, 30 s per request on the node (ADR-0066).
+PLATFORM_ROUTES+=$'\n[[platform_route]]\n'"host = \"${DATABASE_DOMAIN}\""$'\nupstream = ["database:9100"]\ntimeout_ms = 60000\n'
+
+if [[ "$ACME_STAGING" == "true" ]]; then
+  ACME_DIRECTORY="https://acme-staging-v02.api.letsencrypt.org/directory"
+else
+  ACME_DIRECTORY="https://acme-v02.api.letsencrypt.org/directory"
+fi
+
+mkdir -p "$CONFIG_DIR"
+
+# 1. Write .env (mode 0600)
+umask 077
+cat >"$ENV_FILE" <<EOF
+# Generated by install.sh — keep secret keys private.
+OPNGW_REGISTRY=${OPNGW_REGISTRY}
+OPNGW_TAG=${OPNGW_TAG}
+
+CONSOLE_DOMAIN=${CONSOLE_DOMAIN}
+PLATFORM_DOMAIN=${PLATFORM_DOMAIN}
+STORAGE_DOMAIN=${STORAGE_DOMAIN}
+DATABASE_DOMAIN=${DATABASE_DOMAIN}
+CONSOLE_ORIGIN=${CONSOLE_ORIGIN}
+PLATFORM_ORIGIN=${PLATFORM_ORIGIN}
+CONSOLE_LETSENCRYPT=${CONSOLE_LETSENCRYPT}
+PLATFORM_LETSENCRYPT=${PLATFORM_LETSENCRYPT}
+
+CONSOLE_BIND=${CONSOLE_BIND}
+PLATFORM_BIND=${PLATFORM_BIND}
+SYNC_BIND=${SYNC_BIND}
+EDGE_LISTENER_BIND=${EDGE_LISTENER_BIND}
+GATEWAY_HTTP_BIND=${GATEWAY_HTTP_BIND}
+GATEWAY_HTTPS_BIND=${GATEWAY_HTTPS_BIND}
+GATEWAY_ADMIN_BIND=127.0.0.1:9090
+
+OPNGW_SETUP_KEY=${OPNGW_SETUP_KEY}
+OPNGW_EXTERNAL_GATEWAY_KEY=${OPNGW_EXTERNAL_GATEWAY_KEY}
+OPNGW_EXTERNAL_EDGE_KEY=${OPNGW_EXTERNAL_EDGE_KEY}
+OPNGW_RUNNER_KEY=${OPNGW_RUNNER_KEY}
+OPNGW_STORAGE_KEY=${OPNGW_STORAGE_KEY}
+OPNGW_DATABASE_KEY=${OPNGW_DATABASE_KEY}
+OPNGW_REGISTRY_PASSWORD=${OPNGW_REGISTRY_PASSWORD}
+
+# Hosting (runner, internal registry, BuildKit)
+OPNGW_SUBNET=${OPNGW_SUBNET}
+OPNGW_BRIDGE_ADDRESS=${OPNGW_BRIDGE_ADDRESS}
+OPNGW_TENANT_SUBNETS=${OPNGW_TENANT_SUBNETS}
+OPNGW_ALLOW_REGISTRIES=${OPNGW_ALLOW_REGISTRIES}
+DOCKER_GID=${DOCKER_GID}
+EOF
+chmod 600 "$ENV_FILE"
+
+# PostgreSQL images for `kind: postgres` resources, pinned by the digest pulled now (ADR-0068).
+POSTGRES_IMAGES=""
+for version in 16 17 18; do
+  if docker pull -q "postgres:${version}-alpine" >/dev/null 2>&1; then
+    digest="$(docker image inspect --format '{{index .RepoDigests 0}}' "postgres:${version}-alpine")"
+    POSTGRES_IMAGES+="\"${version}\" = \"docker.io/library/postgres:${version}-alpine@${digest#*@}\", "
+  else
+    echo "Warning: cannot pull postgres:${version}-alpine; PostgreSQL ${version} will not be offered." >&2
+  fi
+done
+POSTGRES_IMAGES="${POSTGRES_IMAGES%, }"
+
+# 2. Write control.toml
+cat >"${CONFIG_DIR}/control.toml" <<EOF
+# Generated by install.sh
+public_origin = "${CONSOLE_ORIGIN}"
+rp_id = "${BASE_DOMAIN}"
+signing_key = "/var/lib/opngw/sync-signing.pk8"
+
+[listener]
+address = "127.0.0.1:8080"
+
+[platform]
+address = "127.0.0.1:8081"
+public_origin = "${PLATFORM_ORIGIN}"
+
+[database]
+url = "sqlite:///var/lib/opngw/control.db"
+
+[pki]
+master_key = "/var/lib/opngw/pki-master.key"
+auto_setup = true
+
+[acme]
+directory = "${ACME_DIRECTORY}"
+contact = ["mailto:${ACME_EMAIL}"]
+accept_terms = true
+
+[sync]
+address = "0.0.0.0:8444"
+names = ["control", "${SYNC_HOST}"]
+ca_out = "/shared/sync-ca.pem"
+
+[login]
+address = "127.0.0.1:8082"
+upstream = ["control:3002"]
+
+# Builds of hosted applications: BuildKit pushes to the internal registry, the runner pulls from
+# it through the host's Docker Engine (ADR-0057, ADR-0058).
+[hosting]
+build_registry = "registry:5000"
+pull_registry = "localhost:5000"
+storage_endpoint = "https://${STORAGE_DOMAIN}"
+database_endpoint = "https://${DATABASE_DOMAIN}"
+# Database nodes ship every commit to the local object storage (ADR-0067).
+backup_endpoint = "http://storage:9000"
+# Bytes each tenant may keep in buckets (objects and unfinished uploads), e.g. 100 GiB:
+# storage_quota_bytes = 107374182400
+postgres_images = { ${POSTGRES_IMAGES} }
+${PLATFORM_ROUTES}
+# Local single-host gateway joins automatically.
+[[setup_key]]
+name = "local-gateway"
+role = "gateway"
+region = "${REGION}"
+secret_env = "OPNGW_SETUP_KEY"
+
+# Local runner for hosted applications joins automatically.
+[[setup_key]]
+name = "local-runner"
+role = "runner"
+secret_env = "OPNGW_RUNNER_KEY"
+
+# Local storage node for object storage joins automatically.
+[[setup_key]]
+name = "local-storage"
+role = "storage"
+secret_env = "OPNGW_STORAGE_KEY"
+
+# Local database node for SQLite databases joins automatically.
+[[setup_key]]
+name = "local-database"
+role = "database"
+secret_env = "OPNGW_DATABASE_KEY"
+
+# Reusable setup keys for expanding this installation with external nodes later.
+
+[[setup_key]]
+name = "external-gateways"
+role = "gateway"
+region = "${REGION}"
+secret_env = "OPNGW_EXTERNAL_GATEWAY_KEY"
+requires_approval = true
+
+[[setup_key]]
+name = "external-edges"
+role = "edge"
+region = "${REGION}"
+secret_env = "OPNGW_EXTERNAL_EDGE_KEY"
+requires_approval = true
+EOF
+
+# 3. Write gateway.toml
+cat >"${CONFIG_DIR}/gateway.toml" <<EOF
+# Generated by install.sh
+[listener]
+address = "0.0.0.0:8443"
+http_address = "0.0.0.0:8080"
+edge_address = "0.0.0.0:8445"
+edge_advertise = "${SYNC_HOST}:8445"
+
+[admin]
+address = "0.0.0.0:9090"
+
+[sync]
+endpoint = "https://control:8444"
+ca = "/shared/sync-ca.pem"
+node_name = "gateway-${REGION}-1"
+state_dir = "/var/lib/opngw"
+EOF
+
+# 4. Local PKI for the internal registry, BuildKit and the runner (created once, kept on re-runs).
+#    Nothing here is reachable from outside the host.
+LOCAL_PKI="${ROOT_DIR}/.opngw/pki-local"
+REGISTRY_DIR="${ROOT_DIR}/.opngw/registry"
+BUILDKIT_DIR="${ROOT_DIR}/.opngw/buildkit"
+RUNNER_DIR="${ROOT_DIR}/.opngw/runner"
+mkdir -p "$LOCAL_PKI" "$REGISTRY_DIR" "$BUILDKIT_DIR" "$RUNNER_DIR/buildkit"
+
+as_owner() { # uid file... : make files readable for the container user only
+  local uid="$1"; shift
+  if [[ $EUID -eq 0 ]]; then chown "$uid:$uid" "$@"; else sudo chown "$uid:$uid" "$@"; fi
+}
+
+issue_cert() { # name subject san [extendedKeyUsage]
+  local name="$1" subject="$2" san="$3" usage="${4:-serverAuth}"
+  [[ -f "$LOCAL_PKI/$name.crt" ]] && return 0
+  openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes \
+    -keyout "$LOCAL_PKI/$name.key" -out "$LOCAL_PKI/$name.csr" -subj "/CN=$subject" 2>/dev/null
+  openssl x509 -req -in "$LOCAL_PKI/$name.csr" -CA "$LOCAL_PKI/ca.crt" -CAkey "$LOCAL_PKI/ca.key" \
+    -CAcreateserial -days 3650 -out "$LOCAL_PKI/$name.crt" \
+    -extfile <(printf 'subjectAltName=%s\nextendedKeyUsage=%s\n' "$san" "$usage") 2>/dev/null
+  rm -f "${LOCAL_PKI:?}/${name:?}.csr"
+}
+
+if [[ ! -f "$LOCAL_PKI/ca.crt" ]]; then
+  openssl req -x509 -new -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 3650 \
+    -keyout "$LOCAL_PKI/ca.key" -out "$LOCAL_PKI/ca.crt" -subj "/CN=opngw local services" 2>/dev/null
+fi
+issue_cert registry registry "DNS:registry,DNS:localhost,IP:127.0.0.1"
+issue_cert buildkit buildkit "DNS:buildkit"
+issue_cert runner runner "DNS:runner" clientAuth
+
+# Registry: certificate, key and the runner's login (bcrypt, generated with Apache's tool).
+cp "$LOCAL_PKI/registry.crt" "$LOCAL_PKI/registry.key" "$LOCAL_PKI/ca.crt" "$REGISTRY_DIR/"
+# The password goes in on standard input, never as an argument visible in the process list.
+printf '%s' "$OPNGW_REGISTRY_PASSWORD" \
+  | docker run --rm -i --entrypoint htpasswd httpd:2.4.62-alpine -nBi opngw \
+  >"$REGISTRY_DIR/htpasswd"
+chmod 600 "$REGISTRY_DIR/registry.key"
+
+# BuildKit (rootless, uid 1000): server certificate, client CA and trust for the registry.
+cp "$LOCAL_PKI/ca.crt" "$LOCAL_PKI/buildkit.crt" "$LOCAL_PKI/buildkit.key" "$BUILDKIT_DIR/"
+cat >"$BUILDKIT_DIR/buildkitd.toml" <<EOT
+[registry."registry:5000"]
+  ca = ["/etc/buildkit/certs/ca.crt"]
+EOT
+chmod 600 "$BUILDKIT_DIR/buildkit.key"
+as_owner 1000 "$BUILDKIT_DIR"/*
+
+# Runner (uid 65532): registry login for pulls and pushes, and its BuildKit client certificate.
+printf '{"localhost:5000":{"username":"opngw","password":"%s"},"registry:5000":{"username":"opngw","password":"%s"}}\n' \
+  "$OPNGW_REGISTRY_PASSWORD" "$OPNGW_REGISTRY_PASSWORD" >"$RUNNER_DIR/registry-auth.json"
+cp "$LOCAL_PKI/ca.crt" "$LOCAL_PKI/runner.crt" "$LOCAL_PKI/runner.key" "$RUNNER_DIR/buildkit/"
+chmod 600 "$RUNNER_DIR/registry-auth.json" "$RUNNER_DIR/buildkit/runner.key"
+as_owner 65532 "$RUNNER_DIR/registry-auth.json" "$RUNNER_DIR/buildkit"/*
+
+# 5. Rootless BuildKit creates user namespaces. Ubuntu 23.10+ restricts that for unconfined
+#    processes; a dedicated AppArmor profile allows it for the BuildKit container only instead of
+#    lifting the restriction for the whole host.
+BUILDKIT_APPARMOR="unconfined"
+if [[ "$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns 2>/dev/null || echo 0)" == "1" ]]; then
+  profile="$(cat <<'EOT'
+# opngw: rootless BuildKit may create user namespaces (installed by opngw install.sh).
+abi <abi/4.0>,
+include <tunables/global>
+
+profile opngw-buildkit flags=(unconfined) {
+  userns,
+}
+EOT
+)"
+  if [[ $EUID -eq 0 ]]; then
+    printf '%s\n' "$profile" >/etc/apparmor.d/opngw-buildkit
+    apparmor_parser -r /etc/apparmor.d/opngw-buildkit
+  else
+    printf '%s\n' "$profile" | sudo tee /etc/apparmor.d/opngw-buildkit >/dev/null
+    sudo apparmor_parser -r /etc/apparmor.d/opngw-buildkit
+  fi
+  BUILDKIT_APPARMOR="opngw-buildkit"
+fi
+if grep -q '^BUILDKIT_APPARMOR=' "$ENV_FILE"; then
+  sed -i.bak "s/^BUILDKIT_APPARMOR=.*/BUILDKIT_APPARMOR=${BUILDKIT_APPARMOR}/" "$ENV_FILE" && rm -f "${ENV_FILE:?}.bak"
+else
+  echo "BUILDKIT_APPARMOR=${BUILDKIT_APPARMOR}" >>"$ENV_FILE"
+fi
+
+# 6. Network isolation of hosted applications (ADR-0072): their networks reach their own
+#    components, the internet and the gateway through public addresses; not other tenants, the
+#    platform's services, the host or private ranges. Applied after every start of Docker.
+root() { if [[ $EUID -eq 0 ]]; then "$@"; else sudo "$@"; fi; }
+if command -v iptables >/dev/null 2>&1 && command -v systemctl >/dev/null 2>&1; then
+  root install -m 755 "$ROOT_DIR/deploy/host/opngw-firewall.sh" /usr/local/sbin/opngw-firewall
+  root install -m 644 "$ROOT_DIR/deploy/systemd/opngw-firewall.service" \
+    /etc/systemd/system/opngw-firewall.service
+  root install -d -m 755 /etc/opngw
+  printf 'OPNGW_TENANT_SUBNETS=%s\n' "$OPNGW_TENANT_SUBNETS" | root tee /etc/opngw/firewall.env >/dev/null
+  root systemctl daemon-reload
+  root systemctl enable opngw-firewall.service >/dev/null
+  root systemctl restart opngw-firewall.service
+else
+  echo "WARNING: iptables or systemd is missing; hosted applications are not isolated from the" >&2
+  echo "         host's network (see docs/adr/0072-tenant-network-isolation.md)." >&2
+fi
+
+# Readable inside distroless / non-root containers
+chmod 644 "${CONFIG_DIR}/control.toml" "${CONFIG_DIR}/gateway.toml"
+# Files of the former Caddy/HAProxy setup are no longer used.
+rm -f "${CONFIG_DIR:?}/Caddyfile" "${CONFIG_DIR:?}/haproxy.cfg"
+
+echo ""
+echo "Configuration written to ${CONFIG_DIR} and ${ENV_FILE}."
+
+cd "$ROOT_DIR"
+if [[ "$BUILD_IMAGES" == "true" ]]; then
+  echo "Building opngw container images (control, gateway, runner, console, platform, login; the last four from their repositories on GitHub)..."
+  # The storage and database nodes use the runner's (agent) image.
+  docker compose build control gateway runner console platform login
+else
+  echo "Pulling opngw container images from ${OPNGW_REGISTRY}..."
+  docker compose pull
+fi
+
+# The `opngw` network needs a fixed subnet (published ports of hosted applications); an older
+# installation created it without one.
+EXISTING_SUBNET="$(docker network inspect opngw --format '{{range .IPAM.Config}}{{.Subnet}}{{end}}' 2>/dev/null || true)"
+if [[ -n "$EXISTING_SUBNET" && "$EXISTING_SUBNET" != "$OPNGW_SUBNET" ]]; then
+  echo "Recreating the opngw network with subnet ${OPNGW_SUBNET}..."
+  docker compose down
+  docker network rm opngw >/dev/null
+fi
+
+echo "Starting opngw stack..."
+docker compose up -d --remove-orphans
+
+echo "Waiting for gateway readiness..."
+READY="false"
+for _ in $(seq 1 60); do
+  if curl -fsS "http://127.0.0.1:9090/readyz" >/dev/null 2>&1; then
+    READY="true"
+    break
+  fi
+  sleep 2
+done
+
+# Export Sync CA certificate for joining external nodes later.
+if docker compose exec -T control cat /shared/sync-ca.pem >"${CONFIG_DIR}/sync-ca.pem" 2>/dev/null || \
+   docker run --rm -v opngw_shared:/shared:ro alpine:3.21 cat /shared/sync-ca.pem >"${CONFIG_DIR}/sync-ca.pem" 2>/dev/null; then
+  chmod 644 "${CONFIG_DIR}/sync-ca.pem"
+fi
+
+SETUP_TOKEN="$(docker compose logs control 2>/dev/null | grep -oE 'setup_token=[^[:space:]"]+|"setup_token":"[^"]+"' | tail -n 1 || true)"
+
+echo ""
+echo "=================================================================="
+echo " opngw installation complete"
+echo "=================================================================="
+if [[ "$READY" != "true" ]]; then
+  echo " Warning: gateway did not report /readyz within 120s. Check: docker compose logs"
+fi
+echo ""
+echo " Tenant console:   ${CONSOLE_ORIGIN} (served by the gateway: ${CONSOLE_LETSENCRYPT})"
+if [[ "$CONSOLE_LETSENCRYPT" == "false" ]]; then
+  echo "   -> Opted out of Let's Encrypt. Point NetBird Reverse Proxy to http://${CONSOLE_BIND}"
+fi
+echo " Platform console: ${PLATFORM_ORIGIN} (served by the gateway: ${PLATFORM_LETSENCRYPT})"
+if [[ "$PLATFORM_LETSENCRYPT" == "false" ]]; then
+  echo "   -> Opted out of Let's Encrypt. Point NetBird Reverse Proxy to http://${PLATFORM_BIND}"
+fi
+echo " Object storage:   https://${STORAGE_DOMAIN} (S3, path-style; buckets and keys in the console)"
+echo " SQLite databases: https://${DATABASE_DOMAIN} (query API; databases and tokens in the console)"
+echo ""
+if [[ -n "$SETUP_TOKEN" ]]; then
+  echo " First-time setup token (open ${PLATFORM_ORIGIN}/setup):"
+  echo "   ${SETUP_TOKEN}"
+else
+  echo " First-time setup token (if not already initialized):"
+  echo "   docker compose logs control | grep setup_token"
+fi
+echo ""
+echo " Expanding with external gateway or edge nodes:"
+echo "   1. Copy ${CONFIG_DIR}/sync-ca.pem to the remote node."
+echo "   2. Point [sync] endpoint = \"https://${SYNC_HOST}:8444\" with ca = \"sync-ca.pem\"."
+echo "   3. Pass OPNGW_EXTERNAL_GATEWAY_KEY or OPNGW_EXTERNAL_EDGE_KEY (from .env), or create"
+echo "      a dedicated setup key in ${PLATFORM_ORIGIN} -> Nodes -> Setup keys."
+echo "   4. Approve the new node in the platform console."
+echo "=================================================================="

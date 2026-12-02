@@ -1,0 +1,172 @@
+# opngw-gateway configuration (M1: file-based; from M2 delivered by the control plane).
+# Run: opngw-gateway --config deploy/config/gateway.example.toml
+
+# Additional CA certificates (PEM) trusted for identity provider endpoints (JWKS, token
+# introspection), e.g. an internal Keycloak. Public CA roots are always trusted.
+# idp_ca = "certs/internal-idp-ca.pem"
+
+[listener]
+# edge_address = "0.0.0.0:8444"   # node mTLS for opngw-edge (identities from the control plane)
+# edge_advertise = "10.0.1.5:8444" # address edges dial; default: this port on the address the
+#                                  # gateway connects to the control plane from
+address = "0.0.0.0:8443"
+# TLS is mandatory. min_version = "1.2" enables TLS 1.2 (AEAD only) for legacy clients.
+tls = { cert = "certs/gateway.pem", key = "certs/gateway-key.pem", min_version = "1.3" }
+# The certificate above is the default; certificates from the control plane (ACME) are selected by
+# SNI. Plain HTTP listener for ACME HTTP-01 challenges; everything else is redirected to HTTPS.
+# http_address = "0.0.0.0:80"
+# Behind an HTTP-mode load balancer: the client address comes from X-Forwarded-For, but only on
+# connections from these networks (rightmost address outside them).
+# trusted_proxies = ["10.0.0.0/16"]
+# Behind a TCP-mode load balancer (e.g. Hetzner LB with "proxy protocol"): connections from these
+# networks must start with a PROXY protocol v2 header carrying the client address.
+# proxy_protocol = ["10.0.0.0/16"]
+
+# All limits are optional; the values below are the defaults.
+[limits]
+max_connections = 10000
+# Per client address (IPv6: per /64); 0 = no limit.
+max_connections_per_ip = 256
+max_header_bytes = 16384
+max_body_bytes = 10485760
+max_concurrent_streams = 100
+h2_stream_window_bytes = 262144
+h2_connection_window_bytes = 1048576
+header_timeout_ms = 10000
+request_timeout_ms = 30000
+upstream_idle_per_target = 256
+
+# GeoIP databases (MaxMind DB format) for the rule fields ip.country, ip.asn and ip.as_org, e.g.
+# DB-IP Lite (CC BY 4.0), MaxMind GeoLite2 or IPinfo Lite. Combined in order; reloaded on change.
+# [geoip]
+# databases = ["/var/lib/opngw/geoip/country.mmdb", "/var/lib/opngw/geoip/asn.mmdb"]
+
+# Local password hash lists (SHA-1 HIBP Pwned Passwords or SHA-256 hex, optional :count suffix)
+# for leaked-credential checks on sign-in endpoints (M11). Reloaded on change; no external calls.
+# [leaked_credentials]
+# lists = ["/var/lib/opngw/leaked/pwned-passwords.txt"]
+
+# Metrics (/metrics) and probes (/healthz, /readyz). Plain HTTP – keep it internal.
+[admin]
+address = "127.0.0.1:9090"
+
+[[pool]]
+name = "auth"
+targets = ["127.0.0.1:9001"]
+# Healthy -> unhealthy after 3 failures; unhealthy -> probation after 2 successes;
+# probation -> healthy after 10 s without failure.
+health_check = { path = "/healthz", interval_ms = 5000, timeout_ms = 1000, unhealthy_threshold = 3, healthy_threshold = 2, probation_ms = 10000 }
+
+[[pool]]
+name = "users"
+targets = ["127.0.0.1:9002", "127.0.0.1:9003"]
+health_check = { path = "/healthz" }
+# Optional circuit breaker (ADR-0029): 5 consecutive connection errors, timeouts or 502/503/504 take
+# a target out for 30 s; then one trial request decides.
+circuit_breaker = { consecutive_failures = 5, open_ms = 30000 }
+# Optional slow start: a target returning to rotation ramps from 5 % to its full share in 30 s.
+slow_start_ms = 30000
+
+# gRPC targets need HTTP/2 (h2c here, h2 by ALPN with tls = true) (ADR-0031).
+# [[pool]]
+# name = "orders-grpc"
+# targets = ["127.0.0.1:50051"]
+# protocol = "http2"
+
+# Longest prefix wins; prefixes match whole path segments ("/auth" matches "/auth/x", not "/authx").
+# Routes are denied by default: every route needs access = { public = true } or api_key/oauth.
+[[route]]
+prefix = "/auth"
+pool = "auth"
+access = { public = true }
+# Optional rate limits (ADR-0015); keys: "ip" (IPv6 per /64), "credential", "route".
+rate_limits = [{ key = "ip", requests = 20, window_seconds = 60 }]
+
+[[route]]
+prefix = "/users"
+pool = "users"
+# API keys (any key with the scope) or access tokens of the directory "corp".
+access = { api_key = { scopes = ["users:read"] }, oauth = { directory = "corp", scopes = ["users.read"] } }
+# Optional (ADR-0029): time to the response head, all attempts included (default
+# limits.request_timeout_ms), and retries on another target for requests without a body.
+timeout_ms = 5000
+retries = { attempts = 2, per_try_timeout_ms = 2000, on = [502, 503, 504] }
+# Optional (ADR-0030): browsers on these origins may call the route; preflights are answered by
+# the gateway, also before authentication.
+cors = { origins = ["https://app.example.com", "https://*.example.org"], headers = ["authorization"], credentials = true }
+# Optional (ADR-0030): replace the prefix and change headers on the way to the target and back.
+# rewrite = { prefix = "/internal/users", request_headers = { set = { "x-tenant" = "acme" } }, response_headers = { remove = ["server"] } }
+# Optional (ADR-0031): forward WebSocket upgrades; with cors only the allowed origins can connect.
+# websockets = true
+rate_limits = [
+  { key = "credential", requests = 1000, window_seconds = 3600 },
+  { key = "route", requests = 500, window_seconds = 1 },   # protects the target
+]
+
+# Optional phase-one SecLang subset for the /users route. Remove the comment markers
+# to log matches for this example header. Set mode = "block" to enforce the threshold.
+# [route.crs]
+# mode = "monitor"
+# paranoia = 1
+# threshold = 5
+# rules = 'SecRule REQUEST_HEADERS:X-Example "@streq demo" "id:901,phase:1,severity:CRITICAL"'
+
+# Upstream profile alternative for [route.crs]: use the original v4.25.2 file below
+# as the multiline literal value of rules, including the final newline. This profile
+# activates rules 920290 and 920330.
+# upstream = "owasp_crs_4_25_2_protocol_subset"
+# https://github.com/coreruleset/coreruleset/blob/v4.25.2/rules/REQUEST-920-PROTOCOL-ENFORCEMENT.conf
+
+# Host-specific route; "*.example.com" matches any subdomain.
+[[route]]
+host = "admin.example.com"
+prefix = "/"
+pool = "auth"
+strip_prefix = false
+access = { oauth = { directory = "corp" } }
+
+# API key "opngw_live_k1a2b3c4d5_<secret>": only the SHA-256 of <secret> is configured.
+[[api_key]]
+id = "k1a2b3c4d5"
+sha256 = "4a44dc15364204a80fe80e9039455cc1608281820fe2b24f1e5233ade6af1dd5"
+scopes = ["users:read"]
+# expires_at = 1798761600   # optional, Unix time
+
+# OAuth 2.0 / OIDC directory: access tokens (JWT) are validated against its JWKS.
+[[directory]]
+name = "corp"
+issuer = "https://login.example.com/"
+jwks_uri = "https://login.example.com/.well-known/jwks.json"
+audiences = ["api://example"]
+# algorithms = ["RS256", "ES256", "EdDSA"]
+
+# Identity header (X-Opngw-Identity) signing key of this gateway.
+# [identity]
+# key_file = "/var/lib/opngw/gateway/identity.pk8"
+
+# Optional with [sync]: reserve an exact hostname for local management web apps.
+# The applications enforce authentication, and only numeric loopback targets are accepted.
+# [local_management]
+# host = "console.example.com"
+# [[local_management.pool]]
+# name = "local-console"
+# targets = ["127.0.0.1:3000"]
+# [[local_management.route]]
+# prefix = "/"
+# pool = "local-console"
+# access = { public = true }
+
+# Alternative to [[pool]]/[[route]] above: receive pools and routes from opngw-control.
+# With [sync], the file must not contain pools or routes.
+# [sync]
+# endpoint = "https://control.internal:8444"
+# ca = "certs/control-ca.pem"              # CA of the sync API certificate
+# server_name = "control.internal"         # optional, defaults to the endpoint host
+# Either join with a setup key (console: Nodes → Setup keys); the node stores the token it gets
+# in state_dir and receives the signing key over the pinned TLS connection:
+# setup_key_file = "/run/secrets/opngw-setup-key"   # or the OPNGW_SETUP_KEY environment variable
+# node_name = "gw-eu-1"                             # defaults to the host name
+# … or use a node registered by hand:
+# token_file = "/run/secrets/opngw-node-token"      # defaults to <state_dir>/node.token
+# signing_key = "<base64 Ed25519 public key shown when the node was registered>"
+# state_dir = "/var/lib/opngw/gateway"     # last valid snapshot (static stability)

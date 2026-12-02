@@ -1,0 +1,2431 @@
+//! Application manifest `opngw.yaml` (PLAN §6.9, ADR-0052): what opngw builds and runs from a
+//! repository. One manifest describes one application with one or more components – APIs,
+//! applications (server-rendered or static frontends) and workflows – each with its own build
+//! context, so a monorepo deploys as one application.
+//!
+//! [`parse`] reads untrusted repository content: it checks the whole file and reports every
+//! problem with its line and column, so a build fails with a clear message instead of the first
+//! error only. Secret values never appear in the manifest, only the names of secrets that live
+//! sealed in the control plane.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+
+use serde::{Deserialize, Serialize};
+use serde_saphyr::{Location, Spanned};
+
+use crate::auth::RouteAccess;
+use crate::config::{normalize_host, normalize_prefix};
+use crate::ratelimit::RateLimit;
+
+/// Version of the manifest format.
+pub const FORMAT: u32 = 1;
+/// Largest manifest file.
+pub const MAX_BYTES: usize = 256 * 1024;
+/// Most components per application.
+pub const MAX_COMPONENTS: usize = 32;
+/// Most resources of an application.
+pub const MAX_RESOURCES: usize = 16;
+/// Most replicas of one component.
+pub const MAX_REPLICAS: u32 = 100;
+/// Longest run of a workflow (one day).
+pub const MAX_WORKFLOW_SECONDS: u64 = 86_400;
+/// Most retries of a workflow run.
+pub const MAX_RETRIES: u32 = 10;
+
+/// A problem in a manifest, with its position (1-based; `0` when unknown).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Diagnostic {
+    /// Line in the file.
+    pub line: u64,
+    /// Column in the line.
+    pub column: u64,
+    /// Where in the document, e.g. `components.web.port`; empty for syntax errors.
+    pub path: String,
+    /// What is wrong.
+    pub message: String,
+}
+
+impl fmt::Display for Diagnostic {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}:{}: ", self.line, self.column)?;
+        if !self.path.is_empty() {
+            write!(f, "{}: ", self.path)?;
+        }
+        f.write_str(&self.message)
+    }
+}
+
+/// What a component is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ComponentKind {
+    /// An HTTP or gRPC API.
+    Api,
+    /// A server-rendered or static frontend.
+    Application,
+    /// Runs on schedules, events or explicit invocation; no listening port.
+    Workflow,
+    /// Runs continuously without a public route, e.g. a queue consumer; with a port it serves only
+    /// other components (a database, a cache).
+    Worker,
+}
+
+impl ComponentKind {
+    /// Name as written in the manifest.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Api => "api",
+            Self::Application => "application",
+            Self::Workflow => "workflow",
+            Self::Worker => "worker",
+        }
+    }
+}
+
+/// A framework preset that generates the build and start commands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Preset {
+    /// Next.js (application).
+    Nextjs,
+    /// Astro (application).
+    Astro,
+    /// vinext (application).
+    Vinext,
+    /// Angular (application).
+    Angular,
+    /// Static files served as they are (application).
+    Static,
+    /// Go (API).
+    Go,
+    /// Python with `FastAPI` (API).
+    Fastapi,
+    /// Hono (API).
+    Hono,
+    /// Express (API).
+    Express,
+    /// Python (workflow).
+    Python,
+    /// TypeScript (workflow).
+    Typescript,
+}
+
+impl Preset {
+    /// Name as written in the manifest.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Nextjs => "nextjs",
+            Self::Astro => "astro",
+            Self::Vinext => "vinext",
+            Self::Angular => "angular",
+            Self::Static => "static",
+            Self::Go => "go",
+            Self::Fastapi => "fastapi",
+            Self::Hono => "hono",
+            Self::Express => "express",
+            Self::Python => "python",
+            Self::Typescript => "typescript",
+        }
+    }
+
+    /// The kind of component the preset builds.
+    #[must_use]
+    pub const fn kind(self) -> ComponentKind {
+        match self {
+            Self::Nextjs | Self::Astro | Self::Vinext | Self::Angular | Self::Static => {
+                ComponentKind::Application
+            }
+            Self::Go | Self::Fastapi | Self::Hono | Self::Express => ComponentKind::Api,
+            Self::Python | Self::Typescript => ComponentKind::Workflow,
+        }
+    }
+
+    /// Whether the preset can build a component of `kind`; workers use the API runtimes.
+    #[must_use]
+    pub fn fits(self, kind: ComponentKind) -> bool {
+        self.kind() == kind || (kind == ComponentKind::Worker && self.kind() == ComponentKind::Api)
+    }
+
+    /// Port the generated image listens on (`None` for workflows).
+    #[must_use]
+    pub const fn port(self) -> Option<u16> {
+        match self {
+            Self::Nextjs | Self::Vinext | Self::Hono | Self::Express => Some(3000),
+            Self::Astro => Some(4321),
+            Self::Angular => Some(4000),
+            Self::Static | Self::Go => Some(8080),
+            Self::Fastapi => Some(8000),
+            Self::Python | Self::Typescript => None,
+        }
+    }
+}
+
+/// Protocol other components use to call a component by its internal name.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Protocol {
+    /// HTTP/1.1.
+    #[default]
+    Http,
+    /// HTTP/2 (cleartext inside the private network, or mTLS).
+    Http2,
+    /// gRPC.
+    Grpc,
+    /// Plain TCP (databases, caches); never routed through the gateway and without HTTP checks.
+    Tcp,
+}
+
+/// A validated application manifest.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Manifest {
+    /// Name of the application (a DNS label).
+    pub name: String,
+    /// Components by name.
+    pub components: Vec<Component>,
+    /// Environments; `production` from the default branch when the file declares none.
+    pub environments: Vec<Environment>,
+    /// Secrets the application declares (generated, computed or asked for), by name.
+    #[serde(default)]
+    pub secrets: BTreeMap<String, SecretSpec>,
+    /// Settings asked for once per environment, used as `${NAME}` in component variables.
+    #[serde(default)]
+    pub variables: BTreeMap<String, VariableSpec>,
+    /// Resources opngw provides per environment (M19), by name.
+    #[serde(default)]
+    pub resources: BTreeMap<String, ResourceSpec>,
+}
+
+/// What a resource is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ResourceKind {
+    /// A bucket of opngw's object storage with an access key that reaches only it.
+    Bucket,
+    /// A SQLite database of opngw with a token for its query API.
+    Sqlite,
+    /// A PostgreSQL instance of the environment, run as a worker in its private network, with an
+    /// owner role (migrations) and an application role without `BYPASSRLS`.
+    Postgres,
+    /// A MySQL database elsewhere (`provider: external` only).
+    Mysql,
+}
+
+/// Who provides a resource.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ResourceProvider {
+    /// opngw creates and runs it.
+    #[default]
+    Opngw,
+    /// It exists elsewhere (Supabase, a self-hosted database, any S3); its connection details are
+    /// asked for once per environment and handed to the components under the same names.
+    External,
+}
+
+impl ResourceProvider {
+    #[allow(clippy::trivially_copy_pass_by_ref)] // serde's skip_serializing_if passes a reference
+    fn is_opngw(&self) -> bool {
+        *self == Self::Opngw
+    }
+}
+
+impl ResourceKind {
+    /// Suffixes of the variables a resource of this kind provides (`${<resource>-<suffix>}`).
+    #[must_use]
+    pub const fn variables(self) -> &'static [&'static str] {
+        match self {
+            Self::Bucket => &BUCKET_VARIABLES,
+            Self::Sqlite => &SQLITE_VARIABLES,
+            Self::Postgres => &POSTGRES_VARIABLES,
+            Self::Mysql => &MYSQL_VARIABLES,
+        }
+    }
+
+    /// Suffixes of the secrets a resource of this kind provides (`<resource>-<suffix>`).
+    #[must_use]
+    pub const fn secrets(self) -> &'static [&'static str] {
+        match self {
+            Self::Bucket => &[BUCKET_SECRET],
+            Self::Sqlite => &[SQLITE_SECRET],
+            Self::Postgres => &POSTGRES_SECRETS,
+            Self::Mysql => &MYSQL_SECRETS,
+        }
+    }
+}
+
+/// A resource the application declares.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResourceSpec {
+    pub kind: ResourceKind,
+    /// Major version (PostgreSQL only; default [`POSTGRES_DEFAULT`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    #[serde(default, skip_serializing_if = "ResourceProvider::is_opngw")]
+    pub provider: ResourceProvider,
+}
+
+impl ResourceSpec {
+    /// A PostgreSQL instance opngw runs for the environment.
+    #[must_use]
+    pub fn runs_postgres(&self) -> bool {
+        self.kind == ResourceKind::Postgres && self.provider == ResourceProvider::Opngw
+    }
+
+    /// Suffixes of the variables the resource provides.
+    #[must_use]
+    pub fn variables(&self) -> &'static [&'static str] {
+        self.kind.variables()
+    }
+
+    /// Suffixes of the secrets the resource provides; an external PostgreSQL database has no
+    /// superuser password.
+    #[must_use]
+    pub fn secrets(&self) -> &'static [&'static str] {
+        match (self.kind, self.provider) {
+            (ResourceKind::Postgres, ResourceProvider::External) => &POSTGRES_SECRETS[..4],
+            (kind, _) => kind.secrets(),
+        }
+    }
+}
+
+/// Values an external MySQL database provides as variables.
+pub const MYSQL_VARIABLES: [&str; 4] = ["host", "port", "database", "user"];
+/// Secrets an external MySQL database provides: the password and the connection URL.
+pub const MYSQL_SECRETS: [&str; 2] = ["password", "url"];
+
+/// PostgreSQL major versions opngw runs.
+pub const POSTGRES_VERSIONS: [&str; 3] = ["16", "17", "18"];
+/// The version of a `kind: postgres` resource without `version`.
+pub const POSTGRES_DEFAULT: &str = "18";
+/// Values a PostgreSQL resource provides as variables: host (its name in the private network),
+/// port, database and the two role names.
+pub const POSTGRES_VARIABLES: [&str; 5] = ["host", "port", "database", "user", "owner-user"];
+/// Secrets a PostgreSQL resource provides: the passwords of the application and owner roles and
+/// connection URLs with them, plus the superuser password the instance starts with.
+pub const POSTGRES_SECRETS: [&str; 5] = [
+    "password",
+    "owner-password",
+    "url",
+    "owner-url",
+    "superuser-password",
+];
+
+/// Role and database names of a PostgreSQL resource: `(database, owner role, application role)`,
+/// from the application name (`-` becomes `_`).
+#[must_use]
+pub fn postgres_names(application: &str) -> (String, String, String) {
+    let base = application.replace('-', "_");
+    (base.clone(), format!("{base}_owner"), format!("{base}_app"))
+}
+
+/// The worker component that runs a PostgreSQL resource: the official image of the version
+/// (pinned by the control plane at deployment), data in a volume, and an init script that creates
+/// the owner and application roles on the first start.
+fn postgres_component(application: &str, name: &str, version: &str) -> Component {
+    let (database, owner, app) = postgres_names(application);
+    let script = format!(
+        "set -e\n\
+         cat > /docker-entrypoint-initdb.d/10-opngw.sh <<'INIT'\n\
+         psql -v ON_ERROR_STOP=1 --username \"$POSTGRES_USER\" --dbname \"$POSTGRES_DB\" \\\n\
+           --set owner_password=\"$PG_OWNER_PASSWORD\" --set app_password=\"$PG_APP_PASSWORD\" <<'SQL'\n\
+         CREATE ROLE {owner} LOGIN PASSWORD :'owner_password';\n\
+         CREATE ROLE {app} LOGIN NOBYPASSRLS PASSWORD :'app_password';\n\
+         ALTER DATABASE {database} OWNER TO {owner};\n\
+         ALTER SCHEMA public OWNER TO {owner};\n\
+         REVOKE ALL ON DATABASE {database} FROM PUBLIC;\n\
+         GRANT CONNECT ON DATABASE {database} TO {app};\n\
+         GRANT USAGE ON SCHEMA public TO {app};\n\
+         ALTER DEFAULT PRIVILEGES FOR ROLE {owner} IN SCHEMA public \
+           GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO {app};\n\
+         ALTER DEFAULT PRIVILEGES FOR ROLE {owner} IN SCHEMA public \
+           GRANT USAGE, SELECT ON SEQUENCES TO {app};\n\
+         ALTER DEFAULT PRIVILEGES FOR ROLE {owner} IN SCHEMA public \
+           GRANT EXECUTE ON FUNCTIONS TO {app};\n\
+         SQL\n\
+         INIT\n\
+         mkdir -p {archive}\n\
+         chown postgres:postgres {archive}\n\
+         exec docker-entrypoint.sh postgres -c wal_level=replica -c archive_mode=on \
+         -c archive_timeout=300 -c 'archive_command=test ! -f {archive}/%f && \
+         cp %p {archive}/%f.tmp && mv {archive}/%f.tmp {archive}/%f'\n",
+        archive = crate::workload::POSTGRES_ARCHIVE,
+    );
+    Component {
+        name: name.to_owned(),
+        kind: ComponentKind::Worker,
+        preset: None,
+        source: Source::Image(format!("docker.io/library/postgres:{version}-alpine")),
+        start: None,
+        command: vec!["sh".into(), "-c".into(), script],
+        postgres: true,
+        release: None,
+        port: Some(5432),
+        protocol: Protocol::Tcp,
+        replicas: 1,
+        resources: Resources::default(),
+        health: None,
+        volumes: vec![Volume {
+            name: "data".into(),
+            path: "/var/lib/postgresql".into(),
+            size_bytes: None,
+        }],
+        env: BTreeMap::from([
+            ("POSTGRES_DB".to_owned(), database),
+            ("POSTGRES_USER".to_owned(), "postgres".to_owned()),
+            (
+                "PGDATA".to_owned(),
+                crate::workload::POSTGRES_DATA.to_owned(),
+            ),
+        ]),
+        secrets: BTreeMap::from([
+            (
+                "POSTGRES_PASSWORD".to_owned(),
+                format!("{name}-superuser-password"),
+            ),
+            (
+                "PG_OWNER_PASSWORD".to_owned(),
+                format!("{name}-owner-password"),
+            ),
+            ("PG_APP_PASSWORD".to_owned(), format!("{name}-password")),
+        ]),
+        depends_on: Vec::new(),
+        routes: Vec::new(),
+        workflow: None,
+    }
+}
+
+/// Values a bucket provides as variables, `${<resource>-<suffix>}`: the bucket name, the S3
+/// endpoint, the region and the access key id.
+pub const BUCKET_VARIABLES: [&str; 4] = ["bucket", "endpoint", "region", "access-key-id"];
+/// The secret a bucket provides, `<resource>-secret-access-key`.
+pub const BUCKET_SECRET: &str = "secret-access-key";
+/// Values a SQLite database provides as variables: the query URL and the database id.
+pub const SQLITE_VARIABLES: [&str; 2] = ["url", "database-id"];
+/// The secret a SQLite database provides, `<resource>-token` (bearer token of the query API).
+pub const SQLITE_SECRET: &str = "token";
+
+impl Manifest {
+    /// Names of the variables the resources provide (`files-bucket`, …).
+    #[must_use]
+    pub fn resource_variables(&self) -> BTreeSet<String> {
+        provided_variables(&self.resources)
+    }
+
+    /// Names of the secrets the resources provide (`files-secret-access-key`).
+    #[must_use]
+    pub fn resource_secrets(&self) -> BTreeSet<String> {
+        provided_secrets(&self.resources)
+    }
+}
+
+/// The secrets of external resources asked for once per environment: the bucket's secret key, the
+/// database's connection URL (the other values are taken from it); an external PostgreSQL
+/// database's owner URL is the same URL.
+fn external_secrets(
+    resources: &BTreeMap<String, ResourceSpec>,
+    secrets: &mut BTreeMap<String, SecretSpec>,
+) {
+    for (name, spec) in resources {
+        if spec.provider != ResourceProvider::External {
+            continue;
+        }
+        let input = |suffix: &str, description: String| {
+            (
+                format!("{name}-{suffix}"),
+                SecretSpec {
+                    source: SecretSource::Input,
+                    description: Some(description),
+                },
+            )
+        };
+        match spec.kind {
+            ResourceKind::Bucket => secrets.extend([input(
+                BUCKET_SECRET,
+                format!("Secret access key of the external bucket {name}"),
+            )]),
+            ResourceKind::Postgres | ResourceKind::Mysql => {
+                let scheme = if spec.kind == ResourceKind::Mysql {
+                    "mysql"
+                } else {
+                    "postgres"
+                };
+                secrets.extend([input(
+                    "url",
+                    format!(
+                        "Connection URL of the external database {name} \
+                         ({scheme}://user:password@host:port/database)"
+                    ),
+                )]);
+                if spec.kind == ResourceKind::Postgres {
+                    secrets.insert(
+                        format!("{name}-owner-url"),
+                        SecretSpec {
+                            source: SecretSource::Template(format!("${{{name}-url}}")),
+                            description: None,
+                        },
+                    );
+                }
+            }
+            ResourceKind::Sqlite => {}
+        }
+    }
+}
+
+fn provided_variables(resources: &BTreeMap<String, ResourceSpec>) -> BTreeSet<String> {
+    resources
+        .iter()
+        .flat_map(|(r, spec)| spec.variables().iter().map(move |v| format!("{r}-{v}")))
+        .collect()
+}
+
+fn provided_secrets(resources: &BTreeMap<String, ResourceSpec>) -> BTreeSet<String> {
+    resources
+        .iter()
+        .flat_map(|(r, spec)| spec.secrets().iter().map(move |s| format!("{r}-{s}")))
+        .collect()
+}
+
+/// How opngw generates a secret.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Generate {
+    /// Letters and digits; `length` characters.
+    Password,
+    /// `length` random bytes as lowercase hex.
+    Hex,
+    /// `length` random bytes as standard base64.
+    Base64,
+}
+
+/// Where the value of a declared secret comes from.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SecretSource {
+    /// opngw generates it once per environment.
+    Generate { kind: Generate, length: u32 },
+    /// Computed at every deployment from other secrets and variables (`${name}`).
+    Template(String),
+    /// Asked for (console or `opngw app secret set`).
+    Input,
+}
+
+/// A secret the application declares.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SecretSpec {
+    pub source: SecretSource,
+    /// What it is for, shown when it is asked for.
+    pub description: Option<String>,
+}
+
+/// A setting asked for once per environment.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VariableSpec {
+    pub description: Option<String>,
+    /// Used when no value is set; without one the value is required.
+    pub default: Option<String>,
+}
+
+/// Values opngw provides to every component's variables (`${NAME}`): the audience of the identity
+/// header the gateway signs for the component, and where the component runs.
+pub const BUILTIN_VARIABLES: [&str; 4] = [
+    "OPNGW_IDENTITY_AUDIENCE",
+    "OPNGW_APPLICATION",
+    "OPNGW_ENVIRONMENT",
+    "OPNGW_COMPONENT",
+];
+
+/// Names referenced as `${name}` in `text`; `$${` is a literal `${`.
+///
+/// # Errors
+///
+/// Returns a message for an unclosed or empty placeholder or an invalid name.
+pub fn placeholders(text: &str) -> Result<Vec<String>, String> {
+    let mut names = Vec::new();
+    expand_with(text, &mut |name| {
+        names.push(name.to_owned());
+        Some(String::new())
+    })?;
+    Ok(names)
+}
+
+/// Replaces every `${name}` with `lookup(name)`; `$${` stays a literal `${`.
+///
+/// # Errors
+///
+/// Returns a message for a malformed placeholder or a name `lookup` does not know.
+pub fn expand(text: &str, lookup: &dyn Fn(&str) -> Option<String>) -> Result<String, String> {
+    expand_with(text, &mut |name| lookup(name))
+}
+
+fn expand_with(
+    text: &str,
+    lookup: &mut dyn FnMut(&str) -> Option<String>,
+) -> Result<String, String> {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find('$') {
+        out.push_str(&rest[..at]);
+        let tail = &rest[at..];
+        if let Some(after) = tail.strip_prefix("$${") {
+            out.push_str("${");
+            rest = after;
+        } else if let Some(after) = tail.strip_prefix("${") {
+            let end = after
+                .find('}')
+                .ok_or_else(|| "unclosed ${ placeholder".to_owned())?;
+            let name = &after[..end];
+            if !is_secret_name(name) {
+                return Err(format!("invalid placeholder ${{{name}}}"));
+            }
+            let value = lookup(name).ok_or_else(|| format!("unknown placeholder ${{{name}}}"))?;
+            out.push_str(&value);
+            rest = &after[end + 1..];
+        } else {
+            out.push('$');
+            rest = &tail[1..];
+        }
+    }
+    out.push_str(rest);
+    Ok(out)
+}
+
+/// One independently built and deployed part of the application.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Component {
+    /// Name; also the internal DNS name inside the application's private network.
+    pub name: String,
+    /// What the component is.
+    pub kind: ComponentKind,
+    /// Framework preset, if any.
+    pub preset: Option<Preset>,
+    /// How the image comes about.
+    pub source: Source,
+    /// Command that replaces the start command of the image or preset.
+    pub start: Option<String>,
+    /// Exact command (program and arguments) set by opngw for generated components; wins over
+    /// `start`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub command: Vec<String>,
+    /// A PostgreSQL instance generated from a resource (its WAL and base backups are kept).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub postgres: bool,
+    /// Runs once per rollout in the new image before any new instance starts.
+    pub release: Option<Release>,
+    /// Listening port (`None` for workflows and workers that serve nobody).
+    pub port: Option<u16>,
+    /// Protocol for internal calls.
+    pub protocol: Protocol,
+    /// Instances (`0` for workflows, which run per invocation).
+    pub replicas: u32,
+    /// Limits per instance or run.
+    pub resources: Resources,
+    /// Readiness check.
+    pub health: Option<HealthCheck>,
+    /// Managed volumes.
+    pub volumes: Vec<Volume>,
+    /// Non-secret environment variables.
+    pub env: BTreeMap<String, String>,
+    /// Environment variables filled from secrets: variable → secret name.
+    pub secrets: BTreeMap<String, String>,
+    /// Components that must be ready first.
+    pub depends_on: Vec<String>,
+    /// Public routes through the gateway.
+    pub routes: Vec<Route>,
+    /// How a workflow is invoked.
+    pub workflow: Option<Workflow>,
+}
+
+/// A one-off step of a rollout, e.g. database migrations.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Release {
+    /// Command run in a fresh container of the new image.
+    pub command: String,
+    /// Longest run in seconds; a failure or timeout stops the rollout.
+    pub timeout_seconds: u64,
+}
+
+/// How the image of a component comes about.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Source {
+    /// Built from the repository.
+    Build(Build),
+    /// A ready image.
+    Image(String),
+}
+
+/// Build from the repository.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Build {
+    /// Directory relative to the repository root.
+    pub context: String,
+    /// Dockerfile relative to the context; `None` when a preset generates it.
+    pub dockerfile: Option<String>,
+    /// Command that replaces the preset's build command.
+    pub command: Option<String>,
+    /// Build arguments.
+    pub args: BTreeMap<String, String>,
+}
+
+/// Limits per instance or run.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Resources {
+    /// CPU in thousandths of a core.
+    pub cpu_millis: Option<u32>,
+    /// Memory in bytes.
+    pub memory_bytes: Option<u64>,
+}
+
+/// Readiness check over HTTP.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HealthCheck {
+    /// Path that answers 2xx when ready.
+    pub path: String,
+    /// Seconds between checks.
+    pub interval_seconds: u64,
+    /// Seconds to wait for an answer.
+    pub timeout_seconds: u64,
+}
+
+/// A managed volume.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Volume {
+    /// Name, unique in the component.
+    pub name: String,
+    /// Mount path in the container.
+    pub path: String,
+    /// Requested size in bytes.
+    pub size_bytes: Option<u64>,
+}
+
+/// A public route; the same model as hand-made routes, so WAF, authentication and the identity
+/// header apply unchanged.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Route {
+    /// Host name.
+    pub host: String,
+    /// Path prefix.
+    pub prefix: String,
+    /// Who may call the route.
+    pub access: RouteAccess,
+    /// Rate limits.
+    pub rate_limits: Vec<RateLimit>,
+}
+
+/// How a workflow is invoked.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Workflow {
+    /// Entry point relative to the build context.
+    pub entry: String,
+    /// Cron expressions (five fields, UTC).
+    pub schedules: Vec<String>,
+    /// Event names that start a run.
+    pub events: Vec<String>,
+    /// Can be started through the management API.
+    pub api: bool,
+    /// Retries of a failed run.
+    pub retries: u32,
+    /// Longest run in seconds.
+    pub timeout_seconds: u64,
+}
+
+/// A deployment environment.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Environment {
+    /// Name (a DNS label).
+    pub name: String,
+    /// Branch that deploys here; `None` with `pull_requests` false means the default branch.
+    pub branch: Option<String>,
+    /// One preview per pull request.
+    pub pull_requests: bool,
+    /// Settings that differ in this environment, by component.
+    pub overrides: BTreeMap<String, Override>,
+}
+
+/// Settings of a component that differ in one environment.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Override {
+    /// Instances.
+    pub replicas: Option<u32>,
+    /// Limits.
+    pub resources: Option<Resources>,
+    /// Additional or changed environment variables.
+    pub env: BTreeMap<String, String>,
+    /// Additional or changed secret references.
+    pub secrets: BTreeMap<String, String>,
+}
+
+/// Reads and validates a manifest.
+///
+/// # Errors
+///
+/// Returns every problem found, ordered by position.
+pub fn parse(text: &str) -> Result<Manifest, Vec<Diagnostic>> {
+    if text.len() > MAX_BYTES {
+        return Err(vec![Diagnostic {
+            line: 0,
+            column: 0,
+            path: String::new(),
+            message: format!("the manifest is larger than {} KiB", MAX_BYTES / 1024),
+        }]);
+    }
+    if let Some(line) = text.lines().position(|l| l.starts_with("format:")) {
+        return Err(vec![Diagnostic {
+            line: line as u64 + 1,
+            column: 1,
+            path: "format".into(),
+            message: "this is a tenant configuration for `opngw config apply`; an application manifest starts with `version: 1`".into(),
+        }]);
+    }
+    let raw: RawManifest = serde_saphyr::from_str(text).map_err(|e| {
+        let location = e.location();
+        vec![Diagnostic {
+            line: location.map_or(0, |l| l.line()),
+            column: location.map_or(0, |l| l.column()),
+            path: String::new(),
+            message: serde_saphyr::MessageFormatter::format_message(
+                &serde_saphyr::DefaultMessageFormatter,
+                &e,
+            )
+            .into_owned(),
+        }]
+    })?;
+    let mut check = Check::default();
+    let manifest = check.manifest(raw);
+    if check.issues.is_empty() {
+        Ok(manifest)
+    } else {
+        check.issues.sort_by_key(|d| (d.line, d.column));
+        Err(check.issues)
+    }
+}
+
+/// A starter manifest for a new application with one component of `kind`, as the creation wizard
+/// offers it. Without a preset, APIs and applications build from a Dockerfile and workflows use the
+/// Python preset.
+///
+/// # Errors
+///
+/// Returns a message if `name` is not a DNS label or `preset` does not build a `kind`.
+pub fn starter(name: &str, kind: ComponentKind, preset: Option<Preset>) -> Result<String, String> {
+    if !is_label(name) {
+        return Err(format!("name: {LABEL}"));
+    }
+    if let Some(preset) = preset
+        && !preset.fits(kind)
+    {
+        return Err(format!(
+            "preset {} builds a {}, not a {}",
+            preset.as_str(),
+            preset.kind().as_str(),
+            kind.as_str()
+        ));
+    }
+    let (component, preset) = match kind {
+        ComponentKind::Api => ("api", preset),
+        ComponentKind::Application => ("web", preset),
+        ComponentKind::Workflow => ("jobs", preset.or(Some(Preset::Python))),
+        ComponentKind::Worker => ("worker", preset),
+    };
+    let source = match (preset, kind) {
+        (Some(preset), _) => format!(
+            "    preset: {}\n    build:\n      context: .\n",
+            preset.as_str()
+        ),
+        (None, ComponentKind::Worker) => {
+            "    build:\n      context: .\n      dockerfile: Dockerfile\n".into()
+        }
+        (None, _) => {
+            "    build:\n      context: .\n      dockerfile: Dockerfile\n    port: 8080\n".into()
+        }
+    };
+    let rest = match (kind, preset) {
+        (ComponentKind::Workflow, Some(Preset::Typescript)) => {
+            "    workflow:\n      entry: src/main.ts\n      api: true\n"
+        }
+        (ComponentKind::Workflow, _) => "    workflow:\n      entry: main.py\n      api: true\n",
+        (ComponentKind::Api, _) => {
+            "    health:\n      path: /healthz\n    # routes:\n    #   - host: api.example.com\n    #     access: { api_key: {} }\n"
+        }
+        (ComponentKind::Application, _) => {
+            "    # routes:\n    #   - host: www.example.com\n    #     access: { public: true }\n"
+        }
+        (ComponentKind::Worker, _) => "",
+    };
+    Ok(format!(
+        "# Application manifest (docs/guides/application-manifest.md)\nversion: {FORMAT}\nname: {name}\ncomponents:\n  {component}:\n    kind: {}\n{source}{rest}",
+        kind.as_str()
+    ))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawManifest {
+    version: Spanned<u64>,
+    name: Spanned<String>,
+    components: Spanned<BTreeMap<String, Spanned<RawComponent>>>,
+    #[serde(default)]
+    environments: BTreeMap<String, Spanned<RawEnvironment>>,
+    #[serde(default)]
+    secrets: BTreeMap<String, Spanned<RawSecret>>,
+    #[serde(default)]
+    variables: BTreeMap<String, Spanned<RawVariable>>,
+    #[serde(default)]
+    resources: BTreeMap<String, Spanned<RawResource>>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawResource {
+    kind: Spanned<ResourceKind>,
+    version: Option<Spanned<String>>,
+    provider: Option<Spanned<ResourceProvider>>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawSecret {
+    generate: Option<Spanned<Generate>>,
+    length: Option<Spanned<u64>>,
+    value: Option<Spanned<String>>,
+    description: Option<Spanned<String>>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawVariable {
+    description: Option<Spanned<String>>,
+    default: Option<Spanned<String>>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawComponent {
+    kind: Spanned<ComponentKind>,
+    preset: Option<Spanned<Preset>>,
+    build: Option<Spanned<RawBuild>>,
+    image: Option<Spanned<String>>,
+    start: Option<Spanned<String>>,
+    release: Option<Spanned<RawRelease>>,
+    port: Option<Spanned<u64>>,
+    protocol: Option<Spanned<Protocol>>,
+    replicas: Option<Spanned<u64>>,
+    #[serde(default)]
+    resources: RawResources,
+    health: Option<Spanned<RawHealth>>,
+    #[serde(default)]
+    volumes: Vec<Spanned<RawVolume>>,
+    #[serde(default)]
+    env: BTreeMap<String, Spanned<String>>,
+    #[serde(default)]
+    secrets: BTreeMap<String, Spanned<String>>,
+    #[serde(default)]
+    depends_on: Vec<Spanned<String>>,
+    #[serde(default)]
+    routes: Vec<Spanned<RawRoute>>,
+    workflow: Option<Spanned<RawWorkflow>>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawBuild {
+    context: Option<Spanned<String>>,
+    dockerfile: Option<Spanned<String>>,
+    command: Option<Spanned<String>>,
+    #[serde(default)]
+    args: BTreeMap<String, Spanned<String>>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawRelease {
+    command: Spanned<String>,
+    timeout: Option<Spanned<String>>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawResources {
+    cpu: Option<Spanned<String>>,
+    memory: Option<Spanned<String>>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawHealth {
+    path: Spanned<String>,
+    interval: Option<Spanned<String>>,
+    timeout: Option<Spanned<String>>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawVolume {
+    name: Spanned<String>,
+    path: Spanned<String>,
+    size: Option<Spanned<String>>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawRoute {
+    host: Spanned<String>,
+    prefix: Option<Spanned<String>>,
+    access: Spanned<RouteAccess>,
+    rate_limits: Option<Spanned<Vec<RateLimit>>>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawWorkflow {
+    entry: Spanned<String>,
+    #[serde(default)]
+    schedules: Vec<Spanned<String>>,
+    #[serde(default)]
+    events: Vec<Spanned<String>>,
+    #[serde(default)]
+    api: bool,
+    retries: Option<Spanned<u64>>,
+    timeout: Option<Spanned<String>>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawEnvironment {
+    branch: Option<Spanned<String>>,
+    #[serde(default)]
+    pull_requests: bool,
+    #[serde(default)]
+    components: BTreeMap<String, Spanned<RawOverride>>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawOverride {
+    replicas: Option<Spanned<u64>>,
+    resources: Option<RawResources>,
+    #[serde(default)]
+    env: BTreeMap<String, Spanned<String>>,
+    #[serde(default)]
+    secrets: BTreeMap<String, Spanned<String>>,
+}
+
+/// Collects problems while converting the raw document.
+#[derive(Debug, Default)]
+struct Check {
+    issues: Vec<Diagnostic>,
+    /// Routed host and prefix → component.
+    routes: BTreeMap<(String, String), String>,
+    /// `${NAME}` in component variables, checked against the declared variables at the end.
+    placeholders: Vec<(String, Location, String)>,
+}
+
+impl Check {
+    fn at(&mut self, location: &Location, path: impl Into<String>, message: impl Into<String>) {
+        self.issues.push(Diagnostic {
+            line: location.line(),
+            column: location.column(),
+            path: path.into(),
+            message: message.into(),
+        });
+    }
+
+    fn manifest(&mut self, raw: RawManifest) -> Manifest {
+        if raw.version.value != u64::from(FORMAT) {
+            self.at(
+                &raw.version.referenced,
+                "version",
+                format!(
+                    "unsupported version {}; this opngw reads version {FORMAT}",
+                    raw.version.value
+                ),
+            );
+        }
+        if !is_label(&raw.name.value) {
+            self.at(&raw.name.referenced, "name", LABEL);
+        }
+        let resources = self.declared_resources(raw.resources);
+        let mut names: BTreeSet<String> = raw.components.value.keys().cloned().collect();
+        if names.is_empty() {
+            self.at(
+                &raw.components.referenced,
+                "components",
+                "declare at least one component",
+            );
+        }
+        if names.len() > MAX_COMPONENTS {
+            self.at(
+                &raw.components.referenced,
+                "components",
+                format!("at most {MAX_COMPONENTS} components"),
+            );
+        }
+        // Components may depend on a PostgreSQL resource, which runs as a component of its name.
+        names.extend(
+            resources
+                .iter()
+                .filter(|(_, spec)| spec.runs_postgres())
+                .map(|(name, _)| name.clone()),
+        );
+        let components: Vec<Component> = raw
+            .components
+            .value
+            .into_iter()
+            .map(|(name, component)| self.component(name, component, &names))
+            .collect();
+        self.cycles(&components, &raw.components.referenced);
+        let environments = self.environments(raw.environments, &components);
+        let mut variables = self.declared_variables(raw.variables);
+        self.external_variables(&resources, &mut variables, &raw.components.referenced);
+        let mut components = components;
+        for (name, spec) in &resources {
+            if !spec.runs_postgres() {
+                continue;
+            }
+            if components.iter().any(|c| &c.name == name) {
+                self.at(
+                    &raw.components.referenced,
+                    format!("resources.{name}"),
+                    "a component has the same name (the database is reachable under it)",
+                );
+                continue;
+            }
+            components.push(postgres_component(
+                &raw.name.value,
+                name,
+                spec.version.as_deref().unwrap_or(POSTGRES_DEFAULT),
+            ));
+        }
+        let provided = (provided_variables(&resources), provided_secrets(&resources));
+        let mut secrets =
+            self.declared_secrets(raw.secrets, &variables, (&provided.0, &provided.1));
+        external_secrets(&resources, &mut secrets);
+        for (name, at, path) in std::mem::take(&mut self.placeholders) {
+            if !variables.contains_key(&name)
+                && !BUILTIN_VARIABLES.contains(&name.as_str())
+                && !provided.0.contains(&name)
+            {
+                self.at(
+                    &at,
+                    path,
+                    format!("${{{name}}} is not declared under variables or resources"),
+                );
+            }
+        }
+        Manifest {
+            name: raw.name.value,
+            components,
+            environments,
+            secrets,
+            variables,
+            resources,
+        }
+    }
+
+    fn declared_resources(
+        &mut self,
+        raw: BTreeMap<String, Spanned<RawResource>>,
+    ) -> BTreeMap<String, ResourceSpec> {
+        if raw.len() > MAX_RESOURCES
+            && let Some(first) = raw.values().next()
+        {
+            self.at(
+                &first.referenced,
+                "resources",
+                format!("at most {MAX_RESOURCES} resources"),
+            );
+        }
+        raw.into_iter()
+            .map(|(name, resource)| {
+                // Short labels, so that the bucket name built from it stays readable.
+                if !is_label(&name) || name.len() > 32 {
+                    self.at(
+                        &resource.referenced,
+                        format!("resources.{name}"),
+                        "use lower-case letters, digits and '-' (1–32, starting with a letter)",
+                    );
+                }
+                let kind = resource.value.kind.value;
+                let provider = resource.value.provider.map_or_else(
+                    ResourceProvider::default,
+                    |p| {
+                        let refused = match (kind, p.value) {
+                            (ResourceKind::Sqlite, ResourceProvider::External) => Some(
+                                "SQLite databases are always opngw's; use postgres or mysql for an \
+                             external database",
+                            ),
+                            _ => None,
+                        };
+                        if let Some(message) = refused {
+                            self.at(&p.referenced, format!("resources.{name}.provider"), message);
+                        }
+                        p.value
+                    },
+                );
+                if kind == ResourceKind::Mysql && provider == ResourceProvider::Opngw {
+                    self.at(
+                        &resource.referenced,
+                        format!("resources.{name}.provider"),
+                        "opngw runs no MySQL; use provider: external",
+                    );
+                }
+                let version = match (kind, resource.value.version) {
+                    (ResourceKind::Postgres, Some(v)) if provider == ResourceProvider::External => {
+                        self.at(
+                            &v.referenced,
+                            format!("resources.{name}.version"),
+                            "an external database has the version it has",
+                        );
+                        None
+                    }
+                    (ResourceKind::Postgres, None) if provider == ResourceProvider::External => {
+                        None
+                    }
+                    (ResourceKind::Postgres, Some(v)) => {
+                        if !POSTGRES_VERSIONS.contains(&v.value.as_str()) {
+                            self.at(
+                                &v.referenced,
+                                format!("resources.{name}.version"),
+                                format!("one of {}", POSTGRES_VERSIONS.join(", ")),
+                            );
+                        }
+                        Some(v.value)
+                    }
+                    (ResourceKind::Postgres, None) => Some(POSTGRES_DEFAULT.to_owned()),
+                    (_, Some(v)) => {
+                        self.at(
+                            &v.referenced,
+                            format!("resources.{name}.version"),
+                            "only PostgreSQL resources have a version",
+                        );
+                        None
+                    }
+                    (_, None) => None,
+                };
+                (
+                    name,
+                    ResourceSpec {
+                        kind,
+                        version,
+                        provider,
+                    },
+                )
+            })
+            .collect()
+    }
+
+    /// The connection details of an external bucket are asked for as variables
+    /// (`<resource>-bucket`, …) under the names an opngw bucket provides.
+    fn external_variables(
+        &mut self,
+        resources: &BTreeMap<String, ResourceSpec>,
+        variables: &mut BTreeMap<String, VariableSpec>,
+        at: &Location,
+    ) {
+        for (name, spec) in resources {
+            if spec.provider != ResourceProvider::External || spec.kind != ResourceKind::Bucket {
+                continue;
+            }
+            for (suffix, what) in [
+                ("bucket", "Bucket name"),
+                ("endpoint", "S3 endpoint URL"),
+                ("region", "Region"),
+                ("access-key-id", "Access key id"),
+            ] {
+                let variable = format!("{name}-{suffix}");
+                if variables.contains_key(&variable) {
+                    self.at(
+                        at,
+                        format!("variables.{variable}"),
+                        "a resource provides a value of this name",
+                    );
+                    continue;
+                }
+                variables.insert(
+                    variable,
+                    VariableSpec {
+                        description: Some(format!("{what} of the external bucket {name}")),
+                        default: None,
+                    },
+                );
+            }
+        }
+    }
+
+    fn description(&mut self, raw: Option<Spanned<String>>, path: &str) -> Option<String> {
+        let raw = raw?;
+        if raw.value.chars().count() > 200 || raw.value.contains('\0') {
+            self.at(&raw.referenced, path, "at most 200 characters");
+        }
+        Some(raw.value)
+    }
+
+    fn declared_variables(
+        &mut self,
+        raw: BTreeMap<String, Spanned<RawVariable>>,
+    ) -> BTreeMap<String, VariableSpec> {
+        raw.into_iter()
+            .map(|(name, variable)| {
+                let path = format!("variables.{name}");
+                self.variable_name(&name, &variable.referenced, "variables");
+                let description =
+                    self.description(variable.value.description, &format!("{path}.description"));
+                let default = variable.value.default.map(|d| {
+                    if d.value.len() > 4096 || d.value.contains('\0') {
+                        self.at(
+                            &d.referenced,
+                            format!("{path}.default"),
+                            "at most 4096 bytes",
+                        );
+                    }
+                    d.value
+                });
+                (
+                    name,
+                    VariableSpec {
+                        description,
+                        default,
+                    },
+                )
+            })
+            .collect()
+    }
+
+    fn declared_secrets(
+        &mut self,
+        raw: BTreeMap<String, Spanned<RawSecret>>,
+        variables: &BTreeMap<String, VariableSpec>,
+        (provided_variables, provided_secrets): (&BTreeSet<String>, &BTreeSet<String>),
+    ) -> BTreeMap<String, SecretSpec> {
+        let names: BTreeSet<String> = raw.keys().cloned().collect();
+        let mut templates: BTreeMap<String, (Vec<String>, Location)> = BTreeMap::new();
+        let mut secrets = BTreeMap::new();
+        for (name, secret) in raw {
+            let path = format!("secrets.{name}");
+            let at = secret.referenced;
+            if !is_secret_name(&name) {
+                self.at(
+                    &at,
+                    &path,
+                    "secret names use letters, digits, '-' and '_' (at most 64)",
+                );
+            }
+            if variables.contains_key(&name) {
+                self.at(&at, &path, "a variable has the same name");
+            }
+            if provided_variables.contains(&name) || provided_secrets.contains(&name) {
+                self.at(&at, &path, "a resource provides a value of this name");
+            }
+            let raw = secret.value;
+            let description = self.description(raw.description, &format!("{path}.description"));
+            let source = match (raw.generate, raw.value) {
+                (Some(_), Some(value)) => {
+                    self.at(&value.referenced, &path, "use either generate or value");
+                    SecretSource::Input
+                }
+                (Some(kind), None) => {
+                    let length = raw.length.as_ref().map_or(32, |l| {
+                        if !(16..=128).contains(&l.value) {
+                            self.at(&l.referenced, format!("{path}.length"), "16–128");
+                        }
+                        u32::try_from(l.value).unwrap_or(32)
+                    });
+                    SecretSource::Generate {
+                        kind: kind.value,
+                        length,
+                    }
+                }
+                (None, Some(value)) => {
+                    match placeholders(&value.value) {
+                        Ok(refs) => {
+                            for r in &refs {
+                                if !names.contains(r)
+                                    && !variables.contains_key(r)
+                                    && !provided_variables.contains(r)
+                                    && !provided_secrets.contains(r)
+                                {
+                                    self.at(
+                                        &value.referenced,
+                                        format!("{path}.value"),
+                                        format!(
+                                            "${{{r}}} is neither a declared secret nor a variable"
+                                        ),
+                                    );
+                                }
+                            }
+                            templates.insert(name.clone(), (refs, value.referenced));
+                        }
+                        Err(message) => {
+                            self.at(&value.referenced, format!("{path}.value"), message);
+                        }
+                    }
+                    if value.value.len() > 4096 {
+                        self.at(
+                            &value.referenced,
+                            format!("{path}.value"),
+                            "at most 4096 bytes",
+                        );
+                    }
+                    SecretSource::Template(value.value)
+                }
+                (None, None) => SecretSource::Input,
+            };
+            if let (Some(length), false) =
+                (&raw.length, matches!(source, SecretSource::Generate { .. }))
+            {
+                self.at(
+                    &length.referenced,
+                    format!("{path}.length"),
+                    "only with generate",
+                );
+            }
+            secrets.insert(
+                name,
+                SecretSpec {
+                    source,
+                    description,
+                },
+            );
+        }
+        self.template_cycles(&templates);
+        secrets
+    }
+
+    /// Templates over templates must not go round in a circle.
+    fn template_cycles(&mut self, templates: &BTreeMap<String, (Vec<String>, Location)>) {
+        for (name, (_, at)) in templates {
+            let mut seen = BTreeSet::new();
+            let mut stack = vec![name.clone()];
+            while let Some(next) = stack.pop() {
+                let refs = templates
+                    .get(&next)
+                    .map_or(&[][..], |(refs, _)| refs.as_slice());
+                for r in refs {
+                    if r == name {
+                        self.at(
+                            at,
+                            format!("secrets.{name}.value"),
+                            "refers to itself through other secrets",
+                        );
+                        stack.clear();
+                        break;
+                    }
+                    if seen.insert(r.clone()) {
+                        stack.push(r.clone());
+                    }
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn component(
+        &mut self,
+        name: String,
+        raw: Spanned<RawComponent>,
+        names: &BTreeSet<String>,
+    ) -> Component {
+        let at = raw.referenced;
+        let raw = raw.value;
+        let path = format!("components.{name}");
+        if !is_label(&name) {
+            self.at(&at, &path, LABEL);
+        }
+        let kind = raw.kind.value;
+        if let Some(preset) = &raw.preset
+            && !preset.value.fits(kind)
+        {
+            self.at(
+                &preset.referenced,
+                format!("{path}.preset"),
+                format!(
+                    "preset {} builds a {}, not a {}",
+                    preset.value.as_str(),
+                    preset.value.kind().as_str(),
+                    kind.as_str()
+                ),
+            );
+        }
+        let preset = raw.preset.as_ref().map(|p| p.value);
+        let source = self.source(&path, &at, preset, raw.build, raw.image);
+        let start = raw.start.map(|start| {
+            self.command(&start, &format!("{path}.start"));
+            start.value
+        });
+        let workflow = kind == ComponentKind::Workflow;
+        let worker = kind == ComponentKind::Worker;
+        let release = raw.release.map(|release| {
+            if workflow {
+                self.at(
+                    &release.referenced,
+                    format!("{path}.release"),
+                    "workflows have no release step",
+                );
+            }
+            self.release(release.value, &format!("{path}.release"))
+        });
+
+        let port = match (raw.port, workflow) {
+            (Some(port), true) => {
+                self.at(
+                    &port.referenced,
+                    format!("{path}.port"),
+                    "workflows have no port",
+                );
+                None
+            }
+            (Some(port), false) => {
+                if (1..=65_535).contains(&port.value) {
+                    u16::try_from(port.value).ok()
+                } else {
+                    self.at(&port.referenced, format!("{path}.port"), "must be 1–65535");
+                    None
+                }
+            }
+            (None, true) => None,
+            (None, false) if worker => None,
+            (None, false) => {
+                let port = preset.and_then(Preset::port);
+                if port.is_none() {
+                    self.at(&at, &path, "set port (no preset provides one)");
+                }
+                port
+            }
+        };
+        let protocol = match raw.protocol {
+            Some(protocol) if workflow => {
+                self.at(
+                    &protocol.referenced,
+                    format!("{path}.protocol"),
+                    "workflows are not called by internal name",
+                );
+                Protocol::Http
+            }
+            Some(protocol) if port.is_none() => {
+                self.at(
+                    &protocol.referenced,
+                    format!("{path}.protocol"),
+                    "a protocol needs a port",
+                );
+                protocol.value
+            }
+            Some(protocol) => protocol.value,
+            None => Protocol::Http,
+        };
+        let tcp = protocol == Protocol::Tcp;
+        let replicas = match raw.replicas {
+            Some(replicas) if workflow => {
+                self.at(
+                    &replicas.referenced,
+                    format!("{path}.replicas"),
+                    "workflows run per invocation and have no replicas",
+                );
+                0
+            }
+            Some(replicas) => self.replicas(&replicas, &format!("{path}.replicas")),
+            None if workflow => 0,
+            None => 1,
+        };
+        let resources = self.resources(&raw.resources, &format!("{path}.resources"));
+        let health = raw.health.map(|health| {
+            if workflow {
+                self.at(
+                    &health.referenced,
+                    format!("{path}.health"),
+                    "workflows have no readiness check",
+                );
+            } else if port.is_none() || tcp {
+                self.at(
+                    &health.referenced,
+                    format!("{path}.health"),
+                    "an HTTP readiness check needs an HTTP port; without one the process must keep running",
+                );
+            }
+            self.health(health.value, &format!("{path}.health"))
+        });
+        let volumes = self.volumes(raw.volumes, &format!("{path}.volumes"));
+        let env = self.variables(raw.env, &format!("{path}.env"));
+        let secrets = self.secrets(raw.secrets, &format!("{path}.secrets"));
+        for key in env.keys().filter(|k| secrets.contains_key(*k)) {
+            self.at(
+                &at,
+                format!("{path}.secrets.{key}"),
+                "already set in env; a variable comes from env or from a secret",
+            );
+        }
+
+        let mut depends_on = Vec::new();
+        for dependency in raw.depends_on {
+            let dependency_path = format!("{path}.depends_on");
+            if dependency.value == name {
+                self.at(
+                    &dependency.referenced,
+                    dependency_path,
+                    "a component cannot depend on itself",
+                );
+            } else if !names.contains(&dependency.value) {
+                self.at(
+                    &dependency.referenced,
+                    dependency_path,
+                    format!("unknown component {:?}", dependency.value),
+                );
+            } else if depends_on.contains(&dependency.value) {
+                self.at(&dependency.referenced, dependency_path, "listed twice");
+            } else {
+                depends_on.push(dependency.value);
+            }
+        }
+
+        let routes = raw
+            .routes
+            .into_iter()
+            .enumerate()
+            .filter_map(|(i, route)| {
+                let route_path = format!("{path}.routes[{i}]");
+                if workflow {
+                    self.at(
+                        &route.referenced,
+                        route_path,
+                        "workflows have no public route; start them with api: true or put an api component in front",
+                    );
+                    return None;
+                }
+                if worker || tcp {
+                    self.at(
+                        &route.referenced,
+                        route_path,
+                        "only HTTP components of kind api or application have public routes",
+                    );
+                    return None;
+                }
+                self.route(route.value, &name, &route_path)
+            })
+            .collect();
+
+        let workflow_settings = match (raw.workflow, workflow) {
+            (Some(settings), true) => {
+                Some(self.workflow(settings.value, &format!("{path}.workflow")))
+            }
+            (Some(settings), false) => {
+                self.at(
+                    &settings.referenced,
+                    format!("{path}.workflow"),
+                    format!(
+                        "only workflow components take workflow settings, not a {}",
+                        kind.as_str()
+                    ),
+                );
+                None
+            }
+            (None, true) => {
+                self.at(
+                    &at,
+                    &path,
+                    "workflow components need workflow settings (entry and a trigger)",
+                );
+                None
+            }
+            (None, false) => None,
+        };
+
+        Component {
+            name,
+            kind,
+            preset,
+            source,
+            start,
+            release,
+            port,
+            protocol,
+            replicas,
+            resources,
+            health,
+            volumes,
+            env,
+            secrets,
+            depends_on,
+            routes,
+            workflow: workflow_settings,
+            command: Vec::new(),
+            postgres: false,
+        }
+    }
+
+    fn source(
+        &mut self,
+        path: &str,
+        at: &Location,
+        preset: Option<Preset>,
+        build: Option<Spanned<RawBuild>>,
+        image: Option<Spanned<String>>,
+    ) -> Source {
+        match (build, image) {
+            (Some(build), Some(image)) => {
+                self.at(
+                    &image.referenced,
+                    format!("{path}.image"),
+                    "set either build or image, not both",
+                );
+                self.build(build, path, preset)
+            }
+            (None, Some(image)) => {
+                if preset.is_some() {
+                    self.at(
+                        &image.referenced,
+                        format!("{path}.image"),
+                        "a ready image needs no preset; remove preset or image",
+                    );
+                }
+                let valid = !image.value.is_empty()
+                    && image.value.len() <= 512
+                    && !image
+                        .value
+                        .contains(|c: char| c.is_whitespace() || c.is_control());
+                if !valid {
+                    self.at(
+                        &image.referenced,
+                        format!("{path}.image"),
+                        "not an image reference",
+                    );
+                }
+                Source::Image(image.value)
+            }
+            (Some(build), None) => self.build(build, path, preset),
+            (None, None) => {
+                if preset.is_none() {
+                    self.at(at, path, "set build (with a dockerfile), image or preset");
+                }
+                Source::Build(Build {
+                    context: ".".into(),
+                    dockerfile: None,
+                    command: None,
+                    args: BTreeMap::new(),
+                })
+            }
+        }
+    }
+
+    fn build(&mut self, raw: Spanned<RawBuild>, path: &str, preset: Option<Preset>) -> Source {
+        let path = format!("{path}.build");
+        let at = raw.referenced;
+        let raw = raw.value;
+        let context = raw.context.map_or_else(
+            || ".".to_owned(),
+            |context| {
+                self.relative(&context, &format!("{path}.context"));
+                context.value
+            },
+        );
+        let dockerfile = raw.dockerfile.map(|dockerfile| {
+            self.relative(&dockerfile, &format!("{path}.dockerfile"));
+            if preset.is_some() {
+                self.at(
+                    &dockerfile.referenced,
+                    format!("{path}.dockerfile"),
+                    "a preset generates the Dockerfile; remove preset or dockerfile",
+                );
+            }
+            dockerfile.value
+        });
+        if dockerfile.is_none() && preset.is_none() {
+            self.at(&at, &path, "set dockerfile or a preset");
+        }
+        let command = raw.command.map(|command| {
+            if preset.is_none() {
+                self.at(
+                    &command.referenced,
+                    format!("{path}.command"),
+                    "command replaces a preset's build command; with a Dockerfile put it there",
+                );
+            }
+            self.command(&command, &format!("{path}.command"));
+            command.value
+        });
+        let args = self.variables(raw.args, &format!("{path}.args"));
+        Source::Build(Build {
+            context,
+            dockerfile,
+            command,
+            args,
+        })
+    }
+
+    fn release(&mut self, raw: RawRelease, path: &str) -> Release {
+        self.command(&raw.command, &format!("{path}.command"));
+        let timeout_seconds = self.duration(
+            raw.timeout.as_ref(),
+            &format!("{path}.timeout"),
+            600,
+            1..=3600,
+        );
+        Release {
+            command: raw.command.value,
+            timeout_seconds,
+        }
+    }
+
+    fn command(&mut self, command: &Spanned<String>, path: &str) {
+        let value = command.value.trim();
+        if value.is_empty() || command.value.len() > 1024 || command.value.contains('\0') {
+            self.at(
+                &command.referenced,
+                path,
+                "must be a non-empty command of at most 1024 bytes",
+            );
+        }
+    }
+
+    fn relative(&mut self, value: &Spanned<String>, path: &str) {
+        if !is_relative_path(&value.value) {
+            self.at(
+                &value.referenced,
+                path,
+                "must be a relative path inside the repository (no leading '/', no '..')",
+            );
+        }
+    }
+
+    fn replicas(&mut self, replicas: &Spanned<u64>, path: &str) -> u32 {
+        match u32::try_from(replicas.value) {
+            Ok(n) if (1..=MAX_REPLICAS).contains(&n) => n,
+            _ => {
+                self.at(
+                    &replicas.referenced,
+                    path,
+                    format!("must be 1–{MAX_REPLICAS}"),
+                );
+                1
+            }
+        }
+    }
+
+    fn resources(&mut self, raw: &RawResources, path: &str) -> Resources {
+        let cpu_millis = raw.cpu.as_ref().and_then(|cpu| {
+            let millis = parse_cpu(&cpu.value);
+            if millis.is_none() {
+                self.at(
+                    &cpu.referenced,
+                    format!("{path}.cpu"),
+                    "cores as \"0.5\", \"2\" or \"500m\" (10m–64 cores)",
+                );
+            }
+            millis
+        });
+        let memory_bytes = raw.memory.as_ref().and_then(|memory| {
+            let bytes = parse_size(&memory.value).filter(|b| (16 << 20..=256 << 30).contains(b));
+            if bytes.is_none() {
+                self.at(
+                    &memory.referenced,
+                    format!("{path}.memory"),
+                    "size as \"512Mi\" or \"2Gi\" (16Mi–256Gi)",
+                );
+            }
+            bytes
+        });
+        Resources {
+            cpu_millis,
+            memory_bytes,
+        }
+    }
+
+    fn health(&mut self, raw: RawHealth, path: &str) -> HealthCheck {
+        if normalize_prefix(&raw.path.value).is_none() {
+            self.at(
+                &raw.path.referenced,
+                format!("{path}.path"),
+                "must be a path starting with '/'",
+            );
+        }
+        let interval_seconds = self.duration(
+            raw.interval.as_ref(),
+            &format!("{path}.interval"),
+            10,
+            1..=300,
+        );
+        let timeout_seconds =
+            self.duration(raw.timeout.as_ref(), &format!("{path}.timeout"), 2, 1..=60);
+        if timeout_seconds >= interval_seconds
+            && let Some(timeout) = &raw.timeout
+        {
+            self.at(
+                &timeout.referenced,
+                format!("{path}.timeout"),
+                "must be shorter than the interval",
+            );
+        }
+        HealthCheck {
+            path: raw.path.value,
+            interval_seconds,
+            timeout_seconds,
+        }
+    }
+
+    fn duration(
+        &mut self,
+        value: Option<&Spanned<String>>,
+        path: &str,
+        default: u64,
+        range: std::ops::RangeInclusive<u64>,
+    ) -> u64 {
+        let Some(value) = value else { return default };
+        match parse_duration(&value.value) {
+            Some(seconds) if range.contains(&seconds) => seconds,
+            _ => {
+                self.at(
+                    &value.referenced,
+                    path,
+                    format!(
+                        "duration as \"30s\", \"5m\" or \"1h\" ({}s–{}s)",
+                        range.start(),
+                        range.end()
+                    ),
+                );
+                default
+            }
+        }
+    }
+
+    fn volumes(&mut self, raw: Vec<Spanned<RawVolume>>, path: &str) -> Vec<Volume> {
+        let mut names = BTreeSet::new();
+        let mut mounts = BTreeSet::new();
+        raw.into_iter()
+            .enumerate()
+            .map(|(i, volume)| {
+                let path = format!("{path}[{i}]");
+                let volume = volume.value;
+                if !is_label(&volume.name.value) {
+                    self.at(&volume.name.referenced, format!("{path}.name"), LABEL);
+                } else if !names.insert(volume.name.value.clone()) {
+                    self.at(
+                        &volume.name.referenced,
+                        format!("{path}.name"),
+                        "used twice",
+                    );
+                }
+                let mount = &volume.path.value;
+                let absolute = mount.starts_with('/')
+                    && mount != "/"
+                    && !mount.split('/').any(|s| s == ".." || s == ".");
+                if !absolute {
+                    self.at(
+                        &volume.path.referenced,
+                        format!("{path}.path"),
+                        "must be an absolute path other than '/'",
+                    );
+                } else if !mounts.insert(mount.clone()) {
+                    self.at(
+                        &volume.path.referenced,
+                        format!("{path}.path"),
+                        "mounted twice",
+                    );
+                }
+                let size_bytes = volume.size.as_ref().and_then(|size| {
+                    let bytes =
+                        parse_size(&size.value).filter(|b| (1 << 20..=16 << 40).contains(b));
+                    if bytes.is_none() {
+                        self.at(
+                            &size.referenced,
+                            format!("{path}.size"),
+                            "size as \"10Gi\" (1Mi–16Ti)",
+                        );
+                    }
+                    bytes
+                });
+                Volume {
+                    name: volume.name.value,
+                    path: volume.path.value,
+                    size_bytes,
+                }
+            })
+            .collect()
+    }
+
+    fn variables(
+        &mut self,
+        raw: BTreeMap<String, Spanned<String>>,
+        path: &str,
+    ) -> BTreeMap<String, String> {
+        raw.into_iter()
+            .map(|(key, value)| {
+                self.variable_name(&key, &value.referenced, path);
+                if value.value.len() > 4096 || value.value.contains('\0') {
+                    self.at(
+                        &value.referenced,
+                        format!("{path}.{key}"),
+                        "at most 4096 bytes",
+                    );
+                }
+                match placeholders(&value.value) {
+                    Ok(names) => self.placeholders.extend(
+                        names
+                            .into_iter()
+                            .map(|n| (n, value.referenced, format!("{path}.{key}"))),
+                    ),
+                    Err(message) => self.at(&value.referenced, format!("{path}.{key}"), message),
+                }
+                (key, value.value)
+            })
+            .collect()
+    }
+
+    fn secrets(
+        &mut self,
+        raw: BTreeMap<String, Spanned<String>>,
+        path: &str,
+    ) -> BTreeMap<String, String> {
+        raw.into_iter()
+            .map(|(key, secret)| {
+                self.variable_name(&key, &secret.referenced, path);
+                if !is_secret_name(&secret.value) {
+                    self.at(
+                        &secret.referenced,
+                        format!("{path}.{key}"),
+                        "the name of a secret (letters, digits, '-' and '_', at most 64), never its value",
+                    );
+                }
+                (key, secret.value)
+            })
+            .collect()
+    }
+
+    fn variable_name(&mut self, key: &str, at: &Location, path: &str) {
+        let valid = key.len() <= 128
+            && key.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+            && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
+        if !valid {
+            self.at(
+                at,
+                format!("{path}.{key}"),
+                "variable names use letters, digits and '_' and do not start with a digit",
+            );
+        } else if key.to_ascii_uppercase().starts_with("OPNGW_") {
+            self.at(
+                at,
+                format!("{path}.{key}"),
+                "the OPNGW_ prefix is reserved for variables opngw sets",
+            );
+        }
+    }
+
+    fn route(&mut self, raw: RawRoute, component: &str, path: &str) -> Option<Route> {
+        let host = raw.host.value.trim().to_owned();
+        // One wildcard level under a registered domain (`*.example.com`) is allowed, e.g. for
+        // customer portals; its certificate needs DNS-01.
+        let normalized = normalize_host(&host).filter(|h| {
+            h.strip_prefix("*.").unwrap_or(h).contains('.') && h.rfind('*').is_none_or(|i| i == 0)
+        });
+        if normalized.is_none() {
+            self.at(
+                &raw.host.referenced,
+                format!("{path}.host"),
+                "must be a fully qualified host name, optionally `*.` + a domain",
+            );
+        }
+        let prefix = raw.prefix.as_ref().map_or_else(
+            || Some("/".to_owned()),
+            |prefix| {
+                let normalized = normalize_prefix(&prefix.value);
+                if normalized.is_none() {
+                    self.at(
+                        &prefix.referenced,
+                        format!("{path}.prefix"),
+                        "must start with '/' and must not contain '?', '#', '//' or dot segments",
+                    );
+                }
+                normalized
+            },
+        );
+        let access = raw.access.value;
+        let authenticated = access.api_key.is_some()
+            || access.oauth.is_some()
+            || access.mtls.is_some()
+            || access.zero_trust.is_some();
+        if access.public == authenticated {
+            self.at(
+                &raw.access.referenced,
+                format!("{path}.access"),
+                "choose either public: true or api_key/oauth/mtls/zero_trust (routes are denied by default)",
+            );
+        }
+        let rate_limits = raw.rate_limits.map_or_else(Vec::new, |limits| {
+            if let Err(message) = crate::ratelimit::validate(&limits.value) {
+                self.at(&limits.referenced, format!("{path}.rate_limits"), message);
+            }
+            limits.value
+        });
+        if let (Some(host), Some(prefix)) = (&normalized, &prefix)
+            && let Some(other) = self
+                .routes
+                .insert((host.clone(), prefix.clone()), component.to_owned())
+        {
+            self.at(
+                &raw.host.referenced,
+                format!("{path}.host"),
+                format!("{host}{prefix} is already routed to {other}"),
+            );
+        }
+        Some(Route {
+            host: normalized?,
+            prefix: prefix?,
+            access,
+            rate_limits,
+        })
+    }
+
+    fn workflow(&mut self, raw: RawWorkflow, path: &str) -> Workflow {
+        self.relative(&raw.entry, &format!("{path}.entry"));
+        if raw.entry.value == "." {
+            self.at(
+                &raw.entry.referenced,
+                format!("{path}.entry"),
+                "name the entry file",
+            );
+        }
+        for schedule in &raw.schedules {
+            if !is_cron(&schedule.value) {
+                self.at(
+                    &schedule.referenced,
+                    format!("{path}.schedules"),
+                    "cron expression with five fields (minute hour day month weekday), e.g. \"0 3 * * *\"",
+                );
+            }
+        }
+        for event in &raw.events {
+            let valid = !event.value.is_empty()
+                && event.value.len() <= 64
+                && event
+                    .value
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"._-".contains(&b));
+            if !valid {
+                self.at(
+                    &event.referenced,
+                    format!("{path}.events"),
+                    "event names use lower-case letters, digits, '.', '_' and '-' (at most 64)",
+                );
+            }
+        }
+        if raw.schedules.is_empty() && raw.events.is_empty() && !raw.api {
+            self.at(
+                &raw.entry.referenced,
+                path,
+                "declare a trigger: schedules, events or api: true",
+            );
+        }
+        let retries = raw
+            .retries
+            .map_or(0, |retries| match u32::try_from(retries.value) {
+                Ok(n) if n <= MAX_RETRIES => n,
+                _ => {
+                    self.at(
+                        &retries.referenced,
+                        format!("{path}.retries"),
+                        format!("must be 0–{MAX_RETRIES}"),
+                    );
+                    0
+                }
+            });
+        let timeout_seconds = self.duration(
+            raw.timeout.as_ref(),
+            &format!("{path}.timeout"),
+            900,
+            1..=MAX_WORKFLOW_SECONDS,
+        );
+        Workflow {
+            entry: raw.entry.value,
+            schedules: raw.schedules.into_iter().map(|s| s.value).collect(),
+            events: raw.events.into_iter().map(|e| e.value).collect(),
+            api: raw.api,
+            retries,
+            timeout_seconds,
+        }
+    }
+
+    fn cycles(&mut self, components: &[Component], at: &Location) {
+        // Depth-first search; 1 = on the current path, 2 = done.
+        fn visit<'a>(
+            name: &'a str,
+            edges: &BTreeMap<&'a str, &'a [String]>,
+            state: &mut BTreeMap<&'a str, u8>,
+            stack: &mut Vec<&'a str>,
+        ) -> Option<Vec<String>> {
+            match state.get(name) {
+                Some(2) => return None,
+                Some(_) => {
+                    let start = stack.iter().position(|n| *n == name).unwrap_or(0);
+                    let mut cycle: Vec<String> =
+                        stack[start..].iter().map(|n| (*n).to_owned()).collect();
+                    cycle.push(name.to_owned());
+                    return Some(cycle);
+                }
+                None => {}
+            }
+            state.insert(name, 1);
+            stack.push(name);
+            for next in edges.get(name).copied().unwrap_or_default() {
+                if let Some(cycle) = visit(next, edges, state, stack) {
+                    return Some(cycle);
+                }
+            }
+            stack.pop();
+            state.insert(name, 2);
+            None
+        }
+
+        let edges: BTreeMap<&str, &[String]> = components
+            .iter()
+            .map(|c| (c.name.as_str(), c.depends_on.as_slice()))
+            .collect();
+        let mut state = BTreeMap::new();
+        for component in components {
+            if let Some(cycle) = visit(&component.name, &edges, &mut state, &mut Vec::new()) {
+                self.at(
+                    at,
+                    "components",
+                    format!("dependency cycle: {}", cycle.join(" → ")),
+                );
+                return;
+            }
+        }
+    }
+
+    fn environments(
+        &mut self,
+        raw: BTreeMap<String, Spanned<RawEnvironment>>,
+        components: &[Component],
+    ) -> Vec<Environment> {
+        if raw.is_empty() {
+            return vec![Environment {
+                name: "production".into(),
+                branch: None,
+                pull_requests: false,
+                overrides: BTreeMap::new(),
+            }];
+        }
+        let mut default_branch = None;
+        let mut previews = None;
+        let mut branches = BTreeSet::new();
+        raw.into_iter()
+            .map(|(name, environment)| {
+                let at = environment.referenced;
+                let environment = environment.value;
+                let path = format!("environments.{name}");
+                if !is_label(&name) {
+                    self.at(&at, &path, LABEL);
+                }
+                match (&environment.branch, environment.pull_requests) {
+                    (Some(branch), true) => {
+                        self.at(
+                            &branch.referenced,
+                            format!("{path}.branch"),
+                            "previews follow pull requests; remove branch or pull_requests",
+                        );
+                    }
+                    (Some(branch), false) => {
+                        if !is_branch(&branch.value) {
+                            self.at(
+                                &branch.referenced,
+                                format!("{path}.branch"),
+                                "not a valid branch name",
+                            );
+                        } else if !branches.insert(branch.value.clone()) {
+                            self.at(
+                                &branch.referenced,
+                                format!("{path}.branch"),
+                                "already deploys another environment",
+                            );
+                        }
+                    }
+                    (None, true) => {
+                        if let Some(other) = previews.replace(name.clone()) {
+                            self.at(
+                                &at,
+                                &path,
+                                format!("{other} already takes the pull request previews"),
+                            );
+                        }
+                    }
+                    (None, false) => {
+                        if let Some(other) = default_branch.replace(name.clone()) {
+                            self.at(
+                                &at,
+                                &path,
+                                format!("{other} already deploys the default branch; set branch"),
+                            );
+                        }
+                    }
+                }
+                let overrides = environment
+                    .components
+                    .into_iter()
+                    .map(|(component, raw)| {
+                        let settings = self.override_settings(&path, &component, raw, components);
+                        (component, settings)
+                    })
+                    .collect();
+                Environment {
+                    name,
+                    branch: environment.branch.map(|b| b.value),
+                    pull_requests: environment.pull_requests,
+                    overrides,
+                }
+            })
+            .collect()
+    }
+
+    fn override_settings(
+        &mut self,
+        environment: &str,
+        component: &str,
+        raw: Spanned<RawOverride>,
+        components: &[Component],
+    ) -> Override {
+        let path = format!("{environment}.components.{component}");
+        let target = components.iter().find(|c| c.name == component);
+        if target.is_none() {
+            self.at(
+                &raw.referenced,
+                &path,
+                format!("unknown component {component:?}"),
+            );
+        }
+        let raw = raw.value;
+        let replicas = raw.replicas.map(|replicas| {
+            if target.is_some_and(|c| c.kind == ComponentKind::Workflow) {
+                self.at(
+                    &replicas.referenced,
+                    format!("{path}.replicas"),
+                    "workflows have no replicas",
+                );
+            }
+            self.replicas(&replicas, &format!("{path}.replicas"))
+        });
+        let resources = raw
+            .resources
+            .as_ref()
+            .map(|r| self.resources(r, &format!("{path}.resources")));
+        Override {
+            replicas,
+            resources,
+            env: self.variables(raw.env, &format!("{path}.env")),
+            secrets: self.secrets(raw.secrets, &format!("{path}.secrets")),
+        }
+    }
+}
+
+const LABEL: &str = "use lower-case letters, digits and '-' (1–63, starting with a letter)";
+
+/// A DNS label that starts with a letter, so it works as internal name and namespace part.
+fn is_label(name: &str) -> bool {
+    (1..=63).contains(&name.len())
+        && name.starts_with(|c: char| c.is_ascii_lowercase())
+        && !name.ends_with('-')
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+fn is_secret_name(name: &str) -> bool {
+    (1..=64).contains(&name.len())
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+fn is_relative_path(path: &str) -> bool {
+    !path.is_empty()
+        && path.len() <= 512
+        && !path.starts_with('/')
+        && !path.contains(['\\', '\0'])
+        && !path.split('/').any(|s| s == "..")
+}
+
+/// A Git branch name in the subset opngw accepts.
+#[allow(clippy::case_sensitive_file_extension_comparisons)] // Git reserves exactly `.lock`.
+fn is_branch(name: &str) -> bool {
+    (1..=255).contains(&name.len())
+        && !name.starts_with(['-', '/', '.'])
+        && !name.ends_with(['/', '.'])
+        && !name.contains("..")
+        && !name.contains("//")
+        && !name.contains("@{")
+        && !name.ends_with(".lock")
+        && name
+            .chars()
+            .all(|c| !c.is_control() && !c.is_whitespace() && !"~^:?*[\\".contains(c))
+}
+
+/// CPU as cores (`"0.5"`, `"2"`) or millicores (`"500m"`), 10m to 64 cores.
+fn parse_cpu(value: &str) -> Option<u32> {
+    let millis = if let Some(millis) = value.strip_suffix('m') {
+        millis.parse::<u32>().ok()?
+    } else {
+        let (whole, fraction) = value.split_once('.').unwrap_or((value, ""));
+        if whole.is_empty() || fraction.len() > 3 || !fraction.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let whole: u32 = whole.parse().ok()?;
+        let fraction: u32 = format!("{fraction:0<3}").parse().ok()?;
+        whole.checked_mul(1000)?.checked_add(fraction)?
+    };
+    (10..=64_000).contains(&millis).then_some(millis)
+}
+
+/// A size with a binary unit: `Ki`, `Mi`, `Gi` or `Ti`.
+fn parse_size(value: &str) -> Option<u64> {
+    let digits = value.trim_end_matches(|c: char| c.is_ascii_alphabetic());
+    let shift = match &value[digits.len()..] {
+        "Ki" => 10,
+        "Mi" => 20,
+        "Gi" => 30,
+        "Ti" => 40,
+        _ => return None,
+    };
+    digits.parse::<u64>().ok()?.checked_mul(1 << shift)
+}
+
+/// A duration as `<n>s`, `<n>m` or `<n>h`, in seconds.
+fn parse_duration(value: &str) -> Option<u64> {
+    let unit = match value.chars().last()? {
+        's' => 1,
+        'm' => 60,
+        'h' => 3600,
+        _ => return None,
+    };
+    value[..value.len() - 1]
+        .parse::<u64>()
+        .ok()?
+        .checked_mul(unit)
+}
+
+/// A cron expression with five fields: numbers, `*`, ranges, lists and steps.
+fn is_cron(expression: &str) -> bool {
+    const RANGES: [(u32, u32); 5] = [(0, 59), (0, 23), (1, 31), (1, 12), (0, 7)];
+    let fields: Vec<&str> = expression.split_whitespace().collect();
+    fields.len() == 5
+        && fields.iter().zip(RANGES).all(|(field, (min, max))| {
+            field.split(',').all(|part| {
+                let (range, step) = match part.split_once('/') {
+                    Some((range, step)) => match step.parse::<u32>() {
+                        Ok(step) if (1..=max).contains(&step) => (range, true),
+                        _ => return false,
+                    },
+                    None => (part, false),
+                };
+                let number = |s: &str| s.parse::<u32>().ok().filter(|n| (min..=max).contains(n));
+                match range.split_once('-') {
+                    _ if range == "*" => true,
+                    Some((from, to)) => {
+                        matches!((number(from), number(to)), (Some(a), Some(b)) if a <= b)
+                    }
+                    None => number(range).is_some() && !step,
+                }
+            })
+        })
+}
+
+#[cfg(test)]
+mod tests;

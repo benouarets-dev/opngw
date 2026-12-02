@@ -1,0 +1,306 @@
+# Application manifest `opngw.yaml`
+
+Application hosting (M18, in progress) builds and runs repositories on opngw. The repository
+describes the application in `opngw.yaml` at its root. This guide describes format version 1;
+background: ADR-0052.
+
+> Applications run on runner nodes ([runners](runners.md)) and are deployed with images built
+> outside opngw ([deployments](deployments.md)). Builds from a connected repository follow.
+
+## 1. A monorepo example
+
+```yaml
+version: 1
+name: shop                      # DNS label
+components:
+  web:
+    kind: application           # api | application | workflow
+    preset: nextjs              # generates the Dockerfile, default port 3000
+    build:
+      context: apps/web
+    depends_on: [api]
+    env:
+      API_URL: http://api       # internal name of the api component
+    routes:
+      - host: shop.example.com
+        access: { public: true }
+  api:
+    kind: api
+    build:
+      context: services/api
+      dockerfile: Dockerfile    # relative to the context
+    port: 8080
+    protocol: grpc              # http (default) | http2 | grpc, for internal calls
+    replicas: 2
+    resources: { cpu: 500m, memory: 512Mi }
+    health: { path: /healthz, interval: 10s, timeout: 2s }
+    volumes:
+      - { name: uploads, path: /data/uploads, size: 10Gi }
+    secrets:
+      DATABASE_URL: shop-database-url   # the name of a secret, never its value
+    routes:
+      - host: shop.example.com
+        prefix: /api
+        access: { api_key: {} }
+        rate_limits:
+          - { key: ip, requests: 100, window_seconds: 60 }
+  nightly:
+    kind: workflow
+    preset: python
+    build:
+      context: workflows
+    workflow:
+      entry: nightly.py
+      schedules: ["0 3 * * *"]  # five fields, UTC
+      events: [orders.created]
+      api: true                 # can be started through the management API
+      retries: 2
+      timeout: 30m
+environments:
+  production:                   # the default branch
+    components:
+      api: { replicas: 3 }
+  staging:
+    branch: develop
+  preview:
+    pull_requests: true         # one preview per pull request
+    components:
+      web:
+        env: { NEXT_PUBLIC_BANNER: preview }
+```
+
+## 2. Components
+
+| Field | `api` / `application` | `workflow` | Notes |
+|---|---|---|---|
+| `kind` | required | required | `worker`: see below |
+| `preset` | optional | optional | must match the kind; see below |
+| `build` | `context` (default `.`), `dockerfile`, `command`, `args` | same | `dockerfile` or a preset is needed |
+| `image` | instead of `build` | instead of `build` | no preset with an image |
+| `start` | optional | optional | replaces the start command of the image or preset |
+| `release` | `command`, `timeout` | – | runs once per rollout before new instances start (migrations); default 10m, at most 1h |
+| `port` | required unless the preset has one | – | 1–65535 |
+| `protocol` | `http`, `http2`, `grpc`, `tcp` | – | for calls by internal name; `tcp` is never routed and has no HTTP check |
+| `replicas` | 1–100, default 1 | – | |
+| `resources` | `cpu`, `memory` | same | `"500m"`, `"0.5"`; `"512Mi"`, `"2Gi"` |
+| `health` | `path`, `interval`, `timeout` | – | defaults 10s / 2s |
+| `volumes` | `name`, `path`, `size` | same | absolute paths, each once |
+| `env`, `secrets` | variables | same | `OPNGW_` is reserved |
+| `depends_on` | component names | same | no cycles |
+| `routes` | `host`, `prefix`, `access`, `rate_limits` | – | the normal route model |
+| `workflow` | – | `entry`, `schedules`, `events`, `api`, `retries`, `timeout` | at least one trigger |
+
+A `worker` runs continuously without a public route: a queue consumer without a port, or with
+`port` and `protocol: tcp` a service only other components reach, such as a database with a
+volume. It takes replicas, resources, variables, secrets, volumes, `start` and `release`, and the
+API presets (`go`, `fastapi`, `hono`, `express`) but no default port. An HTTP readiness check needs an
+HTTP port.
+
+```yaml
+  db:
+    kind: worker
+    image: postgres:18-alpine
+    port: 5432
+    protocol: tcp
+    volumes:
+      - { name: data, path: /var/lib/postgresql, size: 20Gi }
+    secrets:
+      POSTGRES_PASSWORD: shop-db-password
+  queue:
+    kind: worker
+    build: { context: services/api, dockerfile: Dockerfile }
+    start: shop worker        # same image as the API, other command
+    depends_on: [db]
+```
+
+Presets and their default ports: `nextjs` 3000, `astro` 4321, `vinext` 3000, `angular` 4000,
+`static` 8080 (applications); `go` 8080, `fastapi` 8000, `hono` 3000, `express` 3000 (APIs);
+`python`, `typescript` (workflows). With a Dockerfile or an image any stack works.
+
+A route host is fully qualified or one wildcard level under a domain (`*.example.com`, e.g. for
+customer portals). opngw requests the certificates of live applications itself: HTTP-01 for a
+host, DNS-01 through the tenant's DNS provider for a wildcard.
+
+Routes are default-deny like hand-made routes: choose `access: { public: true }` or
+`api_key`, `oauth`, `mtls` or `zero_trust`. WAF, rate limits and the identity header apply as usual.
+
+## 3. Environments
+
+Without an `environments` section the application has `production`, deployed from the default
+branch. Each environment deploys either a `branch`, the default branch (one environment without
+`branch`) or pull request previews (`pull_requests: true`, one environment). `components` changes
+`replicas`, `resources`, `env` and `secrets` of single components there.
+
+## 4. Generated secrets and asked settings
+
+The top-level `secrets` and `variables` sections say what opngw creates itself and what it asks for
+once per environment (ADR-0055):
+
+```yaml
+secrets:
+  db-password: { generate: password }              # created once per environment
+  session-key: { generate: hex, length: 32 }       # 32 random bytes as hex
+  database-url:                                    # computed at every deployment
+    value: "postgres://app:${db-password}@db:5432/app?sslmode=disable"
+  smtp-password: { description: Password of the SMTP account }   # asked for
+variables:
+  PUBLIC_URL: { description: Public address, default: "https://app.example.com" }
+  SMTP_HOST: { description: SMTP server }          # asked for (no default)
+components:
+  api:
+    env:
+      BASE_URL: "${PUBLIC_URL}/api"                # variables in values; $${ is a literal ${
+    secrets:
+      DATABASE_URL: database-url
+      SMTP_PASSWORD: smtp-password
+```
+
+opngw also provides `${OPNGW_IDENTITY_AUDIENCE}` (the audience of the identity header the gateway
+signs for this component, i.e. its pool), `${OPNGW_APPLICATION}`, `${OPNGW_ENVIRONMENT}` and
+`${OPNGW_COMPONENT}` in component variables, e.g.
+`IDENTITY_AUDIENCE: "${OPNGW_IDENTITY_AUDIENCE}"` for a service that verifies `X-Opngw-Identity`.
+
+`generate` takes `password` (letters and digits), `hex` or `base64`; `length` is 16–128 (default
+32). A `value` template may use declared secrets and variables. A secret without `generate` or
+`value`, a referenced secret that is not declared, and a variable without default and value are
+asked for before the first deployment (console, `opngw app secret set`, or
+`PUT …/variables/{environment}/{name}`).
+
+## 5. Buckets
+
+`resources` declares what opngw provides per environment (M19; background: ADR-0063). A bucket of
+opngw's object storage ([guide](storage.md)) comes with an access key that reaches only that bucket:
+
+```yaml
+resources:
+  files: { kind: bucket }        # lower-case name, at most 32 characters
+components:
+  api:
+    env:
+      S3_BUCKET: "${files-bucket}"             # shop-production-files
+      S3_ENDPOINT: "${files-endpoint}"         # https://s3.example.com
+      AWS_REGION: "${files-region}"            # auto
+      AWS_ACCESS_KEY_ID: "${files-access-key-id}"
+    secrets:
+      AWS_SECRET_ACCESS_KEY: files-secret-access-key
+```
+
+The first deployment of an environment creates the bucket (`<application>-<environment>-<name>`,
+with a random suffix if the name is taken) and the key; later deployments reuse both. A revoked key
+is replaced at the next deployment, a deleted bucket is created again (empty). Removing the
+application keeps buckets and keys as resources of the tenant (console → Hosting → Storage), so no
+data disappears with it. S3 clients need path-style addressing.
+
+## 6. SQLite databases
+
+A resource of `kind: sqlite` is a SQLite database of opngw ([guide](databases.md); ADR-0066) with a
+token for its query API:
+
+```yaml
+resources:
+  db: { kind: sqlite }
+components:
+  api:
+    env:
+      DATABASE_URL: "${db-url}"     # https://db.example.com/v1/databases/<id>/query
+    secrets:
+      DATABASE_TOKEN: db-token      # Authorization: Bearer <token>
+```
+
+`${db-database-id}` is the id alone. Creation, reuse and removal work as for buckets; the database
+is named `<application>-<environment>-<name>` and starts with a 1 GiB limit.
+
+## 7. PostgreSQL
+
+A resource of `kind: postgres` runs PostgreSQL for each environment inside its private network
+(ADR-0068), with an owner role for migrations and an application role that row-level security
+applies to:
+
+```yaml
+resources:
+  db: { kind: postgres, version: "18" }   # 16, 17 or 18
+components:
+  api:
+    depends_on: [db]
+    release: { command: shop migrate }     # runs with MIGRATIONS_URL before new instances
+    secrets:
+      DATABASE_URL: db-url                 # postgres://<app>_app:…@db:5432/<app>
+      MIGRATIONS_URL: db-owner-url         # postgres://<app>_owner:…@db:5432/<app>
+```
+
+Variables: `${db-host}`, `${db-port}`, `${db-database}`, `${db-user}`, `${db-owner-user}`. Secrets:
+`db-password`, `db-owner-password`, `db-url`, `db-owner-url`. The owner owns the database and the
+`public` schema; tables, sequences and functions it creates are usable by the application role
+(which has no `BYPASSRLS`). Data lives in a volume of the environment.
+
+The runner keeps backups in the object storage (ADR-0069): every finished WAL segment (at least
+every five minutes when something was written) and a base backup a day, kept for seven days.
+Restore an environment's instance to a point in time in the application's settings in the console
+or with `POST /api/v1/tenants/{tenant}/applications/{id}/postgres/{environment}/{resource}/restore`
+and `{"at": "2026-12-01T10:15:00Z"}` (ADR-0070): the environment is rolled out again, the database
+stops, its data is rebuilt from the backups as of that time, and it continues from there. Every
+change after that time is lost.
+
+### External resources
+
+A bucket or database elsewhere (Supabase, a self-hosted PostgreSQL or MySQL, any S3) takes
+`provider: external` (ADR-0073). opngw creates nothing; the connection details are asked for once
+per environment (console form or `opngw app secret set` / the variables API), and the components
+get them under the **same names** as with opngw, so switching is one line:
+
+```yaml
+resources:
+  db: { kind: postgres, provider: external }   # asks for the secret db-url
+  legacy: { kind: mysql, provider: external }  # MySQL only as external
+  files: { kind: bucket, provider: external }  # asks for files-bucket, -endpoint, -region,
+                                               # -access-key-id and files-secret-access-key
+```
+
+For a database only the URL is entered (`postgres://user:password@host:5432/database?sslmode=require`
+or `mysql://…`); a broken URL is refused when it is set. opngw takes `${db-host}`, `${db-port}`,
+`${db-database}`, `${db-user}` and the secret `db-password` from it at every deployment. An
+external PostgreSQL database has one role: `db-owner-url`, `db-owner-password` and
+`${db-owner-user}` are the same as the application's, and there is no `db-superuser-password`, no
+version, no instance to depend on, and no backups or point-in-time restore by opngw. SQLite is
+always opngw's. External databases are reached over the internet (ADR-0072 keeps private addresses
+closed to applications).
+
+## 8. Check a manifest
+
+```sh
+opngw app validate              # reads ./opngw.yaml
+opngw app validate -f apps/opngw.yaml
+```
+
+The command needs no server. It prints every problem with line, column and path, and exits with
+status 1 if there is any:
+
+```text
+opngw.yaml:7:11: components.web.port: must be 1–65535
+opngw.yaml:9:23: components.web.resources.cpu: cores as "0.5", "2" or "500m" (10m–64 cores)
+error: opngw.yaml: 2 problems
+```
+
+A file with `format: 1` is a tenant configuration for `opngw config apply`
+([guide](declarative-configuration.md)), not an application manifest; the command says so.
+
+## 9. Applications in the console and the API
+
+**Hosting → Applications** lists the tenant's applications (searchable, paged). **New application**
+asks for a name, the type (API, application or workflow) and optionally a framework, and creates a
+starter manifest with one component; **Import opngw.yaml** takes an existing manifest. The manifest
+can be edited on the application's page; every save is checked like `opngw app validate`, and the
+name follows the manifest.
+
+| Endpoint (`?api-version=1`) | Purpose |
+|---|---|
+| `GET /api/tenants/{tenant}/applications?q=&offset=&limit=` | page of applications with components and environments |
+| `POST /api/tenants/{tenant}/applications` | `{ "manifest": "…" }` or `{ "starter": { "name", "kind", "preset" } }` |
+| `POST /api/tenants/{tenant}/applications/validate` | `{ "manifest": "…" }` → `{ valid, diagnostics: [{ line, column, path, message }] }` |
+| `GET /api/tenants/{tenant}/applications/{id}` | one application with its manifest |
+| `PUT /api/tenants/{tenant}/applications/{id}` | replace the manifest |
+| `DELETE /api/tenants/{tenant}/applications/{id}` | delete |
+
+Reading needs `config:read`, changing `config:write` (editor, operator or admin). An invalid manifest
+is refused with `422 invalid_manifest` and one problem per line in the message. Changes are recorded
+in the audit log as `application.create`, `application.update` and `application.delete`.

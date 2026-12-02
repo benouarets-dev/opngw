@@ -1,0 +1,37 @@
+//! opngw control plane: management API, sync API, persistence (PLAN §3.5, §4).
+
+pub mod acme;
+pub mod acme_server;
+pub mod api;
+pub mod audit;
+pub mod auth;
+pub mod bootstrap;
+pub mod ca;
+pub mod clock;
+pub mod config;
+pub mod databases;
+pub mod dns;
+pub mod domain;
+pub mod domains;
+pub mod export;
+pub mod gateway;
+pub mod github;
+pub mod hosting;
+pub mod live;
+pub mod mail;
+pub mod providers;
+mod provision;
+pub mod realm;
+pub mod regional;
+pub mod retention;
+pub mod runner;
+pub mod scim;
+pub mod secrets;
+pub mod server;
+pub mod sso;
+pub mod storage;
+pub mod store;
+pub mod sync;
+pub mod tenant_archive;
+pub mod transfer;
+pub mod transfer_data;

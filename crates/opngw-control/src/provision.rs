@@ -1,0 +1,611 @@
+//! Resources of hosted applications (M19, ADR-0063, ADR-0066): before a deployment the buckets
+//! and SQLite databases an environment declares are created on first use, with credentials that
+//! reach only them, and their values are handed to the components. External resources (ADR-0073)
+//! are not created; their connection details are asked for and handed on under the same names.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use opngw_core::manifest::{Generate, Manifest, ResourceKind, ResourceProvider};
+use uuid::Uuid;
+
+use crate::api::AppState;
+use crate::hosting::PrepareError;
+
+/// The variables of every resource of `manifest` in one environment; creates what is missing.
+///
+/// # Errors
+///
+/// No endpoint or vault configured, or a store failure.
+pub(crate) async fn resources(
+    state: &AppState,
+    scope: (Uuid, Uuid, &str),
+    manifest: &Manifest,
+    present: &BTreeSet<String>,
+    audit: &(dyn Fn(&'static str) -> crate::audit::AuditEntry + Sync),
+) -> Result<BTreeMap<String, String>, PrepareError> {
+    let mut variables = buckets(state, scope, manifest, present, audit).await?;
+    variables.extend(databases(state, scope, manifest, present, audit).await?);
+    variables.extend(postgres(state, scope, manifest, present, audit).await?);
+    variables.extend(external(state, scope, manifest, present, audit).await?);
+    Ok(variables)
+}
+
+/// Name of an application resource's bucket or database: `<app>-<environment>-<resource>`,
+/// shortened to fit, with `suffix` appended when the plain name is taken.
+fn resource_name(parts: [&str; 3], suffix: Option<&str>) -> String {
+    let mut name = String::new();
+    for c in parts.join("-").chars() {
+        let c = c.to_ascii_lowercase();
+        let c = if c.is_ascii_lowercase() || c.is_ascii_digit() {
+            c
+        } else {
+            '-'
+        };
+        if !(c == '-' && (name.is_empty() || name.ends_with('-'))) {
+            name.push(c);
+        }
+    }
+    name.truncate(if suffix.is_some() { 48 } else { 63 });
+    let mut name = name.trim_end_matches('-').to_owned();
+    if let Some(suffix) = suffix {
+        name = format!("{name}-{suffix}");
+    }
+    if crate::storage::valid_bucket_name(&name) {
+        name
+    } else {
+        format!("app-{}", suffix.unwrap_or("bucket"))
+    }
+}
+
+/// Provides the buckets of the manifest's resources in one environment: on first use (or after
+/// the bucket or its key was removed) a bucket and an access key that reaches only it are created;
+/// the key's secret is stored like an application secret. Returns the variables they provide.
+async fn buckets(
+    state: &AppState,
+    (tenant, application, environment): (Uuid, Uuid, &str),
+    manifest: &Manifest,
+    present: &BTreeSet<String>,
+    audit: &(dyn Fn(&'static str) -> crate::audit::AuditEntry + Sync),
+) -> Result<BTreeMap<String, String>, PrepareError> {
+    let internal = |e: &dyn std::fmt::Display| PrepareError::Internal(e.to_string());
+    let mut variables = BTreeMap::new();
+    let resources: Vec<&String> = manifest
+        .resources
+        .iter()
+        .filter(|(_, spec)| {
+            spec.kind == ResourceKind::Bucket && spec.provider == ResourceProvider::Opngw
+        })
+        .map(|(name, _)| name)
+        .collect();
+    if resources.is_empty() {
+        return Ok(variables);
+    }
+    let endpoint = state
+        .hosting_config
+        .as_ref()
+        .and_then(|h| h.storage_endpoint.clone())
+        .ok_or_else(|| {
+            PrepareError::Internal(
+                "the object storage is not configured ([hosting] storage_endpoint)".into(),
+            )
+        })?;
+    let vault = state.vault.as_ref().ok_or(PrepareError::NoVault)?;
+    for resource in resources {
+        let secret_name = format!("{resource}-{}", opngw_core::manifest::BUCKET_SECRET);
+        let existing = state
+            .storage
+            .app_bucket(application, environment, resource)
+            .await
+            .map_err(|e| internal(&e))?;
+        let (bucket, key_id) = match existing {
+            Some(crate::store::AppBucket {
+                bucket,
+                key_id: Some(key_id),
+                ..
+            }) if present.contains(&secret_name) => (bucket, key_id),
+            existing => {
+                let (bucket, key_id, secret) = bind_bucket(
+                    state,
+                    vault,
+                    (tenant, application, environment, resource),
+                    &manifest.name,
+                    existing,
+                    audit,
+                )
+                .await?;
+                crate::hosting::store_secret(
+                    state,
+                    vault,
+                    (application, environment, &secret_name),
+                    &secret,
+                    audit("application.secret.generate"),
+                )
+                .await?;
+                state.storage_hub.notify();
+                (bucket, key_id)
+            }
+        };
+        variables.insert(format!("{resource}-bucket"), bucket);
+        variables.insert(format!("{resource}-endpoint"), endpoint.clone());
+        variables.insert(format!("{resource}-region"), "auto".to_owned());
+        variables.insert(format!("{resource}-access-key-id"), key_id);
+    }
+    Ok(variables)
+}
+
+/// Creates a new access key for a resource's bucket (and the bucket, if it has none yet).
+/// Returns the bucket name, the key id and its secret.
+async fn bind_bucket(
+    state: &AppState,
+    vault: &opngw_pki::vault::Vault,
+    (tenant, application, environment, resource): (Uuid, Uuid, &str, &str),
+    app_name: &str,
+    existing: Option<crate::store::AppBucket>,
+    audit: &(dyn Fn(&'static str) -> crate::audit::AuditEntry + Sync),
+) -> Result<(String, String, String), PrepareError> {
+    let internal = |e: &dyn std::fmt::Display| PrepareError::Internal(e.to_string());
+    // A taken name gets a random suffix; a few attempts are plenty.
+    for attempt in 0..4 {
+        let (new_bucket, bucket_id, bucket) = if let Some(b) = &existing {
+            (None, b.bucket_id, b.bucket.clone())
+        } else {
+            let suffix = (attempt > 0).then(|| crate::hosting::generate_value(Generate::Hex, 3));
+            let name = resource_name([app_name, environment, resource], suffix.as_deref());
+            let id = Uuid::new_v4();
+            let bucket = crate::store::StorageBucket {
+                id,
+                tenant_id: tenant,
+                name: name.clone(),
+                sealed_key: crate::storage::new_data_key(vault, id).map_err(|e| internal(&e))?,
+                created_at: crate::clock::now(),
+            };
+            (Some(bucket), id, name)
+        };
+        let (key_id, secret, sealed_secret) =
+            crate::storage::new_access_key(vault).map_err(|e| internal(&e))?;
+        let key = crate::store::StorageKey {
+            id: key_id.clone(),
+            tenant_id: tenant,
+            name: format!("{app_name}/{environment}/{resource}"),
+            sealed_secret,
+            write: true,
+            all_buckets: false,
+            buckets: vec![bucket.clone()],
+            created_at: crate::clock::now(),
+        };
+        let entry = audit("application.bucket.bind").after(serde_json::json!({
+            "environment": environment,
+            "resource": resource,
+            "bucket": bucket,
+            "key": key_id,
+        }));
+        match state
+            .storage
+            .bind_app_bucket(
+                (application, environment, resource),
+                new_bucket.as_ref(),
+                bucket_id,
+                &key,
+                entry,
+            )
+            .await
+        {
+            Ok(()) => return Ok((bucket, key_id, secret)),
+            Err(crate::store::StoreError::Conflict) if new_bucket.is_some() => {}
+            Err(e) => return Err(internal(&e)),
+        }
+    }
+    Err(PrepareError::Internal(
+        "no free bucket name for the resource".into(),
+    ))
+}
+
+/// Provides the SQLite databases of the manifest's resources in one environment: on first use
+/// (or after the database or its token was removed) a database and a token for it are created;
+/// the token is stored like an application secret. Returns the variables they provide.
+async fn databases(
+    state: &AppState,
+    (tenant, application, environment): (Uuid, Uuid, &str),
+    manifest: &Manifest,
+    present: &BTreeSet<String>,
+    audit: &(dyn Fn(&'static str) -> crate::audit::AuditEntry + Sync),
+) -> Result<BTreeMap<String, String>, PrepareError> {
+    let internal = |e: &dyn std::fmt::Display| PrepareError::Internal(e.to_string());
+    let mut variables = BTreeMap::new();
+    let resources: Vec<&String> = manifest
+        .resources
+        .iter()
+        .filter(|(_, spec)| spec.kind == ResourceKind::Sqlite)
+        .map(|(name, _)| name)
+        .collect();
+    if resources.is_empty() {
+        return Ok(variables);
+    }
+    let endpoint = state
+        .hosting_config
+        .as_ref()
+        .and_then(|h| h.database_endpoint.clone())
+        .ok_or_else(|| {
+            PrepareError::Internal(
+                "SQLite databases are not configured ([hosting] database_endpoint)".into(),
+            )
+        })?;
+    let vault = state.vault.as_ref().ok_or(PrepareError::NoVault)?;
+    for resource in resources {
+        let secret_name = format!("{resource}-{}", opngw_core::manifest::SQLITE_SECRET);
+        let existing = state
+            .databases
+            .app_database(application, environment, resource)
+            .await
+            .map_err(|e| internal(&e))?;
+        let database_id = match existing {
+            Some(d) if d.token_exists && present.contains(&secret_name) => d.database_id,
+            existing => {
+                let (id, secret) = bind_database(
+                    state,
+                    (tenant, application, environment, resource),
+                    &manifest.name,
+                    existing.map(|d| d.database_id),
+                    audit,
+                )
+                .await?;
+                crate::hosting::store_secret(
+                    state,
+                    vault,
+                    (application, environment, &secret_name),
+                    &secret,
+                    audit("application.secret.generate"),
+                )
+                .await?;
+                state.database_hub.notify();
+                id
+            }
+        };
+        let endpoint = endpoint.trim_end_matches('/');
+        variables.insert(
+            format!("{resource}-url"),
+            format!("{endpoint}/v1/databases/{database_id}/query"),
+        );
+        variables.insert(format!("{resource}-database-id"), database_id.to_string());
+    }
+    Ok(variables)
+}
+
+/// Creates a new token for a resource's database (and the database, if it has none yet).
+/// Returns the database id and the token.
+async fn bind_database(
+    state: &AppState,
+    (tenant, application, environment, resource): (Uuid, Uuid, &str, &str),
+    app_name: &str,
+    existing: Option<Uuid>,
+    audit: &(dyn Fn(&'static str) -> crate::audit::AuditEntry + Sync),
+) -> Result<(Uuid, String), PrepareError> {
+    // A taken name gets a random suffix; a few attempts are plenty.
+    for attempt in 0..4 {
+        let new_database = existing.is_none().then(|| {
+            let suffix = (attempt > 0).then(|| crate::hosting::generate_value(Generate::Hex, 3));
+            crate::store::HostedDatabase {
+                id: Uuid::new_v4(),
+                tenant_id: tenant,
+                name: resource_name([app_name, environment, resource], suffix.as_deref()),
+                max_bytes: crate::databases::DEFAULT_MAX_BYTES,
+                created_at: crate::clock::now(),
+                restore: None,
+            }
+        });
+        let database_id = existing
+            .or(new_database.as_ref().map(|d| d.id))
+            .unwrap_or_default();
+        let secret = crate::auth::Token::generate();
+        let token = crate::store::DatabaseToken {
+            id: Uuid::new_v4(),
+            database_id,
+            name: format!("{app_name}/{environment}/{resource}"),
+            created_at: crate::clock::now(),
+        };
+        let entry = audit("application.database.bind").after(serde_json::json!({
+            "environment": environment,
+            "resource": resource,
+            "database": database_id,
+            "token": token.id,
+        }));
+        match state
+            .databases
+            .bind_app_database(
+                (application, environment, resource),
+                new_database.as_ref(),
+                &token,
+                &secret.hash,
+                entry,
+            )
+            .await
+        {
+            Ok(()) => return Ok((database_id, secret.secret)),
+            Err(crate::store::StoreError::Conflict) if new_database.is_some() => {}
+            Err(e) => return Err(PrepareError::Internal(e.to_string())),
+        }
+    }
+    Err(PrepareError::Internal(
+        "no free database name for the resource".into(),
+    ))
+}
+
+/// Provides the PostgreSQL resources of the manifest in one environment (ADR-0068): their
+/// passwords are generated once, the connection URLs computed at every deployment; the instance
+/// itself is the generated worker component of the manifest.
+async fn postgres(
+    state: &AppState,
+    (_, application, environment): (Uuid, Uuid, &str),
+    manifest: &Manifest,
+    present: &BTreeSet<String>,
+    audit: &(dyn Fn(&'static str) -> crate::audit::AuditEntry + Sync),
+) -> Result<BTreeMap<String, String>, PrepareError> {
+    let mut variables = BTreeMap::new();
+    let resources: Vec<&String> = manifest
+        .resources
+        .iter()
+        .filter(|(_, spec)| spec.runs_postgres())
+        .map(|(name, _)| name)
+        .collect();
+    if resources.is_empty() {
+        return Ok(variables);
+    }
+    let vault = state.vault.as_ref().ok_or(PrepareError::NoVault)?;
+    let (database, owner, app) = opngw_core::manifest::postgres_names(&manifest.name);
+    for resource in resources {
+        let mut passwords = BTreeMap::new();
+        for suffix in ["password", "owner-password", "superuser-password"] {
+            let name = format!("{resource}-{suffix}");
+            let value = if present.contains(&name) {
+                crate::hosting::open_stored(state, vault, application, environment, &name).await?
+            } else {
+                // Letters and digits only: safe in connection URLs.
+                let value = crate::hosting::generate_value(Generate::Password, 32);
+                crate::hosting::store_secret(
+                    state,
+                    vault,
+                    (application, environment, &name),
+                    &value,
+                    audit("application.secret.generate"),
+                )
+                .await?;
+                value
+            };
+            passwords.insert(suffix, value);
+        }
+        for (suffix, role, password) in [
+            ("url", &app, &passwords["password"]),
+            ("owner-url", &owner, &passwords["owner-password"]),
+        ] {
+            let name = format!("{resource}-{suffix}");
+            // Inside the application's private network; no TLS between its containers.
+            let url =
+                format!("postgres://{role}:{password}@{resource}:5432/{database}?sslmode=disable");
+            let current = if present.contains(&name) {
+                crate::hosting::open_stored(state, vault, application, environment, &name)
+                    .await
+                    .ok()
+            } else {
+                None
+            };
+            if current.as_deref() != Some(url.as_str()) {
+                crate::hosting::store_secret(
+                    state,
+                    vault,
+                    (application, environment, &name),
+                    &url,
+                    audit("application.secret.compute"),
+                )
+                .await?;
+            }
+        }
+        variables.insert(format!("{resource}-host"), resource.clone());
+        variables.insert(format!("{resource}-port"), "5432".to_owned());
+        variables.insert(format!("{resource}-database"), database.clone());
+        variables.insert(format!("{resource}-user"), app.clone());
+        variables.insert(format!("{resource}-owner-user"), owner.clone());
+    }
+    Ok(variables)
+}
+
+/// Connection details of an external database, taken from its URL.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Connection {
+    pub host: String,
+    pub port: u16,
+    pub database: String,
+    pub user: String,
+    pub password: String,
+}
+
+/// Reads the connection URL of an external database of `kind`.
+///
+/// # Errors
+///
+/// A message for the person who entered it.
+pub(crate) fn connection(kind: ResourceKind, text: &str) -> Result<Connection, String> {
+    let (schemes, port, example): (&[&str], u16, &str) = match kind {
+        ResourceKind::Mysql => (&["mysql"], 3306, "mysql://user:password@host:3306/database"),
+        _ => (
+            &["postgres", "postgresql"],
+            5432,
+            "postgres://user:password@host:5432/database",
+        ),
+    };
+    let wrong = || format!("expected a URL like {example}");
+    let url = url::Url::parse(text.trim()).map_err(|_| wrong())?;
+    if !schemes.contains(&url.scheme()) {
+        return Err(wrong());
+    }
+    let decode = |part: &str| {
+        percent_encoding::percent_decode_str(part)
+            .decode_utf8()
+            .map(std::borrow::Cow::into_owned)
+            .map_err(|_| wrong())
+    };
+    let host = url.host_str().filter(|h| !h.is_empty()).ok_or_else(wrong)?;
+    let database = decode(url.path().trim_start_matches('/'))?;
+    let user = decode(url.username())?;
+    if database.is_empty() || database.contains('/') || user.is_empty() {
+        return Err(format!(
+            "{}; the user and the database are required",
+            wrong()
+        ));
+    }
+    Ok(Connection {
+        host: host
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .to_owned(),
+        port: url.port().unwrap_or(port),
+        database,
+        user,
+        password: decode(url.password().unwrap_or_default())?,
+    })
+}
+
+/// The values of external databases, from their connection URLs (ADR-0073): host, port, database
+/// and user as variables, the password as a secret; an external PostgreSQL database's owner is the
+/// same role. Resources whose URL is not set yet are skipped (it is asked for as an input).
+async fn external(
+    state: &AppState,
+    (_, application, environment): (Uuid, Uuid, &str),
+    manifest: &Manifest,
+    present: &BTreeSet<String>,
+    audit: &(dyn Fn(&'static str) -> crate::audit::AuditEntry + Sync),
+) -> Result<BTreeMap<String, String>, PrepareError> {
+    let mut variables = BTreeMap::new();
+    for (resource, spec) in &manifest.resources {
+        let url_name = format!("{resource}-url");
+        if spec.provider != ResourceProvider::External
+            || !matches!(spec.kind, ResourceKind::Postgres | ResourceKind::Mysql)
+            || !present.contains(&url_name)
+        {
+            continue;
+        }
+        let vault = state.vault.as_ref().ok_or(PrepareError::NoVault)?;
+        let url =
+            crate::hosting::open_stored(state, vault, application, environment, &url_name).await?;
+        let c = connection(spec.kind, &url).map_err(|e| {
+            PrepareError::Missing(vec![crate::hosting::MissingInput {
+                kind: "secret",
+                name: url_name.clone(),
+                description: Some(e),
+            }])
+        })?;
+        let mut secrets = vec!["password"];
+        if spec.kind == ResourceKind::Postgres {
+            secrets.push("owner-password");
+            variables.insert(format!("{resource}-owner-user"), c.user.clone());
+        }
+        for suffix in secrets {
+            let name = format!("{resource}-{suffix}");
+            let current = if present.contains(&name) {
+                crate::hosting::open_stored(state, vault, application, environment, &name)
+                    .await
+                    .ok()
+            } else {
+                None
+            };
+            if current.as_deref() != Some(c.password.as_str()) {
+                crate::hosting::store_secret(
+                    state,
+                    vault,
+                    (application, environment, &name),
+                    &c.password,
+                    audit("application.secret.compute"),
+                )
+                .await?;
+            }
+        }
+        variables.insert(format!("{resource}-host"), c.host);
+        variables.insert(format!("{resource}-port"), c.port.to_string());
+        variables.insert(format!("{resource}-database"), c.database);
+        variables.insert(format!("{resource}-user"), c.user);
+    }
+    Ok(variables)
+}
+
+/// Hands requested PostgreSQL restores of an environment to its instances' workloads (ADR-0070).
+///
+/// # Errors
+///
+/// A store failure.
+pub(crate) async fn postgres_restores(
+    state: &AppState,
+    application: Uuid,
+    environment: &str,
+    services: &mut [opngw_core::workload::Workload],
+) -> Result<(), String> {
+    if !services.iter().any(|w| w.postgres_backup) {
+        return Ok(());
+    }
+    let restores = state
+        .databases
+        .postgres_restores(application)
+        .await
+        .map_err(|e| e.to_string())?;
+    for workload in services.iter_mut().filter(|w| w.postgres_backup) {
+        workload.postgres_restore = restores
+            .iter()
+            .find(|(env, resource, ..)| env == environment && *resource == workload.component)
+            .map(|(_, _, id, at)| opngw_core::workload::PostgresRestore {
+                id: id.to_string(),
+                at_ms: u64::try_from(at.unix_timestamp_nanos() / 1_000_000).unwrap_or(0),
+            });
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn connection_urls_of_external_databases() {
+        assert_eq!(
+            connection(
+                ResourceKind::Postgres,
+                "postgresql://app%40shop:p%2Fw@db.example.com/shop?sslmode=require"
+            ),
+            Ok(Connection {
+                host: "db.example.com".into(),
+                port: 5432,
+                database: "shop".into(),
+                user: "app@shop".into(),
+                password: "p/w".into(),
+            })
+        );
+        let mysql = connection(ResourceKind::Mysql, "mysql://root@[::1]:3307/legacy").unwrap();
+        assert_eq!((mysql.host.as_str(), mysql.port), ("::1", 3307));
+        assert_eq!(mysql.password, "");
+        for broken in [
+            "mysql://root:pw@host/db",
+            "postgres://host/db",
+            "postgres://user:pw@host/",
+            "not a url",
+        ] {
+            assert!(
+                connection(ResourceKind::Postgres, broken).is_err(),
+                "{broken}"
+            );
+        }
+    }
+
+    #[test]
+    fn names_of_resources() {
+        assert_eq!(
+            resource_name(["shop", "production", "files"], None),
+            "shop-production-files"
+        );
+        assert_eq!(
+            resource_name(["Shop", "PR_12", "files"], None),
+            "shop-pr-12-files"
+        );
+        let long = resource_name([&"a".repeat(63), "production", "files"], None);
+        assert_eq!(long, "a".repeat(63));
+        let suffixed = resource_name([&"a".repeat(63), "production", "files"], Some("1f2e3d"));
+        assert_eq!(suffixed, format!("{}-1f2e3d", "a".repeat(48)));
+        assert!(crate::storage::valid_bucket_name(&suffixed));
+    }
+}

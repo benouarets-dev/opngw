@@ -1,0 +1,545 @@
+//! Startup of the management API: store, WebAuthn, setup token, HTTP(S) listener.
+
+use std::convert::Infallible;
+use std::future::Future;
+use std::sync::{Arc, Mutex};
+
+use axum::Router;
+use hyper::body::Incoming;
+use hyper_util::rt::{TokioExecutor, TokioIo};
+use hyper_util::server::conn::auto;
+use hyper_util::server::graceful::GracefulShutdown;
+use hyper_util::service::TowerToHyperService;
+use rustls_pki_types::pem::PemObject;
+use rustls_pki_types::{CertificateDer, PrivateKeyDer};
+use tokio::net::TcpListener;
+use tokio::sync::watch;
+use tokio_rustls::TlsAcceptor;
+use tower::ServiceExt;
+use webauthn_rs::WebauthnBuilder;
+
+use crate::api::{self, AppState};
+use crate::auth::{Ceremonies, Token};
+use crate::config::{ControlConfig, TlsFiles};
+use crate::domain::Surface;
+use crate::store::{ConfigStore, SqliteStore, Store};
+use crate::sync::{self, Signer, SyncHub, SyncService};
+use opngw_pki::vault::Vault;
+
+/// Startup errors.
+#[derive(Debug, thiserror::Error)]
+pub enum StartError {
+    /// Database could not be opened or migrated.
+    #[error("database: {0}")]
+    Store(#[from] crate::store::StoreError),
+    /// WebAuthn relying party could not be configured.
+    #[error("webauthn: {0}")]
+    Webauthn(String),
+    /// TLS material is invalid.
+    #[error("tls: {0}")]
+    Tls(String),
+    /// The listener could not be bound.
+    #[error("cannot listen on {0}: {1}")]
+    Bind(std::net::SocketAddr, std::io::Error),
+    /// The snapshot signing key could not be loaded or created.
+    #[error("signing key: {0}")]
+    SigningKey(String),
+    /// The mail settings are invalid.
+    #[error("mail: {0}")]
+    Mail(String),
+    /// Declared setup keys, CA setup or the sync API certificate failed.
+    #[error("bootstrap: {0}")]
+    Bootstrap(String),
+}
+
+/// Application states of the two API surfaces (ADR-0017). Stores, signer, hub and vault are
+/// shared; origin, WebAuthn, ceremonies and the setup token belong to one surface.
+#[derive(Debug)]
+pub struct States {
+    /// Tenant console (public listener).
+    pub tenant: Arc<AppState>,
+    /// Platform console (private listener).
+    pub platform: Arc<AppState>,
+}
+
+fn webauthn(rp_id: &str, origin: &url::Url) -> Result<webauthn_rs::Webauthn, StartError> {
+    WebauthnBuilder::new(rp_id, origin)
+        .and_then(|b| b.rp_name("opngw").build())
+        .map_err(|e| StartError::Webauthn(e.to_string()))
+}
+
+/// Directory for tenant exports and imports: `transfers` next to a SQLite database file, else the
+/// system's temporary directory.
+fn transfer_dir(database: &str) -> std::path::PathBuf {
+    database
+        .strip_prefix("sqlite://")
+        .map(|p| p.split('?').next().unwrap_or(p))
+        .filter(|p| !p.is_empty() && *p != ":memory:")
+        .and_then(|p| {
+            std::path::Path::new(p)
+                .parent()
+                .map(std::path::Path::to_path_buf)
+        })
+        .map_or_else(std::env::temp_dir, |dir| dir.join("transfers"))
+}
+
+/// The vault of the PKI's master key, if the PKI is configured.
+fn vault(config: &ControlConfig) -> Result<Option<Arc<Vault>>, StartError> {
+    config
+        .pki
+        .as_ref()
+        .map(|pki| {
+            Vault::load_or_create(&pki.master_key)
+                .map(Arc::new)
+                .map_err(|e| StartError::SigningKey(e.to_string()))
+        })
+        .transpose()
+}
+
+/// The WebAuthn relying party id: configured, or the host of the public origin.
+fn rp_id(config: &ControlConfig) -> Result<String, StartError> {
+    match &config.rp_id {
+        Some(rp_id) => Ok(rp_id.clone()),
+        None => config
+            .public_origin
+            .host_str()
+            .map(str::to_owned)
+            .ok_or_else(|| StartError::Webauthn("public_origin has no host".into())),
+    }
+}
+
+/// Builds the application states: opens the store and prepares WebAuthn and the setup token.
+///
+/// # Errors
+///
+/// Returns an error if the database or the WebAuthn configuration is invalid.
+pub async fn state(config: &ControlConfig) -> Result<States, StartError> {
+    let store = Arc::new(SqliteStore::open(&config.database.url).await?);
+    let signer =
+        Arc::new(Signer::load_or_create(&config.signing_key).map_err(StartError::SigningKey)?);
+    tracing::info!(public_key = %signer.public_key(), "snapshot signing key loaded");
+    let hub =
+        Arc::new(SyncHub::new(store.latest_snapshot().await?).with_rollout(config.rollout.clone()));
+    let rp_id = rp_id(config)?;
+
+    let setup_token = if store.user_count().await? == 0 {
+        let token = Token::generate();
+        // Printed once: whoever can read the server log may set up the installation.
+        tracing::warn!(
+            setup_token = %token.secret,
+            "no users yet – open the platform console and complete the setup with this one-time token"
+        );
+        Some(token.secret)
+    } else {
+        None
+    };
+    let vault = vault(config)?;
+    let acme_wake = Arc::new(tokio::sync::Notify::new());
+    let mail = mailer(config)?;
+    let oidc = crate::sso::oidc::Client::default();
+    // One hub each for both surfaces: the tenant API wakes the nodes the sync API serves.
+    let runner_hub = Arc::<crate::runner::RunnerHub>::default();
+    let storage_hub = Arc::<crate::storage::StorageHub>::default();
+    let database_hub = Arc::<crate::databases::DatabaseHub>::default();
+    let make = |surface: Surface, origin: String, webauthn, setup_token| {
+        Arc::new(AppState {
+            config: store.clone(),
+            pki: store.clone(),
+            acme: store.clone(),
+            infrastructure: store.clone(),
+            secrets: store.clone(),
+            applications: store.clone(),
+            hosting: store.clone(),
+            github: store.clone(),
+            hosting_config: config.hosting.clone(),
+            runners: store.clone(),
+            runner_hub: Arc::clone(&runner_hub),
+            storage: store.clone(),
+            storage_hub: Arc::clone(&storage_hub),
+            databases: store.clone(),
+            database_hub: Arc::clone(&database_hub),
+            transfer: store.clone(),
+            transfer_dir: transfer_dir(&config.database.url),
+            acme_wake: Arc::clone(&acme_wake),
+            acme_enabled: config.acme.is_some(),
+            dns_webhooks: config
+                .acme
+                .as_ref()
+                .map_or_else(Vec::new, crate::config::AcmeConfig::webhook_prefixes),
+            acme_server: store.clone(),
+            sso: store.clone(),
+            realms: store.clone(),
+            realm_orgs: store.clone(),
+            realm_attributes: store.clone(),
+            realm_federation: store.clone(),
+            realm_ceremonies: api::login::Ceremonies::default(),
+            login: login_settings(config),
+            mail: mail.clone(),
+            scim: store.clone(),
+            oidc: oidc.clone(),
+            dns: Arc::new(crate::domains::SystemDns),
+            vault: vault.clone(),
+            pki_public_url: config
+                .pki
+                .as_ref()
+                .and_then(|p| p.public_url.as_ref())
+                .map(|u| u.as_str().trim_end_matches('/').to_owned()),
+            signer: Arc::clone(&signer),
+            hub: Arc::clone(&hub),
+            store: store.clone(),
+            webauthn,
+            ceremonies: Ceremonies::default(),
+            setup_token: Mutex::new(setup_token),
+            origin,
+            tenant_origin: config.origin(),
+            surface,
+            sessions: config.sessions.clone(),
+        })
+    };
+    Ok(States {
+        tenant: make(
+            Surface::Tenant,
+            config.origin(),
+            webauthn(&rp_id, &config.public_origin)?,
+            None,
+        ),
+        // The installation is set up in the platform console only.
+        platform: make(
+            Surface::Platform,
+            config.platform_origin(),
+            webauthn(&rp_id, &config.platform.public_origin)?,
+            setup_token,
+        ),
+    })
+}
+
+fn login_settings(config: &ControlConfig) -> api::login::LoginSettings {
+    let mut settings =
+        config
+            .login
+            .as_ref()
+            .map_or_else(Default::default, |l| api::login::LoginSettings {
+                enabled: true,
+                allow_localhost: l.allow_localhost,
+                oidc_upstream_hosts: l.oidc_upstream_hosts.clone(),
+                upstream: crate::gateway::LoginUpstream {
+                    targets: l.upstream.clone(),
+                    tls: l.upstream_tls,
+                    platform_routes: Vec::new(),
+                },
+            });
+    settings
+        .upstream
+        .platform_routes
+        .clone_from(&config.platform_routes);
+    settings
+}
+
+/// The queue of mails, if a mail server is configured.
+fn mailer(config: &ControlConfig) -> Result<Option<crate::mail::Mailer>, StartError> {
+    let Some(settings) = &config.mail else {
+        return Ok(None);
+    };
+    let smtp = crate::mail::Smtp::new(settings).map_err(StartError::Mail)?;
+    Ok(Some(crate::mail::Mailer::start(Arc::new(smtp))))
+}
+
+fn tls_acceptor(files: &TlsFiles) -> Result<TlsAcceptor, StartError> {
+    let tls = |e: &dyn std::fmt::Display| StartError::Tls(e.to_string());
+    let certs = CertificateDer::pem_file_iter(&files.cert)
+        .and_then(Iterator::collect::<Result<Vec<_>, _>>)
+        .map_err(|e| tls(&e))?;
+    let key = PrivateKeyDer::from_pem_file(&files.key).map_err(|e| tls(&e))?;
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let mut server = rustls::ServerConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .map_err(|e| tls(&e))?
+        .with_no_client_auth()
+        .with_single_cert(certs, key)
+        .map_err(|e| tls(&e))?;
+    server.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    Ok(TlsAcceptor::from(Arc::new(server)))
+}
+
+fn auto_acceptor(cert: Arc<crate::bootstrap::SyncCert>) -> TlsAcceptor {
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let builder = match rustls::ServerConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13])
+    {
+        Ok(builder) => builder,
+        Err(_) => rustls::ServerConfig::builder(),
+    };
+    let mut server = builder.with_no_client_auth().with_cert_resolver(cert);
+    server.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    TlsAcceptor::from(Arc::new(server))
+}
+
+/// Background jobs of the control plane: staged rollouts, audit checkpoints, retention, log
+/// export and the ACME client.
+fn spawn_jobs(
+    state: &Arc<AppState>,
+    config: &ControlConfig,
+    stop_rx: &watch::Receiver<bool>,
+) -> Vec<tokio::task::JoinHandle<()>> {
+    let mut jobs = vec![
+        tokio::spawn(crate::sync::rollout(
+            Arc::clone(&state.hub),
+            Arc::clone(&state.config),
+            stop_rx.clone(),
+        )),
+        tokio::spawn(crate::audit::run_checkpoints(
+            Arc::clone(&state.store),
+            Arc::clone(&state.signer),
+            stop_rx.clone(),
+        )),
+        tokio::spawn(crate::retention::run(
+            Arc::clone(&state.config),
+            stop_rx.clone(),
+        )),
+        tokio::spawn(crate::export::run(Arc::clone(state), stop_rx.clone())),
+        tokio::spawn(crate::hosting::run(Arc::clone(state), stop_rx.clone())),
+        tokio::spawn(api::login::run_purge(
+            Arc::clone(&state.realms),
+            stop_rx.clone(),
+        )),
+    ];
+    if let Some(acme) = config.acme.clone() {
+        jobs.push(tokio::spawn(crate::acme::run(
+            Arc::clone(state),
+            acme,
+            stop_rx.clone(),
+        )));
+    }
+    jobs
+}
+
+/// Where nodes ship backups (ADR-0067, ADR-0069): `[hosting] backup_endpoint` with the vault.
+fn backup_target(state: &AppState) -> Option<crate::databases::BackupTarget> {
+    state
+        .hosting_config
+        .as_ref()
+        .and_then(|h| h.backup_endpoint.clone())
+        .zip(state.vault.clone())
+        .map(|(endpoint, vault)| crate::databases::BackupTarget {
+            endpoint,
+            storage: Arc::clone(&state.storage),
+            vault,
+        })
+}
+
+/// The sync API with the runner (ADR-0053), storage (ADR-0061) and database (ADR-0065) APIs next
+/// to it.
+fn sync_service(state: &Arc<AppState>) -> SyncService {
+    SyncService::new(
+        Arc::clone(&state.config),
+        Arc::clone(&state.hub),
+        Arc::clone(&state.signer),
+    )
+    .with_login(state.login.upstream.clone())
+    .with_pki_opt(state.vault.clone().map(|vault| crate::sync::NodePki {
+        store: Arc::clone(&state.pki),
+        vault,
+        revocation: crate::api::revocation_urls(
+            state.pki_public_url.as_deref(),
+            crate::api::TENANT_CA,
+        ),
+        acme: Arc::clone(&state.acme),
+    }))
+    .with_runner(
+        crate::runner::RunnerService::new(
+            Arc::clone(&state.config),
+            Arc::clone(&state.runners),
+            Arc::clone(&state.runner_hub),
+            Arc::clone(&state.signer),
+        )
+        .with_secrets(Arc::clone(&state.hosting), state.vault.clone())
+        .with_backup(backup_target(state)),
+    )
+    .with_storage(
+        crate::storage::StorageService::new(
+            Arc::clone(&state.config),
+            Arc::clone(&state.storage),
+            Arc::clone(&state.storage_hub),
+            state.vault.clone(),
+        )
+        .with_quota(
+            state
+                .hosting_config
+                .as_ref()
+                .and_then(|h| h.storage_quota_bytes),
+        ),
+    )
+    .with_databases(
+        crate::databases::DatabaseService::new(
+            Arc::clone(&state.config),
+            Arc::clone(&state.databases),
+            Arc::clone(&state.database_hub),
+        )
+        .with_backup(backup_target(state)),
+    )
+}
+
+/// Serves the tenant and the platform API until `shutdown` completes.
+///
+/// # Errors
+///
+/// Returns an error if TLS material is invalid or a listener cannot be bound.
+pub async fn serve(
+    config: &ControlConfig,
+    states: States,
+    shutdown: impl Future<Output = ()>,
+) -> Result<(), StartError> {
+    let state = &states.platform;
+    let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+    crate::bootstrap::run(config, state)
+        .await
+        .map_err(StartError::Bootstrap)?;
+    let mut renew_task = None;
+    let sync_task = if let Some(sync_config) = &config.sync {
+        let acceptor = if let Some(files) = &sync_config.tls {
+            tls_acceptor(files)?
+        } else {
+            let cert = crate::bootstrap::SyncCert::new(state, sync_config)
+                .await
+                .map_err(StartError::Bootstrap)?;
+            renew_task = Some(tokio::spawn(Arc::clone(&cert).renew(
+                Arc::clone(state),
+                sync_config.clone(),
+                stop_rx.clone(),
+            )));
+            auto_acceptor(cert)
+        };
+        let listener = TcpListener::bind(sync_config.address)
+            .await
+            .map_err(|e| StartError::Bind(sync_config.address, e))?;
+        tracing::info!(address = %sync_config.address, "sync API listening");
+        let service = sync_service(state);
+        Some(tokio::spawn(sync::serve(
+            listener,
+            acceptor,
+            service,
+            stop_rx.clone(),
+        )))
+    } else {
+        tracing::warn!("no [sync] section: deployments are stored but not distributed to nodes");
+        None
+    };
+
+    let jobs = spawn_jobs(state, config, &stop_rx);
+
+    let tenant = listen(
+        config.listener.address,
+        config.listener.tls.as_ref(),
+        "tenant",
+    )
+    .await?;
+    let platform = listen(
+        config.platform.address,
+        config.platform.tls.as_ref(),
+        "platform",
+    )
+    .await?;
+    let login_task = spawn_login(config, &states.tenant, &stop_rx).await?;
+    let tenant_task = tokio::spawn(serve_http(
+        tenant.0,
+        tenant.1,
+        api::router(Arc::clone(&states.tenant)),
+        stop_rx.clone(),
+    ));
+    let platform_task = tokio::spawn(serve_http(
+        platform.0,
+        platform.1,
+        api::router(Arc::clone(&states.platform)),
+        stop_rx,
+    ));
+
+    shutdown.await;
+    let _ = stop_tx.send(true);
+    let _ = tenant_task.await;
+    let _ = platform_task.await;
+    if let Some(task) = login_task {
+        let _ = task.await;
+    }
+    if let Some(task) = renew_task {
+        task.abort();
+    }
+    for job in jobs {
+        job.abort();
+    }
+    if let Some(task) = sync_task {
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), task).await;
+    }
+    tracing::info!("management API stopped");
+    Ok(())
+}
+
+/// The sign-in API of user directories, if it is configured.
+async fn spawn_login(
+    config: &ControlConfig,
+    state: &Arc<AppState>,
+    stop_rx: &watch::Receiver<bool>,
+) -> Result<Option<tokio::task::JoinHandle<()>>, StartError> {
+    let Some(login) = &config.login else {
+        return Ok(None);
+    };
+    let (listener, acceptor) = listen(login.address, login.tls.as_ref(), "login").await?;
+    Ok(Some(tokio::spawn(serve_http(
+        listener,
+        acceptor,
+        api::login::router(Arc::clone(state)),
+        stop_rx.clone(),
+    ))))
+}
+
+async fn listen(
+    address: std::net::SocketAddr,
+    tls: Option<&TlsFiles>,
+    surface: &'static str,
+) -> Result<(TcpListener, Option<TlsAcceptor>), StartError> {
+    let acceptor = tls.map(tls_acceptor).transpose()?;
+    let listener = TcpListener::bind(address)
+        .await
+        .map_err(|e| StartError::Bind(address, e))?;
+    tracing::info!(%address, tls = acceptor.is_some(), surface, "management API listening");
+    Ok((listener, acceptor))
+}
+
+/// Accepts connections for one API surface until `stop` is set, then drains them (at most 30 s).
+async fn serve_http(
+    listener: TcpListener,
+    acceptor: Option<TlsAcceptor>,
+    app: Router,
+    mut stop: tokio::sync::watch::Receiver<bool>,
+) {
+    let graceful = GracefulShutdown::new();
+    let builder = auto::Builder::new(TokioExecutor::new());
+    loop {
+        let (stream, _) = tokio::select! {
+            accepted = listener.accept() => match accepted {
+                Ok(accepted) => accepted,
+                Err(_) => continue,
+            },
+            _ = stop.changed() => break,
+        };
+        let app = app.clone();
+        let builder = builder.clone();
+        let acceptor = acceptor.clone();
+        let watcher = graceful.watcher();
+        tokio::spawn(async move {
+            let service = TowerToHyperService::new(
+                app.map_request(|r: hyper::Request<Incoming>| r.map(axum::body::Body::new))
+                    .map_err(|e: Infallible| match e {}),
+            );
+            if let Some(acceptor) = acceptor {
+                if let Ok(tls) = acceptor.accept(stream).await {
+                    let conn = builder.serve_connection(TokioIo::new(tls), service);
+                    let _ = watcher.watch(conn.into_owned()).await;
+                }
+            } else {
+                let conn = builder.serve_connection(TokioIo::new(stream), service);
+                let _ = watcher.watch(conn.into_owned()).await;
+            }
+        });
+    }
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(30), graceful.shutdown()).await;
+}

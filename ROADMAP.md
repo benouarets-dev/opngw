@@ -1,0 +1,672 @@
+# Roadmap
+
+> Progress tracker for the milestones in [PLAN.md §11](PLAN.md#11-milestones).
+> Tick an item (`[x]`) in the same commit that completes it. A milestone is done when all items and its
+> outcome are ticked and `scripts/check.sh` passes.
+>
+> Last updated: 2026-11-30
+
+| Milestone | Status |
+|---|---|
+| [M0 – Foundation](#m0--foundation) | 🟢 done (12/12) |
+| [M1 – Gateway MVP](#m1--gateway-mvp) | 🟡 in progress (11/12) |
+| [M2 – Control plane & console basics](#m2--control-plane--console-basics) | 🟢 done (15/15) |
+| [M3 – Authentication & identity header](#m3--authentication--identity-header) | 🟢 done (9/9) |
+| [M4 – PKI, mTLS & ACME](#m4--pki-mtls--acme) | 🟢 done (12/12) |
+| [M5 – Protection features & WAF core](#m5--protection-features--waf-core) | 🟢 done (16/16) |
+| [M6 – Cluster, HA & provisioning](#m6--cluster-ha--provisioning) | 🟡 in progress (13/17) |
+| [M7 – API versioning & traffic management](#m7--api-versioning--traffic-management) | 🟢 done (13/13) |
+| [M8 – Logging, audit & GDPR](#m8--logging-audit--gdpr) | 🟢 done (9/9) |
+| [M9 – Enterprise identity](#m9--enterprise-identity) | 🟢 done (10/10) |
+| [M10 – Hardening & release 1.0](#m10--hardening--release-10) | 🟡 in progress (8/10) |
+| [M11 – Advanced WAF & API protection](#m11--advanced-waf--api-protection) | 🟢 done |
+| [M12 – Bot management & DDoS](#m12--bot-management--ddos) | 🟢 done |
+| [M13 – Edge delivery & programmability](#m13--edge-delivery--programmability) | 🟢 done |
+| [M14 – Zero Trust access & DNS (optional)](#m14--zero-trust-access--dns-optional) | 🟢 done |
+| [M15 – Infrastructure providers & internal DNS](#m15--infrastructure-providers--internal-dns) | 🟡 in progress |
+| [M16 – Kubernetes](#m16--kubernetes) | ⚪ not started |
+| [M17 – User directory](#m17--user-directory) | 🟢 done |
+| [M18 – Application hosting](#m18--application-hosting) | 🟡 in progress (5/21) |
+| [M19 – Data services](#m19--data-services) | 🟡 in progress (4/12) |
+| [M20 – Enterprise SSO for applications](#m20--enterprise-sso-for-applications) | ⚪ not started |
+| [M21 – Usage & billing](#m21--usage--billing) | ⚪ not started |
+| [M22 – Managed DNS & outbound mail](#m22--managed-dns--outbound-mail) | ⚪ not started |
+| [Later](#later) | ⚪ not started |
+
+Legend: ⚪ not started · 🟡 in progress · 🟢 done
+
+---
+
+## M0 – Foundation
+
+- [x] Monorepo layout: Cargo workspace (`crates/`), `console/`, `docs/`, `deploy/`, `scripts/`
+- [x] Console scaffolded (`pnpm dlx shadcn@latest init --name console`, Next.js + shadcn/ui + Tailwind)
+- [x] All crates from PLAN §12 created (placeholders, `opngw-core` with first types and tests)
+- [x] `scripts/check.sh`: fmt, clippy, tests, `cargo deny`, `cargo audit`, console lint/typecheck/build,
+      secret scan
+- [x] `scripts/clean.sh`, called at the end of `check.sh`
+- [x] ADR template (`docs/adr/0000-template.md`)
+- [x] First ADRs for PLAN §2 (ADR-0001 … ADR-0006)
+- [x] Spike D2 – proxy foundation, decision recorded in ADR-0007 (hyper + tower + rustls)
+- [x] Threat model v0 (`docs/security/threat-model.md`)
+- [x] `README.md`, `PLAN.md`, `SECURITY.md`, `CONTRIBUTING.md`, `LICENSE`
+- [x] All docs and code in English
+- [x] **Outcome:** buildable skeleton, gates pass locally
+
+## M1 – Gateway MVP
+
+- [x] HTTP/1.1 + HTTP/2 on hyper + tower + rustls (ADR-0007)
+- [x] Explicit limits: header/body size, buffers, HTTP/2 windows, concurrent streams, connections,
+      timeouts (ADR-0007)
+- [x] TLS 1.3 with static certificates (TLS 1.2 opt-in)
+- [x] Routing by host + prefix (exact > wildcard > any host, longest prefix, segment boundaries)
+- [x] Target pools with round robin
+- [x] Active health checks with hysteresis (healthy → unhealthy → probation → healthy)
+- [x] Configuration from file (TOML, schema in `opngw-core`, ADR-0008)
+- [x] Prometheus metrics (`/metrics` on the admin endpoint)
+- [x] Structured logs (JSON access log without IP, path or query)
+- [x] Fuzzing gate for config and routing parsers in `scripts/check.sh`
+- [ ] Benchmark (throughput, p99, memory under load) on Linux with a separate load generator
+- [x] **Outcome:** a gateway forwards `/auth` and `/users` to different targets
+      (`crates/opngw-gateway/tests/gateway.rs`)
+
+## M2 – Control plane & console basics
+
+- [x] `opngw-control` (axum) with SQLite and migrations
+- [x] OpenAPI specification of the management API (`/api/v1/openapi.json`, utoipa)
+- [x] Organizations, tenants, users, memberships
+- [x] RBAC (permissions, roles as bundles); console: organization roles, tenant access per member,
+      members page per tenant (2026-11-24)
+- [x] Local sign-in with passkeys (WebAuthn, user verification = MFA), sessions, invitations (ADR-0009)
+- [x] Recovery codes for lost passkeys (instead of TOTP, see ADR-0009)
+- [x] Console: sidebar, tenant switcher, light/dark mode (server-first: Server Components + Server Actions)
+- [x] Console: i18n (DE/EN)
+- [x] Console: CRUD for APIs, routes and targets, deploy and rollback
+- [x] Gateway configuration API: APIs, pools, routes (draft), deploy and rollback per tenant
+- [x] Sync API: signed snapshots, ACK/NACK, resume after disconnect, live activation in the gateway,
+      persisted last snapshot (ADR-0010)
+- [x] Sync API: deltas instead of full snapshots (signature over the rebuilt bytes, ADR-0010 addendum)
+- [x] Rollout status in the console
+- [x] Audit log for changes (hash chain, sign-in history, verification endpoint)
+- [x] **Outcome:** create routes in the console → gateway picks them up live
+      (`crates/opngw-gateway/tests/sync.rs`; browser walkthrough in Chrome with a virtual passkey
+      authenticator on 2026-11-22: setup, node, pool/API/route, deploy, rollout in sync, traffic,
+      sign-out/in, DE/EN, dark mode; rendering checked in WebKit/Safari)
+
+## M3 – Authentication & identity header
+
+- [x] API keys (SHA-256 hash, scopes, expiry, rotation with overlap, live revocation)
+- [x] OAuth/OIDC JWT validation (JWKS cache, RS256/ES256/EdDSA, iss/aud/exp/scopes) per route
+- [x] OAuth token introspection (RFC 7662) for opaque tokens (secret sealed, delivered over the sync API, ADR-0011 addendum)
+- [x] Public routes, default-deny (rejected at load/deploy/save, 401 at runtime)
+- [x] Signed identity header (JWS EdDSA, per-node keys, JWKS at `/.well-known/opngw/jwks.json`)
+- [x] Reference verifier for targets (`opngw-identity` crate, guide for Rust/Node/Python)
+- [x] Console: API keys, directories, route access rules
+- [x] Fuzzing gate for the JWT parser
+- [x] **Outcome:** protected and public routes, targets receive a verifiable identity
+      (`crates/opngw-gateway/tests/gateway.rs` with the reference verifier; browser walkthrough:
+      default-deny 401, API key created in the console works without redeploy, JWKS served)
+
+## M4 – PKI, mTLS & ACME
+
+- [x] Root/intermediate CAs (root → infrastructure + tenant mTLS), sealed CA keys (ADR-0012)
+- [x] Certificate profiles and formats (server, client, node; PEM, DER, bundle, PKCS#12)
+- [x] CRL per CA (public endpoint)
+- [x] Offline root (PKCS#12 export, long-lived root CRL, verified re-import)
+- [x] OCSP responder (signed by the issuing CA, POST and GET binding, ADR-0012 addendum)
+- [x] mTLS gateway ↔ target (TLS 1.3, node client certificate via CSR over the sync API, renewal)
+- [x] Node identities for edge ↔ gateway (SPIFFE node certificates, edge listener, membership from the snapshot; setup keys in M6)
+- [x] ACME client: HTTP-01 ordered by the control plane, SNI selection, auto-renewal (ADR-0013)
+- [x] ACME TLS-ALPN-01 and DNS-01 (Cloudflare and webhook providers, wildcards, ADR-0018)
+- [x] Internal ACME server for targets (EAB, authorization by pool policy, ADR-0014)
+- [x] Console: certificate management, expiry overview, CA setup, mTLS option for pools
+- [x] **Outcome:** end-to-end encrypted path, no manually renewed certificates
+      (`edge_and_gateway_authenticate_with_node_identities`: edge → gateway → target with node
+      identities and the gateway's client certificate; ACME, node and client certificates renew
+      automatically)
+
+## M5 – Protection features & WAF core
+
+- [x] Rate limiting (local, sliding window, per IP / credential / route), `RateLimit` headers (ADR-0015)
+- [x] Quotas (day/month) with central counting (soft limit, ADR-0015 addendum)
+- [x] Rate limiting rules (conditions and keys as WAF expressions, ADR-0015 addendum)
+- [x] Bot detection (heuristics, JA4, verified bots, PoW challenge) (ADR-0021)
+- [x] Spam heuristics (honeypot, duplicates, bursts, reputation; ADR-0020 addendum)
+- [x] Spike D14: expression language for custom rules (own typed language, 115 ns vs. 65 µs with CEL, ADR-0019)
+- [x] WAF engine: linear-time matching, CPU/memory budget per request, evaluation phases (ADR-0020)
+- [x] Managed ruleset v1: SQLi, XSS, command injection, path traversal/LFI, SSRF, protocol violations
+- [x] Custom rules with expressions (block, challenge, log, skip, rate limit, set header), named
+      lists, two phases (before/after authentication), part of the draft
+- [x] Monitor/block mode, exceptions per route/parameter/rule, security events (log + metric)
+- [x] OpenAPI request validation (positive security, ADR-0020 addendum)
+- [x] IP, ASN and country rules, size and connection limits (GeoIP `.mmdb`, ADR-0019/0007 addenda)
+- [x] Console: WAF rules, exceptions, security events (events reported over the sync API, kept 14 days)
+- [x] Console: sticky banner at the bottom while the tenant has undeployed changes – *Deploy* and
+  *Discard* (reset the draft to the deployed revision)
+- [x] Fuzzing gate for the WAF parsers in `scripts/check.sh` (`expr`, `waf`)
+- [x] **Outcome:** the gateway fends off typical attacks; false positives can be fixed via exceptions
+
+## M6 – Cluster, HA & provisioning
+
+- [x] `opngw-edge` (mode per D3), DNS round robin operation
+- [x] Trusted proxies for `X-Forwarded-*` (gateway behind edge or an HTTP-mode load balancer)
+- [x] PROXY protocol v2 on the listener (external TCP load balancers, e.g. Hetzner LB), edge tier optional (D17)
+- [x] Health-based gateway selection
+- [x] Regions and regional synchronization (D5) incl. distributed rate limits
+- [x] Setup keys and automatic node join
+- [x] Guided setup split by surface: platform console handles CA and first node via setup key;
+  tenant console guides pool → API → route → deploy → test request without exposing installation details.
+- [x] Node certificate rotation
+- [ ] PostgreSQL as second backend, tests against both backends
+- [ ] Highly available control plane
+- [ ] SQLite → PostgreSQL migration tool
+- [x] Staged rollout by region in the sync API (canary regions, bake time, halt on NACK, ADR-0027)
+- [ ] Sync API with multiple control plane instances (needs PostgreSQL, deferred on request)
+- [x] Binaries as hardened systemd services, deb/rpm packages and tarballs
+- [x] Docker images (distroless, signed, SBOM)
+- [x] Compose examples for single node and cluster
+- [x] **Outcome:** a cluster of 3 edge nodes and 2 regions scales via `docker compose up --scale`
+      (`deploy/compose/cluster/smoke.sh`)
+
+## M7 – API versioning & traffic management
+
+- [x] Versions with lifecycle, default path → latest stable version
+- [x] Version selection via path and header
+- [x] `Deprecation`/`Sunset` headers, `410 Gone`
+- [x] Usage statistics per version
+- [x] Timeouts, retries, circuit breaker
+- [x] Slow start after probation (weighted balancing)
+- [x] Rewrites, CORS
+- [x] WebSockets, gRPC
+- [x] OpenAPI import
+- [x] Declarative configuration (`opngw config apply`)
+- [x] Gateway clients can select a deployed API version with `?api-version={name}`; opngw strips the selector before forwarding and rejects duplicate or conflicting selectors.
+- [x] Management API versions use `?api-version=1` on stable `/api/…` paths; retain `/api/v1/…` for client migration.
+- [x] **Outcome:** multiple API versions in parallel, plannable retirement of old versions
+      (sunset → 410 without a deployment; test `m7_outcome_versions_run_in_parallel_and_retire_on_plan`)
+
+## M8 – Logging, audit & GDPR
+
+- [x] Traffic log with IP pseudonymization (ADR-0036: /24 and /48 on the gateway, 14 days)
+- [x] Audit log with hash chain, signed checkpoints and verifiable export (ADR-0037, `opngw audit verify`)
+- [x] Retention periods per tenant, deletion jobs with evidence (ADR-0038: hourly, audit record per deletion)
+- [x] Data export/deletion (GDPR Art. 15/17) – accounts and API keys, self-service and on request (ADR-0039)
+- [x] Export via OTLP/syslog/webhook (ADR-0040: per tenant, signed webhooks, RFC 5424 over TLS, OTLP/HTTP)
+- [x] Log view in the console (traffic log with filters in the URL; security events link to it)
+- [x] Real-time metrics and dashboards over WebSockets (per tenant, route, node; ADR-0041)
+- [x] Region pinning for logs – data region per tenant: traffic served and logs kept in the region, queried and exported from there (ADR-0042)
+- [x] **Outcome:** GDPR-compliant operation out of the box, documented TOMs (`docs/compliance/`)
+
+## M9 – Enterprise identity
+
+- [x] Single super admin (normally the first account), transferable; platform admins beside it
+- [x] Platform IdP for platform admins; enforce with passkey fallback link (OIDC, ADR-0016)
+- [x] Tenant IdPs; sign-in by email; enforce per user, for new members or for all members (OIDC)
+- [x] SAML 2.0 for platform and tenant IdPs (D18: own strict signature verifier, `opngw-saml`, ADR-0047)
+- [x] Persistent browser sessions ("stay signed in"), active sessions per user with revoke
+- [x] Separate platform console and platform API listener (private network), surface-bound sessions (ADR-0017)
+- [x] Domain verification (DNS TXT), just-in-time members (ADR-0043)
+- [x] Group → role mapping (ADR-0045)
+- [x] SCIM 2.0 (users and groups per tenant identity provider, ADR-0046)
+- [x] **Outcome:** organizations connect their directory, users are managed automatically (browser
+      walkthrough on 2026-11-24: person provisioned by SCIM, role by group, signed in with SAML, cut off on
+      deactivation)
+
+## M10 – Hardening & release 1.0
+
+- [x] Final threat model (`docs/security/threat-model.md`, v1.0 with component DFDs, D13 BFF assessment, M0–M9 & M17 STRIDE matrix)
+- [ ] External penetration test
+- [x] Fuzzing campaign (`scripts/fuzz-campaign.sh`, all 9 libFuzzer targets verified with zero crashes; `docs/security/fuzzing-campaign.md`)
+- [x] ISO 27001/NIS2/CRA mapping in `docs/compliance/` (`docs/compliance/iso27001-nis2-mapping.md`)
+- [x] Load and chaos tests (node, region and control plane failure; `crates/opngw-gateway/tests/sync.rs`)
+- [x] Backup/restore tests, upgrade path (`SqliteStore::backup`, `opngw-control --backup`, `crates/opngw-control/tests/backup_restore.rs`)
+- [x] Reproducible signed releases (D11; `scripts/release.sh`, deterministic `scripts/package.sh`, CycloneDX SBOM, `scripts/images.sh`)
+- [x] Complete operations and user documentation (`docs/guides/operations.md`, `docs/guides/getting-started.md`)
+- [x] Agent skills with starters, checked against the code (ADR-0044; `npx skills`, `pnpm dlx skills`,
+      `uvx`); publishing to PyPI comes with the release
+- [ ] **Outcome:** release 1.0
+
+## M11 – Advanced WAF & API protection
+
+- [x] OWASP CRS import (SecLang subset), anomaly scoring, paranoia levels
+  - [x] Inbound anomaly scoring and paranoia levels
+  - [x] Bounded phase-one SecLang loader for request metadata
+  - [x] Activate compiled rules per route in the gateway
+  - [x] Review upstream compatibility and document unsupported rule semantics
+  - [x] Import and verify the two-rule protocol subset from OWASP CRS v4.25.2
+  - [x] Configure imported rules through the control plane
+- [x] Rule simulation against sampled traffic before activation
+  - [x] Pure bounded simulation & baseline-diff engine (`opngw-waf::simulate`) for custom rules, managed WAF + exceptions, and route CRS
+  - [x] Privacy-minimized in-memory gateway traffic sampler (`opngw-proxy::sampler`) queried over the Sync `Queries` stream (`kind = "traffic_samples"`, respects region pinning)
+  - [x] Read-only simulation API (`POST /api/v1/tenants/{tenant}/firewall/simulate`) supporting live gateway samples and caller-supplied samples with deployed-vs-draft impact diff
+- [x] Response inspection: sensitive data detection and masking
+  - [x] Pure bounded linear-time response detector & masker (`opngw-waf::response`) for Luhn+IIN credit cards, ISO 13616 MOD-97 IBANs, PEM private keys, credentials/DB URI passwords, JWTs, and backend stack traces
+  - [x] Gateway response pipeline (`opngw-proxy`) with bounded buffering (`PrefixedBody` streaming overflow fallback), `off`/`monitor`/`mask`/`block` modes, `WafException` support (`response.<detector>`), binary/compressed bypass, and secret-free security events
+  - [x] Control-plane persistence (SQLite migration `0051_response_inspection.sql`), `GET/PUT /api/v1/tenants/{tenant}/firewall/waf`, declarative export/apply, and signed snapshot deployment
+- [x] Leaked-credential checks (local hash list)
+  - [x] Offline compact sorted SHA-1 (HIBP Pwned Passwords) and SHA-256 hash index + form/JSON/HTTP Basic password checker (`opngw-waf::leaked`), never logging plaintext values
+  - [x] Gateway local `[leaked_credentials]` hash file store (`opngw-proxy::leaked`) with lock-free `O(log n)` lookup and 60 s hot reload; `off`/`monitor`/`flag` (`X-Opngw-Leaked-Credential: 1`, stripped from client input)/`block` (403) modes on configured sign-in paths
+  - [x] Control-plane persistence (SQLite migration `0052_leaked_credentials.sql`), `GET/PUT /api/v1/tenants/{tenant}/firewall/waf`, declarative export/apply, and signed snapshot deployment
+- [x] API discovery and schema learning, abuse sequence detection
+  - [x] Path templating, query type inference, structural JSON schema learner (types only, no values), and OpenAPI 3.1.0 exporter (`opngw-waf::discovery`) directly compilable by `opngw-waf::openapi`
+  - [x] Bounded in-memory gateway discovery store (`opngw-proxy::discovery`) queried via Sync `Queries` (`kind = "api_discovery"`, respects region pinning) and control-plane endpoints `GET /api/v1/tenants/{tenant}/apis/discovery` (with shadow-endpoint detection) & `GET /api/v1/tenants/{tenant}/apis/discovery/schema`
+  - [x] Multi-step abuse sequence detection (`opngw-waf::sequence`, `opngw-proxy::sequence::SequenceTracker`, `WafConfig.sequences`, SQLite migration `0053_waf_sequences.sql`) supporting ordered `(method, path_prefix, status)` steps within sliding windows and `log`/`block`/`rate_limit` actions
+- [x] Client certificates (mTLS) for API consumers
+  - [x] Route access rule `access.mtls = { subjects: [...] }` (`opngw-core::auth::MtlsRule`), standalone or combined with `api_key`/`oauth`, plus static `[listener.tls] client_ca` support
+  - [x] Dynamic optional public-listener mTLS verifier (`opngw-proxy::mtls::ConsumerClients`) with per-tenant CA isolation, subject allowlist matching, instant revocation via signed snapshots, and signed `X-Opngw-Identity` (`auth_method = "mtls"`)
+  - [x] Control-plane PKI integration (`client_trust` in `RoutingSnapshot`, live snapshot republish on client certificate issue and revoke)
+- [x] Client-side script monitoring (CSP reports, script inventory)
+  - [x] Pure CSP report parser (legacy `application/csp-report` + Reporting API `application/reports+json`), `Content-Security-Policy-Report-Only` builder, URL query/fragment sanitizer, and passive HTML `<script>` + SRI extractor (`opngw-waf::scripts`)
+  - [x] Gateway collector (`POST /.well-known/opngw/csp-report`), automatic HTML `Content-Security-Policy-Report-Only` injection & passive script scanning, bounded in-memory inventory (`opngw-proxy::scripts`), and Sync `Queries` RPC (`kind = "script_inventory"`)
+  - [x] Control-plane persistence (`WafConfig.script_monitoring`, SQLite migration `0054_script_monitoring.sql`), declarative export/apply, and `GET /api/v1/tenants/{tenant}/security/scripts` inventory API
+- [x] **Outcome:** WAF on par with managed WAF services, API-specific protection
+
+## M12 – Bot management & DDoS
+
+- [x] Bot score from fingerprints and behavior
+  - [x] Pure behavioral scoring extension (`opngw-waf::bot::Behavior`, `score_with_behavior`) combining request rate, 4xx error ratio, path enumeration, JA4/UA rotation, robotic cadence regularity, and cookieless bursts with header/TLS fingerprints
+  - [x] Bounded privacy-minimized per-client behavioral tracker (`opngw-proxy::bot::BotTracker`) hashing paths, JA4, and User-Agent values over a 60 s sliding window and feeding combined scores into `bot.score` rules and adaptive DDoS evaluation
+- [x] Challenge page (own proof of work, accessible fallback, no third-party CAPTCHA)
+  - [x] Accessible no-JavaScript / WebCrypto-unavailable fallback inside `opngw-proxy::challenge` (`<details open>` collapsed when JS runs, semantic `<label>` + `aria-live="polite"`, honeypot, minimum dwell time, deterministic signed seed verification, and single-use `UsedChallenges` replay guard)
+  - [x] Configurable PoW difficulty (`issue_with_difficulty`, `ELEVATED_DIFFICULTY = 18`) for adaptive surge escalation without third-party CAPTCHAs
+- [x] Adaptive L7 DDoS mitigation at edge and gateway
+  - [x] Per-scope 10 s sliding window + EWMA baseline tracker (`opngw-proxy::ddos::AdaptiveDdos`, `EdgeDdosPolicies`) with frozen baseline during attacks and hysteresis recovery
+  - [x] Enforced at both `opngw-edge` (absorbs non-browser/excess floods with `429` + `Retry-After` before forwarding to gateways, honors cluster `opngw_clearance` cookies) and `opngw-gateway` (`monitor` / `mitigate` with `challenge` or `block`, `ddos:adaptive` security events, `opngw_ddos_mitigations_total` metrics)
+  - [x] Control-plane persistence (`WafConfig.ddos`, SQLite migration `0055_ddos.sql`), declarative export/apply, and signed snapshot deployment
+- [x] Waiting room for traffic peaks
+  - [x] Per-route waiting room engine (`opngw-proxy::waiting_room::WaitingRooms`) enforcing `max_active_users`, `new_users_per_minute`, sliding `session_ttl_seconds`, and strict FIFO ordering via signed Ed25519 `opngw_wr` cookies
+  - [x] Accessible auto-refreshing HTML waiting room (`503` + `Retry-After` + `<meta http-equiv="refresh">` + strict CSP) for browsers, JSON status for API clients, and Prometheus gauges (`opngw_waiting_room_active`, `opngw_waiting_room_queued`)
+  - [x] Control-plane persistence (`RouteConfig.waiting_room`, SQLite migration `0056_waiting_room.sql`), declarative export/apply, and signed snapshot deployment
+- [x] **Outcome:** volumetric and automated abuse is absorbed before it reaches the targets
+
+## M13 – Edge delivery & programmability
+
+- [x] Response caching (tenant-isolated), purge API, tiered cache
+  - [x] Strictly tenant-isolated in-memory HTTP response cache (`opngw-proxy::cache::ResponseCache`, 64 MiB bounded LRU) honoring `Cache-Control` (`s-maxage`, `max-age`, `private`, `no-store`, `no-cache`), `Set-Cookie`, `Vary`, `ETag`/`If-None-Match` (`304`), `Cache-Tag`/`Surrogate-Key`, `Age`/`X-Opngw-Cache`, and `stale-while-error` fallback
+  - [x] Two-tier caching across `opngw-edge` (L1, `EDGE-HIT`) and `opngw-gateway` (L2, `HIT`) configured per route (`RouteConfig.cache`, SQLite migration `0057_route_cache.sql`, declarative export/apply, signed snapshots)
+  - [x] Instant cluster-wide tenant-isolated purge API (`POST /api/v1/tenants/{tenant}/cache/purge`) supporting `all`, exact paths, prefix wildcards, tags, and host filters broadcast to all edge and gateway nodes over the Sync `Queries` stream
+- [x] Geo/latency steering between regions
+  - [x] Per-gateway EWMA RTT measurement from active health probes and live forwards in `opngw-proxy::edge` with 5 ms tie-breaking bands
+  - [x] Configurable edge steering policies (`local_first`, `lowest_latency`, `geo_latency` with local `.mmdb` GeoIP country-to-region mapping in `[steering]`) respecting ADR-0042 pinned-tenant residency and exporting `opngw_edge_steered_requests_total`
+- [x] HTTP/3
+  - [x] QUIC / HTTP/3 (`ALPN = h3`) public listener in `opngw-proxy::h3_server` (`quinn` + `h3` + `h3-quinn`) enabled via `[listener] http3 = true` on both `opngw-gateway` and `opngw-edge`
+  - [x] Shares dynamic SNI certificates (`ListenerCerts`), consumer mTLS verifier (`ConsumerClients`), connection/per-IP/header/body limits, and graceful shutdown with TCP HTTPS, advertising `Alt-Svc: h3=":<port>"; ma=86400` on HTTP/1.1 & HTTP/2 responses
+- [x] WASM plugins (proxy-wasm) for custom edge logic
+  - [x] Pure-Rust `proxy-wasm` ABI v0.2.1 host (`opngw-proxy::wasm`, `wasmi` 2.0, `unsafe_code = "forbid"`) with deterministic fuel metering, 4 MiB linear memory cap, `PluginConfiguration`, header read/write/remove/pairs, `proxy_send_local_response`, properties, and `fail_open` control
+  - [x] Per-route configuration (`RouteConfig.wasm_plugins`, SQLite migration `0059_wasm_plugins.sql`, declarative export/apply, signed snapshots) compiled once on snapshot swap and executed on request and response header phases
+- [x] Terraform/OpenTofu provider
+  - [x] Protocol v6 Go provider in `terraform-provider-opngw/` (Terraform Plugin Framework) targeting the Management API (`/api/v1`) with Bearer token authentication
+  - [x] Full CRUD resources (`opngw_pool`, `opngw_api`, `opngw_route`, `opngw_firewall_rule`, `opngw_portal`, `opngw_deployment`) and `data.opngw_usage` data source with schema/client tests and HCL examples
+- [x] Developer portal
+  - [x] Per-tenant self-hosted developer portal configuration (`PortalSettings`, SQLite migration `0058_developer_portal.sql`, `GET/PUT /api/v1/tenants/{tenant}/portal`)
+  - [x] Authenticated API catalog & OpenAPI specification endpoints (`/api/v1/tenants/{tenant}/portal/catalog`, `/portal/apis/{id}/openapi.json`) plus optional unauthenticated read-only HTML portal & specs at `/portal/{tenant}` with strict CSP
+  - [x] Scoped self-service developer API key issuance, owner-only listing, per-user active key cap, TTL enforcement, and owner-only revocation (`/api/v1/tenants/{tenant}/portal/keys`) with instant snapshot republish
+- [x] Usage metering
+  - [x] End-to-end metering of both versioned and unversioned API routes (`RouteConfig.api`, `opngw-proxy::Gateway::report`, `opngw-control` `version_usage` & `quota_usage`)
+  - [x] Tenant-wide usage summary (`GET /api/v1/tenants/{tenant}/usage`) with per-API, per-caller, daily breakdowns and live quota utilization percentages
+  - [x] Billing export (`GET /api/v1/tenants/{tenant}/usage/export`) in JSON and formula-safe RFC 4180 CSV formats
+- [x] **Outcome:** opngw replaces a CDN/edge proxy for API and web traffic in self-hosted setups
+
+## M14 – Zero Trust access & DNS (optional)
+
+- [x] Identity-aware access to internal applications
+  - [x] `RouteAccess.zero_trust` (`ZeroTrustRule`) with directory binding, email / email-domain / group / role / source-CIDR allowlists, optional MFA requirement (`amr`/`mfa`), configurable session TTL, and custom or directory login URL (declarative export/apply & signed snapshots)
+  - [x] Gateway IAP engine (`opngw-proxy::zero_trust`): cluster-verifiable Ed25519 `opngw_zt` session cookies (stripped from upstream requests), browser HTML `302` sign-in redirect, `POST /.well-known/opngw/zt/session` token exchange, `GET /.well-known/opngw/zt/logout`, and signed `X-Opngw-Identity` (`auth_method = "zero_trust"`)
+- [x] Optional authoritative DNS with DNSSEC and health-based records
+  - [x] Control-plane DNS zone & record management API (`/api/v1/tenants/{tenant}/dns/zones/...`, SQLite migration `0060_dns_zones.sql`), automatic SOA serial bumps, `DNSSEC` (`ECDSAP256SHA256`, RFC 6605) CSK generation with Vault-sealed private keys and registrar-ready `DS` records, and live snapshot republication
+  - [x] Pure-Rust authoritative DNS server over UDP & TCP (`opngw-proxy::dns`, `[dns]` on `opngw-gateway` & `opngw-edge`) supporting `A`, `AAAA`, `CNAME`, `TXT`, `MX`, `NS`, `SRV`, `CAA`, `SOA`, `DNSKEY`, wildcards, live `ECDSAP256SHA256` `RRSIG` + minimal `NSEC` signing (`EDNS0` `DO=1`), and health-based `A`/`AAAA` filtering against pool/gateway health with all-down fallback
+- [x] **Outcome:** internal tools behind the same gateway, DNS without an external provider
+
+## M15 – Infrastructure providers & internal DNS
+
+Builds on M6 (setup keys, images, edge); can follow right after it.
+
+- [x] Provider interface (machines, networks, firewall, floating IPs) referencing encrypted write-only platform secrets
+  - [x] Normalize provider-neutral machine, private-network, firewall and floating-IP operations behind an async Rust contract.
+  - [x] Persist provider settings and vault-sealed credentials; expose platform-only create/list/delete endpoints that never return or log secret data.
+  - [x] Update provider settings and switch credential references without exposing values; rotate values through write-only secret replacement.
+  - [x] Manage provider records in the platform console using secret metadata; secret values remain write-only.
+  - [x] Show adapter readiness in the provider form and explain that containerd belongs to runner nodes, not provider credentials.
+  - [x] Read safe Hetzner Cloud choices (locations, server types, system images, private networks) and Proxmox nodes/image storages through a platform-only API; guide provider settings with those choices and field-level help.
+  - [x] Guide provider creation and editing through provider, credentials, settings and review steps.
+- [ ] Proxmox VE provider (API token, cloud-init template clone, node/storage/bridge placement)
+- [ ] Hetzner Cloud provider (servers, private networks, firewalls, placement groups, IPs)
+  - [x] Create, list and delete opngw-labeled Hetzner Cloud servers via the REST API.
+  - [x] Reconcile and delete opngw-owned private networks, with location-derived network zones and subnet creation.
+  - [x] Create/update owned firewalls with normalized ingress/egress rules; reserve and release owned IPv4 floating IPs.
+  - [x] Create/find/delete opngw-owned spread placement groups and optionally assign created servers to them.
+- [ ] Hetzner Load Balancer managed by the provider (gateways as targets, TCP + PROXY protocol, checks)
+  - [x] Create/reconcile/delete opngw-owned Hetzner load balancers with TCP services, PROXY protocol, health checks and gateway server targets.
+- [ ] Docker provider via local socket (containers on the control plane host)
+- [ ] `opngw-agent` for remote container hosts: containerd for Linux containers, with an explicit
+  runwasi option for Wasm/WASI workloads. Outbound mTLS, setup-key enrollment, restricted operations
+  and an image allowlist. Docker remains a separate single-host provider.
+  - [x] Agent command checks the local containerd API and selected shim before enrollment.
+  - [x] `opngw-agent enroll` joins through the existing TLS Sync API and stores node credentials with mode `0600`.
+  - [x] Enrollment generates a private key locally and obtains a node identity certificate from `Certify` for later outbound mTLS.
+  - [x] Default-deny workload request validation with exact image allowlisting; reject privileged mode, host networking/mounts, and added Linux capabilities.
+  - [x] Restricted `opngw-agent workload` start/stop/delete operations through containerd gRPC for existing opngw-labeled containers.
+  - [ ] Add a `runner` node role and an authenticated outbound agent connection using its issued mTLS identity.
+  - [ ] Create workloads with a constrained OCI spec, exact image allowlist, isolated network and volume policy; select runc or runwasi explicitly.
+  - [ ] Dispatch and audit idempotent workload commands from the control plane; report status and failures to the platform console.
+- [ ] Provisioning jobs: single-use setup keys, cloud-init, state machine, cleanup on failure
+- [ ] Console: deploy gateways/edges per click (provider, location, size, region, count), progress
+  - [x] Keep node administration and gateway bootstrap instructions platform-only; tenant console shows summarized configuration activation without node details.
+- [ ] Reconciliation desired vs. actual, scale down with drain, audit of provider calls
+- [ ] Internal DNS zone in the control plane (hickory), records from nodes and services
+- [ ] Nodes answer the internal zone from the snapshot (static stability), upstream forwarding
+- [ ] Reuse tenant DNS-provider credentials beyond ACME DNS-01 through a provider-neutral record
+  API; start with Cloudflare, then add Hetzner DNS and a portable RFC 2136 or operator-approved
+  webhook adapter. List, create and update by stable provider record ID; keep secrets write-only.
+  - [x] Read-only Cloudflare preview for an exact tenant route hostname: compare desired A/AAAA/CNAME
+    against existing records, report conflicts without exposing record values or changing the zone.
+  - [x] Persist pending and active ownership with stable Cloudflare zone/record IDs; create only
+    new A/AAAA/CNAME records at exact tenant route hosts, with a recovery marker for retries.
+  - [x] Update and delete opngw-owned Cloudflare records by stable provider ID, after checking
+    zone, marker and old value; retain durable mutation intent across retries.
+  - [x] Preview a caller-supplied DNS declaration against a specific deployed revision and
+    Cloudflare's current records; report create/unchanged/update/pending/conflict without writes.
+  - [x] Store editable tenant DNS declarations and capture immutable copies with each deployment
+    revision, including rollback revisions; include DNS in pending-change and discard handling.
+  - [x] Read saved revision declarations into a read-only DNS preview, grouped by provider,
+    and compare each route host with Cloudflare records and opngw ownership markers.
+  - [x] Derive read-only removal candidates across revisions (new deployments and rollbacks) by
+    comparing the target revision against the immediately preceding revision; mark `delete` only
+    when opngw owns the provider record ID and the live record still matches ownership.
+  - [x] Reconcile DNS with deployment changes and detect externally modified records before
+    any automatic mutation (`GET /tenants/{tenant}/managed-dns-records/drift` read-only drift
+    report across all owned records, `POST /tenants/{tenant}/managed-dns-records/reconcile` with
+    pre-mutation `abort_on_drift` gate, pending-intent recovery, multi-revision orphan cleanup,
+    and `managed_dns.reconcile` audit summary).
+  - [ ] Add Hetzner DNS and a second portable adapter to the same record contract.
+- [ ] Deployment configuration can reference a DNS provider and zone and declare the public
+  A/AAAA/CNAME records for its gateway or application hostnames. Show a diff before apply, verify
+  zone ownership, reconcile idempotently and track the exact records opngw created. A conflict
+  with an unowned record fails without mutation; rollback removes only opngw-owned records.
+  - [x] Tenant draft declarations reference a Cloudflare provider and exact route host;
+    deployment revisions retain the declarations without changing provider DNS.
+  - [x] Read stored declarations into the deployment DNS plan without a request body, including
+    ownership-verified removal candidates from the immediately preceding revision.
+  - [x] Apply only conflict-free records with an explicit operator action and auditable status
+    before automatic rollout (`POST /tenants/{tenant}/deployments/{revision}/dns/apply`,
+    `ConfigDeploy` permission, opt-in `allow_deletes`, per-entry outcomes and `deployment_dns.apply`
+    audit summary).
+- [ ] **Outcome:** a new gateway at Proxmox, Hetzner or on a Docker host is one click away and
+  reachable by name
+
+## M16 – Kubernetes
+
+Lower priority than binary and standalone Docker; builds on M6.
+
+- [ ] Helm chart: control plane, gateways, optional edges; same images, join via setup keys
+- [ ] `LoadBalancer` services with PROXY protocol or `externalTrafficPolicy: Local`
+- [ ] PodDisruptionBudgets, anti-affinity, probes on the admin endpoints, secrets
+- [ ] cert-manager issuer for the internal ACME server
+- [ ] **Outcome:** the same setup as with Docker runs on Kubernetes behind its load balancer
+
+## M17 – User directory
+
+Built-in directory of application end users (PLAN §5.11) – the primary identity feature for
+applications behind opngw, an own IdP; external IdPs remain possible as an upstream. Builds on M9; next
+after M9, ahead of M10–M16 (first application: Manduo).
+
+- [x] Console: "Directories" renamed to "Token issuers" (external OAuth/OIDC providers for API clients)
+- [x] Local users with passkey and password sign-in and optional sign-up
+- [x] Directory groups, membership in the console and management API, optional `groups` claim
+- [x] Directory-specific schemas for user attributes (text, integer, Boolean; management API and person exports)
+- [x] Organizations in the directory (customers of the tenant, B2B): members, invitations, roles per
+  organization (ADR-0050)
+- [x] Roles and permissions in the tokens; routes can require them at the gateway
+- [x] Second factor for end users: passkeys, TOTP, recovery codes; account lock and recovery (ADR-0049)
+- [x] Require MFA for application tokens per directory, including code and refresh exchanges
+- [x] External OIDC providers as upstreams of a directory for social and enterprise sign-in
+- [x] OIDC provider for the tenant's applications; gateway validates its tokens natively (ADR-0048)
+- [x] Management API for applications via scoped tokens; export and deletion of people (ADR-0051)
+- [x] Hosted sign-in pages on a domain of their own (e.g. `id.manduo.app`): verified domain, ACME
+  certificate, passkey and password, invitations, languages (de/en)
+- [x] Mail (SMTP): invitations, password reset, e-mail confirmation, optional sign-up (ADR-0049)
+- [x] Branding per directory and application: logo, colors, background, texts, favicon, legal links
+- [x] Hosted login uses the console's Kumo design tokens. Application overrides also apply to invitations.
+- [x] Token issuer in the identity header
+- [x] Agent skills: sign-in with the directory (OIDC client for Next.js, Go), updated starters
+- [x] Manduo development OIDC client, Mailpit registration and signed identity through the local gateway
+- [x] Bind Manduo tenants to directory organizations. Staff can choose an organization, portal sign-in
+      requests its bound organization, and the Go API checks the signed issuer and organization.
+- [x] **Outcome:** an application behind opngw gets user management without implementing it
+      (Manduo development login, invitations and signed gateway identity verified end to end)
+
+## M18 – Application hosting
+
+Run applications on opngw, similar to Coolify or Dokploy (PLAN §6.9); builds on M15 (agent, internal
+DNS) and, for Kubernetes, M16.
+
+- [ ] "Connect GitHub": GitHub App per installation, repository selection, signed push/PR webhooks,
+  short-lived clone tokens (GitLab, Gitea/Forgejo and plain Git later)
+  - [x] GitHub App from the manifest flow, installations bound per tenant after OAuth proof,
+    repository picker, installation tokens for manifests and builds, signed push webhooks with
+    automatic deployment (ADR-0059)
+  - [ ] Pull-request webhooks for preview environments
+- [x] `opngw.yaml` schema (versioned, validated with positions): services, build or image, ports,
+  replicas, resources, health checks, volumes, environment, secret references; one file can
+  declare several independently built components from one repository, with explicit build
+  contexts, dependencies, routes, internal names, and environment-specific settings.
+  (`opngw_core::manifest`, ADR-0052, offline `opngw app validate`,
+  [guide](docs/guides/application-manifest.md))
+- [ ] Application creation asks for **API**, **Application**, **Workflow**, or **Import from
+  `opngw.yaml`**. Repository detection may suggest a preset, but a checked-in manifest takes
+  precedence; a monorepo can mix all three component types in one application/deployment.
+  - [x] Applications per tenant with stored, validated manifests (management API, audit log) and a
+    console wizard for API / Application / Workflow starters or `opngw.yaml` import
+  - [x] Import from a GitHub repository (reads `opngw.yaml`, connects the source)
+  - [x] One-click deployment from a link to a public repository or from a connected GitHub
+    repository (`/deploy?repository=…`)
+  - [ ] Repository detection suggests a preset (needs the Git connection)
+- [ ] Framework presets: Next.js, Astro, vinext, Angular and static sites for frontends;
+  Go, Python/FastAPI, Hono and Express for APIs; Python and TypeScript for workflows. Preserve
+  Dockerfile/image and custom build-command escape hatches so the model is framework-neutral.
+- [ ] Late M18 migration path for `wrangler.jsonc` (and `wrangler.json`): parse JSONC, preview
+  a field-by-field mapping to `opngw.yaml`, then import name/entry point, static assets, build,
+  routes, environments, non-secret variables, secret references, service bindings and schedules
+  where opngw equivalents exist. Support several Wrangler configs in one monorepo. Report every
+  unsupported binding/compatibility flag before deployment; never silently drop it, import a
+  secret value, or change DNS during import. Later accept a documented compatible subset directly.
+- [ ] Treat Wrangler configuration compatibility and Workers runtime compatibility separately:
+  validate Cloudflare-specific APIs against available opngw runtimes/bindings (M19 for storage,
+  queues and databases) and offer explicit migration steps for unsupported behavior.
+- [ ] Workflow components support scheduled, event/queue and explicit API invocation without a
+  mandatory public route; track runs, retries, timeouts and per-run logs separately from services.
+- [ ] Optional deployment DNS binding: choose a configured provider and zone, publish only the
+  application's declared public hostnames, and report DNS sync status alongside deployment status.
+- [x] Routes from `opngw.yaml` in the normal route model (WAF, auth, rate limits, identity header)
+  (pools from reported runner addresses, ADR-0054)
+- [ ] Builder nodes: rootless BuildKit, no control plane secrets, push to an external OCI registry
+  - [x] Rootless BuildKit on the single host, builds from the application's repository (token as
+    a BuildKit secret only), push to the internal registry, deploy by digest (ADR-0057, ADR-0058)
+  - [ ] Dedicated builder nodes, external registries
+- [ ] Deployment nodes (role `runner`, setup keys); pluggable container runtime via `opngw-agent`
+  (restricted operations, no privileged containers, image allowlist): Docker Engine for simple
+  single-host setups and native `containerd` (gRPC + CNI, per-tenant namespaces, optional
+  gVisor/`runsc` sandboxing and `runwasi` shims) for hardened multi-tenant production runners
+  - [x] Role `runner`, runner API with signed assignments and container reports, `opngw-agent run`
+    with the Docker Engine backend (ADR-0053, [guide](docs/guides/runners.md))
+  - [ ] containerd backend, gVisor, runwasi
+- [ ] Single-host installation (`install.sh`, Ubuntu/Debian amd64+arm64): control plane, consoles,
+  sign-in pages, gateway, runner, internal registry and BuildKit on one server, all nodes joined
+  automatically, expandable with setup keys
+  - [x] Gateway serves the consoles itself (`app.<domain>`, `admin.<domain>`, platform routes,
+    certificates from opngw's ACME client; no Caddy/HAProxy, ADR-0056)
+  - [x] Runner, internal registry (TLS + login, internal only) and rootless BuildKit (mTLS,
+    AppArmor profile on Ubuntu 23.10+) generated and wired by the installer (ADR-0057)
+  - [ ] Verified end to end on a fresh server
+- [x] Wildcard hosts in `opngw.yaml` routes (e.g. customer portals on `<slug>.example.com`) with
+  DNS-01 certificates; certificates for every host of a live application are requested
+  automatically
+- [ ] Kubernetes runtime: namespace per tenant and environment, NetworkPolicies, quotas, rolling updates
+- [ ] Private network per application and environment; APIs, application servers and workflows
+  reach each other via internal DNS over HTTP/HTTP2 or gRPC (Worker-style service bindings),
+  without the public gateway. Issue scoped service identities, optional mTLS from the internal
+  ACME server, and stable service discovery/configuration for SDKs. Browser code uses a public
+  route or same-origin proxy; private DNS remains unavailable to the browser.
+- [x] Secrets per application and environment (sealed in the control plane, injected at deploy time)
+  - [x] Generated secrets, computed templates and asked inputs/variables in `opngw.yaml`
+    (ADR-0055), built-in `${OPNGW_IDENTITY_AUDIENCE}`
+  (ADR-0054, `opngw app secret set`)
+- [ ] Environments: production from the default branch, previews per pull request with own hostnames
+- [x] Rolling updates gated by health checks, rollback by image digest, deploy history in the audit log
+  (release step, drain, `opngw app deploy --wait`, [guide](docs/guides/deployments.md))
+- [ ] Build and runtime logs and metrics streamed to the console
+- [ ] Console: "Applications" (connect repository, builds, environments, logs, secrets, rollback)
+  - [x] Deployments with status and containers, deploy with image digests, rollback, secrets
+  - [x] Repository connection (import, token), builds with status and log tail
+  - [x] Runtime logs on request (from the runner, not stored)
+  - [ ] Environments view
+  - [x] Hosting-first console in the spirit of Coolify, Dokploy and Cloudflare Workers:
+    applications first (cards with status, domains, last deployment), application tabs
+    (overview, deployments, logs, variables & secrets, domains, settings); APIs and routes move
+    under Hosting, and routes/APIs of applications are listed there as managed
+- [ ] **Outcome:** a push to a connected monorepo with a UI, API and workflow deploys them as one
+  application; server-side components call each other by internal name over HTTP or gRPC
+
+## M19 – Data services
+
+Own object storage (R2 counterpart) and managed databases — both SQLite (Cloudflare D1 model) and
+managed PostgreSQL instances via `containerd`/Docker — for hosted applications and APIs
+(PLAN §6.10); builds on M18.
+
+- [x] Node roles `storage` and `database`, joined with setup keys
+  - [x] Role `storage`: `opngw-agent storage`, storage API streaming buckets and access keys; no
+    data-plane calls for roles other than edge and gateway (ADR-0061)
+  - [x] Role `database`: `opngw-agent database`, database API streaming databases and token
+    hashes (ADR-0065)
+- [x] Object storage: S3-compatible API subset (buckets, objects, list v2, multipart, presigned URLs),
+  access keys per tenant and bucket with scopes
+  - [x] Engine and S3 API: objects, listings v1/v2, multipart, copy, batch delete, conditional
+    requests, SigV4 (header, presigned, signed/unsigned `aws-chunked` with trailers), checksums;
+    verified with boto3 and the AWS CLI (ADR-0060, `crates/opngw-storage`)
+  - [x] Buckets and access keys in the control plane (tenant API, audit, data keys and secrets
+    sealed with the vault, secret shown once), storage node role (ADR-0061)
+  - [x] Single-host installation: storage node, `s3.<domain>` platform route through the gateway
+    (signed `Host` preserved, uploads beyond the node body limit) (ADR-0062)
+- [ ] Object storage engine: content-addressed chunks with checksums, replication within a region,
+  repair, metadata per bucket shard in SQLite
+- [ ] Encryption at rest, versioning, lifecycle rules, quotas; public buckets and custom domains via
+  the gateways
+  - [x] Encryption at rest: AES-256-GCM per blob, key from the bucket's data key (ADR-0060)
+- [ ] SQLite databases (D1 architecture) per application and environment:
+  - [ ] Single-primary writer per database (WAL mode) with HTTP/JSON query API (bound parameters,
+    transactional batches) and strict resource limits (size, statement time, rows)
+    - [x] Engine and query API with authorizer, limits and token hashes (ADR-0064,
+      `crates/opngw-database`)
+    - [x] Database nodes, databases and tokens (ADR-0065); single-host installation on
+      `db.<domain>`, console, `resources: { db: { kind: sqlite } }` (ADR-0066)
+  - [x] Continuous WAL-frame shipping to the built-in S3 object storage for durability, snapshots,
+    and point-in-time recovery ("Time Travel")
+    - [x] Generations of snapshot plus checksum-verified WAL segments per commit, uploads to the
+      platform bucket `opngw-backups`, automatic restore of missing databases, 7-day retention,
+      point-in-time restore through API and console (ADR-0067)
+  - [ ] Asynchronous read replicas pulling WAL frames with optional session LSN/bookmark tokens
+    for read-your-own-writes consistency (writes transparently routed to the primary)
+- [ ] Managed PostgreSQL instances per application and environment provisioned via `opngw-agent`
+  (`containerd` / Docker runtime): isolated volumes, automated base backups + WAL archiving to
+  opngw S3 object storage, connection pooling, and rolling minor upgrades
+  - [x] `resources: { db: { kind: postgres } }`: instance per environment on the runner (Docker),
+    isolated volume, owner role for migrations and application role without `BYPASSRLS`, URLs as
+    secrets, images pinned by digest (ADR-0068)
+  - [x] WAL archiving and daily base backups to the platform bucket `opngw-postgres-backups`,
+    7-day retention; restore verified against a real Docker Engine (ADR-0069)
+  - [x] Point-in-time restore through API and console, rebuilt by the runner stop-first
+    (ADR-0070)
+- [ ] Strict database network isolation: databases are never exposed publicly; access is allowed
+  **only** via the authenticated HTTP/JSON query API or directly inside the application's private
+  virtual network (CNI/overlay + internal DNS, e.g. `db.<app>.internal`, with optional mTLS)
+- [ ] Migrations from the repository (`migrations/`) on deploy
+- [x] `opngw.yaml` bindings: `provider: opngw` (`engine: sqlite` or `engine: postgres`, plus S3
+  buckets) or `provider: external` (Supabase, self-hosted PostgreSQL/MySQL, any S3) with sealed
+  credentials, injected as environment variables
+  - [x] Buckets: `resources: { files: { kind: bucket } }`, bucket and scoped key per environment,
+    `${files-bucket}`, `${files-endpoint}`, `${files-access-key-id}` and a secret (ADR-0063)
+  - [x] `provider: external` for buckets, PostgreSQL and MySQL: connection details asked for per
+    environment, same variable and secret names (ADR-0073)
+- [ ] Console: buckets (browse, keys, usage) and databases (SQLite & PostgreSQL provisioning, query
+  console, backups, point-in-time restore)
+  - [x] Buckets and access keys (create, search, delete; secret shown once)
+- [x] Complete tenant export and import between installations (ADR-0071)
+  - [x] Encrypted archive (Argon2id, AES-256-GCM), every tenant table by schema with secrets
+    resealed, API with `org:manage`, coverage test for new tables
+  - [x] Bucket objects and database contents in the archive
+  - [x] Console
+- [ ] **Outcome:** a hosted application gets Cloudflare-style S3 object storage and isolated SQLite
+  or PostgreSQL databases (reachable only via API or its private application network), or swaps to
+  an external provider by changing one line in `opngw.yaml`
+
+## M20 – Enterprise SSO for applications
+
+Enterprise customers of a tenant sign in to the tenant's application with their own IdP, while
+ordinary users keep passkeys or passwords (PLAN §5.12); builds on M17 and on the SAML verifier of M9
+(D18).
+
+- [ ] SSO connection per directory organization: SAML 2.0 and OIDC, set up by the tenant admin or
+  self-service by the customer's IT (setup link)
+- [ ] Domain verification (DNS TXT) and home realm discovery by e-mail domain
+- [ ] Just-in-time provisioning, attribute and group → role mapping per connection
+- [ ] SCIM 2.0 server per organization (users and groups created, updated and deactivated by the
+  customer's IdP)
+- [ ] Enforcement per organization (SSO only, or SSO with fallback), sessions ended on deprovisioning
+- [ ] Console: connections, certificates and their expiry, sign-in test, SCIM tokens, audit
+- [ ] **Outcome:** a customer of the tenant connects Entra ID, Okta or Keycloak and its employees sign
+  in to the tenant's application by SSO, provisioned by SCIM
+
+## M21 – Usage & billing
+
+Usage overview and optional billing for tenants (requested 2026-11-23); switched on and configured in
+the platform console.
+
+- [ ] Platform console: billing on/off for the installation; without it, tenants only see usage
+- [ ] Plans (subscriptions) with included quotas (requests, bandwidth, routes, nodes, later storage and
+  hosting) and prices for usage beyond them; assignment per organization
+- [ ] Usage metering from the gateways (requests, bytes) aggregated per tenant and billing period
+- [ ] Payment provider per installation: Mollie or Stripe (credentials sealed), checkout, customer
+  portal, signed webhooks
+- [ ] Invoices and payment status from the provider; dunning states (grace period, read-only, suspend)
+  without dropping configuration
+- [ ] Tenant console: Settings → Usage & billing (current period, quotas used, plan, invoices,
+  payment method via the provider's hosted pages)
+- [ ] **Outcome:** an operator sells plans; tenants see their usage and pay via Mollie or Stripe
+  without card data touching opngw
+
+## M22 – Managed DNS & outbound mail
+
+Outbound mail for applications hosted on or connected to opngw. Builds on M15's DNS-provider
+record API and internal DNS, M17's existing outbound SMTP client, and M18's application identities.
+This milestone adds a mail submission service; the existing SMTP client alone is not that service.
+
+- [ ] Verify each tenant's sending domain before enabling it. Bind applications and scoped API keys
+  to permitted From addresses/domains; audit sends without storing message bodies in audit events.
+- [ ] Provide a tenant-scoped HTTPS send API and official SDK methods for website/backend use, with
+  idempotency keys, bounded queues, delivery status, retries, rate limits and abuse controls.
+- [ ] Offer an authenticated SMTP submission endpoint for applications that need SMTP. Publish its
+  private service name (for example `smtp.opngw`) only in opngw's internal DNS and require TLS and
+  per-application credentials; the private name is never a public MX destination.
+- [ ] Define the outbound delivery path: initially a configured upstream SMTP relay; add direct
+  delivery only with dedicated egress IPs, reverse DNS, bounce processing and operational monitoring.
+  Reuse the existing outbound SMTP client where appropriate, without implying it is an inbound MTA.
+- [ ] Sign outgoing messages with per-domain DKIM keys held in the vault. Generate a DNS plan for a
+  new DKIM selector, a dedicated return-path/bounce subdomain and its SPF/DMARC records as needed.
+  Validate alignment and DNS propagation before enabling sending.
+- [ ] Let the tenant choose **manual DNS** (copyable records plus verification) or **automatic DNS**
+  through a configured provider. Automatic apply is opt-in, previews the exact changes, and uses
+  only new names or records already owned by opngw. Do not create a second SPF record at an
+  existing name; report conflicts and require a separate manual decision.
+- [ ] Never edit, replace or delete existing apex MX, Exchange/Autodiscover, SPF, DKIM, DMARC or
+  other mail-provider records. Do not change inbound routing. Delete/rollback only record IDs
+  created and tracked by opngw, after rechecking their contents and ownership.
+- [ ] Console: sending domains, DNS plan and verification, manual/automatic mode, SMTP/API
+  credentials, delivery events and a test-send flow. Distinguish public domain-authentication
+  records from the internal `smtp.opngw` service record.
+- [ ] **Outcome:** an application can send authenticated mail through opngw using an SDK/API or
+  private SMTP submission while an existing Exchange or other mail setup continues unchanged.
+
+## Later
+
+- [ ] Canary/weighted routing (if not in M7)
+- [ ] Kubernetes operator

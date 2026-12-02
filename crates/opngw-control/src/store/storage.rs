@@ -1,0 +1,541 @@
+//! Buckets and access keys of the object storage (M19, ADR-0061). Data keys and secrets are
+//! sealed with the vault; storage nodes receive them opened over the authenticated storage API.
+
+use std::collections::BTreeMap;
+
+use async_trait::async_trait;
+use time::OffsetDateTime;
+use uuid::Uuid;
+
+use super::sqlite::{append_audit, map_conflict, ts, uuid};
+use super::{SqliteStore, StoreError, StoreResult};
+use crate::audit::AuditEntry;
+use crate::clock;
+
+/// A bucket; its data key sealed with the vault.
+#[derive(Clone)]
+pub struct StorageBucket {
+    pub id: Uuid,
+    pub tenant_id: Uuid,
+    /// Unique in the installation.
+    pub name: String,
+    pub sealed_key: Vec<u8>,
+    pub created_at: OffsetDateTime,
+}
+
+impl std::fmt::Debug for StorageBucket {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StorageBucket")
+            .field("id", &self.id)
+            .field("tenant_id", &self.tenant_id)
+            .field("name", &self.name)
+            .finish_non_exhaustive()
+    }
+}
+
+/// An S3 access key; its secret sealed with the vault.
+#[derive(Clone)]
+pub struct StorageKey {
+    /// The access key id.
+    pub id: String,
+    pub tenant_id: Uuid,
+    pub name: String,
+    pub sealed_secret: Vec<u8>,
+    /// Whether it may write (otherwise read and list only).
+    pub write: bool,
+    /// Whether it reaches every bucket of the tenant, including later ones.
+    pub all_buckets: bool,
+    /// Names of the buckets it reaches otherwise.
+    pub buckets: Vec<String>,
+    pub created_at: OffsetDateTime,
+}
+
+impl std::fmt::Debug for StorageKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StorageKey")
+            .field("id", &self.id)
+            .field("tenant_id", &self.tenant_id)
+            .field("name", &self.name)
+            .field("write", &self.write)
+            .field("all_buckets", &self.all_buckets)
+            .field("buckets", &self.buckets)
+            .finish_non_exhaustive()
+    }
+}
+
+/// The bucket of an application resource in one environment (it exists), and its access key if
+/// that still exists.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppBucket {
+    pub bucket_id: Uuid,
+    pub bucket: String,
+    pub key_id: Option<String>,
+}
+
+/// Everything storage nodes serve, at one version.
+#[derive(Debug, Clone)]
+pub struct StorageState {
+    pub version: u64,
+    pub buckets: Vec<StorageBucket>,
+    pub keys: Vec<StorageKey>,
+}
+
+#[async_trait]
+pub trait StorageStore: Send + Sync + std::fmt::Debug {
+    /// A tenant's buckets by name whose name contains `query` (any case), and how many match.
+    async fn storage_buckets(
+        &self,
+        tenant: Uuid,
+        query: &str,
+        offset: i64,
+        limit: i64,
+    ) -> StoreResult<(Vec<StorageBucket>, i64)>;
+    /// Creates a bucket; `Conflict` if the name is taken in the installation.
+    async fn create_storage_bucket(
+        &self,
+        bucket: &StorageBucket,
+        audit: AuditEntry,
+    ) -> StoreResult<()>;
+    /// Removes a tenant's bucket; storage nodes delete its objects.
+    async fn delete_storage_bucket(
+        &self,
+        tenant: Uuid,
+        name: &str,
+        audit: AuditEntry,
+    ) -> StoreResult<()>;
+    /// A tenant's access keys by name whose name or id contains `query` (any case), and how many
+    /// match.
+    async fn storage_keys(
+        &self,
+        tenant: Uuid,
+        query: &str,
+        offset: i64,
+        limit: i64,
+    ) -> StoreResult<(Vec<StorageKey>, i64)>;
+    /// Creates an access key; `Invalid` if a listed bucket is not the tenant's.
+    async fn create_storage_key(&self, key: &StorageKey, audit: AuditEntry) -> StoreResult<()>;
+    async fn delete_storage_key(
+        &self,
+        tenant: Uuid,
+        id: &str,
+        audit: AuditEntry,
+    ) -> StoreResult<()>;
+    /// The bucket of an application resource, if it still exists.
+    async fn app_bucket(
+        &self,
+        application: Uuid,
+        environment: &str,
+        resource: &str,
+    ) -> StoreResult<Option<AppBucket>>;
+    /// Links a resource to a bucket (created when `new_bucket` is given, else `bucket_id`) and a
+    /// new access key that reaches only that bucket; the key it replaces is removed.
+    async fn bind_app_bucket(
+        &self,
+        (application, environment, resource): (Uuid, &str, &str),
+        new_bucket: Option<&StorageBucket>,
+        bucket_id: Uuid,
+        key: &StorageKey,
+        audit: AuditEntry,
+    ) -> StoreResult<()>;
+    /// The sealed seed of the backup bucket and key, if created.
+    async fn backup_seed(&self) -> StoreResult<Option<Vec<u8>>>;
+    /// Stores the sealed seed unless one exists (another instance may have been first).
+    async fn init_backup_seed(&self, sealed: &[u8]) -> StoreResult<()>;
+    /// The version only (cheap check for changes).
+    async fn storage_version(&self) -> StoreResult<u64>;
+    /// Every bucket and access key, read consistently with their version.
+    async fn storage_state(&self) -> StoreResult<StorageState>;
+}
+
+type BucketRow = (String, String, String, Vec<u8>, String);
+type KeyRow = (String, String, String, Vec<u8>, bool, bool, String);
+
+fn bucket_row((id, tenant, name, sealed_key, created): BucketRow) -> StoreResult<StorageBucket> {
+    Ok(StorageBucket {
+        id: uuid(&id)?,
+        tenant_id: uuid(&tenant)?,
+        name,
+        sealed_key,
+        created_at: ts(&created)?,
+    })
+}
+
+fn key_row(
+    (id, tenant, name, sealed_secret, write, all_buckets, created): KeyRow,
+    buckets: &mut BTreeMap<String, Vec<String>>,
+) -> StoreResult<StorageKey> {
+    Ok(StorageKey {
+        buckets: buckets.remove(&id).unwrap_or_default(),
+        id,
+        tenant_id: uuid(&tenant)?,
+        name,
+        sealed_secret,
+        write,
+        all_buckets,
+        created_at: ts(&created)?,
+    })
+}
+
+/// Bucket names per key id, ordered by name.
+fn group(rows: Vec<(String, String)>) -> BTreeMap<String, Vec<String>> {
+    let mut out: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for (key, bucket) in rows {
+        out.entry(key).or_default().push(bucket);
+    }
+    out
+}
+
+fn version(raw: i64) -> StoreResult<u64> {
+    u64::try_from(raw).map_err(|_| StoreError::Corrupt(format!("storage version {raw}")))
+}
+
+#[async_trait]
+impl StorageStore for SqliteStore {
+    async fn storage_buckets(
+        &self,
+        tenant: Uuid,
+        query: &str,
+        offset: i64,
+        limit: i64,
+    ) -> StoreResult<(Vec<StorageBucket>, i64)> {
+        let rows: Vec<BucketRow> = sqlx::query_as(
+            "SELECT id, tenant_id, name, sealed_key, created_at FROM storage_buckets \
+             WHERE tenant_id = ? AND instr(lower(name), lower(?)) > 0 \
+             ORDER BY name LIMIT ? OFFSET ?",
+        )
+        .bind(tenant.to_string())
+        .bind(query)
+        .bind(limit)
+        .bind(offset)
+        .fetch_all(&self.pool)
+        .await?;
+        let total: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM storage_buckets \
+             WHERE tenant_id = ? AND instr(lower(name), lower(?)) > 0",
+        )
+        .bind(tenant.to_string())
+        .bind(query)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok((
+            rows.into_iter()
+                .map(bucket_row)
+                .collect::<StoreResult<_>>()?,
+            total,
+        ))
+    }
+
+    async fn create_storage_bucket(
+        &self,
+        bucket: &StorageBucket,
+        audit: AuditEntry,
+    ) -> StoreResult<()> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        sqlx::query(
+            "INSERT INTO storage_buckets (id, tenant_id, name, sealed_key, created_at) \
+             VALUES (?, ?, ?, ?, ?)",
+        )
+        .bind(bucket.id.to_string())
+        .bind(bucket.tenant_id.to_string())
+        .bind(&bucket.name)
+        .bind(&bucket.sealed_key)
+        .bind(clock::format(bucket.created_at))
+        .execute(&mut *tx)
+        .await
+        .map_err(map_conflict)?;
+        append_audit(&mut tx, audit).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn delete_storage_bucket(
+        &self,
+        tenant: Uuid,
+        name: &str,
+        audit: AuditEntry,
+    ) -> StoreResult<()> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let removed = sqlx::query("DELETE FROM storage_buckets WHERE tenant_id = ? AND name = ?")
+            .bind(tenant.to_string())
+            .bind(name)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+        if removed == 0 {
+            return Err(StoreError::NotFound);
+        }
+        append_audit(&mut tx, audit).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn storage_keys(
+        &self,
+        tenant: Uuid,
+        query: &str,
+        offset: i64,
+        limit: i64,
+    ) -> StoreResult<(Vec<StorageKey>, i64)> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let rows: Vec<KeyRow> = sqlx::query_as(
+            "SELECT id, tenant_id, name, sealed_secret, write, all_buckets, created_at \
+             FROM storage_keys WHERE tenant_id = ?1 \
+             AND (instr(lower(name), lower(?2)) > 0 OR instr(lower(id), lower(?2)) > 0) \
+             ORDER BY name, id LIMIT ?3 OFFSET ?4",
+        )
+        .bind(tenant.to_string())
+        .bind(query)
+        .bind(limit)
+        .bind(offset)
+        .fetch_all(&mut *tx)
+        .await?;
+        let total: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM storage_keys WHERE tenant_id = ?1 \
+             AND (instr(lower(name), lower(?2)) > 0 OR instr(lower(id), lower(?2)) > 0)",
+        )
+        .bind(tenant.to_string())
+        .bind(query)
+        .fetch_one(&mut *tx)
+        .await?;
+        let mut buckets = group(
+            sqlx::query_as(
+                "SELECT kb.key_id, b.name FROM storage_key_buckets kb \
+                 JOIN storage_buckets b ON b.id = kb.bucket_id \
+                 WHERE b.tenant_id = ? ORDER BY b.name",
+            )
+            .bind(tenant.to_string())
+            .fetch_all(&mut *tx)
+            .await?,
+        );
+        tx.commit().await?;
+        Ok((
+            rows.into_iter()
+                .map(|row| key_row(row, &mut buckets))
+                .collect::<StoreResult<_>>()?,
+            total,
+        ))
+    }
+
+    async fn create_storage_key(&self, key: &StorageKey, audit: AuditEntry) -> StoreResult<()> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        sqlx::query(
+            "INSERT INTO storage_keys (id, tenant_id, name, sealed_secret, write, all_buckets, \
+             created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(&key.id)
+        .bind(key.tenant_id.to_string())
+        .bind(&key.name)
+        .bind(&key.sealed_secret)
+        .bind(key.write)
+        .bind(key.all_buckets)
+        .bind(clock::format(key.created_at))
+        .execute(&mut *tx)
+        .await
+        .map_err(map_conflict)?;
+        for name in &key.buckets {
+            let inserted = sqlx::query(
+                "INSERT OR IGNORE INTO storage_key_buckets (key_id, bucket_id) \
+                 SELECT ?, id FROM storage_buckets WHERE tenant_id = ? AND name = ?",
+            )
+            .bind(&key.id)
+            .bind(key.tenant_id.to_string())
+            .bind(name)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+            if inserted == 0 {
+                return Err(StoreError::Invalid(format!("no bucket {name:?}")));
+            }
+        }
+        append_audit(&mut tx, audit).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn delete_storage_key(
+        &self,
+        tenant: Uuid,
+        id: &str,
+        audit: AuditEntry,
+    ) -> StoreResult<()> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let removed = sqlx::query("DELETE FROM storage_keys WHERE tenant_id = ? AND id = ?")
+            .bind(tenant.to_string())
+            .bind(id)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+        if removed == 0 {
+            return Err(StoreError::NotFound);
+        }
+        append_audit(&mut tx, audit).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn app_bucket(
+        &self,
+        application: Uuid,
+        environment: &str,
+        resource: &str,
+    ) -> StoreResult<Option<AppBucket>> {
+        let row: Option<(String, String, Option<String>)> = sqlx::query_as(
+            "SELECT b.id, b.name, k.id FROM application_buckets ab \
+             JOIN storage_buckets b ON b.id = ab.bucket_id \
+             LEFT JOIN storage_keys k ON k.id = ab.key_id \
+             WHERE ab.application_id = ? AND ab.environment = ? AND ab.resource = ?",
+        )
+        .bind(application.to_string())
+        .bind(environment)
+        .bind(resource)
+        .fetch_optional(&self.pool)
+        .await?;
+        row.map(|(id, bucket, key_id)| {
+            Ok(AppBucket {
+                bucket_id: uuid(&id)?,
+                bucket,
+                key_id,
+            })
+        })
+        .transpose()
+    }
+
+    async fn bind_app_bucket(
+        &self,
+        (application, environment, resource): (Uuid, &str, &str),
+        new_bucket: Option<&StorageBucket>,
+        bucket_id: Uuid,
+        key: &StorageKey,
+        audit: AuditEntry,
+    ) -> StoreResult<()> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        if let Some(bucket) = new_bucket {
+            sqlx::query(
+                "INSERT INTO storage_buckets (id, tenant_id, name, sealed_key, created_at) \
+                 VALUES (?, ?, ?, ?, ?)",
+            )
+            .bind(bucket.id.to_string())
+            .bind(bucket.tenant_id.to_string())
+            .bind(&bucket.name)
+            .bind(&bucket.sealed_key)
+            .bind(clock::format(bucket.created_at))
+            .execute(&mut *tx)
+            .await
+            .map_err(map_conflict)?;
+        }
+        let previous: Option<String> = sqlx::query_scalar(
+            "SELECT key_id FROM application_buckets \
+             WHERE application_id = ? AND environment = ? AND resource = ?",
+        )
+        .bind(application.to_string())
+        .bind(environment)
+        .bind(resource)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if let Some(previous) = previous {
+            sqlx::query("DELETE FROM storage_keys WHERE id = ? AND tenant_id = ?")
+                .bind(previous)
+                .bind(key.tenant_id.to_string())
+                .execute(&mut *tx)
+                .await?;
+        }
+        sqlx::query(
+            "INSERT INTO storage_keys (id, tenant_id, name, sealed_secret, write, all_buckets, \
+             created_at) VALUES (?, ?, ?, ?, ?, 0, ?)",
+        )
+        .bind(&key.id)
+        .bind(key.tenant_id.to_string())
+        .bind(&key.name)
+        .bind(&key.sealed_secret)
+        .bind(key.write)
+        .bind(clock::format(key.created_at))
+        .execute(&mut *tx)
+        .await
+        .map_err(map_conflict)?;
+        sqlx::query("INSERT INTO storage_key_buckets (key_id, bucket_id) VALUES (?, ?)")
+            .bind(&key.id)
+            .bind(bucket_id.to_string())
+            .execute(&mut *tx)
+            .await
+            .map_err(map_conflict)?;
+        sqlx::query(
+            "INSERT INTO application_buckets (application_id, environment, resource, bucket_id, \
+             key_id) VALUES (?, ?, ?, ?, ?) \
+             ON CONFLICT (application_id, environment, resource) \
+             DO UPDATE SET bucket_id = excluded.bucket_id, key_id = excluded.key_id",
+        )
+        .bind(application.to_string())
+        .bind(environment)
+        .bind(resource)
+        .bind(bucket_id.to_string())
+        .bind(&key.id)
+        .execute(&mut *tx)
+        .await
+        .map_err(map_conflict)?;
+        append_audit(&mut tx, audit).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn backup_seed(&self) -> StoreResult<Option<Vec<u8>>> {
+        Ok(
+            sqlx::query_scalar("SELECT sealed_seed FROM storage_backup WHERE id = 1")
+                .fetch_optional(&self.pool)
+                .await?,
+        )
+    }
+
+    async fn init_backup_seed(&self, sealed: &[u8]) -> StoreResult<()> {
+        sqlx::query("INSERT OR IGNORE INTO storage_backup (id, sealed_seed) VALUES (1, ?)")
+            .bind(sealed)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    async fn storage_version(&self) -> StoreResult<u64> {
+        let raw: i64 = sqlx::query_scalar("SELECT version FROM storage_version WHERE id = 1")
+            .fetch_one(&self.pool)
+            .await?;
+        version(raw)
+    }
+
+    async fn storage_state(&self) -> StoreResult<StorageState> {
+        // One transaction: the version matches the rows read.
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let raw: i64 = sqlx::query_scalar("SELECT version FROM storage_version WHERE id = 1")
+            .fetch_one(&mut *tx)
+            .await?;
+        let buckets: Vec<BucketRow> = sqlx::query_as(
+            "SELECT id, tenant_id, name, sealed_key, created_at FROM storage_buckets ORDER BY name",
+        )
+        .fetch_all(&mut *tx)
+        .await?;
+        let keys: Vec<KeyRow> = sqlx::query_as(
+            "SELECT id, tenant_id, name, sealed_secret, write, all_buckets, created_at \
+                 FROM storage_keys ORDER BY id",
+        )
+        .fetch_all(&mut *tx)
+        .await?;
+        let mut names = group(
+            sqlx::query_as(
+                "SELECT kb.key_id, b.name FROM storage_key_buckets kb \
+                 JOIN storage_buckets b ON b.id = kb.bucket_id ORDER BY b.name",
+            )
+            .fetch_all(&mut *tx)
+            .await?,
+        );
+        tx.commit().await?;
+        Ok(StorageState {
+            version: version(raw)?,
+            buckets: buckets
+                .into_iter()
+                .map(bucket_row)
+                .collect::<StoreResult<_>>()?,
+            keys: keys
+                .into_iter()
+                .map(|row| key_row(row, &mut names))
+                .collect::<StoreResult<_>>()?,
+        })
+    }
+}

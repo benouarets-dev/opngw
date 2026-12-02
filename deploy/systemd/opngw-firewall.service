@@ -1,0 +1,15 @@
+[Unit]
+Description=opngw network isolation of hosted applications
+Documentation=https://github.com/benouarets-dev/opngw/blob/main/docs/guides/runners.md
+After=docker.service
+PartOf=docker.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+EnvironmentFile=-/etc/opngw/firewall.env
+ExecStart=/usr/local/sbin/opngw-firewall
+ExecStop=/usr/local/sbin/opngw-firewall --remove
+
+[Install]
+WantedBy=docker.service

@@ -1,0 +1,8165 @@
+//! Management API tests over HTTP (in-process). Users and sessions are created through the store,
+//! because passkey ceremonies need a real authenticator; the ceremony start endpoints are covered.
+
+// Test helpers abort on setup errors; that is the desired behavior in tests.
+// End-to-end scenarios read best as one sequence, even when long.
+#![allow(clippy::unwrap_used, clippy::too_many_lines)]
+
+use std::sync::{Arc, Mutex};
+
+use axum::Router;
+use axum::body::Body;
+use axum::http::{Request, StatusCode, header};
+use http_body_util::BodyExt;
+use opngw_control::api::{self, AppState};
+use opngw_control::audit::AuditEntry;
+use opngw_control::auth::{Ceremonies, SESSION_COOKIE, Token};
+use opngw_control::clock;
+use opngw_control::config::SessionConfig;
+use opngw_control::domain::{Organization, Surface, Tenant, User};
+use opngw_control::store::{Bootstrap, ConfigStore, Session, SqliteStore, Store, StoredPasskey};
+use opngw_control::sync::{Signer, SyncHub};
+use opngw_core::snapshot::RoutingSnapshot;
+use rustls_pki_types::pem::PemObject;
+use serde_json::{Value, json};
+use tower::ServiceExt;
+use url::Url;
+use uuid::Uuid;
+use webauthn_rs::WebauthnBuilder;
+
+mod realms;
+mod skills;
+
+const ORIGIN: &str = "http://localhost:3000";
+
+struct Harness {
+    /// Platform surface (all routes, platform rights apply).
+    app: Router,
+    /// Tenant surface (public console).
+    tenant_app: Router,
+    /// API of the sign-in pages.
+    login: Router,
+    store: Arc<SqliteStore>,
+    hub: Arc<SyncHub>,
+    org: Uuid,
+    tenant: Uuid,
+    admin: String,
+    /// TXT records for domain verification.
+    dns: Arc<opngw_control::domains::StaticDns>,
+    /// Mails to people of user directories.
+    mails: Arc<opngw_control::mail::Recorder>,
+}
+
+fn user(email: &str, super_admin: bool) -> User {
+    User {
+        id: Uuid::now_v7(),
+        email: email.into(),
+        display_name: email.split('@').next().unwrap().into(),
+        super_admin,
+        platform_admin: super_admin,
+        sso_idp_id: None,
+        created_at: clock::now(),
+    }
+}
+
+fn passkey(user: Uuid) -> StoredPasskey {
+    StoredPasskey {
+        id: Uuid::now_v7(),
+        user_id: user,
+        name: "test".into(),
+        credential_id: Uuid::now_v7().to_string(),
+        credential: "{}".into(),
+        created_at: clock::now(),
+        last_used_at: None,
+    }
+}
+
+async fn session(store: &SqliteStore, user: Uuid) -> String {
+    let token = Token::generate();
+    store
+        .create_session(
+            &Session {
+                token_hash: token.hash,
+                user_id: user,
+                expires_at: clock::now() + clock::hours(1),
+                last_seen_at: clock::now(),
+                created_at: clock::now(),
+                persistent: false,
+                surface: Surface::Platform,
+            },
+            AuditEntry::new(Some(user), "session.create", "test"),
+        )
+        .await
+        .unwrap();
+    token.secret
+}
+
+async fn harness(setup_done: bool) -> Harness {
+    harness_with(setup_done, None).await
+}
+
+/// Harness whose hosting builds and reads GitHub at `github` (a fake GitHub).
+async fn harness_with(setup_done: bool, github: Option<&str>) -> Harness {
+    harness_full(setup_done, github, None).await
+}
+
+/// Harness with hosting settings: GitHub at `github`, object storage at `backup_endpoint`.
+async fn harness_full(
+    setup_done: bool,
+    github: Option<&str>,
+    backup_endpoint: Option<String>,
+) -> Harness {
+    let store = Arc::new(SqliteStore::open("sqlite::memory:").await.unwrap());
+    let admin = user("admin@example.com", true);
+    let org = Organization {
+        id: Uuid::now_v7(),
+        name: "Acme".into(),
+        slug: "acme".into(),
+        created_at: clock::now(),
+    };
+    let tenant = Tenant {
+        id: Uuid::now_v7(),
+        organization_id: org.id,
+        name: "Default".into(),
+        slug: "default".into(),
+        created_at: clock::now(),
+        region: None,
+    };
+    let (org_id, tenant_id) = (org.id, tenant.id);
+    let mut admin_session = String::new();
+    if setup_done {
+        store
+            .bootstrap(&Bootstrap {
+                passkey: passkey(admin.id),
+                user: admin.clone(),
+                organization: org,
+                tenant,
+            })
+            .await
+            .unwrap();
+        admin_session = session(&store, admin.id).await;
+    }
+    let origin = Url::parse(ORIGIN).unwrap();
+    let hub = Arc::new(SyncHub::new(None));
+    let signer = Arc::new(Signer::ephemeral());
+    let vault = Arc::new(opngw_pki::vault::Vault::from_key(&[9; 32]).unwrap());
+    let dns = Arc::new(opngw_control::domains::StaticDns::default());
+    let mails = Arc::new(opngw_control::mail::Recorder::default());
+    let state = |surface: Surface| {
+        Arc::new(AppState {
+            config: store.clone(),
+            pki: store.clone(),
+            acme: store.clone(),
+            infrastructure: store.clone(),
+            secrets: store.clone(),
+            applications: store.clone(),
+            hosting: store.clone(),
+            github: store.clone(),
+            hosting_config: (github.is_some() || backup_endpoint.is_some()).then(|| {
+                let url = github.unwrap_or("http://127.0.0.1:9");
+                opngw_control::config::HostingConfig {
+                    build_registry: "registry:5000".into(),
+                    pull_registry: "localhost:5000".into(),
+                    storage_endpoint: None,
+                    database_endpoint: None,
+                    backup_endpoint: backup_endpoint.clone(),
+                    storage_quota_bytes: None,
+                    postgres_images: std::collections::BTreeMap::new(),
+                    github_api: url.into(),
+                    github_web: url.into(),
+                }
+            }),
+            runners: store.clone(),
+            runner_hub: Arc::default(),
+            storage: store.clone(),
+            storage_hub: Arc::default(),
+            databases: store.clone(),
+            database_hub: Arc::default(),
+            transfer: store.clone(),
+            transfer_dir: std::env::temp_dir(),
+            acme_wake: Arc::new(tokio::sync::Notify::new()),
+            acme_enabled: false,
+            dns_webhooks: vec!["http://127.0.0.1:9/hook/".into()],
+            acme_server: store.clone(),
+            sso: store.clone(),
+            realms: store.clone(),
+            realm_orgs: store.clone(),
+            realm_attributes: store.clone(),
+            realm_federation: store.clone(),
+            realm_ceremonies: api::login::Ceremonies::default(),
+            login: api::login::LoginSettings {
+                enabled: true,
+                allow_localhost: true,
+                ..Default::default()
+            },
+            mail: Some(opngw_control::mail::Mailer::start(mails.clone())),
+            scim: store.clone(),
+            oidc: opngw_control::sso::oidc::Client::default(),
+            dns: dns.clone(),
+            vault: Some(vault.clone()),
+            pki_public_url: Some("https://control.example".into()),
+            signer: signer.clone(),
+            hub: hub.clone(),
+            store: store.clone(),
+            webauthn: WebauthnBuilder::new("localhost", &origin)
+                .unwrap()
+                .build()
+                .unwrap(),
+            ceremonies: Ceremonies::default(),
+            setup_token: Mutex::new(
+                (!setup_done && surface == Surface::Platform).then(|| "setup-secret".to_owned()),
+            ),
+            origin: ORIGIN.into(),
+            tenant_origin: ORIGIN.into(),
+            surface,
+            sessions: SessionConfig::default(),
+        })
+    };
+    Harness {
+        app: api::router(state(Surface::Platform)),
+        tenant_app: api::router(state(Surface::Tenant)),
+        login: api::login::router(state(Surface::Tenant)),
+        store,
+        hub,
+        org: org_id,
+        tenant: tenant_id,
+        admin: admin_session,
+        mails,
+        dns,
+    }
+}
+
+async fn call(
+    app: &Router,
+    method: &str,
+    path: &str,
+    session: Option<&str>,
+    body: Option<Value>,
+) -> (StatusCode, Value) {
+    let mut request = Request::builder().method(method).uri(path);
+    if let Some(s) = session {
+        request = request.header(header::COOKIE, format!("{SESSION_COOKIE}={s}"));
+    }
+    if method != "GET" {
+        request = request.header(header::ORIGIN, ORIGIN);
+    }
+    let request = match body {
+        Some(b) => request
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(b.to_string())),
+        None => request.body(Body::empty()),
+    }
+    .unwrap();
+    let response = app.clone().oneshot(request).await.unwrap();
+    let status = response.status();
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    let value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+    (status, value)
+}
+
+/// Adds a non-admin user to the organization and returns a session for it.
+async fn member(h: &Harness, email: &str) -> (Uuid, String) {
+    let u = user(email, false);
+    // Create the user through an invitation, as the API would.
+    let token = Token::generate();
+    h.store
+        .create_invitation(
+            &opngw_control::store::Invitation {
+                token_hash: token.hash.clone(),
+                email: email.into(),
+                organization_id: h.org,
+                org_role: opngw_control::domain::OrgRole::Member,
+                tenant_id: None,
+                tenant_role: None,
+                invited_by: h
+                    .store
+                    .user_by_email("admin@example.com")
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .id,
+                created_at: clock::now(),
+                expires_at: clock::now() + clock::hours(1),
+                accepted_at: None,
+            },
+            AuditEntry::new(None, "invitation.create", "test"),
+        )
+        .await
+        .unwrap();
+    let key = passkey(u.id);
+    h.store
+        .accept_invitation(
+            &token.hash,
+            u.id,
+            Some((&u, &key)),
+            AuditEntry::new(Some(u.id), "invitation.accept", "test"),
+        )
+        .await
+        .unwrap();
+    let s = session(&h.store, u.id).await;
+    (u.id, s)
+}
+
+#[tokio::test]
+async fn setup_requires_the_token() {
+    let h = harness(false).await;
+    let (status, body) = call(&h.app, "GET", "/api/v1/setup", None, None).await;
+    assert_eq!((status, &body["required"]), (StatusCode::OK, &json!(true)));
+
+    let start = json!({ "token": "wrong", "email": "a@example.com", "display_name": "A", "organization_name": "Acme" });
+    let (status, _) = call(
+        &h.app,
+        "POST",
+        "/api/v1/setup/start",
+        None,
+        Some(start.clone()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    let mut ok = start;
+    ok["token"] = json!("setup-secret");
+    let (status, body) = call(&h.app, "POST", "/api/v1/setup/start", None, Some(ok)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(
+        body["options"]["publicKey"]["challenge"].is_string(),
+        "{body}"
+    );
+    assert_eq!(body["options"]["publicKey"]["rp"]["id"], "localhost");
+}
+
+#[tokio::test]
+async fn requires_session_and_same_origin() {
+    let h = harness(true).await;
+    let (status, _) = call(&h.app, "GET", "/api/v1/me", None, None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (status, _) = call(&h.app, "GET", "/api/v1/me", Some("bogus"), None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    let request = Request::post(format!("/api/v1/organizations/{}/tenants", h.org))
+        .header(header::COOKIE, format!("{SESSION_COOKIE}={}", h.admin))
+        .header(header::ORIGIN, "https://evil.example")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(r#"{"name":"X","slug":"x"}"#))
+        .unwrap();
+    let response = h.app.clone().oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+}
+
+#[tokio::test]
+async fn me_lists_organizations_and_tenants() {
+    let h = harness(true).await;
+    let (status, me) = call(&h.app, "GET", "/api/v1/me", Some(&h.admin), None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(me["user"]["email"], "admin@example.com");
+    assert_eq!(me["organizations"][0]["role"], "owner");
+    assert_eq!(me["organizations"][0]["tenants"][0]["role"], "admin");
+}
+
+#[tokio::test]
+async fn rbac_for_tenants_and_members() {
+    let h = harness(true).await;
+    let (member_id, member_session) = member(&h, "dev@example.com").await;
+
+    // A plain member sees the organization but no tenant and cannot create tenants.
+    let (_, me) = call(&h.app, "GET", "/api/v1/me", Some(&member_session), None).await;
+    assert_eq!(me["organizations"][0]["tenants"], json!([]));
+    let new_tenant = json!({ "name": "Prod", "slug": "prod" });
+    let path = format!("/api/v1/organizations/{}/tenants", h.org);
+    let (status, _) = call(
+        &h.app,
+        "POST",
+        &path,
+        Some(&member_session),
+        Some(new_tenant.clone()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // Unknown tenants are invisible (404), not forbidden.
+    let path = format!("/api/v1/tenants/{}/members", h.tenant);
+    let (status, _) = call(&h.app, "GET", &path, Some(&member_session), None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // The admin makes the member an editor of the tenant; now the tenant is visible.
+    let path = format!("/api/v1/tenants/{}/members/{member_id}", h.tenant);
+    let (status, _) = call(
+        &h.app,
+        "PUT",
+        &path,
+        Some(&h.admin),
+        Some(json!({ "role": "editor" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (_, me) = call(&h.app, "GET", "/api/v1/me", Some(&member_session), None).await;
+    assert_eq!(me["organizations"][0]["tenants"][0]["role"], "editor");
+
+    // Editors cannot manage members.
+    let (status, _) = call(
+        &h.app,
+        "PUT",
+        &path,
+        Some(&member_session),
+        Some(json!({ "role": "admin" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // A tenant admin manages other members but cannot change or remove their own role.
+    call(
+        &h.app,
+        "PUT",
+        &path,
+        Some(&h.admin),
+        Some(json!({ "role": "admin" })),
+    )
+    .await;
+    for (method, body) in [("PUT", Some(json!({ "role": "viewer" }))), ("DELETE", None)] {
+        let (status, _) = call(&h.app, method, &path, Some(&member_session), body).await;
+        assert_eq!(
+            status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{method} own role"
+        );
+    }
+    let (ops_id, _) = member(&h, "ops@example.com").await;
+    let ops = format!("/api/v1/tenants/{}/members/{ops_id}", h.tenant);
+    let (status, _) = call(
+        &h.app,
+        "PUT",
+        &ops,
+        Some(&member_session),
+        Some(json!({ "role": "operator" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, _) = call(&h.app, "DELETE", &ops, Some(&member_session), None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, _) = call(&h.app, "DELETE", &ops, Some(&member_session), None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // Admin creates a tenant; duplicates conflict.
+    let path = format!("/api/v1/organizations/{}/tenants", h.org);
+    let (status, _) = call(
+        &h.app,
+        "POST",
+        &path,
+        Some(&h.admin),
+        Some(new_tenant.clone()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let (status, _) = call(&h.app, "POST", &path, Some(&h.admin), Some(new_tenant)).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+}
+
+#[tokio::test]
+async fn last_owner_cannot_be_removed() {
+    let h = harness(true).await;
+    let (_, me) = call(&h.app, "GET", "/api/v1/me", Some(&h.admin), None).await;
+    let admin_id = me["user"]["id"].as_str().unwrap();
+    let path = format!("/api/v1/organizations/{}/members/{admin_id}", h.org);
+    let (status, body) = call(&h.app, "DELETE", &path, Some(&h.admin), None).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+}
+
+#[tokio::test]
+async fn invitations_for_existing_users() {
+    let h = harness(true).await;
+    let (_, dev) = member(&h, "dev@example.com").await;
+    let path = format!("/api/v1/organizations/{}/invitations", h.org);
+    let invite = json!({ "email": "Dev@Example.com", "org_role": "member", "tenant_id": h.tenant, "tenant_role": "viewer" });
+    let (status, created) = call(&h.app, "POST", &path, Some(&h.admin), Some(invite)).await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let url = created["url"].as_str().unwrap();
+    assert!(url.starts_with("http://localhost:3000/invite/"));
+    let token = url.rsplit('/').next().unwrap();
+
+    let (status, preview) = call(
+        &h.app,
+        "GET",
+        &format!("/api/v1/invitations/{token}"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(preview["existing_user"], true);
+    assert_eq!(preview["organization_name"], "Acme");
+
+    // A different signed-in user cannot accept it.
+    let accept = format!("/api/v1/invitations/{token}/accept");
+    let (status, _) = call(&h.app, "POST", &accept, Some(&h.admin), None).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, me) = call(&h.app, "POST", &accept, Some(&dev), None).await;
+    assert_eq!(status, StatusCode::OK, "{me}");
+    assert_eq!(me["organizations"][0]["tenants"][0]["role"], "viewer");
+    let (status, _) = call(&h.app, "POST", &accept, Some(&dev), None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "single use");
+
+    // Members cannot invite owners.
+    let invite = json!({ "email": "x@example.com", "org_role": "owner" });
+    let (status, _) = call(&h.app, "POST", &path, Some(&dev), Some(invite)).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn audit_log_records_changes_and_verifies() {
+    let h = harness(true).await;
+    let path = format!("/api/v1/organizations/{}", h.org);
+    let (status, _) = call(
+        &h.app,
+        "PATCH",
+        &path,
+        Some(&h.admin),
+        Some(json!({ "name": "Acme GmbH" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, records) = call(
+        &h.app,
+        "GET",
+        &format!("{path}/audit"),
+        Some(&h.admin),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let rename = records
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["action"] == "organization.rename")
+        .unwrap();
+    assert_eq!(rename["before"]["name"], "Acme");
+    assert_eq!(rename["after"]["name"], "Acme GmbH");
+
+    let (_, verify) = call(&h.app, "GET", "/api/v1/audit/verify", Some(&h.admin), None).await;
+    assert_eq!(verify["ok"], true);
+
+    // The export ends with a signed checkpoint over the newest record and verifies offline.
+    let export = |path: String| {
+        let app = h.app.clone();
+        let session = h.admin.clone();
+        async move {
+            let request = Request::builder()
+                .uri(path)
+                .header(header::COOKIE, format!("{SESSION_COOKIE}={session}"))
+                .body(Body::empty())
+                .unwrap();
+            let response = app.oneshot(request).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(
+                response.headers()[header::CONTENT_TYPE],
+                "application/x-ndjson"
+            );
+            let bytes = response.into_body().collect().await.unwrap().to_bytes();
+            String::from_utf8(bytes.to_vec()).unwrap()
+        }
+    };
+    let all = export("/api/v1/audit/export".into()).await;
+    let result = opngw_core::audit::verify_export(all.lines(), None).unwrap();
+    assert_eq!(result.problem, None);
+    assert_eq!(result.scope, opngw_core::audit::ExportScope::Platform);
+    assert!(result.records >= 2 && result.checkpoints == 1, "{result:?}");
+    let (_, verify) = call(&h.app, "GET", "/api/v1/audit/verify", Some(&h.admin), None).await;
+    assert_eq!(verify["checkpoints"], 1);
+    assert_eq!(verify["last_checkpoint"]["seq"], result.records);
+
+    // A tenant's export carries its records with their hashes, no checkpoints.
+    let tenant = export(format!("/api/v1/tenants/{}/audit/export", h.tenant)).await;
+    let result = opngw_core::audit::verify_export(tenant.lines(), None).unwrap();
+    assert_eq!(result.scope, opngw_core::audit::ExportScope::Tenant);
+    assert_eq!((result.problem, result.checkpoints), (None, 0));
+
+    // Changing a record in the file is detected.
+    let changed = all.replacen("Acme GmbH", "Evil GmbH", 1);
+    let result = opngw_core::audit::verify_export(changed.lines(), None).unwrap();
+    assert!(result.problem.is_some());
+}
+
+#[tokio::test]
+async fn logout_ends_the_session() {
+    let h = harness(true).await;
+    let (status, _) = call(&h.app, "POST", "/api/v1/auth/logout", Some(&h.admin), None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, _) = call(&h.app, "GET", "/api/v1/me", Some(&h.admin), None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn openapi_document_is_served() {
+    let h = harness(true).await;
+    let (status, doc) = call(&h.app, "GET", "/api/v1/openapi.json", None, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(doc["info"]["title"], "opngw management API");
+    assert!(doc["paths"]["/api/v1/organizations/{org}/tenants"]["post"].is_object());
+}
+
+/// Creates an API, a pool and a route in the tenant; returns the route path prefix.
+async fn draft(h: &Harness, session: &str, tenant: Uuid, prefix: &str) -> (StatusCode, Value) {
+    let base = format!("/api/v1/tenants/{tenant}");
+    let (status, api) = call(
+        &h.app,
+        "POST",
+        &format!("{base}/apis"),
+        Some(session),
+        Some(json!({ "name": format!("api{prefix}") })),
+    )
+    .await;
+    if status != StatusCode::CREATED {
+        return (status, api);
+    }
+    let pool = json!({ "name": format!("pool{prefix}"), "targets": ["127.0.0.1:9001"], "health_check": { "path": "/healthz" } });
+    let (_, pool) = call(
+        &h.app,
+        "POST",
+        &format!("{base}/pools"),
+        Some(session),
+        Some(pool),
+    )
+    .await;
+    let route = json!({ "api_id": api["id"], "prefix": prefix, "pool_id": pool["id"], "strip_prefix": true, "access": { "public": true } });
+    call(
+        &h.app,
+        "POST",
+        &format!("{base}/routes"),
+        Some(session),
+        Some(route),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn deploy_publishes_a_signed_snapshot() {
+    let h = harness(true).await;
+    let (status, route) = draft(&h, &h.admin, h.tenant, "/users/").await;
+    assert_eq!(status, StatusCode::CREATED, "{route}");
+    assert_eq!(route["prefix"], "/users", "normalized");
+
+    let base = format!("/api/v1/tenants/{}", h.tenant);
+    let (status, deployed) = call(
+        &h.app,
+        "POST",
+        &format!("{base}/deployments"),
+        Some(&h.admin),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{deployed}");
+    assert_eq!(deployed["deployment"]["revision"], 1);
+    assert_eq!(h.hub.version(), 1);
+
+    let snapshot = h.store.latest_snapshot().await.unwrap().unwrap();
+    let parsed = RoutingSnapshot::from_json(&snapshot.bytes).unwrap();
+    assert_eq!(parsed.version, 1);
+    assert_eq!(parsed.routes[0].prefix, "/users");
+    assert!(parsed.routes[0].strip_prefix);
+    assert_eq!(parsed.pools[0].targets, vec!["127.0.0.1:9001".to_owned()]);
+
+    let (_, rollout) = call(
+        &h.app,
+        "GET",
+        &format!("{base}/rollout"),
+        Some(&h.admin),
+        None,
+    )
+    .await;
+    assert_eq!(rollout["published_version"], 1);
+    assert_eq!(rollout["required_version"], 1);
+}
+
+#[tokio::test]
+async fn route_crs_round_trips_through_the_control_plane() {
+    let h = harness(true).await;
+    let (status, route) = draft(&h, &h.admin, h.tenant, "/catalog").await;
+    assert_eq!(status, StatusCode::CREATED);
+    let base = format!("/api/v1/tenants/{}", h.tenant);
+    let route_path = format!("{base}/routes/{}", route["id"].as_str().unwrap());
+    let crs_path = format!("{route_path}/crs");
+    let request = |config| call(&h.app, "PUT", &crs_path, Some(&h.admin), Some(config));
+
+    let (status, _) = request(json!({"rules":"SecInclude other.conf"})).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let profile = json!({
+        "rules": r#"SecRule REQUEST_HEADERS:X-Example "@streq demo" "id:901,phase:1,severity:NOTICE""#,
+        "mode": "block",
+        "threshold": 2
+    });
+    assert_eq!(request(profile.clone()).await.0, StatusCode::NO_CONTENT);
+
+    // Older route editors save their existing fields without clearing the separate policy.
+    assert_eq!(
+        call(&h.app, "PUT", &route_path, Some(&h.admin), Some(route))
+            .await
+            .0,
+        StatusCode::OK
+    );
+    let (status, exported) = call(
+        &h.app,
+        "GET",
+        &format!("{base}/config"),
+        Some(&h.admin),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(exported["routes"][0]["crs"]["rules"], profile["rules"]);
+    let (status, _) = call(
+        &h.app,
+        "PUT",
+        &format!("{base}/config"),
+        Some(&h.admin),
+        Some(exported),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, published) = call(
+        &h.app,
+        "POST",
+        &format!("{base}/deployments"),
+        Some(&h.admin),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{published}");
+    let snapshot = h.store.latest_snapshot().await.unwrap().unwrap();
+    let parsed = RoutingSnapshot::from_json(&snapshot.bytes).unwrap();
+    let deployed = parsed.routes[0].crs.as_ref().unwrap();
+    assert_eq!(deployed.threshold.map(std::num::NonZeroU16::get), Some(2));
+    assert_eq!(deployed.rules, profile["rules"]);
+
+    assert_eq!(request(Value::Null).await.0, StatusCode::NO_CONTENT);
+    let (_, routes) = call(
+        &h.app,
+        "GET",
+        &format!("{base}/routes"),
+        Some(&h.admin),
+        None,
+    )
+    .await;
+    assert!(routes[0].get("crs").is_none());
+}
+
+#[tokio::test]
+async fn deploy_rejects_conflicts_between_tenants() {
+    let h = harness(true).await;
+    let (status, other) = call(
+        &h.app,
+        "POST",
+        &format!("/api/v1/organizations/{}/tenants", h.org),
+        Some(&h.admin),
+        Some(json!({ "name": "Other", "slug": "other" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let other: Uuid = serde_json::from_value(other["id"].clone()).unwrap();
+
+    draft(&h, &h.admin, h.tenant, "/auth").await;
+    let (status, _) = call(
+        &h.app,
+        "POST",
+        &format!("/api/v1/tenants/{}/deployments", h.tenant),
+        Some(&h.admin),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+
+    draft(&h, &h.admin, other, "/auth").await;
+    let (status, body) = call(
+        &h.app,
+        "POST",
+        &format!("/api/v1/tenants/{other}/deployments"),
+        Some(&h.admin),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert!(
+        body["message"].as_str().unwrap().contains("another tenant"),
+        "{body}"
+    );
+    assert_eq!(h.hub.version(), 1, "rejected deployment publishes nothing");
+    let (_, list) = call(
+        &h.app,
+        "GET",
+        &format!("/api/v1/tenants/{other}/deployments"),
+        Some(&h.admin),
+        None,
+    )
+    .await;
+    assert_eq!(list, json!([]), "rejected deployment leaves no revision");
+}
+
+#[tokio::test]
+async fn config_permissions_and_rollback() {
+    let h = harness(true).await;
+    let (viewer_id, viewer) = member(&h, "viewer@example.com").await;
+    let (operator_id, operator) = member(&h, "ops@example.com").await;
+    for (id, role) in [(viewer_id, "viewer"), (operator_id, "operator")] {
+        let path = format!("/api/v1/tenants/{}/members/{id}", h.tenant);
+        call(
+            &h.app,
+            "PUT",
+            &path,
+            Some(&h.admin),
+            Some(json!({ "role": role })),
+        )
+        .await;
+    }
+    let base = format!("/api/v1/tenants/{}", h.tenant);
+
+    let (status, _) = draft(&h, &viewer, h.tenant, "/x").await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "viewers cannot edit");
+    let (status, _) = call(
+        &h.app,
+        "GET",
+        &format!("{base}/routes"),
+        Some(&viewer),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "viewers can read");
+
+    draft(&h, &h.admin, h.tenant, "/v1").await;
+    let (status, _) = call(
+        &h.app,
+        "POST",
+        &format!("{base}/deployments"),
+        Some(&viewer),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _) = call(
+        &h.app,
+        "POST",
+        &format!("{base}/deployments"),
+        Some(&operator),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "operators deploy");
+
+    // Second revision with an extra route, then roll back to revision 1.
+    draft(&h, &h.admin, h.tenant, "/v2").await;
+    call(
+        &h.app,
+        "POST",
+        &format!("{base}/deployments"),
+        Some(&operator),
+        None,
+    )
+    .await;
+    let (status, rolled) = call(
+        &h.app,
+        "POST",
+        &format!("{base}/deployments/1/rollback"),
+        Some(&operator),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{rolled}");
+    assert_eq!(rolled["deployment"]["revision"], 3);
+    assert_eq!(rolled["deployment"]["routes"], 1);
+    let snapshot = h.store.latest_snapshot().await.unwrap().unwrap();
+    let parsed = RoutingSnapshot::from_json(&snapshot.bytes).unwrap();
+    assert_eq!((parsed.version, parsed.routes.len()), (3, 1));
+}
+
+#[tokio::test]
+async fn pools_in_use_cannot_be_deleted() {
+    let h = harness(true).await;
+    let (_, route) = draft(&h, &h.admin, h.tenant, "/a").await;
+    let path = format!(
+        "/api/v1/tenants/{}/pools/{}",
+        h.tenant,
+        route["pool_id"].as_str().unwrap()
+    );
+    let (status, _) = call(&h.app, "DELETE", &path, Some(&h.admin), None).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+}
+
+#[tokio::test]
+async fn nodes_are_platform_managed() {
+    let h = harness(true).await;
+    let (_, dev) = member(&h, "dev@example.com").await;
+    let node = json!({ "name": "gw-1", "role": "gateway" });
+    let (status, _) = call(
+        &h.app,
+        "POST",
+        "/api/v1/nodes",
+        Some(&dev),
+        Some(node.clone()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, created) = call(&h.app, "POST", "/api/v1/nodes", Some(&h.admin), Some(node)).await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    assert_eq!(created["token"].as_str().unwrap().len(), 43);
+    assert!(created["signing_key"].is_string());
+    let (_, nodes) = call(&h.app, "GET", "/api/v1/nodes", Some(&h.admin), None).await;
+    assert_eq!(nodes[0]["name"], "gw-1");
+    assert!(nodes[0].get("token").is_none(), "token is never listed");
+}
+
+#[tokio::test]
+async fn routes_need_an_explicit_access_rule() {
+    let h = harness(true).await;
+    let base = format!("/api/v1/tenants/{}", h.tenant);
+    let (_, api) = call(
+        &h.app,
+        "POST",
+        &format!("{base}/apis"),
+        Some(&h.admin),
+        Some(json!({ "name": "a" })),
+    )
+    .await;
+    let (_, pool) = call(
+        &h.app,
+        "POST",
+        &format!("{base}/pools"),
+        Some(&h.admin),
+        Some(json!({ "name": "p", "targets": ["127.0.0.1:1"] })),
+    )
+    .await;
+    let mut route =
+        json!({ "api_id": api["id"], "prefix": "/x", "pool_id": pool["id"], "access": {} });
+    let (status, body) = call(
+        &h.app,
+        "POST",
+        &format!("{base}/routes"),
+        Some(&h.admin),
+        Some(route.clone()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(
+        body["message"]
+            .as_str()
+            .unwrap()
+            .contains("denied by default")
+    );
+
+    route["access"] = json!({ "oauth": { "directory": Uuid::now_v7(), "scopes": [] } });
+    let (status, _) = call(
+        &h.app,
+        "POST",
+        &format!("{base}/routes"),
+        Some(&h.admin),
+        Some(route.clone()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "unknown directory");
+
+    route["access"] = json!({ "api_key": { "scopes": ["orders:read"] } });
+    let (status, _) = call(
+        &h.app,
+        "POST",
+        &format!("{base}/routes"),
+        Some(&h.admin),
+        Some(route),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+}
+
+#[tokio::test]
+async fn api_keys_are_live_rotatable_and_revocable() {
+    let h = harness(true).await;
+    let base = format!("/api/v1/tenants/{}/api-keys", h.tenant);
+    let (status, created) = call(
+        &h.app,
+        "POST",
+        &base,
+        Some(&h.admin),
+        Some(json!({ "name": "billing", "scopes": ["orders:read"] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let key = created["key"].as_str().unwrap();
+    let id = created["api_key"]["id"].as_str().unwrap().to_owned();
+    assert!(key.starts_with(&format!("opngw_live_{id}_")), "{key}");
+    assert!(
+        created["api_key"].get("sha256").is_none(),
+        "hash is never returned"
+    );
+    assert_eq!(h.hub.version(), 1, "published without a deployment");
+
+    let snapshot = h.store.latest_snapshot().await.unwrap().unwrap();
+    let parsed = RoutingSnapshot::from_json(&snapshot.bytes).unwrap();
+    let secret = key.rsplit_once(&format!("{id}_")).unwrap().1;
+    let expected =
+        opngw_control::auth::hash_token(secret)
+            .iter()
+            .fold(String::new(), |mut s, b| {
+                use std::fmt::Write;
+                let _ = write!(s, "{b:02x}");
+                s
+            });
+    assert_eq!(parsed.api_keys[0].sha256, expected);
+    assert_eq!(
+        parsed.api_keys[0].tenant.as_deref(),
+        Some(h.tenant.to_string().as_str())
+    );
+
+    let (status, rotated) = call(
+        &h.app,
+        "POST",
+        &format!("{base}/{id}/rotate"),
+        Some(&h.admin),
+        Some(json!({ "overlap_hours": 0 })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{rotated}");
+    let snapshot =
+        RoutingSnapshot::from_json(&h.store.latest_snapshot().await.unwrap().unwrap().bytes)
+            .unwrap();
+    let ids: Vec<&str> = snapshot.api_keys.iter().map(|k| k.id.as_str()).collect();
+    assert_eq!(
+        ids,
+        [rotated["api_key"]["id"].as_str().unwrap()],
+        "old key expired immediately (overlap 0)"
+    );
+
+    let new_id = rotated["api_key"]["id"].as_str().unwrap();
+    let (status, _) = call(
+        &h.app,
+        "DELETE",
+        &format!("{base}/{new_id}"),
+        Some(&h.admin),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let snapshot =
+        RoutingSnapshot::from_json(&h.store.latest_snapshot().await.unwrap().unwrap().bytes)
+            .unwrap();
+    assert!(snapshot.api_keys.is_empty(), "revoked on all gateways");
+}
+
+#[tokio::test]
+async fn directories_are_validated_and_protected_while_in_use() {
+    let h = harness(true).await;
+    let base = format!("/api/v1/tenants/{}", h.tenant);
+    let dir = json!({ "name": "corp", "issuer": "https://idp/", "jwks_uri": "http://idp/jwks", "audiences": ["api://x"] });
+    let (status, _) = call(
+        &h.app,
+        "POST",
+        &format!("{base}/directories"),
+        Some(&h.admin),
+        Some(dir.clone()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "jwks_uri must be https");
+
+    let mut ok = dir;
+    ok["jwks_uri"] = json!("https://idp/jwks");
+    let (status, directory) = call(
+        &h.app,
+        "POST",
+        &format!("{base}/directories"),
+        Some(&h.admin),
+        Some(ok),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{directory}");
+    assert_eq!(directory["algorithms"], json!(["RS256", "ES256", "EdDSA"]));
+
+    let (_, api) = call(
+        &h.app,
+        "POST",
+        &format!("{base}/apis"),
+        Some(&h.admin),
+        Some(json!({ "name": "a" })),
+    )
+    .await;
+    let (_, pool) = call(
+        &h.app,
+        "POST",
+        &format!("{base}/pools"),
+        Some(&h.admin),
+        Some(json!({ "name": "p", "targets": ["127.0.0.1:1"] })),
+    )
+    .await;
+    let route = json!({ "api_id": api["id"], "prefix": "/x", "pool_id": pool["id"],
+        "access": { "oauth": { "directory": directory["id"], "scopes": ["x.read"] } } });
+    let (status, _) = call(
+        &h.app,
+        "POST",
+        &format!("{base}/routes"),
+        Some(&h.admin),
+        Some(route),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let (status, deployed) = call(
+        &h.app,
+        "POST",
+        &format!("{base}/deployments"),
+        Some(&h.admin),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{deployed}");
+    let parsed =
+        RoutingSnapshot::from_json(&h.store.latest_snapshot().await.unwrap().unwrap().bytes)
+            .unwrap();
+    assert_eq!(parsed.directories[0].audiences, ["api://x"]);
+
+    let path = format!("{base}/directories/{}", directory["id"].as_str().unwrap());
+    let (status, _) = call(&h.app, "DELETE", &path, Some(&h.admin), None).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "used by a route");
+}
+
+#[tokio::test]
+async fn recovery_codes_sign_in_once() {
+    let h = harness(true).await;
+    let (status, set) = call(
+        &h.app,
+        "POST",
+        "/api/v1/me/recovery-codes",
+        Some(&h.admin),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let codes: Vec<String> = serde_json::from_value(set["codes"].clone()).unwrap();
+    assert_eq!(codes.len(), 10);
+    let (_, left) = call(
+        &h.app,
+        "GET",
+        "/api/v1/me/recovery-codes",
+        Some(&h.admin),
+        None,
+    )
+    .await;
+    assert_eq!(left["remaining"], 10);
+
+    // Lower case and spaces are accepted; the response carries a new session cookie.
+    let typed = codes[0].to_lowercase().replace('-', " ");
+    let login = json!({ "email": "admin@example.com", "code": typed });
+    let request = Request::post("/api/v1/auth/recovery")
+        .header(header::ORIGIN, ORIGIN)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(login.to_string()))
+        .unwrap();
+    let response = h.app.clone().oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(
+        response.headers()[header::SET_COOKIE]
+            .to_str()
+            .unwrap()
+            .starts_with(SESSION_COOKIE)
+    );
+
+    let (status, _) = call(&h.app, "POST", "/api/v1/auth/recovery", None, Some(login)).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "each code works once");
+    let (_, left) = call(
+        &h.app,
+        "GET",
+        "/api/v1/me/recovery-codes",
+        Some(&h.admin),
+        None,
+    )
+    .await;
+    assert_eq!(left["remaining"], 9);
+
+    // A new set invalidates the old codes.
+    call(
+        &h.app,
+        "POST",
+        "/api/v1/me/recovery-codes",
+        Some(&h.admin),
+        None,
+    )
+    .await;
+    let old = json!({ "email": "admin@example.com", "code": codes[1] });
+    let (status, _) = call(&h.app, "POST", "/api/v1/auth/recovery", None, Some(old)).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    let records = h
+        .store
+        .audit_records(
+            opngw_control::store::AuditScope::Org(h.org),
+            0,
+            500,
+            &opngw_control::store::AuditFilter::default(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        records.iter().all(|r| r.action != "session.recovery"),
+        "recovery is a user event, not an org event"
+    );
+    assert_eq!(h.store.verify_audit_chain().await.unwrap(), None);
+}
+
+#[tokio::test]
+async fn pki_issues_revokes_and_publishes_crls() {
+    let h = harness(true).await;
+    let (status, _) = call(
+        &h.app,
+        "POST",
+        &format!("/api/v1/tenants/{}/certificates", h.tenant),
+        Some(&h.admin),
+        Some(json!({ "profile": "server", "common_name": "t", "names": ["t.internal"] })),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "no CA before the setup"
+    );
+
+    let (status, pki) = call(&h.app, "POST", "/api/v1/pki/setup", Some(&h.admin), None).await;
+    assert_eq!(status, StatusCode::CREATED, "{pki}");
+    let ids: Vec<&str> = pki["authorities"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|a| a["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, ["root", "infra", "tenant"]);
+    let (status, _) = call(&h.app, "POST", "/api/v1/pki/setup", Some(&h.admin), None).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "only once");
+
+    let base = format!("/api/v1/tenants/{}/certificates", h.tenant);
+    let request = json!({ "profile": "server", "common_name": "orders", "names": ["orders.internal", "10.0.0.7"],
+        "pkcs12_password": "correct horse" });
+    let (status, issued) = call(&h.app, "POST", &base, Some(&h.admin), Some(request)).await;
+    assert_eq!(status, StatusCode::CREATED, "{issued}");
+    assert!(
+        issued["private_key_pem"]
+            .as_str()
+            .unwrap()
+            .starts_with("-----BEGIN PRIVATE KEY-----")
+    );
+    assert_eq!(
+        issued["chain_pem"]
+            .as_str()
+            .unwrap()
+            .matches("BEGIN CERTIFICATE")
+            .count(),
+        2
+    );
+    assert!(issued["pkcs12_base64"].is_string());
+    let serial = issued["certificate"]["serial"].as_str().unwrap().to_owned();
+
+    // The listing never contains private keys.
+    let (_, list) = call(&h.app, "GET", &base, Some(&h.admin), None).await;
+    assert_eq!(list[0]["serial"], serial);
+    assert!(list[0].get("private_key_pem").is_none());
+
+    // Node certificates cannot be requested by tenants.
+    let (status, _) = call(
+        &h.app,
+        "POST",
+        &base,
+        Some(&h.admin),
+        Some(json!({ "profile": "node", "common_name": "x", "names": [] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // Viewers cannot issue.
+    let (viewer_id, viewer) = member(&h, "viewer@example.com").await;
+    call(
+        &h.app,
+        "PUT",
+        &format!("/api/v1/tenants/{}/members/{viewer_id}", h.tenant),
+        Some(&h.admin),
+        Some(json!({ "role": "viewer" })),
+    )
+    .await;
+    let (status, _) = call(
+        &h.app,
+        "POST",
+        &base,
+        Some(&viewer),
+        Some(json!({ "profile": "client", "common_name": "c", "names": [] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // OCSP: good before the revocation (POST binding).
+    let (_, ca) = call(&h.app, "GET", "/api/v1/pki", Some(&h.admin), None).await;
+    let tenant_pem = ca["authorities"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["id"] == "tenant")
+        .unwrap()["pem"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let tenant_der = rustls_pki_types::CertificateDer::from_pem_slice(tenant_pem.as_bytes())
+        .unwrap()
+        .to_vec();
+    let ocsp_request =
+        opngw_pki::ocsp::request_for(&tenant_der, &[&serial], Some(b"n0nce")).unwrap();
+    // The serial is the last field of the certificate ID; the status follows it directly.
+    let serial_der: Vec<u8> = (0..serial.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&serial[i..i + 2], 16).unwrap())
+        .collect();
+    let ocsp = |path: &str, body: Option<Vec<u8>>| {
+        let request = match body {
+            Some(b) => Request::post(path)
+                .header(header::CONTENT_TYPE, "application/ocsp-request")
+                .body(Body::from(b)),
+            None => Request::get(path).body(Body::empty()),
+        }
+        .unwrap();
+        let app = h.app.clone();
+        async move {
+            let response = app.oneshot(request).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(
+                response.headers()[header::CONTENT_TYPE],
+                "application/ocsp-response"
+            );
+            response
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .to_vec()
+        }
+    };
+    let followed_by = |der: &[u8], status: &[u8]| {
+        let needle = [serial_der.as_slice(), status].concat();
+        der.windows(needle.len()).any(|w| w == needle)
+    };
+    let good = ocsp("/api/v1/pki/ocsp/tenant", Some(ocsp_request.clone())).await;
+    assert!(followed_by(&good, &[0x80, 0x00]), "good");
+    assert!(good.windows(5).any(|w| w == b"n0nce"), "nonce echoed");
+    assert_eq!(
+        ocsp("/api/v1/pki/ocsp/nope", Some(ocsp_request.clone())).await,
+        [0x30, 0x03, 0x0a, 0x01, 0x06],
+        "unknown CA: unauthorized"
+    );
+    assert_eq!(
+        ocsp("/api/v1/pki/ocsp/tenant", Some(b"junk".to_vec())).await,
+        [0x30, 0x03, 0x0a, 0x01, 0x01],
+        "malformed"
+    );
+    let unknown = ocsp(
+        "/api/v1/pki/ocsp/infra",
+        Some(opngw_pki::ocsp::request_for(&tenant_der, &[&serial], None).unwrap()),
+    )
+    .await;
+    assert!(
+        followed_by(&unknown, &[0x82, 0x00]),
+        "other issuer: unknown"
+    );
+
+    // Revocation shows up in the public CRL.
+    let (status, _) = call(
+        &h.app,
+        "POST",
+        &format!("{base}/{serial}/revoke"),
+        Some(&h.admin),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let response = h
+        .app
+        .clone()
+        .oneshot(
+            Request::get("/api/v1/pki/crl/tenant")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response.headers()[header::CONTENT_TYPE],
+        "application/pkix-crl"
+    );
+    let der = response.into_body().collect().await.unwrap().to_bytes();
+    let (_, crl) = x509_parser::parse_x509_crl(&der).unwrap();
+    let revoked: Vec<String> = crl
+        .iter_revoked_certificates()
+        .map(|r| r.raw_serial_as_string().replace(':', ""))
+        .collect();
+    assert_eq!(revoked, [serial]);
+
+    // ... and in OCSP (GET binding, base64 in the path).
+    let encoded = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &ocsp_request);
+    let revoked = ocsp(
+        &format!("/api/v1/pki/ocsp/tenant/{}", encoded.replace('/', "%2F")),
+        None,
+    )
+    .await;
+    assert!(followed_by(&revoked, &[0xa1]), "revoked");
+
+    // CA certificates are public.
+    let response = h
+        .app
+        .clone()
+        .oneshot(
+            Request::get("/api/v1/pki/ca/root")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+}
+
+/// Lets `instant-acme` talk to the router directly; the host in ACME URLs is ignored.
+struct RouterClient(Router);
+
+impl instant_acme::HttpClient for RouterClient {
+    fn request(
+        &self,
+        request: Request<instant_acme::BodyWrapper<bytes::Bytes>>,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<
+                    Output = Result<instant_acme::BytesResponse, instant_acme::Error>,
+                > + Send,
+        >,
+    > {
+        let app = self.0.clone();
+        Box::pin(async move {
+            let (mut parts, body) = request.into_parts();
+            parts.uri = parts
+                .uri
+                .path_and_query()
+                .unwrap()
+                .as_str()
+                .parse()
+                .unwrap();
+            let response = app
+                .oneshot(Request::from_parts(parts, Body::new(body)))
+                .await
+                .unwrap();
+            Ok(instant_acme::BytesResponse::from(response))
+        })
+    }
+}
+
+fn acme_account(app: &Router) -> instant_acme::AccountBuilder {
+    instant_acme::Account::builder_with_http(Box::new(RouterClient(app.clone())))
+}
+
+const NEW_ACCOUNT: instant_acme::NewAccount<'static> = instant_acme::NewAccount {
+    contact: &[],
+    terms_of_service_agreed: true,
+    only_return_existing: false,
+};
+
+#[tokio::test]
+async fn internal_acme_server_issues_certificates_for_targets() {
+    use instant_acme::{
+        AuthorizationStatus, ExternalAccountKey, Identifier, NewOrder, OrderStatus, RetryPolicy,
+    };
+
+    let h = harness(true).await;
+    let (status, _) = call(&h.app, "POST", "/api/v1/pki/setup", Some(&h.admin), None).await;
+    assert_eq!(status, StatusCode::CREATED);
+    let base = format!("/api/v1/tenants/{}", h.tenant);
+    let pool = json!({ "name": "orders", "targets": ["orders.internal:8443", "10.0.0.7:8443"] });
+    let (status, _) = call(
+        &h.app,
+        "POST",
+        &format!("{base}/pools"),
+        Some(&h.admin),
+        Some(pool),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+
+    let (status, eab) = call(
+        &h.app,
+        "POST",
+        &format!("{base}/acme-server/eab-keys"),
+        Some(&h.admin),
+        Some(json!({ "name": "orders team" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{eab}");
+    let directory = eab["directory"].as_str().unwrap().to_owned();
+    assert_eq!(
+        directory,
+        format!("https://control.example/acme/{}/directory", h.tenant)
+    );
+    let hmac = base64::Engine::decode(
+        &base64::engine::general_purpose::URL_SAFE_NO_PAD,
+        eab["hmac_key"].as_str().unwrap(),
+    )
+    .unwrap();
+    let kid = eab["key"]["id"].as_str().unwrap().to_owned();
+
+    // Without (or with a wrong) binding there is no account.
+    let denied = acme_account(&h.tenant_app)
+        .create(&NEW_ACCOUNT, directory.clone(), None)
+        .await;
+    assert!(denied.is_err());
+    let forged = ExternalAccountKey::new(kid.clone(), &[7; 32]);
+    let denied = acme_account(&h.tenant_app)
+        .create(&NEW_ACCOUNT, directory.clone(), Some(&forged))
+        .await;
+    assert!(denied.is_err());
+
+    let (account, _) = acme_account(&h.tenant_app)
+        .create(
+            &NEW_ACCOUNT,
+            directory.clone(),
+            Some(&ExternalAccountKey::new(kid.clone(), &hmac)),
+        )
+        .await
+        .unwrap();
+
+    // Only targets of the tenant's pools.
+    let foreign = [Identifier::Dns("payments.internal".into())];
+    assert!(account.new_order(&NewOrder::new(&foreign)).await.is_err());
+
+    let identifiers = [
+        Identifier::Dns("Orders.Internal".into()),
+        Identifier::Ip("10.0.0.7".parse().unwrap()),
+    ];
+    let mut order = account
+        .new_order(&NewOrder::new(&identifiers))
+        .await
+        .unwrap();
+    let mut authorizations = order.authorizations();
+    while let Some(authz) = authorizations.next().await {
+        assert_eq!(authz.unwrap().status, AuthorizationStatus::Valid);
+    }
+    let retries = RetryPolicy::new().timeout(std::time::Duration::from_secs(5));
+    assert_eq!(
+        order.poll_ready(&retries).await.unwrap(),
+        OrderStatus::Ready
+    );
+    let key_pem = order.finalize().await.unwrap();
+    let chain_pem = order.poll_certificate(&retries).await.unwrap();
+    assert!(key_pem.contains("PRIVATE KEY"));
+
+    // Leaf from the tenant CA with exactly the ordered names, recorded like console certificates.
+    let chain: Vec<_> = rustls_pki_types::CertificateDer::pem_slice_iter(chain_pem.as_bytes())
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(chain.len(), 2, "leaf and tenant CA");
+    let (_, leaf) = x509_parser::parse_x509_certificate(&chain[0]).unwrap();
+    let (_, ca) = x509_parser::parse_x509_certificate(&chain[1]).unwrap();
+    assert_eq!(leaf.issuer(), ca.subject());
+    let san = leaf
+        .subject_alternative_name()
+        .unwrap()
+        .unwrap()
+        .value
+        .general_names
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>();
+    assert_eq!(san, ["DNSName(orders.internal)", "IPAddress(0a:00:00:07)"]);
+    let (_, listed) = call(
+        &h.app,
+        "GET",
+        &format!("{base}/certificates"),
+        Some(&h.admin),
+        None,
+    )
+    .await;
+    assert_eq!(listed[0]["names"], json!(["orders.internal", "10.0.0.7"]));
+
+    // The order cannot be finalized twice.
+    assert!(order.finalize().await.is_err());
+
+    // Deleting the binding key ends the account.
+    let (status, _) = call(
+        &h.app,
+        "DELETE",
+        &format!("{base}/acme-server/eab-keys/{kid}"),
+        Some(&h.admin),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert!(
+        account
+            .new_order(&NewOrder::new(&identifiers))
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn root_key_goes_offline_and_comes_back() {
+    let h = harness(true).await;
+    let (status, _) = call(&h.app, "POST", "/api/v1/pki/setup", Some(&h.admin), None).await;
+    assert_eq!(status, StatusCode::CREATED);
+    let offline = "/api/v1/pki/ca/root/offline";
+
+    let (status, _) = call(
+        &h.app,
+        "POST",
+        offline,
+        Some(&h.admin),
+        Some(json!({ "password": "short" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (_, member_session) = member(&h, "member@example.com").await;
+    let password = json!({ "password": "correct horse battery staple" });
+    let (status, _) = call(
+        &h.app,
+        "POST",
+        offline,
+        Some(&member_session),
+        Some(password.clone()),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "platform administrators only"
+    );
+
+    let (status, export) = call(
+        &h.app,
+        "POST",
+        offline,
+        Some(&h.admin),
+        Some(password.clone()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{export}");
+    let p12 = export["pkcs12_base64"].as_str().unwrap().to_owned();
+    let (_, pki) = call(&h.app, "GET", "/api/v1/pki", Some(&h.admin), None).await;
+    let root = &pki["authorities"][0];
+    assert_eq!(root["id"], "root");
+    assert_eq!(root["key_online"], false);
+    assert_eq!(root["offline_crl_next_update"], export["crl_next_update"]);
+    assert_eq!(
+        pki["authorities"][2]["key_online"], true,
+        "intermediates stay online"
+    );
+
+    // Stored root CRL is served; issuance from the tenant CA continues.
+    let (status, _) = call(&h.app, "GET", "/api/v1/pki/crl/root", None, None).await;
+    assert_eq!(status, StatusCode::OK);
+    let request =
+        json!({ "profile": "server", "common_name": "orders", "names": ["orders.internal"] });
+    let (status, _) = call(
+        &h.app,
+        "POST",
+        &format!("/api/v1/tenants/{}/certificates", h.tenant),
+        Some(&h.admin),
+        Some(request),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let (status, _) = call(&h.app, "POST", offline, Some(&h.admin), Some(password)).await;
+    assert_ne!(status, StatusCode::OK, "nothing left to export");
+
+    let online = "/api/v1/pki/ca/root/online";
+    let wrong = json!({ "pkcs12_base64": p12, "password": "not the password" });
+    let (status, _) = call(&h.app, "POST", online, Some(&h.admin), Some(wrong)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let right = json!({ "pkcs12_base64": p12, "password": "correct horse battery staple" });
+    let (status, body) = call(&h.app, "POST", online, Some(&h.admin), Some(right.clone())).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    let (_, pki) = call(&h.app, "GET", "/api/v1/pki", Some(&h.admin), None).await;
+    assert_eq!(pki["authorities"][0]["key_online"], true);
+    assert!(pki["authorities"][0]["offline_crl_next_update"].is_null());
+    let (status, _) = call(&h.app, "POST", online, Some(&h.admin), Some(right)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "already online");
+}
+
+#[tokio::test]
+async fn rate_limits_are_validated_stored_and_deployed() {
+    let h = harness(true).await;
+    let (status, route) = draft(&h, &h.admin, h.tenant, "/limited").await;
+    assert_eq!(status, StatusCode::CREATED, "{route}");
+    let base = format!("/api/v1/tenants/{}", h.tenant);
+    let url = format!("{base}/routes/{}", route["id"].as_str().unwrap());
+    let mut update = json!({ "api_id": route["api_id"], "prefix": "/limited", "pool_id": route["pool_id"],
+        "access": { "public": true } });
+
+    update["rate_limits"] = json!([{ "key": "ip", "requests": 0, "window_seconds": 60 }]);
+    let (status, _) = call(&h.app, "PUT", &url, Some(&h.admin), Some(update.clone())).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    update["rate_limits"] = json!([{ "key": "planet", "requests": 1, "window_seconds": 60 }]);
+    let (status, _) = call(&h.app, "PUT", &url, Some(&h.admin), Some(update.clone())).await;
+    assert!(status.is_client_error(), "unknown key");
+
+    let rules = json!([
+        { "key": "ip", "requests": 100, "window_seconds": 60 },
+        { "key": "credential", "requests": 1000, "window_seconds": 3600 }
+    ]);
+    update["rate_limits"] = rules.clone();
+    let (status, saved) = call(&h.app, "PUT", &url, Some(&h.admin), Some(update)).await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    assert_eq!(saved["rate_limits"], rules);
+    let (_, routes) = call(
+        &h.app,
+        "GET",
+        &format!("{base}/routes"),
+        Some(&h.admin),
+        None,
+    )
+    .await;
+    assert_eq!(routes[0]["rate_limits"], rules);
+
+    let (status, _) = call(
+        &h.app,
+        "POST",
+        &format!("{base}/deployments"),
+        Some(&h.admin),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let snapshot = h.store.latest_snapshot().await.unwrap().unwrap();
+    let parsed = RoutingSnapshot::from_json(&snapshot.bytes).unwrap();
+    assert_eq!(
+        serde_json::to_value(&parsed.routes[0].rate_limits).unwrap(),
+        rules
+    );
+}
+
+#[tokio::test]
+async fn pending_changes_are_shown_and_discarded() {
+    let h = harness(true).await;
+    let base = format!("/api/v1/tenants/{}", h.tenant);
+    let changes = |h: &Harness| {
+        let app = h.app.clone();
+        let (admin, url) = (h.admin.clone(), format!("{base}/changes"));
+        async move { call(&app, "GET", &url, Some(&admin), None).await.1 }
+    };
+
+    // Before the first deployment everything is new and nothing can be discarded.
+    let (status, route) = draft(&h, &h.admin, h.tenant, "/orders").await;
+    assert_eq!(status, StatusCode::CREATED);
+    let pending = changes(&h).await;
+    assert_eq!(pending["routes"]["added"], 1);
+    assert_eq!(pending["discardable"], false);
+    let (status, _) = call(
+        &h.app,
+        "POST",
+        &format!("{base}/changes/discard"),
+        Some(&h.admin),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+
+    call(
+        &h.app,
+        "POST",
+        &format!("{base}/deployments"),
+        Some(&h.admin),
+        None,
+    )
+    .await;
+    let pending = changes(&h).await;
+    assert_eq!(pending["deployed_revision"], 1);
+    assert_eq!(pending["discardable"], true);
+    for kind in ["apis", "pools", "routes"] {
+        assert_eq!(
+            pending[kind],
+            json!({ "added": 0, "changed": 0, "removed": 0 }),
+            "{kind}"
+        );
+    }
+
+    // Change one route, add another, delete nothing: the banner counts it.
+    let url = format!("{base}/routes/{}", route["id"].as_str().unwrap());
+    let update = json!({ "api_id": route["api_id"], "prefix": "/orders/v2", "pool_id": route["pool_id"],
+        "access": { "public": true } });
+    let (status, _) = call(&h.app, "PUT", &url, Some(&h.admin), Some(update)).await;
+    assert_eq!(status, StatusCode::OK);
+    draft(&h, &h.admin, h.tenant, "/billing").await;
+    let pending = changes(&h).await;
+    assert_eq!(
+        pending["routes"],
+        json!({ "added": 1, "changed": 1, "removed": 0 })
+    );
+    assert_eq!(pending["apis"]["added"], 1);
+    assert_eq!(pending["pools"]["added"], 1);
+
+    // Discard restores exactly the deployed draft (same ids, prefix back to /orders).
+    let (status, body) = call(
+        &h.app,
+        "POST",
+        &format!("{base}/changes/discard"),
+        Some(&h.admin),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    let (_, routes) = call(
+        &h.app,
+        "GET",
+        &format!("{base}/routes"),
+        Some(&h.admin),
+        None,
+    )
+    .await;
+    assert_eq!(routes.as_array().unwrap().len(), 1);
+    assert_eq!(routes[0]["id"], route["id"]);
+    assert_eq!(routes[0]["prefix"], "/orders");
+    let (_, pools) = call(
+        &h.app,
+        "GET",
+        &format!("{base}/pools"),
+        Some(&h.admin),
+        None,
+    )
+    .await;
+    assert_eq!(pools[0]["targets"], json!(["127.0.0.1:9001"]));
+    let pending = changes(&h).await;
+    assert_eq!(
+        pending["routes"],
+        json!({ "added": 0, "changed": 0, "removed": 0 })
+    );
+
+    // Discarding is audited.
+    let (_, audit) = call(
+        &h.app,
+        "GET",
+        &format!("{base}/audit"),
+        Some(&h.admin),
+        None,
+    )
+    .await;
+    assert!(audit.to_string().contains("config.discard"), "{audit}");
+}
+
+#[tokio::test]
+async fn single_super_admin_is_transferable() {
+    let h = harness(true).await;
+    let (member_id, member_session) = member(&h, "ops@example.com").await;
+
+    let (_, admins) = call(
+        &h.app,
+        "GET",
+        "/api/v1/platform/admins",
+        Some(&h.admin),
+        None,
+    )
+    .await;
+    assert_eq!(admins.as_array().unwrap().len(), 1);
+    assert_eq!(admins[0]["user"]["super_admin"], true);
+
+    // Only the super admin manages platform admins.
+    let grant = json!({ "email": "OPS@example.com" });
+    let (status, _) = call(
+        &h.app,
+        "POST",
+        "/api/v1/platform/admins",
+        Some(&member_session),
+        Some(grant.clone()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _) = call(
+        &h.app,
+        "POST",
+        "/api/v1/platform/admins",
+        Some(&h.admin),
+        Some(grant),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, _) = call(&h.app, "GET", "/api/v1/nodes", Some(&member_session), None).await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "platform admins hold platform permissions"
+    );
+
+    // A platform admin is not the super admin.
+    let to_member = json!({ "user_id": member_id });
+    let (status, _) = call(
+        &h.app,
+        "POST",
+        "/api/v1/platform/super-admin",
+        Some(&member_session),
+        Some(to_member.clone()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let admin_id = h
+        .store
+        .user_by_email("admin@example.com")
+        .await
+        .unwrap()
+        .unwrap()
+        .id;
+    let (status, _) = call(
+        &h.app,
+        "DELETE",
+        &format!("/api/v1/platform/admins/{admin_id}"),
+        Some(&h.admin),
+        None,
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "the super admin stays a platform admin"
+    );
+    let to_self = json!({ "user_id": admin_id });
+    let (status, _) = call(
+        &h.app,
+        "POST",
+        "/api/v1/platform/super-admin",
+        Some(&h.admin),
+        Some(to_self),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+
+    // Hand over: exactly one super admin afterwards, the previous one stays platform admin.
+    let (status, body) = call(
+        &h.app,
+        "POST",
+        "/api/v1/platform/super-admin",
+        Some(&h.admin),
+        Some(to_member),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    let (_, admins) = call(
+        &h.app,
+        "GET",
+        "/api/v1/platform/admins",
+        Some(&h.admin),
+        None,
+    )
+    .await;
+    let supers: Vec<_> = admins
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|a| a["user"]["super_admin"] == true)
+        .collect();
+    assert_eq!(supers.len(), 1);
+    assert_eq!(supers[0]["user"]["email"], "ops@example.com");
+    assert_eq!(admins.as_array().unwrap().len(), 2);
+    let back = json!({ "user_id": admin_id });
+    let (status, _) = call(
+        &h.app,
+        "POST",
+        "/api/v1/platform/super-admin",
+        Some(&h.admin),
+        Some(back),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "the previous super admin cannot take it back"
+    );
+    let (_, audit) = call(
+        &h.app,
+        "GET",
+        "/api/v1/audit/verify",
+        Some(&member_session),
+        None,
+    )
+    .await;
+    assert!(audit.is_object(), "{audit}");
+}
+
+// ----------------------------------------------------------------------------- console SSO
+
+/// A minimal OpenID provider: discovery, JWKS and a token endpoint that checks PKCE and returns
+/// the ID token claims the test sets.
+#[derive(Clone, Default)]
+struct MockIdp {
+    next: Arc<Mutex<Option<(String, Value)>>>,
+}
+
+async fn mock_idp() -> (String, MockIdp) {
+    use axum::routing::{get, post};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    let (key, jwk) = opngw_identity::jwt::test_util::ed25519("idp-key");
+    let key = Arc::new(key);
+    let idp = MockIdp::default();
+    let jwks = json!({ "keys": [{ "kty": jwk.kty, "kid": jwk.kid, "crv": jwk.crv, "x": jwk.x }] });
+    let discovery = json!({ "issuer": base, "authorization_endpoint": format!("{base}/authorize"),
+        "token_endpoint": format!("{base}/token"), "jwks_uri": format!("{base}/jwks") });
+    let next = Arc::clone(&idp.next);
+    let app = Router::new()
+        .route(
+            "/.well-known/openid-configuration",
+            get(move || async move { axum::Json(discovery) }),
+        )
+        .route("/jwks", get(move || async move { axum::Json(jwks) }))
+        .route(
+            "/token",
+            post(move |body: String| {
+                let (next, key) = (Arc::clone(&next), Arc::clone(&key));
+                async move {
+                    let form: std::collections::HashMap<String, String> =
+                        url::form_urlencoded::parse(body.as_bytes())
+                            .into_owned()
+                            .collect();
+                    let Some((challenge, claims)) = next.lock().unwrap().take() else {
+                        return (
+                            StatusCode::BAD_REQUEST,
+                            axum::Json(json!({ "error": "invalid_grant" })),
+                        );
+                    };
+                    let verifier = form.get("code_verifier").cloned().unwrap_or_default();
+                    if opngw_control::sso::oidc::challenge(&verifier) != challenge
+                        || form["client_secret"] != "s3cret"
+                    {
+                        return (
+                            StatusCode::BAD_REQUEST,
+                            axum::Json(json!({ "error": "invalid_grant" })),
+                        );
+                    }
+                    let token =
+                        opngw_identity::jwt::test_util::sign_ed25519(&key, "idp-key", &claims);
+                    (
+                        StatusCode::OK,
+                        axum::Json(json!({ "id_token": token, "token_type": "Bearer" })),
+                    )
+                }
+            }),
+        );
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    (base, idp)
+}
+
+/// Starts a sign-in; returns the status and the IdP URL's query (`state`, `nonce`, …) if SSO.
+async fn login_start(
+    app: &Router,
+    email: &str,
+    fallback: bool,
+) -> (StatusCode, std::collections::HashMap<String, String>) {
+    let (status, body) = call(
+        app,
+        "POST",
+        "/api/v1/auth/login/start",
+        None,
+        Some(json!({ "email": email, "fallback": fallback })),
+    )
+    .await;
+    let query = body["redirect"]
+        .as_str()
+        .map_or_else(Default::default, |r| {
+            Url::parse(r).unwrap().query_pairs().into_owned().collect()
+        });
+    (status, query)
+}
+
+/// Lets the mock IdP answer the sign-in in `query` with `claims` (plus iss/aud/nonce/exp).
+fn idp_answers(
+    idp: &MockIdp,
+    base: &str,
+    query: &std::collections::HashMap<String, String>,
+    mut claims: Value,
+) {
+    claims["iss"] = base.into();
+    claims["aud"] = "console".into();
+    claims["nonce"] = query["nonce"].clone().into();
+    claims["exp"] = (clock::now().unix_timestamp() + 300).into();
+    *idp.next.lock().unwrap() = Some((query["code_challenge"].clone(), claims));
+}
+
+#[tokio::test]
+async fn tenant_sso_with_oidc_binding_and_enforcement() {
+    let h = harness(true).await;
+    let (base, idp) = mock_idp().await;
+    let t = format!("/api/v1/tenants/{}", h.tenant);
+    let config = json!({ "name": "Entra ID", "config": { "protocol": "oidc", "issuer": base, "client_id": "console" },
+        "client_secret": "s3cret" });
+    let (status, view) = call(
+        &h.app,
+        "PUT",
+        &format!("{t}/idp"),
+        Some(&h.admin),
+        Some(config),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{view}");
+    assert_eq!(view["idp"]["has_secret"], true);
+    assert!(
+        view["idp"].get("client_secret").is_none(),
+        "secrets are never returned"
+    );
+    assert_eq!(view["redirect_uri"], format!("{ORIGIN}/auth/sso/callback"));
+
+    let (dev, _) = member(&h, "dev@example.com").await;
+    let role = json!({ "role": "editor" });
+    call(
+        &h.app,
+        "PUT",
+        &format!("{t}/members/{dev}"),
+        Some(&h.admin),
+        Some(role.clone()),
+    )
+    .await;
+
+    // Unbound accounts use passkeys (the test passkeys are placeholders, hence 401).
+    assert_eq!(
+        login_start(&h.tenant_app, "dev@example.com", false).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+    let (_, bound) = call(
+        &h.app,
+        "POST",
+        &format!("{t}/idp/bind"),
+        Some(&h.admin),
+        Some(json!({ "user_id": dev })),
+    )
+    .await;
+    assert_eq!(bound["bound"], 1);
+    let admin_id = h
+        .store
+        .user_by_email("admin@example.com")
+        .await
+        .unwrap()
+        .unwrap()
+        .id;
+    let (status, _) = call(
+        &h.app,
+        "POST",
+        &format!("{t}/idp/bind"),
+        Some(&h.admin),
+        Some(json!({ "user_id": admin_id })),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "the super admin is never bound"
+    );
+
+    // Bound: sign-in goes to the IdP with PKCE, state and nonce; passkey fallback does not apply.
+    let (status, query) = login_start(&h.tenant_app, "dev@example.com", true).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(query["client_id"], "console");
+    assert_eq!(query["code_challenge_method"], "S256");
+    assert_eq!(query["login_hint"], "dev@example.com");
+    idp_answers(
+        &idp,
+        &base,
+        &query,
+        json!({ "sub": "entra-dev", "email": "dev@example.com" }),
+    );
+    // Another browser (one that did not start this sign-in) cannot finish it.
+    let (status, _) = call(
+        &h.tenant_app,
+        "POST",
+        "/api/v1/auth/sso/finish",
+        None,
+        Some(json!({ "state": query["state"], "browser": "other", "code": "any" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let finish = json!({ "state": query["state"], "browser": query["state"], "code": "any" });
+    let (status, me) = call(
+        &h.tenant_app,
+        "POST",
+        "/api/v1/auth/sso/finish",
+        None,
+        Some(finish.clone()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{me}");
+    assert_eq!(me["user"]["email"], "dev@example.com");
+    let (status, _) = call(
+        &h.tenant_app,
+        "POST",
+        "/api/v1/auth/sso/finish",
+        None,
+        Some(finish),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "state is single-use");
+
+    // Later sign-ins must come from the same IdP subject, even with the right e-mail.
+    let (_, query) = login_start(&h.tenant_app, "dev@example.com", false).await;
+    idp_answers(
+        &idp,
+        &base,
+        &query,
+        json!({ "sub": "someone-else", "email": "dev@example.com" }),
+    );
+    let (status, _) = call(
+        &h.tenant_app,
+        "POST",
+        "/api/v1/auth/sso/finish",
+        None,
+        Some(json!({ "state": query["state"], "browser": query["state"], "code": "x" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    // The first sign-in only links if the token names the account's address.
+    let (ops, _) = member(&h, "ops@example.com").await;
+    call(
+        &h.app,
+        "PUT",
+        &format!("{t}/members/{ops}"),
+        Some(&h.admin),
+        Some(role.clone()),
+    )
+    .await;
+    let (_, all) = call(
+        &h.app,
+        "POST",
+        &format!("{t}/idp/bind"),
+        Some(&h.admin),
+        Some(json!({ "all": true })),
+    )
+    .await;
+    assert_eq!(all["bound"], 1, "{all}");
+    let (_, query) = login_start(&h.tenant_app, "ops@example.com", false).await;
+    idp_answers(
+        &idp,
+        &base,
+        &query,
+        json!({ "sub": "entra-mallory", "email": "mallory@example.com" }),
+    );
+    let (status, _) = call(
+        &h.tenant_app,
+        "POST",
+        "/api/v1/auth/sso/finish",
+        None,
+        Some(json!({ "state": query["state"], "browser": query["state"], "code": "x" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    // A tampered nonce is rejected as well.
+    let (_, query) = login_start(&h.tenant_app, "ops@example.com", false).await;
+    idp_answers(
+        &idp,
+        &base,
+        &query,
+        json!({ "sub": "entra-ops", "email": "ops@example.com" }),
+    );
+    idp.next.lock().unwrap().as_mut().unwrap().1["nonce"] = "forged".into();
+    let (status, _) = call(
+        &h.tenant_app,
+        "POST",
+        "/api/v1/auth/sso/finish",
+        None,
+        Some(json!({ "state": query["state"], "browser": query["state"], "code": "x" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    // Bound accounts cannot use recovery codes; the super admin keeps passkeys.
+    let (status, _) = call(
+        &h.tenant_app,
+        "POST",
+        "/api/v1/auth/recovery",
+        None,
+        Some(json!({ "email": "dev@example.com", "code": "x" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        login_start(&h.tenant_app, "admin@example.com", false)
+            .await
+            .0,
+        StatusCode::UNAUTHORIZED
+    );
+
+    // Enforce for new members: a member added later is bound automatically.
+    let mut config = json!({ "name": "Entra ID", "config": { "protocol": "oidc", "issuer": base, "client_id": "console" },
+        "enforce_new": true });
+    call(
+        &h.app,
+        "PUT",
+        &format!("{t}/idp"),
+        Some(&h.admin),
+        Some(config.clone()),
+    )
+    .await;
+    let (qa, _) = member(&h, "qa@example.com").await;
+    call(
+        &h.app,
+        "PUT",
+        &format!("{t}/members/{qa}"),
+        Some(&h.admin),
+        Some(role),
+    )
+    .await;
+    assert_eq!(
+        login_start(&h.tenant_app, "qa@example.com", false).await.0,
+        StatusCode::OK
+    );
+
+    // Unbinding returns the account to passkeys; deleting the IdP releases everyone.
+    let (status, _) = call(
+        &h.app,
+        "DELETE",
+        &format!("{t}/idp/bindings/{qa}"),
+        Some(&h.admin),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert_eq!(
+        login_start(&h.tenant_app, "qa@example.com", false).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+    config["config"]["issuer"] = "http://idp.example".into();
+    let (status, _) = call(
+        &h.app,
+        "PUT",
+        &format!("{t}/idp"),
+        Some(&h.admin),
+        Some(config),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "IdPs need https (http only on loopback)"
+    );
+    let (status, _) = call(&h.app, "DELETE", &format!("{t}/idp"), Some(&h.admin), None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert_eq!(
+        login_start(&h.tenant_app, "dev@example.com", false).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+}
+
+#[tokio::test]
+async fn platform_sso_with_passkey_fallback() {
+    let h = harness(true).await;
+    let (base, idp) = mock_idp().await;
+    let config = json!({ "name": "Corporate", "config": { "protocol": "oidc", "issuer": base, "client_id": "console" },
+        "client_secret": "s3cret", "enforce_new": true });
+    let (status, _) = call(
+        &h.app,
+        "PUT",
+        "/api/v1/platform/idp",
+        Some(&h.admin),
+        Some(config),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (_, ops_session) = member(&h, "ops@example.com").await;
+    let (status, _) = call(
+        &h.app,
+        "PUT",
+        "/api/v1/platform/idp",
+        Some(&ops_session),
+        Some(json!({})),
+    )
+    .await;
+    assert!(status.is_client_error(), "platform admins only");
+
+    // Becoming platform admin binds the account (enforce_new); the fallback link allows passkeys.
+    call(
+        &h.app,
+        "POST",
+        "/api/v1/platform/admins",
+        Some(&h.admin),
+        Some(json!({ "email": "ops@example.com" })),
+    )
+    .await;
+    let (status, query) = login_start(&h.app, "ops@example.com", false).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        login_start(&h.app, "ops@example.com", true).await.0,
+        StatusCode::UNAUTHORIZED,
+        "passkey path"
+    );
+    idp_answers(
+        &idp,
+        &base,
+        &query,
+        json!({ "sub": "corp-ops", "preferred_username": "OPS@example.com" }),
+    );
+    let (status, me) = call(
+        &h.app,
+        "POST",
+        "/api/v1/auth/sso/finish",
+        None,
+        Some(json!({ "state": query["state"], "browser": query["state"], "code": "c" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{me}");
+    assert_eq!(me["user"]["platform_admin"], true);
+
+    // Handing over the super admin role releases the new super admin from SSO.
+    let ops = h
+        .store
+        .user_by_email("ops@example.com")
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(ops.sso_idp_id.is_some());
+    call(
+        &h.app,
+        "POST",
+        "/api/v1/platform/super-admin",
+        Some(&h.admin),
+        Some(json!({ "user_id": ops.id })),
+    )
+    .await;
+    let ops = h
+        .store
+        .user_by_email("ops@example.com")
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(ops.super_admin && ops.sso_idp_id.is_none());
+}
+
+/// Session whose last activity was `idle` ago.
+async fn idle_session(
+    store: &SqliteStore,
+    user: Uuid,
+    persistent: bool,
+    idle: time::Duration,
+) -> String {
+    let token = Token::generate();
+    let now = clock::now();
+    store
+        .create_session(
+            &Session {
+                token_hash: token.hash,
+                user_id: user,
+                expires_at: now + time::Duration::days(30),
+                last_seen_at: now - idle,
+                created_at: now - idle,
+                persistent,
+                surface: Surface::Platform,
+            },
+            AuditEntry::new(Some(user), "session.create", "test"),
+        )
+        .await
+        .unwrap();
+    token.secret
+}
+
+#[tokio::test]
+async fn persistent_sessions_survive_idle_time_and_can_be_revoked() {
+    let h = harness(true).await;
+    let admin = h
+        .store
+        .user_by_email("admin@example.com")
+        .await
+        .unwrap()
+        .unwrap()
+        .id;
+    let two_hours = time::Duration::hours(2);
+    let short = idle_session(&h.store, admin, false, two_hours).await;
+    let long = idle_session(&h.store, admin, true, two_hours).await;
+    let (status, _) = call(&h.app, "GET", "/api/v1/me", Some(&short), None).await;
+    assert_eq!(
+        status,
+        StatusCode::UNAUTHORIZED,
+        "default idle timeout is one hour"
+    );
+    let (status, _) = call(&h.app, "GET", "/api/v1/me", Some(&long), None).await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "stay signed in: idle timeout seven days"
+    );
+    let stale = idle_session(&h.store, admin, true, time::Duration::days(8)).await;
+    let (status, _) = call(&h.app, "GET", "/api/v1/me", Some(&stale), None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    // Own sessions are listed (current marked) and can be revoked one by one.
+    let (_, sessions) = call(&h.app, "GET", "/api/v1/account/sessions", Some(&long), None).await;
+    let list = sessions.as_array().unwrap();
+    assert!(list.len() >= 2, "{sessions}");
+    let current = list.iter().find(|s| s["current"] == true).unwrap();
+    assert_eq!(current["persistent"], true);
+    let other = list.iter().find(|s| s["current"] == false).unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let (status, _) = call(
+        &h.app,
+        "DELETE",
+        &format!("/api/v1/account/sessions/{other}"),
+        Some(&long),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, _) = call(
+        &h.app,
+        "DELETE",
+        "/api/v1/account/sessions/zz",
+        Some(&long),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (member_id, member_session) = member(&h, "dev@example.com").await;
+    let (_, theirs) = call(
+        &h.app,
+        "GET",
+        "/api/v1/account/sessions",
+        Some(&member_session),
+        None,
+    )
+    .await;
+    let theirs = theirs[0]["id"].as_str().unwrap().to_owned();
+    let (status, _) = call(
+        &h.app,
+        "DELETE",
+        &format!("/api/v1/account/sessions/{theirs}"),
+        Some(&long),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "only own sessions");
+    assert_ne!(member_id, admin);
+}
+
+#[tokio::test]
+async fn stay_signed_in_sets_a_long_lived_cookie() {
+    let h = harness(true).await;
+    let (base, idp) = mock_idp().await;
+    let t = format!("/api/v1/tenants/{}", h.tenant);
+    let config = json!({ "name": "IdP", "config": { "protocol": "oidc", "issuer": base, "client_id": "console" },
+        "client_secret": "s3cret" });
+    call(
+        &h.app,
+        "PUT",
+        &format!("{t}/idp"),
+        Some(&h.admin),
+        Some(config),
+    )
+    .await;
+    let (dev, _) = member(&h, "dev@example.com").await;
+    call(
+        &h.app,
+        "PUT",
+        &format!("{t}/members/{dev}"),
+        Some(&h.admin),
+        Some(json!({ "role": "viewer" })),
+    )
+    .await;
+    call(
+        &h.app,
+        "POST",
+        &format!("{t}/idp/bind"),
+        Some(&h.admin),
+        Some(json!({ "user_id": dev })),
+    )
+    .await;
+    for (stay, max_age) in [(true, 30 * 86_400), (false, 12 * 3_600)] {
+        let (_, body) = call(
+            &h.tenant_app,
+            "POST",
+            "/api/v1/auth/login/start",
+            None,
+            Some(json!({ "email": "dev@example.com", "stay_signed_in": stay })),
+        )
+        .await;
+        let query: std::collections::HashMap<String, String> =
+            Url::parse(body["redirect"].as_str().unwrap())
+                .unwrap()
+                .query_pairs()
+                .into_owned()
+                .collect();
+        idp_answers(
+            &idp,
+            &base,
+            &query,
+            json!({ "sub": "dev-sub", "email": "dev@example.com" }),
+        );
+        let request = Request::post("/api/v1/auth/sso/finish")
+            .header(header::ORIGIN, ORIGIN)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({ "state": query["state"], "browser": query["state"], "code": "c" })
+                    .to_string(),
+            ))
+            .unwrap();
+        let response = h.tenant_app.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let cookie = response.headers()[header::SET_COOKIE]
+            .to_str()
+            .unwrap()
+            .to_owned();
+        assert!(cookie.contains(&format!("Max-Age={max_age};")), "{cookie}");
+    }
+}
+
+async fn tenant_session(store: &SqliteStore, user: Uuid) -> String {
+    let token = Token::generate();
+    let now = clock::now();
+    store
+        .create_session(
+            &Session {
+                token_hash: token.hash,
+                user_id: user,
+                expires_at: now + clock::hours(1),
+                last_seen_at: now,
+                created_at: now,
+                persistent: false,
+                surface: Surface::Tenant,
+            },
+            AuditEntry::new(Some(user), "session.create", "test"),
+        )
+        .await
+        .unwrap();
+    token.secret
+}
+
+#[tokio::test]
+async fn platform_and_tenant_surfaces_are_separated() {
+    let h = harness(true).await;
+    let admin = h
+        .store
+        .user_by_email("admin@example.com")
+        .await
+        .unwrap()
+        .unwrap()
+        .id;
+    let admin_tenant = tenant_session(&h.store, admin).await;
+
+    // Platform routes do not exist on the tenant surface.
+    for (method, path) in [
+        ("GET", "/api/v1/setup"),
+        ("GET", "/api/v1/nodes"),
+        ("GET", "/api/v1/platform/admins"),
+        ("GET", "/api/v1/platform/idp"),
+        ("POST", "/api/v1/pki/setup"),
+        ("POST", "/api/v1/pki/ca/root/offline"),
+        ("GET", "/api/v1/audit/verify"),
+    ] {
+        let (status, _) = call(&h.tenant_app, method, path, Some(&admin_tenant), None).await;
+        assert_eq!(
+            status,
+            StatusCode::NOT_FOUND,
+            "{method} {path} on the tenant surface"
+        );
+    }
+    let (status, _) = call(
+        &h.tenant_app,
+        "POST",
+        "/api/v1/organizations",
+        Some(&admin_tenant),
+        Some(json!({ "name": "X", "slug": "x" })),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::METHOD_NOT_ALLOWED,
+        "organizations are created on the platform surface"
+    );
+    let (status, _) = call(
+        &h.tenant_app,
+        "GET",
+        "/api/v1/organizations",
+        Some(&admin_tenant),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    // Sessions are bound to their surface.
+    let (status, _) = call(&h.tenant_app, "GET", "/api/v1/me", Some(&h.admin), None).await;
+    assert_eq!(
+        status,
+        StatusCode::UNAUTHORIZED,
+        "platform session on the tenant surface"
+    );
+    let (status, _) = call(&h.app, "GET", "/api/v1/me", Some(&admin_tenant), None).await;
+    assert_eq!(
+        status,
+        StatusCode::UNAUTHORIZED,
+        "tenant session on the platform surface"
+    );
+
+    // A platform admin has platform rights only in the platform console.
+    let (ops, ops_platform) = member(&h, "ops@example.com").await;
+    call(
+        &h.app,
+        "POST",
+        "/api/v1/platform/admins",
+        Some(&h.admin),
+        Some(json!({ "email": "ops@example.com" })),
+    )
+    .await;
+    let ops_tenant = tenant_session(&h.store, ops).await;
+    let org_path = format!("/api/v1/organizations/{}", h.org);
+    let routes_path = format!("/api/v1/tenants/{}/routes", h.tenant);
+    let (status, _) = call(&h.app, "GET", &routes_path, Some(&ops_platform), None).await;
+    assert_eq!(status, StatusCode::OK, "platform console: every tenant");
+    let (status, _) = call(&h.tenant_app, "GET", &routes_path, Some(&ops_tenant), None).await;
+    assert_eq!(
+        status,
+        StatusCode::NOT_FOUND,
+        "tenant console: only own memberships"
+    );
+    let (_, me) = call(&h.tenant_app, "GET", "/api/v1/me", Some(&ops_tenant), None).await;
+    let orgs: Vec<&str> = me["organizations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|o| !o["tenants"].as_array().unwrap().is_empty() || o["role"] != Value::Null)
+        .map(|o| o["organization"]["slug"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        orgs,
+        ["acme"],
+        "member of acme only (org member via invitation)"
+    );
+    let (status, _) = call(&h.tenant_app, "GET", &org_path, Some(&admin_tenant), None).await;
+    assert_eq!(status, StatusCode::OK, "own organization works as usual");
+}
+
+/// A request authenticated with a management token (no cookie, no origin).
+async fn bearer(
+    app: &Router,
+    method: &str,
+    path: &str,
+    token: &str,
+    body: Option<Value>,
+) -> (StatusCode, Value) {
+    let request = Request::builder()
+        .method(method)
+        .uri(path)
+        .header(header::AUTHORIZATION, format!("Bearer {token}"));
+    let request = match body {
+        Some(b) => request
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(b.to_string())),
+        None => request.body(Body::empty()),
+    }
+    .unwrap();
+    let response = app.clone().oneshot(request).await.unwrap();
+    let status = response.status();
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    (
+        status,
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+    )
+}
+
+#[tokio::test]
+async fn management_tokens_are_limited_to_their_tenant_and_scopes() {
+    let h = harness(true).await;
+    let (editor, _) = member(&h, "ci@example.com").await;
+    let path = format!("/api/v1/tenants/{}/members/{editor}", h.tenant);
+    let (status, _) = call(
+        &h.app,
+        "PUT",
+        &path,
+        Some(&h.admin),
+        Some(json!({ "role": "editor" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let session = tenant_session(&h.store, editor).await;
+    let create = |scopes: Value| {
+        call(
+            &h.tenant_app,
+            "POST",
+            "/api/v1/me/tokens",
+            Some(&session),
+            Some(
+                json!({ "name": "pipeline", "tenant_id": h.tenant, "scopes": scopes,
+                "expires_in_days": 30 }),
+            ),
+        )
+    };
+
+    // A token never grants more than its owner holds.
+    let (status, body) = create(json!(["config:read", "config:deploy"])).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    let (status, body) = create(json!(["config:read", "config:write"])).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let secret = body["secret"].as_str().unwrap().to_owned();
+    assert!(secret.starts_with("opngw_pat_"));
+    let id = body["token"]["id"].as_str().unwrap().to_owned();
+
+    let (status, body) = bearer(&h.tenant_app, "GET", "/api/v1/token", &secret, None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["tenant_id"], h.tenant.to_string());
+    assert_eq!(body["scopes"], json!(["config:read", "config:write"]));
+
+    // Writes need no origin with a bearer token; deploying needs its own scope.
+    let base = format!("/api/v1/tenants/{}", h.tenant);
+    let (status, body) = bearer(
+        &h.tenant_app,
+        "PUT",
+        &format!("{base}/config"),
+        &secret,
+        Some(json!({ "format": 1, "pools": [{ "name": "p", "targets": ["127.0.0.1:9"] }] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["changes"]["pools"]["added"], 1);
+    let (status, _) = bearer(
+        &h.tenant_app,
+        "POST",
+        &format!("{base}/deployments"),
+        &secret,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // Members, SSO, the account, other tenants and the platform surface are out of reach.
+    let (_, other) = call(
+        &h.app,
+        "POST",
+        &format!("/api/v1/organizations/{}/tenants", h.org),
+        Some(&h.admin),
+        Some(json!({ "name": "Other", "slug": "other" })),
+    )
+    .await;
+    let other = other["id"].as_str().unwrap().to_owned();
+    for path in [
+        format!("{base}/members"),
+        format!("{base}/idp"),
+        "/api/v1/me/tokens".to_owned(),
+        "/api/v1/me".to_owned(),
+        format!("/api/v1/tenants/{other}/routes"),
+    ] {
+        let (status, _) = bearer(&h.tenant_app, "GET", &path, &secret, None).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{path}");
+    }
+    let (status, _) = bearer(&h.app, "GET", &format!("{base}/routes"), &secret, None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "platform surface");
+    let (status, _) = bearer(
+        &h.tenant_app,
+        "GET",
+        &format!("{base}/routes"),
+        "opngw_pat_wrong",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    // The owner sees when the token was used and can revoke it.
+    let (_, tokens) = call(
+        &h.tenant_app,
+        "GET",
+        "/api/v1/me/tokens",
+        Some(&session),
+        None,
+    )
+    .await;
+    assert!(tokens[0]["last_used_at"].is_string(), "{tokens}");
+    let (status, _) = call(
+        &h.tenant_app,
+        "DELETE",
+        &format!("/api/v1/me/tokens/{id}"),
+        Some(&session),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, _) = bearer(&h.tenant_app, "GET", "/api/v1/token", &secret, None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+}
+
+/// Runs the command line tool against `url`; returns its output.
+async fn opngw(url: &str, token: &str, args: &[&str]) -> Result<String, opngw_cli::Error> {
+    let mut out = Vec::new();
+    let mut command = vec!["opngw", "--url", url, "--token", token];
+    command.extend_from_slice(args);
+    opngw_cli::run(command, &mut out).await?;
+    Ok(String::from_utf8(out).unwrap())
+}
+
+#[tokio::test]
+async fn command_line_tool_applies_and_exports_the_configuration() {
+    let h = harness(true).await;
+    let admin = h
+        .store
+        .user_by_email("admin@example.com")
+        .await
+        .unwrap()
+        .unwrap()
+        .id;
+    let session = tenant_session(&h.store, admin).await;
+    let (status, body) = call(
+        &h.tenant_app,
+        "POST",
+        "/api/v1/me/tokens",
+        Some(&session),
+        Some(json!({ "name": "pipeline", "tenant_id": h.tenant,
+            "scopes": ["config:read", "config:write", "config:deploy", "audit:read"],
+            "expires_in_days": 1 })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let token = body["secret"].as_str().unwrap().to_owned();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(axum::serve(listener, h.tenant_app.clone()).into_future());
+
+    let dir = std::env::temp_dir().join(format!("opngw-cli-e2e-{}", Uuid::now_v7()));
+    std::fs::create_dir_all(dir.join("openapi")).unwrap();
+    std::fs::write(
+        dir.join("openapi/shop.yaml"),
+        "openapi: 3.1.0\ninfo: { title: Shop, version: '1' }\npaths:\n  /items:\n    get:\n      responses:\n        200: { description: ok }\n",
+    )
+    .unwrap();
+    let file = dir.join("opngw.yaml");
+    std::fs::write(
+        &file,
+        r"format: 1
+pools:
+  - name: shop
+    targets: [127.0.0.1:9]
+apis:
+  - name: Shop
+    versions:
+      - name: 1
+        status: stable
+        schema: { mode: block, file: openapi/shop.yaml }
+routes:
+  - api: Shop
+    version: 1
+    prefix: /shop
+    pool: shop
+    access: { public: true }
+",
+    )
+    .unwrap();
+    let file = file.to_str().unwrap();
+
+    let out = opngw(&url, &token, &["config", "apply", "-f", file, "--dry-run"])
+        .await
+        .unwrap();
+    assert!(out.contains("Dry run"), "{out}");
+    let (_, routes) = call(
+        &h.tenant_app,
+        "GET",
+        &format!("/api/v1/tenants/{}/routes", h.tenant),
+        Some(&session),
+        None,
+    )
+    .await;
+    assert_eq!(routes, json!([]));
+
+    let out = opngw(&url, &token, &["config", "apply", "-f", file, "--deploy"])
+        .await
+        .unwrap();
+    assert!(
+        out.contains("Applied") && out.contains("Deployed revision #1"),
+        "{out}"
+    );
+
+    // The export reads like the file (format first, names first) and applies without changes.
+    let exported = dir.join("exported.yaml");
+    let path = exported.to_str().unwrap();
+    opngw(&url, &token, &["config", "export", "-o", path])
+        .await
+        .unwrap();
+    let yaml = std::fs::read_to_string(&exported).unwrap();
+    assert!(yaml.starts_with("format: 1\npools:\n"), "{yaml}");
+    assert!(yaml.contains("- name: shop"), "{yaml}");
+    assert!(yaml.contains("title: Shop"), "{yaml}");
+    let out = opngw(&url, &token, &["config", "apply", "-f", path, "--deploy"])
+        .await
+        .unwrap();
+    assert!(out.contains("already matches"), "{out}");
+    assert!(out.contains("revision #1 is current"), "{out}");
+
+    // Errors of the server reach the user with their place in the file.
+    std::fs::write(&exported, yaml.replace("pool: shop", "pool: missing")).unwrap();
+    let err = opngw(&url, &token, &["config", "apply", "-f", path])
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("routes[0]: unknown pool"), "{err}");
+    let err = opngw(&url, "opngw_pat_wrong", &["config", "export"])
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, opngw_cli::Error::Api(StatusCode::UNAUTHORIZED, _)),
+        "{err}"
+    );
+
+    // The tenant's audit records (the apply and the deployment) export and verify offline.
+    let audit = dir.join("audit.jsonl");
+    let audit_path = audit.to_str().unwrap();
+    opngw(&url, &token, &["audit", "export", "-o", audit_path])
+        .await
+        .unwrap();
+    assert!(
+        std::fs::read_to_string(&audit)
+            .unwrap()
+            .contains("config.apply")
+    );
+    let out = opngw_cli::run(
+        ["opngw", "audit", "verify", "-f", audit_path],
+        &mut Vec::new(),
+    )
+    .await;
+    assert!(out.is_ok(), "{out:?}");
+    let text = std::fs::read_to_string(&audit).unwrap();
+    std::fs::write(&audit, text.replacen("config.apply", "config.other", 1)).unwrap();
+    let err = opngw_cli::run(
+        ["opngw", "audit", "verify", "-f", audit_path],
+        &mut Vec::new(),
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(err, opngw_cli::Error::Invalid(_)), "{err}");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[tokio::test]
+async fn retention_deletes_expired_data_with_evidence() {
+    use opngw_control::gateway::{SecurityEvent, TrafficEntry};
+    let h = harness(true).await;
+    let path = format!("/api/v1/tenants/{}/retention", h.tenant);
+    let (_, defaults) = call(&h.app, "GET", &path, Some(&h.admin), None).await;
+    assert_eq!(
+        defaults,
+        json!({ "traffic_days": 14, "security_event_days": 90, "usage_days": 90 })
+    );
+    let bad = json!({ "traffic_days": 0, "security_event_days": 1, "usage_days": 30 });
+    let (status, _) = call(&h.app, "PUT", &path, Some(&h.admin), Some(bad)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (editor, editor_session) = member(&h, "editor@example.com").await;
+    call(
+        &h.app,
+        "PUT",
+        &format!("/api/v1/tenants/{}/members/{editor}", h.tenant),
+        Some(&h.admin),
+        Some(json!({ "role": "editor" })),
+    )
+    .await;
+    let short = json!({ "traffic_days": 1, "security_event_days": 1, "usage_days": 30 });
+    let (status, _) = call(
+        &h.app,
+        "PUT",
+        &path,
+        Some(&editor_session),
+        Some(short.clone()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "only tenant admins");
+    let (status, _) = call(&h.app, "PUT", &path, Some(&h.admin), Some(short)).await;
+    assert_eq!(status, StatusCode::OK);
+
+    // One old and one new record of each kind.
+    let now = clock::now();
+    let tenant = h.tenant.to_string();
+    let traffic = |at| TrafficEntry {
+        id: 0,
+        at,
+        request_id: "r".into(),
+        route: "*/x".into(),
+        version: String::new(),
+        method: "GET".into(),
+        status: 200,
+        duration_us: 1,
+        auth: String::new(),
+        credential: String::new(),
+        client: "203.0.113.0/24".into(),
+        upstream: String::new(),
+    };
+    let event = |at| SecurityEvent {
+        id: 0,
+        tenant_id: tenant.clone(),
+        at,
+        request_id: "r".into(),
+        route: "*/x".into(),
+        rule: "managed:sqli".into(),
+        action: "block".into(),
+        location: String::new(),
+        method: "GET".into(),
+    };
+    let old = now - time::Duration::days(3);
+    let node = Uuid::now_v7();
+    h.store
+        .add_traffic(
+            node,
+            &[
+                (tenant.clone(), traffic(old)),
+                (tenant.clone(), traffic(now)),
+            ],
+        )
+        .await
+        .unwrap();
+    h.store
+        .add_security_events(node, &[event(old), event(now)])
+        .await
+        .unwrap();
+
+    let runs = h.store.apply_retention(now).await.unwrap();
+    let deleted: Vec<_> = runs.iter().map(|r| (r.kind, r.deleted)).collect();
+    assert_eq!(deleted, [("traffic_log", 1), ("security_events", 1)]);
+    assert_eq!(h.store.apply_retention(now).await.unwrap(), []);
+    let (_, left) = call(
+        &h.app,
+        "GET",
+        &format!("/api/v1/tenants/{}/traffic", h.tenant),
+        Some(&h.admin),
+        None,
+    )
+    .await;
+    assert_eq!(left.as_array().unwrap().len(), 1);
+
+    // Each deletion is evidence in the tenant's audit log.
+    let (_, records) = call(
+        &h.app,
+        "GET",
+        &format!("/api/v1/tenants/{}/audit", h.tenant),
+        Some(&h.admin),
+        None,
+    )
+    .await;
+    let evidence: Vec<_> = records
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|r| r["action"] == "retention.delete")
+        .map(|r| (r["after"]["kind"].clone(), r["after"]["deleted"].clone()))
+        .collect();
+    assert_eq!(
+        evidence,
+        [
+            (json!("traffic_log"), json!(1)),
+            (json!("security_events"), json!(1))
+        ]
+    );
+    assert!(
+        records
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["action"] == "tenant.retention.update")
+    );
+}
+
+#[tokio::test]
+async fn data_subject_rights_export_and_erase() {
+    use opngw_control::gateway::TrafficEntry;
+    let h = harness(true).await;
+    let (dev, dev_session) = member(&h, "dev@example.com").await;
+
+    // Art. 15: everything about the account, without key material.
+    let (status, export) = call(&h.app, "GET", "/api/v1/me/export", Some(&dev_session), None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(export["user"]["email"], "dev@example.com");
+    assert_eq!(export["organizations"].as_array().unwrap().len(), 1);
+    assert_eq!(export["passkeys"].as_array().unwrap().len(), 1);
+    assert!(export["passkeys"][0].get("credential").is_none());
+    assert!(
+        export["audit"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["action"] == "invitation.accept")
+    );
+
+    // Art. 17: the account is erased after confirming its address; its audit records stay.
+    let (status, _) = call(
+        &h.app,
+        "DELETE",
+        "/api/v1/me",
+        Some(&dev_session),
+        Some(json!({ "email": "other@example.com" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, _) = call(
+        &h.app,
+        "DELETE",
+        "/api/v1/me",
+        Some(&dev_session),
+        Some(json!({ "email": "Dev@example.com" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, _) = call(&h.app, "GET", "/api/v1/me", Some(&dev_session), None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "sessions are gone");
+    assert!(
+        h.store
+            .user_by_email("dev@example.com")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let (_, members) = call(
+        &h.app,
+        "GET",
+        &format!("/api/v1/organizations/{}/members", h.org),
+        Some(&h.admin),
+        None,
+    )
+    .await;
+    assert!(!members.to_string().contains("dev@example.com"));
+    let records = h.store.audit_about_user(dev).await.unwrap();
+    assert!(records.iter().any(|r| r.action == "user.erase"));
+
+    // The only owner (and super admin) cannot erase the account.
+    let (status, _) = call(
+        &h.app,
+        "DELETE",
+        "/api/v1/me",
+        Some(&h.admin),
+        Some(json!({ "email": "admin@example.com" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+
+    // Platform administrators answer requests by e-mail address; exports are audited.
+    member(&h, "ops@example.com").await;
+    let (status, export) = call(
+        &h.app,
+        "GET",
+        "/api/v1/platform/users/export?email=ops@example.com",
+        Some(&h.admin),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(export["user"]["email"], "ops@example.com");
+    let (status, _) = call(
+        &h.app,
+        "POST",
+        "/api/v1/platform/users/erase",
+        Some(&h.admin),
+        Some(json!({ "email": "ops@example.com" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+
+    // A credential's traffic records are erased by a tenant admin, with evidence.
+    let entry = |credential: &str| TrafficEntry {
+        id: 0,
+        at: clock::now(),
+        request_id: "r".into(),
+        route: "*/x".into(),
+        version: String::new(),
+        method: "GET".into(),
+        status: 200,
+        duration_us: 1,
+        auth: "api_key".into(),
+        credential: credential.into(),
+        client: "203.0.113.0/24".into(),
+        upstream: String::new(),
+    };
+    let tenant = h.tenant.to_string();
+    h.store
+        .add_traffic(
+            Uuid::now_v7(),
+            &[(tenant.clone(), entry("k1")), (tenant, entry("k2"))],
+        )
+        .await
+        .unwrap();
+    let (status, erased) = call(
+        &h.app,
+        "DELETE",
+        &format!("/api/v1/tenants/{}/credentials/k1/data", h.tenant),
+        Some(&h.admin),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(erased, json!({ "traffic": 1, "usage": 0, "quota": 0 }));
+    let (_, left) = call(
+        &h.app,
+        "GET",
+        &format!("/api/v1/tenants/{}/traffic", h.tenant),
+        Some(&h.admin),
+        None,
+    )
+    .await;
+    assert_eq!(left.as_array().unwrap().len(), 1);
+    assert_eq!(left[0]["credential"], "k2");
+}
+
+#[tokio::test]
+async fn verified_domains_create_members_just_in_time() {
+    let h = harness(true).await;
+    let (base, idp) = mock_idp().await;
+    let t = format!("/api/v1/tenants/{}", h.tenant);
+    let config = json!({ "name": "Entra ID", "config": { "protocol": "oidc", "issuer": base,
+        "client_id": "console" }, "client_secret": "s3cret" });
+    call(
+        &h.app,
+        "PUT",
+        &format!("{t}/idp"),
+        Some(&h.admin),
+        Some(config),
+    )
+    .await;
+    let domains = format!("/api/v1/organizations/{}/domains", h.org);
+
+    // Unknown addresses get the neutral answer before the domain is set up.
+    assert_eq!(
+        login_start(&h.tenant_app, "new@corp.example", false)
+            .await
+            .0,
+        StatusCode::UNAUTHORIZED
+    );
+
+    // Add, prove with the TXT record, set the home tenant.
+    let (status, domain) = call(
+        &h.app,
+        "POST",
+        &domains,
+        Some(&h.admin),
+        Some(json!({ "domain": "Corp.Example." })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{domain}");
+    assert_eq!(domain["record_name"], "_opngw-verification.corp.example");
+    let verify = format!("{domains}/corp.example/verify");
+    let (status, _) = call(&h.app, "POST", &verify, Some(&h.admin), None).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "no record yet");
+    let home = format!("{domains}/corp.example/home");
+    let (status, _) = call(
+        &h.app,
+        "PUT",
+        &home,
+        Some(&h.admin),
+        Some(json!({ "tenant_id": h.tenant, "role": "editor" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "only verified domains");
+    h.dns.set(
+        "_opngw-verification.corp.example",
+        &["other", domain["record_value"].as_str().unwrap()],
+    );
+    let (status, verified) = call(&h.app, "POST", &verify, Some(&h.admin), None).await;
+    assert_eq!(status, StatusCode::OK, "{verified}");
+    assert!(verified["verified_at"].is_string());
+    let (status, _) = call(
+        &h.app,
+        "PUT",
+        &home,
+        Some(&h.admin),
+        Some(json!({ "tenant_id": h.tenant, "role": "editor" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    // An unknown address of the domain goes to the tenant's IdP and becomes a member.
+    let (status, query) = login_start(&h.tenant_app, "new@corp.example", false).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(query["login_hint"], "new@corp.example");
+    // The IdP must vouch for exactly that address.
+    idp_answers(
+        &idp,
+        &base,
+        &query,
+        json!({ "sub": "entra-new", "email": "someone@corp.example", "name": "New Person" }),
+    );
+    let finish = json!({ "state": query["state"], "browser": query["state"], "code": "any" });
+    let (status, _) = call(
+        &h.tenant_app,
+        "POST",
+        "/api/v1/auth/sso/finish",
+        None,
+        Some(finish),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "another address");
+    let (_, query) = login_start(&h.tenant_app, "new@corp.example", false).await;
+    idp_answers(
+        &idp,
+        &base,
+        &query,
+        json!({ "sub": "entra-new", "email": "new@corp.example", "name": "New Person" }),
+    );
+    let finish = json!({ "state": query["state"], "browser": query["state"], "code": "any" });
+    let (status, me) = call(
+        &h.tenant_app,
+        "POST",
+        "/api/v1/auth/sso/finish",
+        None,
+        Some(finish),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{me}");
+    assert_eq!(me["user"]["display_name"], "New Person");
+    assert_eq!(me["organizations"][0]["role"], "member");
+    assert_eq!(me["organizations"][0]["tenants"][0]["role"], "editor");
+
+    // From now on the account signs in through the IdP like any bound member.
+    let (status, query) = login_start(&h.tenant_app, "new@corp.example", false).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(query.contains_key("state"));
+    let (_, records) = call(
+        &h.app,
+        "GET",
+        &format!("/api/v1/organizations/{}/audit", h.org),
+        Some(&h.admin),
+        None,
+    )
+    .await;
+    assert!(
+        records
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["action"] == "user.jit")
+    );
+    // A changed address reaches the linked account only while it is bound to the IdP.
+    let user = me["user"]["id"].as_str().unwrap();
+    for (bound, expected) in [(true, StatusCode::OK), (false, StatusCode::UNAUTHORIZED)] {
+        if !bound {
+            let (status, _) = call(
+                &h.app,
+                "DELETE",
+                &format!("{t}/idp/bindings/{user}"),
+                Some(&h.admin),
+                None,
+            )
+            .await;
+            assert_eq!(status, StatusCode::NO_CONTENT);
+        }
+        let (_, query) = login_start(&h.tenant_app, "renamed@corp.example", false).await;
+        idp_answers(
+            &idp,
+            &base,
+            &query,
+            json!({ "sub": "entra-new", "email": "renamed@corp.example" }),
+        );
+        let (status, body) = call(
+            &h.tenant_app,
+            "POST",
+            "/api/v1/auth/sso/finish",
+            None,
+            Some(json!({ "state": query["state"], "browser": query["state"], "code": "any" })),
+        )
+        .await;
+        assert_eq!(status, expected, "{body}");
+        if bound {
+            assert_eq!(body["user"]["email"], "new@corp.example");
+        }
+    }
+    // Other addresses and the platform console stay closed.
+    assert_eq!(
+        login_start(&h.app, "other@corp.example", false).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+}
+
+#[tokio::test]
+async fn groups_of_the_identity_provider_decide_tenant_roles() {
+    let h = harness(true).await;
+    let (base, idp) = mock_idp().await;
+    let t = format!("/api/v1/tenants/{}", h.tenant);
+    let groups = format!("{t}/idp/groups");
+    let mapping = json!([{ "group": "gw-editors", "role": "editor" }, { "group": "gw-all", "role": "viewer" }]);
+    let (status, _) = call(&h.app, "GET", &groups, Some(&h.admin), None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "no identity provider yet");
+    let config = json!({ "name": "Entra ID", "config": { "protocol": "oidc", "issuer": base,
+        "client_id": "console", "groups_claim": "roles" }, "client_secret": "s3cret" });
+    call(
+        &h.app,
+        "PUT",
+        &format!("{t}/idp"),
+        Some(&h.admin),
+        Some(config),
+    )
+    .await;
+    let twice = json!([{ "group": "a", "role": "viewer" }, { "group": " a ", "role": "admin" }]);
+    let (status, _) = call(&h.app, "PUT", &groups, Some(&h.admin), Some(twice)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, saved) = call(
+        &h.app,
+        "PUT",
+        &groups,
+        Some(&h.admin),
+        Some(mapping.clone()),
+    )
+    .await;
+    assert_eq!((status, &saved), (StatusCode::OK, &mapping));
+    let (_, read) = call(&h.app, "GET", &groups, Some(&h.admin), None).await;
+    assert_eq!(read, mapping);
+
+    // A verified domain brings in new people; its role does not apply next to a mapping.
+    let domains = format!("/api/v1/organizations/{}/domains", h.org);
+    let (_, domain) = call(
+        &h.app,
+        "POST",
+        &domains,
+        Some(&h.admin),
+        Some(json!({ "domain": "corp.example" })),
+    )
+    .await;
+    h.dns.set(
+        "_opngw-verification.corp.example",
+        &[domain["record_value"].as_str().unwrap()],
+    );
+    call(
+        &h.app,
+        "POST",
+        &format!("{domains}/corp.example/verify"),
+        Some(&h.admin),
+        None,
+    )
+    .await;
+    call(
+        &h.app,
+        "PUT",
+        &format!("{domains}/corp.example/home"),
+        Some(&h.admin),
+        Some(json!({ "tenant_id": h.tenant, "role": "admin" })),
+    )
+    .await;
+    let sign_in = |email: &'static str, claims: Value| {
+        let (app, idp, base) = (&h.tenant_app, &idp, base.as_str());
+        async move {
+            let (_, query) = login_start(app, email, false).await;
+            let mut token = json!({ "sub": email, "email": email });
+            token
+                .as_object_mut()
+                .unwrap()
+                .extend(claims.as_object().unwrap().clone());
+            idp_answers(idp, base, &query, token);
+            call(
+                app,
+                "POST",
+                "/api/v1/auth/sso/finish",
+                None,
+                Some(json!({ "state": query["state"], "browser": query["state"], "code": "any" })),
+            )
+            .await
+        }
+    };
+    let role = |me: &Value| me["organizations"][0]["tenants"][0]["role"].clone();
+    let new = "new@corp.example";
+    for refused in [
+        json!({}),
+        json!({ "roles": [] }),
+        json!({ "roles": ["gw-editors", 7] }),
+        json!({ "groups": ["gw-editors"] }),
+    ] {
+        assert_eq!(sign_in(new, refused).await.0, StatusCode::UNAUTHORIZED);
+    }
+    assert!(h.store.user_by_email(new).await.unwrap().is_none());
+
+    // The first mapping in order counts, and every sign-in brings the role up to date.
+    let (status, me) = sign_in(new, json!({ "roles": ["gw-all", "gw-editors"] })).await;
+    assert_eq!((status, role(&me)), (StatusCode::OK, json!("editor")));
+    let (status, me) = sign_in(new, json!({ "roles": "gw-all" })).await;
+    assert_eq!((status, role(&me)), (StatusCode::OK, json!("viewer")));
+
+    // Without a statement about groups the sign-in fails, but the membership stays …
+    let member = h.store.user_by_email(new).await.unwrap().unwrap().id;
+    let tenants = async || {
+        h.store
+            .user_with_memberships(member)
+            .await
+            .unwrap()
+            .unwrap()
+            .2
+            .len()
+    };
+    assert_eq!(sign_in(new, json!({})).await.0, StatusCode::UNAUTHORIZED);
+    assert_eq!(tenants().await, 1);
+    // … without a mapped group it ends.
+    assert_eq!(
+        sign_in(new, json!({ "roles": ["other"] })).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(tenants().await, 0);
+    let (status, me) = sign_in(new, json!({ "roles": ["gw-all"] })).await;
+    assert_eq!((status, role(&me)), (StatusCode::OK, json!("viewer")));
+
+    // Admins of the organization cannot be locked out by a mapping.
+    let (status, _) = call(
+        &h.app,
+        "PUT",
+        &format!("/api/v1/organizations/{}/members/{member}", h.org),
+        Some(&h.admin),
+        Some(json!({ "role": "admin" })),
+    )
+    .await;
+    assert!(status.is_success(), "{status}");
+    assert_eq!(sign_in(new, json!({ "roles": [] })).await.0, StatusCode::OK);
+    assert_eq!(tenants().await, 1);
+
+    let (_, records) = call(
+        &h.app,
+        "GET",
+        &format!("/api/v1/organizations/{}/audit", h.org),
+        Some(&h.admin),
+        None,
+    )
+    .await;
+    for action in [
+        "sso.groups_save",
+        "member.role_by_group",
+        "member.removed_by_group",
+    ] {
+        assert!(
+            records
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|r| r["action"] == action),
+            "{action}"
+        );
+    }
+    // Only people who manage members see or change the mapping.
+    let viewer = h.store.user_by_email(new).await.unwrap().unwrap();
+    call(
+        &h.app,
+        "PUT",
+        &format!("/api/v1/organizations/{}/members/{member}", h.org),
+        Some(&h.admin),
+        Some(json!({ "role": "member" })),
+    )
+    .await;
+    let session = tenant_session(&h.store, viewer.id).await;
+    let (status, _) = call(
+        &h.tenant_app,
+        "PUT",
+        &groups,
+        Some(&session),
+        Some(json!([])),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    // An empty mapping hands the roles back to the members page.
+    call(&h.app, "PUT", &groups, Some(&h.admin), Some(json!([]))).await;
+    assert_eq!(sign_in(new, json!({})).await.0, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn scim_provisions_people_and_groups_of_the_own_identity_provider_only() {
+    let h = harness(true).await;
+    let (base, idp) = mock_idp().await;
+    let t = format!("/api/v1/tenants/{}", h.tenant);
+    let config = json!({ "name": "Entra ID", "config": { "protocol": "oidc", "issuer": base,
+        "client_id": "console" }, "client_secret": "s3cret" });
+    call(
+        &h.app,
+        "PUT",
+        &format!("{t}/idp"),
+        Some(&h.admin),
+        Some(config),
+    )
+    .await;
+    let domains = format!("/api/v1/organizations/{}/domains", h.org);
+    let (_, domain) = call(
+        &h.app,
+        "POST",
+        &domains,
+        Some(&h.admin),
+        Some(json!({ "domain": "corp.example" })),
+    )
+    .await;
+    h.dns.set(
+        "_opngw-verification.corp.example",
+        &[domain["record_value"].as_str().unwrap()],
+    );
+    call(
+        &h.app,
+        "POST",
+        &format!("{domains}/corp.example/verify"),
+        Some(&h.admin),
+        None,
+    )
+    .await;
+    call(
+        &h.app,
+        "PUT",
+        &format!("{domains}/corp.example/home"),
+        Some(&h.admin),
+        Some(json!({ "tenant_id": h.tenant, "role": "viewer" })),
+    )
+    .await;
+
+    // Tokens: managed by tenant admins, shown once, only for their tenant.
+    let tokens = format!("{t}/idp/scim/tokens");
+    let (status, _) = call(
+        &h.app,
+        "POST",
+        &tokens,
+        Some(&h.admin),
+        Some(json!({ "name": "x", "expires_in_days": 0 })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, created) = call(
+        &h.app,
+        "POST",
+        &tokens,
+        Some(&h.admin),
+        Some(json!({ "name": "Entra ID", "expires_in_days": 90 })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let secret = created["secret"].as_str().unwrap().to_owned();
+    assert!(secret.starts_with("opngw_scim_"));
+    let root = format!("/scim/v2/{}", h.tenant);
+    let scim = |method: &'static str, path: String, body: Option<Value>| {
+        let (app, secret, root) = (&h.tenant_app, secret.as_str(), root.as_str());
+        async move { bearer(app, method, &format!("{root}{path}"), secret, body).await }
+    };
+    for (path, token) in [
+        (format!("{root}/Users"), "opngw_scim_wrong"),
+        (format!("{root}/Users"), "opngw_pat_wrong"),
+        (
+            format!("/scim/v2/{}/Users", Uuid::now_v7()),
+            secret.as_str(),
+        ),
+        (format!("{t}/pools"), secret.as_str()),
+    ] {
+        let (status, _) = bearer(&h.tenant_app, "GET", &path, token, None).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{path}");
+    }
+    let (status, _) = bearer(&h.app, "GET", &format!("{root}/Users"), &secret, None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "not on the platform surface");
+    let (_, config) = scim("GET", "/ServiceProviderConfig".into(), None).await;
+    assert_eq!(config["patch"]["supported"], true);
+    for discovery in ["/ResourceTypes", "/Schemas"] {
+        let (_, list) = scim("GET", discovery.into(), None).await;
+        assert_eq!(list["totalResults"], 2);
+    }
+
+    // Addresses outside the verified domain and accounts of others are out of reach.
+    let person = |name: &str| {
+        json!({ "schemas": ["urn:ietf:params:scim:schemas:core:2.0:User"],
+        "userName": name, "displayName": "Ada", "externalId": name, "active": true })
+    };
+    let (status, error) = scim("POST", "/Users".into(), Some(person("ada@other.example"))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{error}");
+    assert_eq!(error["status"], "400");
+    let (status, error) = scim("POST", "/Users".into(), Some(person("admin@example.com"))).await;
+    assert_eq!(
+        (status, &error["scimType"]),
+        (StatusCode::CONFLICT, &json!("uniqueness"))
+    );
+
+    // Create, look up, duplicate.
+    let (status, ada) = scim("POST", "/Users".into(), Some(person("Ada@corp.example"))).await;
+    assert_eq!(status, StatusCode::CREATED, "{ada}");
+    let resource = ada["id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        ada["meta"]["location"],
+        format!("https://control.example{root}/Users/{resource}")
+    );
+    let (status, _) = scim("POST", "/Users".into(), Some(person("ada@corp.example"))).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    for (filter, total) in [
+        ("userName%20eq%20%22ADA@corp.example%22", 1),
+        ("externalId%20eq%20%22nobody%22", 0),
+    ] {
+        let (_, list) = scim("GET", format!("/Users?filter={filter}"), None).await;
+        assert_eq!(list["totalResults"], total, "{list}");
+    }
+    let (status, _) = scim("GET", "/Users?filter=title%20co%20%22x%22".into(), None).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (_, page) = scim("GET", "/Users?startIndex=2&count=1".into(), None).await;
+    assert_eq!(
+        (&page["totalResults"], &page["itemsPerPage"]),
+        (&json!(1), &json!(0))
+    );
+
+    let account = h
+        .store
+        .user_by_email("ada@corp.example")
+        .await
+        .unwrap()
+        .unwrap()
+        .id;
+    let roles = async || {
+        let (_, _, tenants) = h
+            .store
+            .user_with_memberships(account)
+            .await
+            .unwrap()
+            .unwrap();
+        tenants.iter().map(|m| json!(m.role)).collect::<Vec<_>>()
+    };
+    assert_eq!(roles().await, ["viewer"], "role of the domain");
+    let sign_in = async || {
+        let (_, query) = login_start(&h.tenant_app, "ada@corp.example", false).await;
+        idp_answers(
+            &idp,
+            &base,
+            &query,
+            json!({ "sub": "ada", "email": "ada@corp.example" }),
+        );
+        call(
+            &h.tenant_app,
+            "POST",
+            "/api/v1/auth/sso/finish",
+            None,
+            Some(json!({ "state": query["state"], "browser": query["state"], "code": "any" })),
+        )
+        .await
+        .0
+    };
+    assert_eq!(
+        sign_in().await,
+        StatusCode::OK,
+        "provisioned people sign in with SSO"
+    );
+
+    // Deactivation (as Entra ID sends it) ends access and sessions at once; activation restores it.
+    let session = tenant_session(&h.store, account).await;
+    let patch = |operations: Value| json!({ "schemas": ["urn:ietf:params:scim:api:messages:2.0:PatchOp"], "Operations": operations });
+    let (status, off) = scim(
+        "PATCH",
+        format!("/Users/{resource}"),
+        Some(patch(
+            json!([{ "op": "Replace", "path": "active", "value": "False" }]),
+        )),
+    )
+    .await;
+    assert_eq!((status, &off["active"]), (StatusCode::OK, &json!(false)));
+    assert_eq!(roles().await, Vec::<Value>::new());
+    let (status, _) = call(&h.tenant_app, "GET", "/api/v1/me", Some(&session), None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "sessions ended");
+    assert_eq!(sign_in().await, StatusCode::UNAUTHORIZED);
+    scim(
+        "PATCH",
+        format!("/Users/{resource}"),
+        Some(patch(
+            json!([{ "op": "replace", "value": { "active": true } }]),
+        )),
+    )
+    .await;
+    assert_eq!(roles().await, ["viewer"]);
+    assert_eq!(sign_in().await, StatusCode::OK);
+
+    // Groups decide the role as soon as they are mapped, without a sign-in.
+    let (status, group) = scim(
+        "POST",
+        "/Groups".into(),
+        Some(json!({ "displayName": "Editors", "externalId": "guid-1", "members": [{ "value": resource }] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{group}");
+    let group = group["id"].as_str().unwrap().to_owned();
+    assert_eq!(roles().await, ["viewer"], "not mapped yet");
+    let mapping =
+        json!([{ "group": "guid-1", "role": "editor" }, { "group": "Everyone", "role": "viewer" }]);
+    call(
+        &h.app,
+        "PUT",
+        &format!("{t}/idp/groups"),
+        Some(&h.admin),
+        Some(mapping),
+    )
+    .await;
+    assert_eq!(roles().await, ["editor"], "by external id");
+    assert_eq!(sign_in().await, StatusCode::OK);
+    assert_eq!(
+        roles().await,
+        ["editor"],
+        "provisioned groups, not the token's"
+    );
+    scim(
+        "PATCH",
+        format!("/Groups/{group}"),
+        Some(patch(
+            json!([{ "op": "Remove", "path": format!("members[value eq \"{resource}\"]") }]),
+        )),
+    )
+    .await;
+    assert_eq!(roles().await, Vec::<Value>::new(), "no mapped group left");
+    assert_eq!(sign_in().await, StatusCode::UNAUTHORIZED);
+    let (status, renamed) = scim(
+        "PUT",
+        format!("/Groups/{group}"),
+        Some(json!({ "displayName": "Everyone", "members": [{ "value": resource }] })),
+    )
+    .await;
+    assert_eq!(
+        (status, renamed["members"].as_array().unwrap().len()),
+        (StatusCode::OK, 1)
+    );
+    assert_eq!(roles().await, ["viewer"]);
+    let (_, without) = scim(
+        "GET",
+        format!("/Groups/{group}?excludedAttributes=members"),
+        None,
+    )
+    .await;
+    assert!(without.get("members").is_none());
+    let unknown = json!({ "displayName": "X", "members": [{ "value": Uuid::now_v7() }] });
+    let (status, _) = scim("POST", "/Groups".into(), Some(unknown)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (_, view) = call(
+        &h.app,
+        "GET",
+        &format!("{t}/idp/scim"),
+        Some(&h.admin),
+        None,
+    )
+    .await;
+    assert_eq!(view["users"], 1);
+    assert_eq!(
+        view["groups"],
+        json!([{ "name": "Everyone", "members": 1 }])
+    );
+    assert!(view["tokens"][0]["last_used_at"].is_string());
+    assert!(!view.to_string().contains(&secret), "{view}");
+    scim("DELETE", format!("/Groups/{group}"), None).await;
+    call(
+        &h.app,
+        "PUT",
+        &format!("{t}/idp/groups"),
+        Some(&h.admin),
+        Some(json!([])),
+    )
+    .await;
+
+    // Names and addresses follow, but only within the verified domain.
+    let email =
+        |value: &str| patch(json!([{ "op": "replace", "path": "userName", "value": value }]));
+    let (status, _) = scim(
+        "PATCH",
+        format!("/Users/{resource}"),
+        Some(email("ada@other.example")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, _) = scim(
+        "PATCH",
+        format!("/Users/{resource}"),
+        Some(email("lovelace@corp.example")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        h.store
+            .user_by_email("ada@corp.example")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        h.store
+            .user_by_email("lovelace@corp.example")
+            .await
+            .unwrap()
+            .unwrap()
+            .id,
+        account
+    );
+
+    // An account released from the identity provider is out of its reach.
+    call(
+        &h.app,
+        "DELETE",
+        &format!("{t}/idp/bindings/{account}"),
+        Some(&h.admin),
+        None,
+    )
+    .await;
+    let before = roles().await;
+    let session = tenant_session(&h.store, account).await;
+    let (status, _) = scim("DELETE", format!("/Users/{resource}"), None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert_eq!(roles().await, before);
+    let (status, _) = call(&h.tenant_app, "GET", "/api/v1/me", Some(&session), None).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = scim("GET", format!("/Users/{resource}"), None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // Deleting and creating again finds the bound account.
+    let (_, bob) = scim("POST", "/Users".into(), Some(person("bob@corp.example"))).await;
+    let bob_account = h
+        .store
+        .user_by_email("bob@corp.example")
+        .await
+        .unwrap()
+        .unwrap()
+        .id;
+    scim(
+        "DELETE",
+        format!("/Users/{}", bob["id"].as_str().unwrap()),
+        None,
+    )
+    .await;
+    let memberships = async || {
+        h.store
+            .user_with_memberships(bob_account)
+            .await
+            .unwrap()
+            .unwrap()
+            .2
+            .len()
+    };
+    assert_eq!(memberships().await, 0);
+    let (status, _) = scim("POST", "/Users".into(), Some(person("bob@corp.example"))).await;
+    assert_eq!((status, memberships().await), (StatusCode::CREATED, 1));
+
+    let (_, records) = call(
+        &h.app,
+        "GET",
+        &format!("/api/v1/organizations/{}/audit", h.org),
+        Some(&h.admin),
+        None,
+    )
+    .await;
+    for action in [
+        "scim.token_create",
+        "scim.user_create",
+        "scim.user_update",
+        "scim.user_delete",
+        "scim.group_create",
+        "scim.group_update",
+        "scim.group_delete",
+        "member.removed_by_scim",
+    ] {
+        assert!(
+            records
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|r| r["action"] == action),
+            "{action}"
+        );
+    }
+    // Revoked tokens stop working.
+    let id = created["token"]["id"].as_str().unwrap();
+    let (status, _) = call(
+        &h.app,
+        "DELETE",
+        &format!("{tokens}/{id}"),
+        Some(&h.admin),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert_eq!(
+        scim("GET", "/Users".into(), None).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+}
+
+/// A SAML identity provider that signs assertions (ECDSA P-256).
+struct SamlIdp {
+    key: ring::signature::EcdsaKeyPair,
+    certificate: String,
+}
+
+impl SamlIdp {
+    fn new() -> Self {
+        use base64::Engine;
+        let pair = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+        let certificate = rcgen::CertificateParams::new(vec!["idp.example".into()])
+            .unwrap()
+            .self_signed(&pair)
+            .unwrap();
+        let key = ring::signature::EcdsaKeyPair::from_pkcs8(
+            &ring::signature::ECDSA_P256_SHA256_FIXED_SIGNING,
+            &pair.serialize_der(),
+            &ring::rand::SystemRandom::new(),
+        )
+        .unwrap();
+        Self {
+            key,
+            certificate: base64::engine::general_purpose::STANDARD.encode(certificate.der()),
+        }
+    }
+
+    fn metadata(&self) -> String {
+        format!(
+            "<EntityDescriptor xmlns=\"urn:oasis:names:tc:SAML:2.0:metadata\" entityID=\"https://idp.example\">\
+             <IDPSSODescriptor><KeyDescriptor use=\"signing\"><KeyInfo xmlns=\"http://www.w3.org/2000/09/xmldsig#\">\
+             <X509Data><X509Certificate>{}</X509Certificate></X509Data></KeyInfo></KeyDescriptor>\
+             <SingleSignOnService Binding=\"urn:oasis:names:tc:SAML:2.0:bindings:HTTP-Redirect\" \
+             Location=\"https://idp.example/sso?x=1\"/></IDPSSODescriptor></EntityDescriptor>",
+            self.certificate
+        )
+    }
+
+    /// Answers the authentication request in `query`.
+    fn answer(
+        &self,
+        query: &std::collections::HashMap<String, String>,
+        audience: &str,
+        subject: &str,
+        attributes: &[(&str, &str)],
+    ) -> String {
+        use base64::Engine;
+        use opngw_saml::{c14n::canonicalize, xml};
+        let b64 = base64::engine::general_purpose::STANDARD;
+        let request = b64.decode(&query["SAMLRequest"]).unwrap();
+        let request = String::from_utf8(request[5..].to_vec()).unwrap();
+        let request = xml::parse(&request, xml::Comments::Reject).unwrap();
+        let id = request.attribute("ID").unwrap();
+        let acs = request.attribute("AssertionConsumerServiceURL").unwrap();
+        let end = clock::format(clock::now() + clock::hours(1));
+        let attributes = attributes.iter().fold(String::new(), |all, (n, v)| {
+            all + "<Attribute Name=\""
+                + n
+                + "\"><AttributeValue>"
+                + v
+                + "</AttributeValue></Attribute>"
+        });
+        let assertion = |signature: &str| {
+            format!(
+                "<Assertion xmlns=\"urn:oasis:names:tc:SAML:2.0:assertion\" ID=\"_a\" Version=\"2.0\">\
+                 <Issuer>https://idp.example</Issuer>{signature}<Subject><NameID>{subject}</NameID>\
+                 <SubjectConfirmation Method=\"urn:oasis:names:tc:SAML:2.0:cm:bearer\">\
+                 <SubjectConfirmationData InResponseTo=\"{id}\" NotOnOrAfter=\"{end}\" Recipient=\"{acs}\"/>\
+                 </SubjectConfirmation></Subject><Conditions NotOnOrAfter=\"{end}\"><AudienceRestriction>\
+                 <Audience>{audience}</Audience></AudienceRestriction></Conditions><AuthnStatement/>\
+                 <AttributeStatement>{attributes}</AttributeStatement></Assertion>"
+            )
+        };
+        let canonical = |text: &str| {
+            canonicalize(
+                &xml::parse(text, xml::Comments::Reject).unwrap(),
+                &[],
+                &[],
+                None,
+            )
+        };
+        let digest =
+            ring::digest::digest(&ring::digest::SHA256, canonical(&assertion("")).as_bytes());
+        let exclusive = "http://www.w3.org/2001/10/xml-exc-c14n#";
+        let info = format!(
+            "<SignedInfo xmlns=\"http://www.w3.org/2000/09/xmldsig#\"><CanonicalizationMethod Algorithm=\"{exclusive}\"/>\
+             <SignatureMethod Algorithm=\"http://www.w3.org/2001/04/xmldsig-more#ecdsa-sha256\"/><Reference URI=\"#_a\">\
+             <Transforms><Transform Algorithm=\"http://www.w3.org/2000/09/xmldsig#enveloped-signature\"/>\
+             <Transform Algorithm=\"{exclusive}\"/></Transforms>\
+             <DigestMethod Algorithm=\"http://www.w3.org/2001/04/xmlenc#sha256\"/>\
+             <DigestValue>{}</DigestValue></Reference></SignedInfo>",
+            b64.encode(digest)
+        );
+        let value = self
+            .key
+            .sign(
+                &ring::rand::SystemRandom::new(),
+                canonical(&info).as_bytes(),
+            )
+            .unwrap();
+        let signature = format!(
+            "<Signature xmlns=\"http://www.w3.org/2000/09/xmldsig#\">{info}<SignatureValue>{}</SignatureValue></Signature>",
+            b64.encode(value)
+        );
+        b64.encode(format!(
+            "<p:Response xmlns:p=\"urn:oasis:names:tc:SAML:2.0:protocol\" ID=\"_r\" Version=\"2.0\" InResponseTo=\"{id}\">\
+             <p:Status><p:StatusCode Value=\"urn:oasis:names:tc:SAML:2.0:status:Success\"/></p:Status>{}</p:Response>",
+            assertion(&signature)
+        ))
+    }
+}
+
+#[tokio::test]
+async fn saml_signs_members_in_under_the_same_rules() {
+    let h = harness(true).await;
+    let idp = SamlIdp::new();
+    let t = format!("/api/v1/tenants/{}", h.tenant);
+    let put = |input: Value| {
+        let (app, admin, path) = (&h.app, h.admin.as_str(), format!("{t}/idp"));
+        async move { call(app, "PUT", &path, Some(admin), Some(input)).await }
+    };
+    // The entity id is known before anything is saved.
+    let (_, before) = call(&h.app, "GET", &format!("{t}/idp"), Some(&h.admin), None).await;
+    let audience = before["saml"]["entity_id"].as_str().unwrap().to_owned();
+    assert_eq!(audience, format!("{ORIGIN}/auth/saml/{}", h.tenant));
+    assert!(
+        before["saml"]["metadata"]
+            .as_str()
+            .unwrap()
+            .contains("/auth/saml/acs")
+    );
+
+    let input = |metadata: &str| json!({ "name": "ADFS", "config": { "protocol": "saml" }, "saml_metadata": metadata });
+    let (status, _) = put(input("<x/>")).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, _) = put(
+        json!({ "name": "ADFS", "config": { "protocol": "saml", "entity_id": "https://idp.example",
+        "sso_url": "https://idp.example/sso", "certificates": ["AAAA"] } }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, view) = put(input(&idp.metadata())).await;
+    assert_eq!(status, StatusCode::OK, "{view}");
+    assert_eq!(view["idp"]["config"]["entity_id"], "https://idp.example");
+    assert_eq!(
+        view["certificates"][0]["fingerprint"]
+            .as_str()
+            .unwrap()
+            .len(),
+        64
+    );
+
+    // Just-in-time member, with the role of a group from the assertion.
+    let domains = format!("/api/v1/organizations/{}/domains", h.org);
+    let (_, domain) = call(
+        &h.app,
+        "POST",
+        &domains,
+        Some(&h.admin),
+        Some(json!({ "domain": "corp.example" })),
+    )
+    .await;
+    h.dns.set(
+        "_opngw-verification.corp.example",
+        &[domain["record_value"].as_str().unwrap()],
+    );
+    call(
+        &h.app,
+        "POST",
+        &format!("{domains}/corp.example/verify"),
+        Some(&h.admin),
+        None,
+    )
+    .await;
+    call(
+        &h.app,
+        "PUT",
+        &format!("{domains}/corp.example/home"),
+        Some(&h.admin),
+        Some(json!({ "tenant_id": h.tenant, "role": "viewer" })),
+    )
+    .await;
+    let mapping = json!([{ "group": "editors", "role": "editor" }]);
+    call(
+        &h.app,
+        "PUT",
+        &format!("{t}/idp/groups"),
+        Some(&h.admin),
+        Some(mapping),
+    )
+    .await;
+    let finish = |state: String, response: String| {
+        let app = &h.tenant_app;
+        async move {
+            call(
+                app,
+                "POST",
+                "/api/v1/auth/saml/finish",
+                None,
+                Some(json!({ "state": state, "browser": state, "response": response })),
+            )
+            .await
+        }
+    };
+    let ada = "ada@corp.example";
+    let sign_in =
+        |audience: String, subject: &'static str, email: &'static str, group: &'static str| {
+            let (app, idp, finish) = (&h.tenant_app, &idp, &finish);
+            async move {
+                let (status, query) = login_start(app, ada, false).await;
+                assert_eq!(status, StatusCode::OK);
+                assert_eq!(query["x"], "1", "query of the single sign-on address stays");
+                let attributes = [("email", email), ("displayName", "Ada"), ("groups", group)];
+                let response = idp.answer(&query, &audience, subject, &attributes);
+                let state = query["RelayState"].clone();
+                let (status, me) = finish(state.clone(), response.clone()).await;
+                let again = finish(state, response).await.0;
+                assert_eq!(again, StatusCode::UNAUTHORIZED, "single use");
+                (status, me)
+            }
+        };
+    let other = format!("{ORIGIN}/auth/saml/{}", Uuid::now_v7());
+    assert_eq!(
+        sign_in(other, "s-1", ada, "editors").await.0,
+        StatusCode::UNAUTHORIZED
+    );
+    let wrong = sign_in(audience.clone(), "s-1", "eve@corp.example", "editors").await;
+    assert_eq!(wrong.0, StatusCode::UNAUTHORIZED);
+    let (status, me) = sign_in(audience.clone(), "s-1", "Ada@corp.example", "editors").await;
+    assert_eq!(status, StatusCode::OK, "{me}");
+    assert_eq!(me["user"]["display_name"], "Ada");
+    assert_eq!(me["organizations"][0]["tenants"][0]["role"], "editor");
+    // Later sign-ins come from the same subject and need a mapped group.
+    assert_eq!(
+        sign_in(audience.clone(), "s-2", ada, "editors").await.0,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        sign_in(audience.clone(), "s-1", ada, "other").await.0,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        sign_in(audience.clone(), "s-1", ada, "editors").await.0,
+        StatusCode::OK
+    );
+
+    // A response of another key, and a SAML response for an OpenID Connect sign-in.
+    let (_, query) = login_start(&h.tenant_app, ada, false).await;
+    let forged = SamlIdp::new().answer(
+        &query,
+        &audience,
+        "s-1",
+        &[("email", ada), ("groups", "editors")],
+    );
+    assert_eq!(
+        finish(query["RelayState"].clone(), forged).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        finish("unknown".into(), "x".into()).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+    let (base, oidc) = mock_idp().await;
+    let (status, _) = put(
+        json!({ "name": "Entra ID", "config": { "protocol": "oidc", "issuer": base,
+        "client_id": "console" }, "client_secret": "s3cret" }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (_, query) = login_start(&h.tenant_app, ada, false).await;
+    assert_eq!(
+        finish(query["state"].clone(), "x".into()).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+    // Another identity provider has other subjects: the account is linked again by its address.
+    let (_, query) = login_start(&h.tenant_app, ada, false).await;
+    idp_answers(
+        &oidc,
+        &base,
+        &query,
+        json!({ "sub": "other-subject", "email": ada, "groups": ["editors"] }),
+    );
+    let (status, _) = call(
+        &h.tenant_app,
+        "POST",
+        "/api/v1/auth/sso/finish",
+        None,
+        Some(json!({ "state": query["state"], "browser": query["state"], "code": "any" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn firewall_simulation_evaluates_draft_and_candidate_rules_against_samples() {
+    let h = harness(true).await;
+    let base = format!("/api/v1/tenants/{}", h.tenant);
+    let sim_url = format!("{base}/firewall/simulate");
+
+    // 1. Create a pool, API and route, and deploy a clean baseline (monitor mode, no rules/CRS).
+    let (status, pool) = call(
+        &h.app,
+        "POST",
+        &format!("{base}/pools"),
+        Some(&h.admin),
+        Some(json!({ "name": "orders", "targets": ["127.0.0.1:9000"] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let (status, api_obj) = call(
+        &h.app,
+        "POST",
+        &format!("{base}/apis"),
+        Some(&h.admin),
+        Some(json!({ "name": "orders" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let (status, route) = call(
+        &h.app,
+        "POST",
+        &format!("{base}/routes"),
+        Some(&h.admin),
+        Some(json!({
+            "api_id": api_obj["id"],
+            "host": "api.example.com",
+            "prefix": "/orders",
+            "pool_id": pool["id"],
+            "access": { "public": true }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let route_id = route["id"].as_str().unwrap();
+    let (status, _) = call(
+        &h.app,
+        "POST",
+        &format!("{base}/deployments"),
+        Some(&h.admin),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+
+    // 2. Invalid candidate expression and invalid CRS policy are rejected with 400.
+    let (status, _) = call(
+        &h.app,
+        "POST",
+        &sim_url,
+        Some(&h.admin),
+        Some(json!({
+            "rules": [{ "expression": "not_a_field == 1", "action": { "type": "block" } }],
+            "samples": [{ "path": "/orders" }]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    let (status, _) = call(
+        &h.app,
+        "POST",
+        &sim_url,
+        Some(&h.admin),
+        Some(json!({
+            "crs": { "rules": "SecRule INVALID", "mode": "block", "paranoia": 1, "threshold": 2 },
+            "samples": [{ "path": "/orders" }]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // 3. Draft a custom list + block rule, managed WAF block with exception, and route CRS block
+    //    WITHOUT deploying them yet.
+    let (status, _) = call(
+        &h.app,
+        "POST",
+        &format!("{base}/firewall/lists"),
+        Some(&h.admin),
+        Some(json!({ "name": "denied_nets", "items": ["203.0.113.0/24"] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let (status, custom_rule) = call(
+        &h.app,
+        "POST",
+        &format!("{base}/firewall/rules"),
+        Some(&h.admin),
+        Some(json!({
+            "description": "Block admin from denied net",
+            "expression": "http.path starts_with \"/orders/admin\" and ip.src in $denied_nets",
+            "action": { "type": "block", "status": 403 }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let (status, _) = call(
+        &h.app,
+        "PUT",
+        &format!("{base}/firewall/waf"),
+        Some(&h.admin),
+        Some(json!({
+            "mode": "block",
+            "disabled": [],
+            "exceptions": [{ "rule": "sqli", "path_prefix": "/orders/search", "location": "arg:q" }]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let crs_rule = r#"SecRule REQUEST_HEADERS:User-Agent "@streq " "id:920330,phase:1,severity:'NOTICE',tag:'paranoia-level/1'""#;
+    let (status, _) = call(
+        &h.app,
+        "PUT",
+        &format!("{base}/routes/{route_id}/crs"),
+        Some(&h.admin),
+        Some(json!({
+            "rules": crs_rule,
+            "mode": "block",
+            "paranoia": 1,
+            "threshold": 2
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+
+    // 4. Simulate the undeployed draft against supplied samples (incl. sensitive headers).
+    let samples = json!([
+        {
+            "id": "benign",
+            "ip": "198.51.100.0",
+            "method": "GET",
+            "host": "api.example.com",
+            "path": "/orders/list",
+            "headers": [
+                ["User-Agent", "Mozilla/5.0"],
+                ["Authorization", "Bearer top-secret-token"],
+                ["Cookie", "sid=secret"]
+            ]
+        },
+        {
+            "id": "admin-hit",
+            "ip": "203.0.113.5",
+            "method": "GET",
+            "host": "api.example.com",
+            "path": "/orders/admin/export",
+            "headers": [["User-Agent", "Mozilla/5.0"]]
+        },
+        {
+            "id": "empty-ua",
+            "ip": "198.51.100.0",
+            "method": "GET",
+            "host": "api.example.com",
+            "path": "/orders/list",
+            "headers": [["User-Agent", ""]]
+        },
+        {
+            "id": "sqli-blocked",
+            "ip": "198.51.100.0",
+            "method": "GET",
+            "host": "api.example.com",
+            "path": "/orders/list",
+            "query": "q=1' UNION SELECT password FROM users--",
+            "headers": [["User-Agent", "Mozilla/5.0"]]
+        },
+        {
+            "id": "sqli-excepted",
+            "ip": "198.51.100.0",
+            "method": "GET",
+            "host": "api.example.com",
+            "path": "/orders/search",
+            "query": "q=1' UNION SELECT password FROM users--",
+            "headers": [["User-Agent", "Mozilla/5.0"]]
+        }
+    ]);
+    let (status, sim) = call(
+        &h.app,
+        "POST",
+        &sim_url,
+        Some(&h.admin),
+        Some(json!({
+            "route_id": route_id,
+            "compare_with_deployed": true,
+            "samples": samples
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{sim}");
+    assert_eq!(sim["sample_source"], "supplied");
+    assert_eq!(sim["partial_gateways"], 0);
+    assert_eq!(sim["baseline"]["total"], 5);
+    assert_eq!(sim["baseline"]["blocked"], 0);
+    assert_eq!(sim["candidate"]["total"], 5);
+    assert_eq!(sim["candidate"]["blocked"], 3, "{sim}");
+    assert_eq!(sim["candidate"]["allowed"], 2, "{sim}");
+    assert_eq!(sim["diff"]["newly_blocked"], 3);
+    assert_eq!(sim["diff"]["newly_allowed"], 0);
+
+    let outcome = |id: &str| {
+        sim["candidate"]["samples"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["id"] == id)
+            .unwrap()
+            .clone()
+    };
+    assert_eq!(outcome("benign")["decision"], "allow");
+    assert_eq!(outcome("admin-hit")["decision"], "block");
+    assert_eq!(outcome("admin-hit")["hits"][0]["rule"], custom_rule["id"]);
+    assert_eq!(outcome("empty-ua")["decision"], "block");
+    assert_eq!(outcome("empty-ua")["crs_score"], 2);
+    assert_eq!(outcome("empty-ua")["hits"][0]["rule"], "crs:920330");
+    assert_eq!(outcome("sqli-blocked")["decision"], "block");
+    assert_eq!(outcome("sqli-excepted")["decision"], "allow");
+
+    // 5. Inline override can clear CRS (`crs: null`) without modifying the saved draft.
+    let (status, cleared) = call(
+        &h.app,
+        "POST",
+        &sim_url,
+        Some(&h.admin),
+        Some(json!({
+            "route_id": route_id,
+            "crs": null,
+            "compare_with_deployed": false,
+            "samples": [{ "id": "empty-ua", "path": "/orders/list", "headers": [["User-Agent", ""]] }]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{cleared}");
+    assert_eq!(cleared["candidate"]["blocked"], 0);
+    assert!(cleared["baseline"].is_null());
+
+    // 6. Sensitive headers (Authorization / Cookie) are stripped even if an inline rule tries to read them.
+    let (status, stripped) = call(
+        &h.app,
+        "POST",
+        &sim_url,
+        Some(&h.admin),
+        Some(json!({
+            "rules": [{
+                "expression": "http.header[\"authorization\"] contains \"secret\"",
+                "action": { "type": "block" }
+            }],
+            "compare_with_deployed": false,
+            "samples": [{
+                "id": "secret-check",
+                "path": "/orders/list",
+                "headers": [["Authorization", "Bearer top-secret"]]
+            }]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{stripped}");
+    assert_eq!(stripped["candidate"]["blocked"], 0);
+    assert_eq!(stripped["candidate"]["allowed"], 1);
+}
+
+/// M11 response inspection settings: validation, storage, declarative round-trip, and signed
+/// snapshot propagation via `PUT /api/v1/tenants/{tenant}/firewall/waf`.
+#[tokio::test]
+async fn waf_response_inspection_validates_stores_exports_and_deploys() {
+    let h = harness(true).await;
+    let base = format!("/api/v1/tenants/{}", h.tenant);
+    let waf_url = format!("{base}/firewall/waf");
+
+    // 1. Default WAF settings have response inspection turned off.
+    let (status, initial) = call(&h.app, "GET", &waf_url, Some(&h.admin), None).await;
+    assert_eq!(status, StatusCode::OK, "{initial}");
+    assert_eq!(initial["response"]["mode"], "off");
+
+    // 2. Invalid detector or unsafe mask characters are rejected.
+    for bad in [
+        json!({
+            "mode": "monitor",
+            "response": { "mode": "mask", "disabled": ["unknown_detector"] }
+        }),
+        json!({
+            "mode": "monitor",
+            "response": { "mode": "mask", "mask": "\"bad\"" }
+        }),
+        json!({
+            "mode": "monitor",
+            "response": { "mode": "mask", "max_body_bytes": 2_000_000 }
+        }),
+    ] {
+        let (status, body) = call(&h.app, "PUT", &waf_url, Some(&h.admin), Some(bad)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    }
+
+    // 3. Valid response inspection config + response.* exception saves and round-trips.
+    let (status, saved) = call(
+        &h.app,
+        "PUT",
+        &waf_url,
+        Some(&h.admin),
+        Some(json!({
+            "mode": "monitor",
+            "exceptions": [{
+                "rule": "response.jwt",
+                "path_prefix": "/oauth/token",
+                "location": "body"
+            }],
+            "response": {
+                "mode": "mask",
+                "disabled": ["stack_trace"],
+                "max_body_bytes": 65536,
+                "mask": "[MASKED]"
+            }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    assert_eq!(saved["response"]["mode"], "mask");
+    assert_eq!(saved["response"]["disabled"], json!(["stack_trace"]));
+    assert_eq!(saved["response"]["max_body_bytes"], 65536);
+    assert_eq!(saved["response"]["mask"], "[MASKED]");
+
+    // 4. Declarative export & apply preserves response inspection settings.
+    let (status, exported) = call(
+        &h.app,
+        "GET",
+        &format!("{base}/config?format=json"),
+        Some(&h.admin),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{exported}");
+    assert_eq!(exported["waf"]["response"]["mode"], "mask");
+    assert_eq!(exported["waf"]["response"]["mask"], "[MASKED]");
+
+    let (status, applied) = call(
+        &h.app,
+        "PUT",
+        &format!("{base}/config"),
+        Some(&h.admin),
+        Some(exported),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{applied}");
+    let (status, reloaded) = call(&h.app, "GET", &waf_url, Some(&h.admin), None).await;
+    assert_eq!(status, StatusCode::OK, "{reloaded}");
+    assert_eq!(reloaded["response"]["mode"], "mask");
+    assert_eq!(reloaded["response"]["max_body_bytes"], 65536);
+
+    // 5. Deploying publishes the response inspection config in the signed routing snapshot.
+    let (status, dep) = call(
+        &h.app,
+        "POST",
+        &format!("{base}/deployments"),
+        Some(&h.admin),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{dep}");
+    let snapshot = h
+        .store
+        .latest_snapshot()
+        .await
+        .unwrap()
+        .expect("signed snapshot");
+    let parsed = RoutingSnapshot::from_json(&snapshot.bytes).unwrap();
+    let waf_cfg = parsed
+        .waf
+        .iter()
+        .find(|w| w.tenant.as_deref() == Some(&h.tenant.to_string()))
+        .expect("tenant waf in snapshot");
+    assert_eq!(
+        waf_cfg.response.mode,
+        opngw_core::firewall::ResponseAction::Mask
+    );
+    assert_eq!(waf_cfg.response.mask, "[MASKED]");
+    assert_eq!(waf_cfg.response.max_body_bytes, 65536);
+}
+
+/// M11 leaked-credential checks: validation, storage, declarative round-trip, and signed
+/// snapshot propagation via `PUT /api/v1/tenants/{tenant}/firewall/waf`.
+#[tokio::test]
+async fn waf_leaked_credentials_validates_stores_exports_and_deploys() {
+    let h = harness(true).await;
+    let base = format!("/api/v1/tenants/{}", h.tenant);
+    let waf_url = format!("{base}/firewall/waf");
+
+    let (status, initial) = call(&h.app, "GET", &waf_url, Some(&h.admin), None).await;
+    assert_eq!(status, StatusCode::OK, "{initial}");
+    assert_eq!(initial["leaked_credentials"]["mode"], "off");
+
+    // Enabling without paths or with invalid path prefix is rejected.
+    for bad in [
+        json!({ "mode": "monitor", "leaked_credentials": { "mode": "block", "paths": [] } }),
+        json!({ "mode": "monitor", "leaked_credentials": { "mode": "flag", "paths": ["login"] } }),
+    ] {
+        let (status, body) = call(&h.app, "PUT", &waf_url, Some(&h.admin), Some(bad)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    }
+
+    let valid = json!({
+        "mode": "monitor",
+        "leaked_credentials": {
+            "mode": "flag",
+            "paths": ["/auth/login", "/api/signin"],
+            "fields": ["password", "passphrase"]
+        }
+    });
+    let (status, saved) = call(&h.app, "PUT", &waf_url, Some(&h.admin), Some(valid)).await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    assert_eq!(saved["leaked_credentials"]["mode"], "flag");
+    assert_eq!(
+        saved["leaked_credentials"]["paths"],
+        json!(["/auth/login", "/api/signin"])
+    );
+
+    let (status, exported) = call(
+        &h.app,
+        "GET",
+        &format!("{base}/config?format=json"),
+        Some(&h.admin),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{exported}");
+    assert_eq!(exported["waf"]["leaked_credentials"]["mode"], "flag");
+    let (status, applied) = call(
+        &h.app,
+        "PUT",
+        &format!("{base}/config"),
+        Some(&h.admin),
+        Some(exported),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{applied}");
+
+    let (status, dep) = call(
+        &h.app,
+        "POST",
+        &format!("{base}/deployments"),
+        Some(&h.admin),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{dep}");
+    let snapshot = h
+        .store
+        .latest_snapshot()
+        .await
+        .unwrap()
+        .expect("signed snapshot");
+    let parsed = RoutingSnapshot::from_json(&snapshot.bytes).unwrap();
+    let waf_cfg = parsed
+        .waf
+        .iter()
+        .find(|w| w.tenant.as_deref() == Some(&h.tenant.to_string()))
+        .expect("tenant waf in snapshot");
+    assert_eq!(
+        waf_cfg.leaked_credentials.mode,
+        opngw_core::firewall::LeakedCredentialAction::Flag
+    );
+    assert_eq!(
+        waf_cfg.leaked_credentials.paths,
+        vec!["/auth/login", "/api/signin"]
+    );
+}
+
+/// M11 abuse sequence rules: validation, persistence, declarative round-trip, and signed snapshot
+/// publication via `PUT /api/v1/tenants/{tenant}/firewall/waf`.
+#[tokio::test]
+async fn waf_sequences_validate_store_export_and_deploy() {
+    let h = harness(true).await;
+    let base = format!("/api/v1/tenants/{}", h.tenant);
+    let waf_url = format!("{base}/firewall/waf");
+
+    // Invalid sequences: fewer than 2 steps, window_seconds == 0, or bad path prefix.
+    for bad in [
+        json!({
+            "mode": "monitor",
+            "sequences": [{
+                "id": "too-short",
+                "steps": [{ "method": "GET", "path_prefix": "/a" }],
+                "window_seconds": 60,
+                "action": "block"
+            }]
+        }),
+        json!({
+            "mode": "monitor",
+            "sequences": [{
+                "id": "zero-window",
+                "steps": [
+                    { "method": "POST", "path_prefix": "/login" },
+                    { "method": "GET", "path_prefix": "/export" }
+                ],
+                "window_seconds": 0,
+                "action": "block"
+            }]
+        }),
+    ] {
+        let (status, body) = call(&h.app, "PUT", &waf_url, Some(&h.admin), Some(bad)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    }
+
+    let valid = json!({
+        "mode": "monitor",
+        "sequences": [{
+            "id": "failed-login-export",
+            "steps": [
+                { "method": "POST", "path_prefix": "/auth/login", "status": 401 },
+                { "method": "GET", "path_prefix": "/api/export" }
+            ],
+            "window_seconds": 60,
+            "action": "block"
+        }]
+    });
+    let (status, saved) = call(&h.app, "PUT", &waf_url, Some(&h.admin), Some(valid)).await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    assert_eq!(saved["sequences"][0]["id"], "failed-login-export");
+
+    let (status, exported) = call(
+        &h.app,
+        "GET",
+        &format!("{base}/config?format=json"),
+        Some(&h.admin),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{exported}");
+    assert_eq!(exported["waf"]["sequences"][0]["id"], "failed-login-export");
+    let (status, applied) = call(
+        &h.app,
+        "PUT",
+        &format!("{base}/config"),
+        Some(&h.admin),
+        Some(exported),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{applied}");
+
+    let (status, dep) = call(
+        &h.app,
+        "POST",
+        &format!("{base}/deployments"),
+        Some(&h.admin),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{dep}");
+    let snapshot = h
+        .store
+        .latest_snapshot()
+        .await
+        .unwrap()
+        .expect("signed snapshot");
+    let parsed = RoutingSnapshot::from_json(&snapshot.bytes).unwrap();
+    let waf_cfg = parsed
+        .waf
+        .iter()
+        .find(|w| w.tenant.as_deref() == Some(&h.tenant.to_string()))
+        .expect("tenant waf in snapshot");
+    assert_eq!(waf_cfg.sequences.len(), 1);
+    assert_eq!(waf_cfg.sequences[0].id, "failed-login-export");
+    assert_eq!(
+        waf_cfg.sequences[0].action,
+        opngw_core::firewall::SequenceAction::Block
+    );
+}
+
+/// M11 client-side script monitoring: validation (incl. CSP header injection defense), storage,
+/// declarative round-trip, and signed snapshot publication.
+#[tokio::test]
+async fn waf_script_monitoring_validates_stores_exports_and_deploys() {
+    let h = harness(true).await;
+    let base = format!("/api/v1/tenants/{}", h.tenant);
+    let waf_url = format!("{base}/firewall/waf");
+
+    // Reject CSP header injection characters (semicolon / whitespace).
+    for bad in [
+        json!({ "mode": "monitor", "script_monitoring": { "mode": "report_only", "allowed_sources": ["https://a.example; default-src *"] } }),
+        json!({ "mode": "monitor", "script_monitoring": { "mode": "report_only", "allowed_sources": ["https://a.example bad"] } }),
+    ] {
+        let (status, body) = call(&h.app, "PUT", &waf_url, Some(&h.admin), Some(bad)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    }
+
+    let valid = json!({
+        "mode": "monitor",
+        "script_monitoring": {
+            "mode": "report_only",
+            "allowed_sources": ["self", "https://cdn.example.com"]
+        }
+    });
+    let (status, saved) = call(&h.app, "PUT", &waf_url, Some(&h.admin), Some(valid)).await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    assert_eq!(saved["script_monitoring"]["mode"], "report_only");
+
+    let (status, exported) = call(
+        &h.app,
+        "GET",
+        &format!("{base}/config?format=json"),
+        Some(&h.admin),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{exported}");
+    assert_eq!(exported["waf"]["script_monitoring"]["mode"], "report_only");
+    let (status, applied) = call(
+        &h.app,
+        "PUT",
+        &format!("{base}/config"),
+        Some(&h.admin),
+        Some(exported),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{applied}");
+
+    let (status, dep) = call(
+        &h.app,
+        "POST",
+        &format!("{base}/deployments"),
+        Some(&h.admin),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{dep}");
+    let snapshot = h
+        .store
+        .latest_snapshot()
+        .await
+        .unwrap()
+        .expect("signed snapshot");
+    let parsed = RoutingSnapshot::from_json(&snapshot.bytes).unwrap();
+    let waf_cfg = parsed
+        .waf
+        .iter()
+        .find(|w| w.tenant.as_deref() == Some(&h.tenant.to_string()))
+        .expect("tenant waf in snapshot");
+    assert_eq!(
+        waf_cfg.script_monitoring.mode,
+        opngw_core::firewall::ScriptMonitorMode::ReportOnly
+    );
+    assert_eq!(
+        waf_cfg.script_monitoring.allowed_sources,
+        vec!["self", "https://cdn.example.com"]
+    );
+}
+
+/// M12 adaptive L7 `DDoS` mitigation & route waiting room: validation, persistence, declarative
+/// round-trip, and signed snapshot deployment.
+#[tokio::test]
+async fn ddos_and_waiting_room_validate_store_export_and_deploy() {
+    let h = harness(true).await;
+    let base = format!("/api/v1/tenants/{}", h.tenant);
+    let waf_url = format!("{base}/firewall/waf");
+
+    // Reject out-of-range DDoS parameters.
+    for bad in [
+        json!({ "mode": "monitor", "ddos": { "mode": "mitigate", "sensitivity": 1 } }),
+        json!({ "mode": "monitor", "ddos": { "mode": "mitigate", "trigger_requests": 2 } }),
+        json!({ "mode": "monitor", "ddos": { "mode": "mitigate", "client_burst_limit": 50000 } }),
+    ] {
+        let (status, body) = call(&h.app, "PUT", &waf_url, Some(&h.admin), Some(bad)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    }
+
+    let valid_waf = json!({
+        "mode": "monitor",
+        "ddos": {
+            "mode": "mitigate",
+            "sensitivity": 4,
+            "trigger_requests": 25,
+            "client_burst_limit": 10,
+            "action": "challenge"
+        }
+    });
+    let (status, saved_waf) = call(&h.app, "PUT", &waf_url, Some(&h.admin), Some(valid_waf)).await;
+    assert_eq!(status, StatusCode::OK, "{saved_waf}");
+    assert_eq!(saved_waf["ddos"]["mode"], "mitigate");
+    assert_eq!(saved_waf["ddos"]["sensitivity"], 4);
+
+    // Create pool + API and test waiting room validation on route creation.
+    let (_, api_obj) = call(
+        &h.app,
+        "POST",
+        &format!("{base}/apis"),
+        Some(&h.admin),
+        Some(json!({ "name": "tickets" })),
+    )
+    .await;
+    let (_, pool) = call(
+        &h.app,
+        "POST",
+        &format!("{base}/pools"),
+        Some(&h.admin),
+        Some(json!({ "name": "tickets", "targets": ["127.0.0.1:9001"] })),
+    )
+    .await;
+
+    let (status, bad_wr) = call(
+        &h.app,
+        "POST",
+        &format!("{base}/routes"),
+        Some(&h.admin),
+        Some(json!({
+            "api_id": api_obj["id"],
+            "prefix": "/drop",
+            "pool_id": pool["id"],
+            "access": { "public": true },
+            "waiting_room": { "max_active_users": 0, "new_users_per_minute": 10 }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{bad_wr}");
+
+    let (status, created_route) = call(
+        &h.app,
+        "POST",
+        &format!("{base}/routes"),
+        Some(&h.admin),
+        Some(json!({
+            "api_id": api_obj["id"],
+            "host": "drop.example.com",
+            "prefix": "/drop",
+            "pool_id": pool["id"],
+            "access": { "public": true },
+            "waiting_room": {
+                "enabled": true,
+                "max_active_users": 50,
+                "new_users_per_minute": 20,
+                "session_ttl_seconds": 120,
+                "title": "Concert Drop",
+                "message": "Hold your place in line."
+            }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{created_route}");
+    assert_eq!(created_route["waiting_room"]["max_active_users"], 50);
+
+    // Declarative export -> apply round-trip preserves both DDoS and waiting room.
+    let (status, exported) = call(
+        &h.app,
+        "GET",
+        &format!("{base}/config?format=json"),
+        Some(&h.admin),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{exported}");
+    assert_eq!(exported["waf"]["ddos"]["mode"], "mitigate");
+    assert_eq!(
+        exported["routes"][0]["waiting_room"]["max_active_users"],
+        50
+    );
+    let (status, applied) = call(
+        &h.app,
+        "PUT",
+        &format!("{base}/config"),
+        Some(&h.admin),
+        Some(exported),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{applied}");
+
+    // Deploy and verify both appear in the signed snapshot.
+    let (status, dep) = call(
+        &h.app,
+        "POST",
+        &format!("{base}/deployments"),
+        Some(&h.admin),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{dep}");
+    let snapshot = h
+        .store
+        .latest_snapshot()
+        .await
+        .unwrap()
+        .expect("signed snapshot");
+    let parsed = RoutingSnapshot::from_json(&snapshot.bytes).unwrap();
+    let waf_cfg = parsed
+        .waf
+        .iter()
+        .find(|w| w.tenant.as_deref() == Some(&h.tenant.to_string()))
+        .expect("tenant waf in snapshot");
+    assert_eq!(waf_cfg.ddos.mode, opngw_core::firewall::DdosMode::Mitigate);
+    assert_eq!(waf_cfg.ddos.trigger_requests, 25);
+    let wr = parsed.routes[0]
+        .waiting_room
+        .as_ref()
+        .expect("waiting room in snapshot");
+    assert_eq!(wr.max_active_users, 50);
+    assert_eq!(wr.title, "Concert Drop");
+}
+
+/// M13 route response caching & purge API: validation, persistence, declarative round-trip,
+/// snapshot publication, and purge input validation.
+#[tokio::test]
+async fn route_cache_and_purge_api_validate_store_and_deploy() {
+    let h = harness(true).await;
+    let base = format!("/api/v1/tenants/{}", h.tenant);
+    let (_, api_obj) = call(
+        &h.app,
+        "POST",
+        &format!("{base}/apis"),
+        Some(&h.admin),
+        Some(json!({ "name": "cdn" })),
+    )
+    .await;
+    let (_, pool) = call(
+        &h.app,
+        "POST",
+        &format!("{base}/pools"),
+        Some(&h.admin),
+        Some(json!({ "name": "cdn", "targets": ["127.0.0.1:9001"] })),
+    )
+    .await;
+
+    // Reject unsafe vary header (`authorization`).
+    let (status, bad) = call(
+        &h.app,
+        "POST",
+        &format!("{base}/routes"),
+        Some(&h.admin),
+        Some(json!({
+            "api_id": api_obj["id"],
+            "prefix": "/assets",
+            "pool_id": pool["id"],
+            "access": { "public": true },
+            "cache": { "vary": ["authorization"] }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}");
+
+    let (status, created) = call(
+        &h.app,
+        "POST",
+        &format!("{base}/routes"),
+        Some(&h.admin),
+        Some(json!({
+            "api_id": api_obj["id"],
+            "prefix": "/assets",
+            "pool_id": pool["id"],
+            "access": { "public": true },
+            "cache": {
+                "enabled": true,
+                "default_ttl_seconds": 120,
+                "max_ttl_seconds": 600,
+                "stale_while_error_seconds": 60,
+                "tiered": true,
+                "vary": ["accept-encoding"]
+            }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    assert_eq!(created["cache"]["default_ttl_seconds"], 120);
+
+    // Declarative export/apply round-trip.
+    let (status, exported) = call(
+        &h.app,
+        "GET",
+        &format!("{base}/config?format=json"),
+        Some(&h.admin),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{exported}");
+    assert_eq!(exported["routes"][0]["cache"]["tiered"], true);
+    let (status, applied) = call(
+        &h.app,
+        "PUT",
+        &format!("{base}/config"),
+        Some(&h.admin),
+        Some(exported),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{applied}");
+
+    // Deploy and confirm cache config is in the signed snapshot.
+    let (status, dep) = call(
+        &h.app,
+        "POST",
+        &format!("{base}/deployments"),
+        Some(&h.admin),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{dep}");
+    let snapshot = h
+        .store
+        .latest_snapshot()
+        .await
+        .unwrap()
+        .expect("signed snapshot");
+    let parsed = RoutingSnapshot::from_json(&snapshot.bytes).unwrap();
+    let cache_cfg = parsed.routes[0].cache.as_ref().expect("cache in snapshot");
+    assert_eq!(cache_cfg.default_ttl_seconds, 120);
+    assert!(cache_cfg.tiered);
+
+    // Purge API rejects empty filter, accepts valid path/tag/all requests.
+    let (status, bad_purge) = call(
+        &h.app,
+        "POST",
+        &format!("{base}/cache/purge"),
+        Some(&h.admin),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{bad_purge}");
+
+    let (status, purged) = call(
+        &h.app,
+        "POST",
+        &format!("{base}/cache/purge"),
+        Some(&h.admin),
+        Some(json!({ "paths": ["/assets/*"], "tags": ["hero"] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{purged}");
+    assert_eq!(purged["purged_entries"], 0);
+}
+
+/// M13 usage metering summary, quota utilization, and CSV/JSON billing export.
+#[tokio::test]
+async fn usage_metering_summary_and_billing_exports() {
+    let h = harness(true).await;
+    let base = format!("/api/v1/tenants/{}", h.tenant);
+    let (_, orders_api) = call(
+        &h.app,
+        "POST",
+        &format!("{base}/apis"),
+        Some(&h.admin),
+        Some(json!({ "name": "orders" })),
+    )
+    .await;
+    let (_, evil_api) = call(
+        &h.app,
+        "POST",
+        &format!("{base}/apis"),
+        Some(&h.admin),
+        Some(json!({ "name": "=SUM(1,2)" })),
+    )
+    .await;
+    let (_, pool) = call(
+        &h.app,
+        "POST",
+        &format!("{base}/pools"),
+        Some(&h.admin),
+        Some(json!({ "name": "orders", "targets": ["127.0.0.1:9001"] })),
+    )
+    .await;
+    let (status, _) = call(
+        &h.app,
+        "POST",
+        &format!("{base}/routes"),
+        Some(&h.admin),
+        Some(json!({
+            "api_id": orders_api["id"],
+            "prefix": "/orders",
+            "pool_id": pool["id"],
+            "access": { "public": true },
+            "quotas": [{ "key": "ip", "requests": 100, "period": "day" }]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let (_, key_created) = call(
+        &h.app,
+        "POST",
+        &format!("{base}/api-keys"),
+        Some(&h.admin),
+        Some(json!({ "name": "billing-client" })),
+    )
+    .await;
+    let key_id = key_created["api_key"]["id"].as_str().unwrap().to_owned();
+    let today = clock::now().date().to_string();
+    let now_ts = clock::now().unix_timestamp();
+
+    h.store
+        .add_version_usage(&[
+            opngw_control::gateway::VersionUsageCount {
+                tenant: h.tenant.to_string(),
+                api: orders_api["id"].as_str().unwrap().to_owned(),
+                version: String::new(),
+                caller: format!("key:{key_id}"),
+                day: today.clone(),
+                count: 42,
+                last_at: now_ts,
+            },
+            opngw_control::gateway::VersionUsageCount {
+                tenant: h.tenant.to_string(),
+                api: evil_api["id"].as_str().unwrap().to_owned(),
+                version: String::new(),
+                caller: String::new(),
+                day: today.clone(),
+                count: 8,
+                last_at: now_ts - 10,
+            },
+        ])
+        .await
+        .unwrap();
+    h.store
+        .add_quota_usage(&[opngw_control::gateway::UsageCount {
+            quota: "/orders#q0".into(),
+            tenant: h.tenant.to_string(),
+            key: "client-hash".into(),
+            period: today.clone(),
+            count: 25,
+        }])
+        .await
+        .unwrap();
+
+    // Summary aggregates versioned & unversioned requests + quota utilization.
+    let (status, summary) = call(
+        &h.app,
+        "GET",
+        &format!("{base}/usage?days=7"),
+        Some(&h.admin),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{summary}");
+    assert_eq!(summary["total_requests"], 50);
+    assert_eq!(summary["by_api"][0]["api_name"], "orders");
+    assert_eq!(summary["by_api"][0]["requests"], 42);
+    assert_eq!(summary["by_caller"][0]["name"], "billing-client");
+    assert_eq!(summary["quotas"][0]["used"], 25);
+    assert_eq!(summary["quotas"][0]["limit"], 100);
+    assert_eq!(summary["quotas"][0]["utilization_pct"], 25.0);
+
+    // Filter by caller=anonymous returns only the unauthenticated traffic.
+    let (status, filtered) = call(
+        &h.app,
+        "GET",
+        &format!("{base}/usage?days=7&caller=anonymous"),
+        Some(&h.admin),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{filtered}");
+    assert_eq!(filtered["total_requests"], 8);
+
+    // JSON billing export.
+    let (status, json_exp) = call(
+        &h.app,
+        "GET",
+        &format!("{base}/usage/export?days=7&format=json"),
+        Some(&h.admin),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{json_exp}");
+    assert_eq!(json_exp["total_requests"], 50);
+    assert_eq!(json_exp["records"].as_array().unwrap().len(), 2);
+
+    // CSV billing export neutralizes spreadsheet formula injection (`=SUM(1,2)` -> `'=SUM(1,2)`).
+    let req = Request::builder()
+        .method("GET")
+        .uri(format!("{base}/usage/export?days=7&format=csv"))
+        .header(header::COOKIE, format!("{SESSION_COOKIE}={}", h.admin))
+        .body(Body::empty())
+        .unwrap();
+    let resp = h.app.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        resp.headers()[header::CONTENT_TYPE],
+        "text/csv; charset=utf-8"
+    );
+    let csv = String::from_utf8(
+        resp.into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(csv.starts_with("day,tenant_id,api_id,api_name,version,caller_kind,"));
+    assert!(csv.contains("billing-client"), "{csv}");
+    assert!(csv.contains("\"'=SUM(1,2)\""), "{csv}");
+
+    // Reject invalid export format and days out of bounds.
+    let (status, _) = call(
+        &h.app,
+        "GET",
+        &format!("{base}/usage/export?format=xml"),
+        Some(&h.admin),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+}
+
+/// M13 self-hosted developer portal: config validation, public HTML & OpenAPI docs,
+/// scoped self-service API keys, per-user key cap, and owner-only isolation.
+#[tokio::test]
+async fn developer_portal_catalog_public_docs_and_self_service_keys() {
+    let h = harness(true).await;
+    let base = format!("/api/v1/tenants/{}", h.tenant);
+
+    // Disabled by default: catalog & public portal return 404.
+    let (status, settings) = call(
+        &h.app,
+        "GET",
+        &format!("{base}/portal"),
+        Some(&h.admin),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{settings}");
+    assert_eq!(settings["enabled"], false);
+    let (status, _) = call(
+        &h.app,
+        "GET",
+        &format!("{base}/portal/catalog"),
+        Some(&h.admin),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _) = call(
+        &h.tenant_app,
+        "GET",
+        &format!("/portal/{}", h.tenant),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // Create an API with an OpenAPI schema and a route.
+    let (_, api_obj) = call(
+        &h.app,
+        "POST",
+        &format!("{base}/apis"),
+        Some(&h.admin),
+        Some(json!({ "name": "Catalog API" })),
+    )
+    .await;
+    let api_id = api_obj["id"].as_str().unwrap();
+    let spec = json!({
+        "openapi": "3.1.0",
+        "info": { "title": "Catalog API", "version": "1.0.0" },
+        "paths": { "/items": { "get": { "responses": { "200": { "description": "ok" } } } } }
+    });
+    let (status, _) = call(
+        &h.app,
+        "PUT",
+        &format!("{base}/apis/{api_id}/schema"),
+        Some(&h.admin),
+        Some(json!({ "mode": "monitor", "document": spec })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (_, pool) = call(
+        &h.app,
+        "POST",
+        &format!("{base}/pools"),
+        Some(&h.admin),
+        Some(json!({ "name": "catalog", "targets": ["127.0.0.1:9001"] })),
+    )
+    .await;
+    let (status, _) = call(
+        &h.app,
+        "POST",
+        &format!("{base}/routes"),
+        Some(&h.admin),
+        Some(json!({
+            "api_id": api_id,
+            "prefix": "/items",
+            "pool_id": pool["id"],
+            "access": { "api_key": { "scopes": ["items:read"] } }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+
+    // Reject invalid portal settings (max_keys_per_user = 0).
+    let (status, _) = call(
+        &h.app,
+        "PUT",
+        &format!("{base}/portal"),
+        Some(&h.admin),
+        Some(json!({ "enabled": true, "max_keys_per_user": 0 })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // Enable portal with public docs and self-service keys limited to `items:read` (max 1 key).
+    let (status, saved) = call(
+        &h.app,
+        "PUT",
+        &format!("{base}/portal"),
+        Some(&h.admin),
+        Some(json!({
+            "enabled": true,
+            "title": "Acme <Dev> Portal",
+            "description": "Self-hosted API documentation.",
+            "public_docs": true,
+            "self_service_keys": true,
+            "allowed_scopes": ["items:read"],
+            "max_keys_per_user": 1,
+            "default_key_ttl_days": 30
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    assert_eq!(saved["enabled"], true);
+
+    // Public HTML portal escapes title, sets strict CSP, and serves public OpenAPI JSON.
+    let req = Request::builder()
+        .method("GET")
+        .uri(format!("/portal/{}", h.tenant))
+        .body(Body::empty())
+        .unwrap();
+    let resp = h.tenant_app.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert!(
+        resp.headers()[header::CONTENT_SECURITY_POLICY]
+            .to_str()
+            .unwrap()
+            .contains("default-src 'none'")
+    );
+    let html = String::from_utf8(
+        resp.into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(html.contains("Acme &lt;Dev&gt; Portal"), "{html}");
+    assert!(html.contains("Catalog API"), "{html}");
+    assert!(html.contains("/items"), "{html}");
+
+    let (status, doc) = call(
+        &h.tenant_app,
+        "GET",
+        &format!("/portal/{}/apis/{api_id}/openapi.json", h.tenant),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{doc}");
+    assert_eq!(doc["info"]["title"], "Catalog API");
+
+    // Add a regular read-only tenant viewer who cannot create admin API keys directly.
+    let (dev_id, dev_session) = member(&h, "dev@example.com").await;
+    let (status, _) = call(
+        &h.app,
+        "PUT",
+        &format!("{base}/members/{dev_id}"),
+        Some(&h.admin),
+        Some(json!({ "role": "viewer" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, _) = call(
+        &h.app,
+        "POST",
+        &format!("{base}/api-keys"),
+        Some(&dev_session),
+        Some(json!({ "name": "forbidden-admin-key", "scopes": ["admin"] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // Developer cannot request scopes outside `allowed_scopes`.
+    let (status, bad_scope) = call(
+        &h.app,
+        "POST",
+        &format!("{base}/portal/keys"),
+        Some(&dev_session),
+        Some(json!({ "name": "my-app", "scopes": ["admin:write"] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{bad_scope}");
+
+    // Developer creates their own scoped self-service API key.
+    let (status, created_key) = call(
+        &h.app,
+        "POST",
+        &format!("{base}/portal/keys"),
+        Some(&dev_session),
+        Some(json!({ "name": "my-app", "scopes": ["items:read"] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{created_key}");
+    let dev_key_id = created_key["api_key"]["id"].as_str().unwrap().to_owned();
+    assert!(
+        created_key["key"]
+            .as_str()
+            .unwrap()
+            .starts_with("opngw_live_")
+    );
+    assert!(created_key["api_key"]["expires_at"].is_string());
+
+    // Enforces `max_keys_per_user = 1`.
+    let (status, over_limit) = call(
+        &h.app,
+        "POST",
+        &format!("{base}/portal/keys"),
+        Some(&dev_session),
+        Some(json!({ "name": "second-app", "scopes": ["items:read"] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{over_limit}");
+
+    // Admin creates an admin key; developer's `GET /portal/keys` only lists their own key,
+    // and developer cannot delete the admin's key (404).
+    let (_, admin_key) = call(
+        &h.app,
+        "POST",
+        &format!("{base}/api-keys"),
+        Some(&h.admin),
+        Some(json!({ "name": "ops-key", "scopes": ["items:read"] })),
+    )
+    .await;
+    let admin_key_id = admin_key["api_key"]["id"].as_str().unwrap();
+    let (status, my_keys) = call(
+        &h.app,
+        "GET",
+        &format!("{base}/portal/keys"),
+        Some(&dev_session),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(my_keys.as_array().unwrap().len(), 1);
+    assert_eq!(my_keys[0]["id"], dev_key_id);
+
+    let (status, _) = call(
+        &h.app,
+        "DELETE",
+        &format!("{base}/portal/keys/{admin_key_id}"),
+        Some(&dev_session),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // Developer revokes their own key.
+    let (status, _) = call(
+        &h.app,
+        "DELETE",
+        &format!("{base}/portal/keys/{dev_key_id}"),
+        Some(&dev_session),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+
+    // Turning off `public_docs` hides public `/portal/{tenant}` while authenticated catalog stays up.
+    let (status, _) = call(
+        &h.app,
+        "PUT",
+        &format!("{base}/portal"),
+        Some(&h.admin),
+        Some(json!({
+            "enabled": true,
+            "title": "Private Portal",
+            "public_docs": false,
+            "self_service_keys": false
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = call(
+        &h.tenant_app,
+        "GET",
+        &format!("/portal/{}", h.tenant),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, cat) = call(
+        &h.app,
+        "GET",
+        &format!("{base}/portal/catalog"),
+        Some(&dev_session),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{cat}");
+    assert_eq!(cat["apis"][0]["name"], "Catalog API");
+}
+
+/// M13 `proxy-wasm` route plugins: validation, persistence, declarative round-trip, and snapshot
+/// deployment.
+#[tokio::test]
+async fn route_wasm_plugins_validate_store_export_and_deploy() {
+    use base64::Engine as _;
+
+    let h = harness(true).await;
+    let base = format!("/api/v1/tenants/{}", h.tenant);
+    let (_, api_obj) = call(
+        &h.app,
+        "POST",
+        &format!("{base}/apis"),
+        Some(&h.admin),
+        Some(json!({ "name": "edge-logic" })),
+    )
+    .await;
+    let (_, pool) = call(
+        &h.app,
+        "POST",
+        &format!("{base}/pools"),
+        Some(&h.admin),
+        Some(json!({ "name": "edge-logic", "targets": ["127.0.0.1:9001"] })),
+    )
+    .await;
+
+    // Reject non-WASM payload (missing `\0asm` header).
+    let bad_b64 = base64::engine::general_purpose::STANDARD.encode(b"not-wasm");
+    let (status, bad) = call(
+        &h.app,
+        "POST",
+        &format!("{base}/routes"),
+        Some(&h.admin),
+        Some(json!({
+            "api_id": api_obj["id"],
+            "prefix": "/fn",
+            "pool_id": pool["id"],
+            "access": { "public": true },
+            "wasm_plugins": [{ "name": "tagger", "wasm_base64": bad_b64 }]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}");
+
+    // Valid minimal empty WebAssembly module (`\0asm\x01\0\0\0`).
+    let min_wasm_b64 = base64::engine::general_purpose::STANDARD.encode(b"\0asm\x01\0\0\0");
+    let (status, created) = call(
+        &h.app,
+        "POST",
+        &format!("{base}/routes"),
+        Some(&h.admin),
+        Some(json!({
+            "api_id": api_obj["id"],
+            "prefix": "/fn",
+            "pool_id": pool["id"],
+            "access": { "public": true },
+            "wasm_plugins": [{
+                "name": "header-tagger",
+                "wasm_base64": min_wasm_b64,
+                "config": "v1",
+                "fail_open": false,
+                "max_fuel": 250_000
+            }]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    assert_eq!(created["wasm_plugins"][0]["name"], "header-tagger");
+
+    // Declarative export -> apply round-trip preserves wasm_plugins.
+    let (status, exported) = call(
+        &h.app,
+        "GET",
+        &format!("{base}/config?format=json"),
+        Some(&h.admin),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{exported}");
+    assert_eq!(
+        exported["routes"][0]["wasm_plugins"][0]["name"],
+        "header-tagger"
+    );
+    let (status, applied) = call(
+        &h.app,
+        "PUT",
+        &format!("{base}/config"),
+        Some(&h.admin),
+        Some(exported),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{applied}");
+
+    // Deploy and verify wasm_plugins appear in the signed RoutingSnapshot.
+    let (status, dep) = call(
+        &h.app,
+        "POST",
+        &format!("{base}/deployments"),
+        Some(&h.admin),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{dep}");
+    let snapshot = h
+        .store
+        .latest_snapshot()
+        .await
+        .unwrap()
+        .expect("signed snapshot");
+    let parsed = RoutingSnapshot::from_json(&snapshot.bytes).unwrap();
+    assert_eq!(parsed.routes[0].wasm_plugins.len(), 1);
+    assert_eq!(parsed.routes[0].wasm_plugins[0].name, "header-tagger");
+    assert_eq!(parsed.routes[0].wasm_plugins[0].max_fuel, 250_000);
+}
+
+#[tokio::test]
+async fn m14_zero_trust_route_and_authoritative_dns_zones() {
+    let h = harness(true).await;
+    let base = format!("/api/v1/tenants/{}", h.tenant);
+
+    // Create a directory, pool, and API for a Zero Trust protected internal app.
+    let (status, dir) = call(
+        &h.app,
+        "POST",
+        &format!("{base}/directories"),
+        Some(&h.admin),
+        Some(json!({
+            "name": "corp-sso",
+            "issuer": "https://sso.acme.example",
+            "jwks_uri": "https://sso.acme.example/.well-known/jwks.json",
+            "audiences": ["internal-apps"]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{dir}");
+
+    let (status, pool) = call(
+        &h.app,
+        "POST",
+        &format!("{base}/pools"),
+        Some(&h.admin),
+        Some(json!({ "name": "grafana", "targets": ["10.0.1.10:3000", "10.0.1.11:3000"] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{pool}");
+
+    let (status, api_obj) = call(
+        &h.app,
+        "POST",
+        &format!("{base}/apis"),
+        Some(&h.admin),
+        Some(json!({ "name": "internal-tools" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{api_obj}");
+
+    // Invalid Zero Trust email rejected at creation.
+    let (status, bad_zt) = call(
+        &h.app,
+        "POST",
+        &format!("{base}/routes"),
+        Some(&h.admin),
+        Some(json!({
+            "api_id": api_obj["id"],
+            "host": "grafana.internal.example",
+            "prefix": "/",
+            "pool_id": pool["id"],
+            "access": {
+                "zero_trust": {
+                    "directory": dir["id"],
+                    "emails": ["not-an-email"]
+                }
+            }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{bad_zt}");
+
+    // Valid Zero Trust IAP route persists, round-trips declaratively, and deploys to snapshot.
+    let (status, zt_route) = call(
+        &h.app,
+        "POST",
+        &format!("{base}/routes"),
+        Some(&h.admin),
+        Some(json!({
+            "api_id": api_obj["id"],
+            "host": "grafana.internal.example",
+            "prefix": "/",
+            "pool_id": pool["id"],
+            "access": {
+                "zero_trust": {
+                    "directory": dir["id"],
+                    "email_domains": ["acme.example"],
+                    "groups": ["sre"],
+                    "require_mfa": true,
+                    "session_ttl_seconds": 3600,
+                    "login_url": "https://sso.acme.example/login"
+                }
+            }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{zt_route}");
+    assert_eq!(zt_route["access"]["zero_trust"]["require_mfa"], true);
+
+    let (status, exported) = call(
+        &h.app,
+        "GET",
+        &format!("{base}/config?format=json"),
+        Some(&h.admin),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{exported}");
+    assert_eq!(
+        exported["routes"][0]["access"]["zero_trust"]["directory"],
+        "corp-sso"
+    );
+    let (status, applied) = call(
+        &h.app,
+        "PUT",
+        &format!("{base}/config"),
+        Some(&h.admin),
+        Some(exported),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{applied}");
+
+    let (status, dep) = call(
+        &h.app,
+        "POST",
+        &format!("{base}/deployments"),
+        Some(&h.admin),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{dep}");
+
+    // Authoritative DNS zone with DNSSEC (ECDSAP256SHA256) and health-based A record.
+    let (status, zone) = call(
+        &h.app,
+        "POST",
+        &format!("{base}/dns/zones"),
+        Some(&h.admin),
+        Some(json!({
+            "name": "Internal.Example.",
+            "ttl": 300,
+            "dnssec": true
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{zone}");
+    assert_eq!(zone["name"], "internal.example");
+    assert_eq!(zone["dnssec"]["algorithm"], 13);
+    assert_eq!(zone["dnssec"]["flags"], 257);
+    assert!(
+        zone["dnssec"]["ds_record"]
+            .as_str()
+            .unwrap()
+            .contains(" 13 2 "),
+        "{zone}"
+    );
+    // Private signing key is NEVER returned by the management API.
+    assert!(zone["dnssec"].get("private_pkcs8_b64").is_none());
+    let zone_id = zone["id"].as_str().unwrap();
+
+    // Add a health-based A record referencing the pool by name.
+    let (status, rec) = call(
+        &h.app,
+        "POST",
+        &format!("{base}/dns/zones/{zone_id}/records"),
+        Some(&h.admin),
+        Some(json!({
+            "name": "grafana",
+            "rtype": "A",
+            "ttl": 60,
+            "values": ["10.0.1.10", "10.0.1.11"],
+            "health_pool": "grafana"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{rec}");
+    assert_eq!(rec["health_pool"], pool["id"]);
+
+    // Conflicting CNAME on the same owner is rejected.
+    let (status, bad_cname) = call(
+        &h.app,
+        "POST",
+        &format!("{base}/dns/zones/{zone_id}/records"),
+        Some(&h.admin),
+        Some(json!({
+            "name": "grafana",
+            "rtype": "CNAME",
+            "values": ["other.internal.example"]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{bad_cname}");
+
+    // Zone SOA serial bumped after adding the record.
+    let (status, fetched) = call(
+        &h.app,
+        "GET",
+        &format!("{base}/dns/zones/{zone_id}"),
+        Some(&h.admin),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{fetched}");
+    assert_eq!(fetched["soa_serial"], 2);
+    assert_eq!(fetched["records"].as_array().unwrap().len(), 1);
+
+    // Latest signed snapshot contains both the Zero Trust route and the unsealed DNSSEC zone.
+    let snapshot = h
+        .store
+        .latest_snapshot()
+        .await
+        .unwrap()
+        .expect("signed snapshot");
+    let parsed = RoutingSnapshot::from_json(&snapshot.bytes).unwrap();
+    assert!(parsed.routes[0].access.zero_trust.is_some());
+    assert_eq!(parsed.dns_zones.len(), 1);
+    assert_eq!(parsed.dns_zones[0].name, "internal.example");
+    assert!(parsed.dns_zones[0].dnssec.is_some());
+    assert_eq!(parsed.dns_zones[0].records.len(), 1);
+    assert_eq!(
+        parsed.dns_zones[0].records[0].health_pool.as_deref(),
+        pool["id"].as_str()
+    );
+
+    // Cleanup: delete record and zone.
+    let rec_id = rec["id"].as_str().unwrap();
+    let (status, _) = call(
+        &h.app,
+        "DELETE",
+        &format!("{base}/dns/zones/{zone_id}/records/{rec_id}"),
+        Some(&h.admin),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, _) = call(
+        &h.app,
+        "DELETE",
+        &format!("{base}/dns/zones/{zone_id}"),
+        Some(&h.admin),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+}
+
+#[tokio::test]
+async fn platform_docker_provider_needs_no_secret_while_cloud_providers_require_one() {
+    let h = harness(true).await;
+
+    // Local Docker Unix socket provider succeeds without credentials_secret_id.
+    let (status, created) = call(
+        &h.app,
+        "POST",
+        "/api/v1/platform/infrastructure/providers",
+        Some(&h.admin),
+        Some(json!({
+            "name": "local-docker",
+            "kind": "docker",
+            "settings": { "socket_path": "/var/run/docker.sock" },
+            "credentials_secret_id": null
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    assert_eq!(created["has_credentials"], false);
+    assert!(created["credentials_secret_id"].is_null());
+
+    // Updating the local Docker provider without a secret also succeeds.
+    let id = created["id"].as_str().unwrap();
+    let (status, updated) = call(
+        &h.app,
+        "PUT",
+        &format!("/api/v1/platform/infrastructure/providers/{id}"),
+        Some(&h.admin),
+        Some(json!({
+            "name": "local-docker",
+            "kind": "docker",
+            "settings": { "socket_path": "/var/run/docker.sock", "network": "opngw" }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{updated}");
+    assert_eq!(updated["has_credentials"], false);
+    assert_eq!(updated["settings"]["network"], "opngw");
+
+    // Docker catalog returns an empty catalog without requiring a secret.
+    let (status, catalog) = call(
+        &h.app,
+        "POST",
+        "/api/v1/platform/infrastructure/providers/catalog",
+        Some(&h.admin),
+        Some(json!({
+            "kind": "docker",
+            "settings": { "socket_path": "/var/run/docker.sock" }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{catalog}");
+
+    // Cloud/hypervisor providers still require a secret reference.
+    for kind in ["hetzner_cloud", "proxmox"] {
+        let (status, body) = call(
+            &h.app,
+            "POST",
+            "/api/v1/platform/infrastructure/providers",
+            Some(&h.admin),
+            Some(json!({
+                "name": format!("no-secret-{kind}"),
+                "kind": kind,
+                "settings": {}
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{kind}: {body}");
+    }
+}
+
+#[tokio::test]
+async fn saved_deployment_dns_preview_plans_removals_for_new_and_rollback_revisions() {
+    use opngw_control::store::{AcmeStore, ManagedDnsRecord};
+
+    let h = harness(true).await;
+    let base = format!("/api/v1/tenants/{}", h.tenant);
+
+    // Create a Cloudflare DNS provider, API, pool, and a route with host `old.example.com`.
+    let (status, provider) = call(
+        &h.app,
+        "POST",
+        &format!("{base}/dns-providers"),
+        Some(&h.admin),
+        Some(json!({
+            "name": "cf-primary",
+            "kind": "cloudflare",
+            "secret": "cf-test-token"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{provider}");
+    let provider_id: Uuid = provider["id"].as_str().unwrap().parse().unwrap();
+
+    let (status, api_obj) = call(
+        &h.app,
+        "POST",
+        &format!("{base}/apis"),
+        Some(&h.admin),
+        Some(json!({ "name": "public-api" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{api_obj}");
+    let (status, pool) = call(
+        &h.app,
+        "POST",
+        &format!("{base}/pools"),
+        Some(&h.admin),
+        Some(json!({ "name": "web", "targets": ["127.0.0.1:8080"] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{pool}");
+    let (status, route) = call(
+        &h.app,
+        "POST",
+        &format!("{base}/routes"),
+        Some(&h.admin),
+        Some(json!({
+            "api_id": api_obj["id"],
+            "host": "old.example.com",
+            "prefix": "/",
+            "pool_id": pool["id"],
+            "access": { "public": true }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{route}");
+
+    // Revision 1 declares DNS for `old.example.com`.
+    let (status, saved) = call(
+        &h.app,
+        "PUT",
+        &format!("{base}/dns-declarations"),
+        Some(&h.admin),
+        Some(json!([{
+            "dns_provider_id": provider_id,
+            "name": "old.example.com",
+            "kind": "A",
+            "content": "192.0.2.10"
+        }])),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    let (status, dep1) = call(
+        &h.app,
+        "POST",
+        &format!("{base}/deployments"),
+        Some(&h.admin),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{dep1}");
+    assert_eq!(dep1["deployment"]["revision"], 1);
+
+    // Revision 2 clears DNS declarations: `old.example.com` is removed without opngw ownership,
+    // so GET /deployments/2/dns/preview reports `unmanaged` without contacting Cloudflare.
+    let (status, _) = call(
+        &h.app,
+        "PUT",
+        &format!("{base}/dns-declarations"),
+        Some(&h.admin),
+        Some(json!([])),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, dep2) = call(
+        &h.app,
+        "POST",
+        &format!("{base}/deployments"),
+        Some(&h.admin),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{dep2}");
+    assert_eq!(dep2["deployment"]["revision"], 2);
+
+    let (status, plans) = call(
+        &h.app,
+        "GET",
+        &format!("{base}/deployments/2/dns/preview"),
+        Some(&h.admin),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{plans}");
+    assert_eq!(plans.as_array().unwrap().len(), 1);
+    assert_eq!(plans[0]["revision"], 2);
+    assert_eq!(plans[0]["records"][0]["name"], "old.example.com");
+    assert_eq!(plans[0]["records"][0]["action"], "unmanaged");
+    assert!(plans[0]["records"][0]["managed_record_id"].is_null());
+
+    // Once opngw has a pending ownership record for `old.example.com`, the preview reports
+    // `pending` with its `managed_record_id` instead of proposing deletion or calling Cloudflare.
+    let managed_id = Uuid::now_v7();
+    h.store
+        .reserve_managed_dns_record(
+            &ManagedDnsRecord {
+                id: managed_id,
+                tenant_id: h.tenant,
+                dns_provider_id: provider_id,
+                name: "old.example.com".into(),
+                kind: "A".into(),
+                content: "192.0.2.10".into(),
+                state: "pending".into(),
+                remote_zone_id: None,
+                remote_record_id: None,
+                pending_action: None,
+                pending_content: None,
+                created_at: clock::now(),
+            },
+            AuditEntry::new(None, "test.managed_dns", "test"),
+        )
+        .await
+        .unwrap();
+
+    let (status, plans) = call(
+        &h.app,
+        "GET",
+        &format!("{base}/deployments/2/dns/preview"),
+        Some(&h.admin),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{plans}");
+    assert_eq!(plans[0]["records"][0]["action"], "pending");
+    assert_eq!(
+        plans[0]["records"][0]["managed_record_id"],
+        managed_id.to_string()
+    );
+
+    // Rollback to revision 1 creates revision 3 (with `old.example.com` restored), and rolling back
+    // to revision 2 creates revision 4 (compared against revision 3 -> removal candidate appears).
+    let (status, dep3) = call(
+        &h.app,
+        "POST",
+        &format!("{base}/deployments/1/rollback"),
+        Some(&h.admin),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{dep3}");
+    assert_eq!(dep3["deployment"]["revision"], 3);
+
+    let (status, dep4) = call(
+        &h.app,
+        "POST",
+        &format!("{base}/deployments/2/rollback"),
+        Some(&h.admin),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{dep4}");
+    assert_eq!(dep4["deployment"]["revision"], 4);
+
+    let (status, rollback_plans) = call(
+        &h.app,
+        "GET",
+        &format!("{base}/deployments/4/dns/preview"),
+        Some(&h.admin),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{rollback_plans}");
+    assert_eq!(rollback_plans.as_array().unwrap().len(), 1);
+    assert_eq!(rollback_plans[0]["revision"], 4);
+    assert_eq!(rollback_plans[0]["records"][0]["name"], "old.example.com");
+    assert_eq!(rollback_plans[0]["records"][0]["action"], "pending");
+    assert_eq!(
+        rollback_plans[0]["records"][0]["managed_record_id"],
+        managed_id.to_string()
+    );
+
+    // An active owned record whose stored value differs from the previous revision is a conflict
+    // (never proposed for deletion).
+    h.store
+        .activate_managed_dns_record(
+            managed_id,
+            "zone-1",
+            "rec-1",
+            AuditEntry::new(None, "test.activate", "test"),
+        )
+        .await
+        .unwrap();
+    h.store
+        .begin_managed_dns_mutation(
+            h.tenant,
+            managed_id,
+            "update",
+            Some("192.0.2.99"),
+            AuditEntry::new(None, "test.begin_update", "test"),
+        )
+        .await
+        .unwrap();
+    // Active record with an in-flight `pending_action` must stay `pending` without calling Cloudflare.
+    let (status, pending_plans) = call(
+        &h.app,
+        "GET",
+        &format!("{base}/deployments/4/dns/preview"),
+        Some(&h.admin),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{pending_plans}");
+    assert_eq!(pending_plans[0]["records"][0]["action"], "pending");
+}
+
+#[tokio::test]
+async fn saved_deployment_dns_apply_enforces_deploy_permission_and_audits() {
+    use opngw_control::store::{AcmeStore, ManagedDnsRecord};
+
+    let h = harness(true).await;
+    let base = format!("/api/v1/tenants/{}", h.tenant);
+
+    // Setup provider, API, pool, route, Rev 1 (with `old.example.com`), Rev 2 (cleared).
+    let (status, provider) = call(
+        &h.app,
+        "POST",
+        &format!("{base}/dns-providers"),
+        Some(&h.admin),
+        Some(json!({
+            "name": "cf-primary",
+            "kind": "cloudflare",
+            "secret": "cf-test-token"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{provider}");
+    let provider_id: Uuid = provider["id"].as_str().unwrap().parse().unwrap();
+
+    let (status, api_obj) = call(
+        &h.app,
+        "POST",
+        &format!("{base}/apis"),
+        Some(&h.admin),
+        Some(json!({ "name": "public-api" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{api_obj}");
+    let (status, pool) = call(
+        &h.app,
+        "POST",
+        &format!("{base}/pools"),
+        Some(&h.admin),
+        Some(json!({ "name": "web", "targets": ["127.0.0.1:8080"] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{pool}");
+    let (status, route) = call(
+        &h.app,
+        "POST",
+        &format!("{base}/routes"),
+        Some(&h.admin),
+        Some(json!({
+            "api_id": api_obj["id"],
+            "host": "old.example.com",
+            "prefix": "/",
+            "pool_id": pool["id"],
+            "access": { "public": true }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{route}");
+
+    let (status, _) = call(
+        &h.app,
+        "PUT",
+        &format!("{base}/dns-declarations"),
+        Some(&h.admin),
+        Some(json!([{
+            "dns_provider_id": provider_id,
+            "name": "old.example.com",
+            "kind": "A",
+            "content": "192.0.2.10"
+        }])),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = call(
+        &h.app,
+        "POST",
+        &format!("{base}/deployments"),
+        Some(&h.admin),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+
+    let (status, _) = call(
+        &h.app,
+        "PUT",
+        &format!("{base}/dns-declarations"),
+        Some(&h.admin),
+        Some(json!([])),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = call(
+        &h.app,
+        "POST",
+        &format!("{base}/deployments"),
+        Some(&h.admin),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+
+    // An Editor lacks `ConfigDeploy` and cannot apply deployment DNS changes.
+    let (editor_id, editor_session) = member(&h, "editor-dns@example.com").await;
+    let (status, _) = call(
+        &h.app,
+        "PUT",
+        &format!("{base}/members/{editor_id}"),
+        Some(&h.admin),
+        Some(json!({ "role": "editor" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, _) = call(
+        &h.app,
+        "POST",
+        &format!("{base}/deployments/2/dns/apply"),
+        Some(&editor_session),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // An Operator has `ConfigDeploy`: can preview and explicitly apply Rev 2 (empty body defaults
+    // `allow_deletes = false`). Unmanaged removals are skipped without contacting Cloudflare.
+    let (op_id, op_session) = member(&h, "operator-dns@example.com").await;
+    let (status, _) = call(
+        &h.app,
+        "PUT",
+        &format!("{base}/members/{op_id}"),
+        Some(&h.admin),
+        Some(json!({ "role": "operator" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+
+    let (status, preview) = call(
+        &h.app,
+        "GET",
+        &format!("{base}/deployments/2/dns/preview"),
+        Some(&op_session),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{preview}");
+    assert_eq!(preview[0]["records"][0]["action"], "unmanaged");
+
+    let (status, applied) = call(
+        &h.app,
+        "POST",
+        &format!("{base}/deployments/2/dns/apply"),
+        Some(&op_session),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{applied}");
+    assert_eq!(applied["revision"], 2);
+    assert_eq!(applied["allow_deletes"], false);
+    assert_eq!(applied["summary"]["skipped"], 1);
+    assert_eq!(applied["entries"][0]["planned_action"], "unmanaged");
+    assert_eq!(applied["entries"][0]["status"], "skipped");
+    assert_eq!(applied["entries"][0]["reason"], "unmanaged");
+
+    // Pending records are also skipped even when `allow_deletes: true` is passed.
+    let managed_id = Uuid::now_v7();
+    h.store
+        .reserve_managed_dns_record(
+            &ManagedDnsRecord {
+                id: managed_id,
+                tenant_id: h.tenant,
+                dns_provider_id: provider_id,
+                name: "old.example.com".into(),
+                kind: "A".into(),
+                content: "192.0.2.10".into(),
+                state: "pending".into(),
+                remote_zone_id: None,
+                remote_record_id: None,
+                pending_action: None,
+                pending_content: None,
+                created_at: clock::now(),
+            },
+            AuditEntry::new(None, "test.reserve", "test"),
+        )
+        .await
+        .unwrap();
+    let (status, applied_pending) = call(
+        &h.app,
+        "POST",
+        &format!("{base}/deployments/2/dns/apply"),
+        Some(&op_session),
+        Some(json!({ "allow_deletes": true })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{applied_pending}");
+    assert_eq!(applied_pending["allow_deletes"], true);
+    assert_eq!(applied_pending["summary"]["skipped"], 1);
+    assert_eq!(applied_pending["entries"][0]["status"], "skipped");
+    assert_eq!(applied_pending["entries"][0]["reason"], "pending");
+    assert_eq!(
+        applied_pending["entries"][0]["managed_record_id"],
+        managed_id.to_string()
+    );
+
+    // Tenant audit log records the explicit apply actions with summaries.
+    let (status, audit) = call(
+        &h.app,
+        "GET",
+        &format!("{base}/audit"),
+        Some(&h.admin),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{audit}");
+    let apply_entries: Vec<&Value> = audit
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|entry| entry["action"] == "deployment_dns.apply")
+        .collect();
+    assert_eq!(apply_entries.len(), 2, "{audit}");
+    assert_eq!(apply_entries[0]["after"]["revision"], 2);
+    assert_eq!(apply_entries[0]["after"]["summary"]["skipped"], 1);
+}
+
+#[tokio::test]
+async fn managed_dns_drift_and_reconcile_enforce_rbac_and_audit() {
+    use opngw_control::store::{AcmeStore, ManagedDnsRecord};
+
+    let h = harness(true).await;
+    let base = format!("/api/v1/tenants/{}", h.tenant);
+
+    // Setup provider + pending managed record (so drift inspection never contacts live Cloudflare).
+    let (status, provider) = call(
+        &h.app,
+        "POST",
+        &format!("{base}/dns-providers"),
+        Some(&h.admin),
+        Some(json!({
+            "name": "cf-primary",
+            "kind": "cloudflare",
+            "secret": "cf-test-token"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{provider}");
+    let provider_id: Uuid = provider["id"].as_str().unwrap().parse().unwrap();
+
+    // Viewer cannot inspect drift or reconcile.
+    let (viewer_id, viewer_session) = member(&h, "viewer-drift@example.com").await;
+    let (status, _) = call(
+        &h.app,
+        "PUT",
+        &format!("{base}/members/{viewer_id}"),
+        Some(&h.admin),
+        Some(json!({ "role": "viewer" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, _) = call(
+        &h.app,
+        "GET",
+        &format!("{base}/managed-dns-records/drift"),
+        Some(&viewer_session),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _) = call(
+        &h.app,
+        "POST",
+        &format!("{base}/managed-dns-records/reconcile"),
+        Some(&viewer_session),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // Editor can inspect drift (ConfigWrite), but cannot reconcile (ConfigDeploy).
+    let (editor_id, editor_session) = member(&h, "editor-drift@example.com").await;
+    let (status, _) = call(
+        &h.app,
+        "PUT",
+        &format!("{base}/members/{editor_id}"),
+        Some(&h.admin),
+        Some(json!({ "role": "editor" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+
+    let pending_id = Uuid::now_v7();
+    h.store
+        .reserve_managed_dns_record(
+            &ManagedDnsRecord {
+                id: pending_id,
+                tenant_id: h.tenant,
+                dns_provider_id: provider_id,
+                name: "app.example.com".into(),
+                kind: "A".into(),
+                content: "192.0.2.10".into(),
+                state: "pending".into(),
+                remote_zone_id: None,
+                remote_record_id: None,
+                pending_action: None,
+                pending_content: None,
+                created_at: clock::now(),
+            },
+            AuditEntry::new(None, "test.reserve", "test"),
+        )
+        .await
+        .unwrap();
+
+    let (status, drift) = call(
+        &h.app,
+        "GET",
+        &format!("{base}/managed-dns-records/drift"),
+        Some(&editor_session),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{drift}");
+    assert_eq!(drift["has_external_drift"], false);
+    assert_eq!(drift["summary"]["pending"], 1);
+    assert_eq!(drift["records"][0]["status"], "pending");
+    assert_eq!(
+        drift["records"][0]["managed_record_id"],
+        pending_id.to_string()
+    );
+
+    let (status, _) = call(
+        &h.app,
+        "POST",
+        &format!("{base}/managed-dns-records/reconcile"),
+        Some(&editor_session),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // Operator can both inspect drift and run reconcile when no records require live Cloudflare.
+    // Remove the pending record by deploying an empty tenant without managed records so reconcile
+    // completes cleanly and writes the `managed_dns.reconcile` audit entry.
+    let (op_id, op_session) = member(&h, "operator-drift@example.com").await;
+    let (status, _) = call(
+        &h.app,
+        "PUT",
+        &format!("{base}/members/{op_id}"),
+        Some(&h.admin),
+        Some(json!({ "role": "operator" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+
+    // Activate & mark pending_delete on the pending record? Instead test with a fresh tenant or
+    // verify operator gets OK on drift and reconcile on a clean empty second tenant!
+    let (status, tenant2) = call(
+        &h.app,
+        "POST",
+        &format!("/api/v1/organizations/{}/tenants", h.org),
+        Some(&h.admin),
+        Some(json!({ "name": "Staging", "slug": "staging" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{tenant2}");
+    let t2 = tenant2["id"].as_str().unwrap();
+    let (status, _) = call(
+        &h.app,
+        "PUT",
+        &format!("/api/v1/tenants/{t2}/members/{op_id}"),
+        Some(&h.admin),
+        Some(json!({ "role": "operator" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+
+    let (status, rec) = call(
+        &h.app,
+        "POST",
+        &format!("/api/v1/tenants/{t2}/managed-dns-records/reconcile"),
+        Some(&op_session),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{rec}");
+    assert_eq!(rec["allow_deletes"], false);
+    assert_eq!(rec["abort_on_drift"], true);
+    assert_eq!(rec["aborted_due_to_drift"], false);
+
+    let (status, audit) = call(
+        &h.app,
+        "GET",
+        &format!("/api/v1/tenants/{t2}/audit"),
+        Some(&h.admin),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{audit}");
+    let reconcile_entries: Vec<&Value> = audit
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|entry| entry["action"] == "managed_dns.reconcile")
+        .collect();
+    assert_eq!(reconcile_entries.len(), 1, "{audit}");
+    assert_eq!(reconcile_entries[0]["after"]["aborted_due_to_drift"], false);
+}
+
+#[tokio::test]
+async fn applications_are_validated_paged_and_audited() {
+    let h = harness(true).await;
+    let base = format!("/api/v1/tenants/{}/applications", h.tenant);
+    let shop = "version: 1\nname: shop\ncomponents:\n  api:\n    kind: api\n    preset: fastapi\n    routes:\n      - host: shop.example.com\n        prefix: /api\n        access: { public: true }\n";
+
+    // Checking reports every problem with its position and stores nothing.
+    let (status, result) = call(
+        &h.app,
+        "POST",
+        &format!("{base}/validate"),
+        Some(&h.admin),
+        Some(json!({ "manifest": "version: 1\nname: Shop\ncomponents:\n  web:\n    kind: api\n    image: x\n" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    assert_eq!(result["valid"], false);
+    assert_eq!(result["diagnostics"][0]["line"], 2);
+    assert_eq!(result["diagnostics"][0]["path"], "name");
+    assert_eq!(result["diagnostics"][1]["path"], "components.web");
+
+    // Import a manifest; an invalid one is refused with all problems.
+    let (status, error) = call(
+        &h.app,
+        "POST",
+        &base,
+        Some(&h.admin),
+        Some(json!({ "manifest": "version: 2\nname: shop\ncomponents: {}\n" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{error}");
+    assert_eq!(error["error"], "invalid_manifest");
+    assert!(
+        error["message"].as_str().unwrap().contains("1:10: version"),
+        "{error}"
+    );
+    let (status, created) = call(
+        &h.app,
+        "POST",
+        &base,
+        Some(&h.admin),
+        Some(json!({ "manifest": shop })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    assert_eq!(created["name"], "shop");
+    assert_eq!(created["components"][0]["kind"], "api");
+    assert_eq!(created["components"][0]["preset"], "fastapi");
+    assert_eq!(created["components"][0]["port"], 8000);
+    assert_eq!(
+        created["components"][0]["routes"][0],
+        "shop.example.com/api"
+    );
+    assert_eq!(created["environments"][0], "production");
+    assert_eq!(created["manifest"], shop);
+    let id = created["id"].as_str().unwrap().to_owned();
+    let (status, _) = call(
+        &h.app,
+        "POST",
+        &base,
+        Some(&h.admin),
+        Some(json!({ "manifest": shop })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+
+    // Starters: API, application or workflow; exactly one of manifest and starter.
+    for (kind, preset, name) in [
+        ("application", Some("nextjs"), "web"),
+        ("workflow", None, "jobs"),
+    ] {
+        let (status, app) = call(
+            &h.app,
+            "POST",
+            &base,
+            Some(&h.admin),
+            Some(json!({ "starter": { "name": format!("{name}-app"), "kind": kind, "preset": preset } })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{app}");
+        assert_eq!(app["components"][0]["name"], name);
+        assert_eq!(app["components"][0]["kind"], kind);
+    }
+    for body in [
+        json!({ "starter": { "name": "x", "kind": "api", "preset": "nextjs" } }),
+        json!({ "starter": { "name": "x", "kind": "database" } }),
+        json!({}),
+        json!({ "manifest": shop, "starter": { "name": "x", "kind": "api" } }),
+    ] {
+        let (status, error) = call(&h.app, "POST", &base, Some(&h.admin), Some(body)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{error}");
+    }
+
+    // Lists are paged and searchable; the manifest only comes with single reads.
+    let (_, page) = call(
+        &h.app,
+        "GET",
+        &format!("{base}?limit=2"),
+        Some(&h.admin),
+        None,
+    )
+    .await;
+    assert_eq!(page["total"], 3);
+    let names: Vec<&str> = page["applications"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|a| a["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["jobs-app", "shop"]);
+    assert!(page["applications"][0].get("manifest").is_none());
+    let (_, page) = call(
+        &h.app,
+        "GET",
+        &format!("{base}?q=web&offset=0"),
+        Some(&h.admin),
+        None,
+    )
+    .await;
+    assert_eq!(page["total"], 1);
+
+    // Updating renames with the manifest; a viewer reads but cannot write.
+    let renamed = shop.replace("name: shop", "name: store");
+    let (status, updated) = call(
+        &h.app,
+        "PUT",
+        &format!("{base}/{id}"),
+        Some(&h.admin),
+        Some(json!({ "manifest": renamed })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{updated}");
+    assert_eq!(updated["name"], "store");
+    let (viewer, viewer_session) = member(&h, "viewer-apps@example.com").await;
+    let (status, _) = call(
+        &h.app,
+        "PUT",
+        &format!("/api/v1/tenants/{}/members/{viewer}", h.tenant),
+        Some(&h.admin),
+        Some(json!({ "role": "viewer" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, read) = call(
+        &h.app,
+        "GET",
+        &format!("{base}/{id}"),
+        Some(&viewer_session),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(read["manifest"], renamed);
+    for (method, path, body) in [
+        ("POST", base.clone(), Some(json!({ "manifest": shop }))),
+        (
+            "PUT",
+            format!("{base}/{id}"),
+            Some(json!({ "manifest": shop })),
+        ),
+        ("DELETE", format!("{base}/{id}"), None),
+    ] {
+        let (status, _) = call(&h.app, method, &path, Some(&viewer_session), body).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{method} {path}");
+    }
+
+    let (status, _) = call(
+        &h.app,
+        "DELETE",
+        &format!("{base}/{id}"),
+        Some(&h.admin),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, _) = call(&h.app, "GET", &format!("{base}/{id}"), Some(&h.admin), None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    let (_, records) = call(
+        &h.app,
+        "GET",
+        &format!("/api/v1/tenants/{}/audit", h.tenant),
+        Some(&h.admin),
+        None,
+    )
+    .await;
+    let actions: Vec<&str> = records
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|r| {
+            r["action"]
+                .as_str()
+                .filter(|a| a.starts_with("application."))
+        })
+        .collect();
+    assert_eq!(
+        actions
+            .iter()
+            .filter(|a| **a == "application.create")
+            .count(),
+        3
+    );
+    assert!(actions.contains(&"application.update"), "{actions:?}");
+    assert!(actions.contains(&"application.delete"), "{actions:?}");
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn external_resources_are_asked_for_and_handed_on() {
+    let h = harness(true).await;
+    let base = format!("/api/v1/tenants/{}/applications", h.tenant);
+    let digest = format!("@sha256:{}", "a".repeat(64));
+    let manifest = format!(
+        "version: 1\nname: suite\nresources:\n  db: {{ kind: postgres, provider: external }}\n  files: {{ kind: bucket, provider: external }}\ncomponents:\n  api:\n    kind: api\n    image: ghcr.io/acme/api{digest}\n    port: 8080\n    env:\n      DB_HOST: \"${{db-host}}\"\n      S3_BUCKET: \"${{files-bucket}}\"\n    secrets:\n      DATABASE_URL: db-url\n      DB_PASSWORD: db-password\n      MIGRATIONS_URL: db-owner-url\n      S3_SECRET: files-secret-access-key\n"
+    );
+    let (status, app) = call(
+        &h.app,
+        "POST",
+        &base,
+        Some(&h.admin),
+        Some(json!({ "manifest": manifest })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{app}");
+    let id = app["id"].as_str().unwrap();
+
+    // Nothing is created for external resources; their connection details are asked for.
+    let (_, inputs) = call(
+        &h.app,
+        "GET",
+        &format!("{base}/{id}/inputs"),
+        Some(&h.admin),
+        None,
+    )
+    .await;
+    let mut missing: Vec<&str> = inputs["missing"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["name"].as_str().unwrap())
+        .collect();
+    missing.sort_unstable();
+    assert_eq!(
+        missing,
+        [
+            "db-url",
+            "files-access-key-id",
+            "files-bucket",
+            "files-endpoint",
+            "files-region",
+            "files-secret-access-key"
+        ]
+    );
+
+    // A broken connection URL is refused when it is set.
+    let (status, error) = call(
+        &h.app,
+        "PUT",
+        &format!("{base}/{id}/secrets/production/db-url"),
+        Some(&h.admin),
+        Some(json!({ "value": "mysql://shop:pw@db.example.com/shop" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{error}");
+    assert!(error["message"].as_str().unwrap().contains("postgres://"));
+    let url = "postgres://shop:s3cr%40t@db.example.com:6543/shop?sslmode=require";
+    for (kind, name, value) in [
+        ("secrets", "db-url", url),
+        ("secrets", "files-secret-access-key", "secret-key"),
+        ("variables", "files-bucket", "shop-files"),
+        ("variables", "files-endpoint", "https://s3.example.com"),
+        ("variables", "files-region", "eu-central-1"),
+        ("variables", "files-access-key-id", "AKSHOP"),
+    ] {
+        let (status, body) = call(
+            &h.app,
+            "PUT",
+            &format!("{base}/{id}/{kind}/production/{name}"),
+            Some(&h.admin),
+            Some(json!({ "value": value })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{name}: {body}");
+    }
+
+    // Everything provided: the deployment gets past preparation (no runner exists here).
+    let (status, error) = call(
+        &h.app,
+        "POST",
+        &format!("{base}/{id}/deployments"),
+        Some(&h.admin),
+        Some(json!({ "environment": "production" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{error}");
+    assert_eq!(error["error"], "no_runner");
+    let app_id = Uuid::parse_str(id).unwrap();
+    let vault = opngw_pki::vault::Vault::from_key(&[9; 32]).unwrap();
+    for (name, expected) in [
+        ("db-password", "s3cr@t"),
+        ("db-owner-password", "s3cr@t"),
+        ("db-owner-url", url),
+    ] {
+        let (sealed, _) = opngw_control::store::HostingStore::app_secret_value(
+            h.store.as_ref(),
+            app_id,
+            "production",
+            name,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let value =
+            opngw_control::hosting::open_secret(&vault, app_id, "production", name, &sealed)
+                .unwrap();
+        assert_eq!(String::from_utf8(value).unwrap(), expected, "{name}");
+    }
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn deployments_generate_secrets_and_ask_for_missing_inputs() {
+    let h = harness(true).await;
+    let base = format!("/api/v1/tenants/{}/applications", h.tenant);
+    let digest = format!("@sha256:{}", "a".repeat(64));
+    let manifest = format!(
+        "version: 1\nname: suite\nsecrets:\n  db-password: {{ generate: password }}\n  database-url: {{ value: \"postgres://suite:${{db-password}}@db/suite\" }}\n  smtp-password: {{ description: SMTP password }}\nvariables:\n  SMTP_HOST: {{ description: SMTP server }}\n  PUBLIC_URL: {{ default: \"https://suite.example.com\" }}\ncomponents:\n  api:\n    kind: api\n    image: ghcr.io/acme/api{digest}\n    port: 8080\n    env:\n      SMTP_HOST: \"${{SMTP_HOST}}\"\n      BASE_URL: \"${{PUBLIC_URL}}/api\"\n    secrets:\n      DATABASE_URL: database-url\n      SMTP_PASSWORD: smtp-password\n"
+    );
+    let (status, app) = call(
+        &h.app,
+        "POST",
+        &base,
+        Some(&h.admin),
+        Some(json!({ "manifest": manifest })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{app}");
+    let id = app["id"].as_str().unwrap();
+
+    // Before anything is set: two inputs are missing, the rest opngw handles itself.
+    let (status, inputs) = call(
+        &h.app,
+        "GET",
+        &format!("{base}/{id}/inputs"),
+        Some(&h.admin),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{inputs}");
+    assert_eq!(inputs["environment"], "production");
+    let missing: Vec<&str> = inputs["missing"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(missing, ["smtp-password", "SMTP_HOST"]);
+    let deploy = json!({ "environment": "production" });
+    let (status, error) = call(
+        &h.app,
+        "POST",
+        &format!("{base}/{id}/deployments"),
+        Some(&h.admin),
+        Some(deploy.clone()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{error}");
+    assert_eq!(error["error"], "missing_inputs");
+    assert!(
+        error["message"]
+            .as_str()
+            .unwrap()
+            .contains("secret smtp-password: SMTP password")
+    );
+
+    let (status, _) = call(
+        &h.app,
+        "PUT",
+        &format!("{base}/{id}/secrets/production/smtp-password"),
+        Some(&h.admin),
+        Some(json!({ "value": "hunter2" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, _) = call(
+        &h.app,
+        "PUT",
+        &format!("{base}/{id}/variables/production/SMTP_HOST"),
+        Some(&h.admin),
+        Some(json!({ "value": "smtp.example.com" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, _) = call(
+        &h.app,
+        "PUT",
+        &format!("{base}/{id}/variables/production/UNKNOWN"),
+        Some(&h.admin),
+        Some(json!({ "value": "x" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // Everything provided: secrets are generated and computed even though no runner exists yet.
+    let (status, error) = call(
+        &h.app,
+        "POST",
+        &format!("{base}/{id}/deployments"),
+        Some(&h.admin),
+        Some(deploy),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{error}");
+    assert_eq!(error["error"], "no_runner");
+    let (_, inputs) = call(
+        &h.app,
+        "GET",
+        &format!("{base}/{id}/inputs"),
+        Some(&h.admin),
+        None,
+    )
+    .await;
+    assert_eq!(inputs["missing"], json!([]));
+    let sources: Vec<(&str, &str, bool)> = inputs["secrets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| {
+            (
+                s["name"].as_str().unwrap(),
+                s["source"].as_str().unwrap(),
+                s["set"].as_bool().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        sources,
+        [
+            ("database-url", "computed", true),
+            ("db-password", "generated", true),
+            ("smtp-password", "input", true),
+        ]
+    );
+    // The computed value embeds the generated password (opened with the vault).
+    let app_id = Uuid::parse_str(id).unwrap();
+    let vault = opngw_pki::vault::Vault::from_key(&[9; 32]).unwrap();
+    let open = |name: &'static str| {
+        let store = Arc::clone(&h.store);
+        let vault = &vault;
+        async move {
+            let (sealed, _) = opngw_control::store::HostingStore::app_secret_value(
+                store.as_ref(),
+                app_id,
+                "production",
+                name,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            String::from_utf8(
+                opngw_control::hosting::open_secret(vault, app_id, "production", name, &sealed)
+                    .unwrap(),
+            )
+            .unwrap()
+        }
+    };
+    let password = open("db-password").await;
+    assert_eq!(password.len(), 32);
+    assert!(password.bytes().all(|b| b.is_ascii_alphanumeric()));
+    assert_eq!(
+        open("database-url").await,
+        format!("postgres://suite:{password}@db/suite")
+    );
+    let (_, log) = call(
+        &h.app,
+        "GET",
+        &format!("/api/v1/tenants/{}/audit", h.tenant),
+        Some(&h.admin),
+        None,
+    )
+    .await;
+    let text = log.to_string();
+    assert!(text.contains("application.secret.generate"));
+    assert!(
+        !text.contains(&password),
+        "secret values never reach the audit log"
+    );
+}
+
+/// An RSA key for the fake GitHub App (generated per run, never stored in the repository):
+/// private key PEM and the public key (PKCS#1 DER) to check the app's JWTs.
+fn rsa_key() -> (String, Vec<u8>) {
+    let dir = std::env::temp_dir().join(format!("opngw-gh-{}", Uuid::now_v7()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let key = dir.join("key.pem");
+    let status = std::process::Command::new("openssl")
+        .args(["genrsa", "-out"])
+        .arg(&key)
+        .arg("2048")
+        .stderr(std::process::Stdio::null())
+        .status()
+        .unwrap_or_else(|e| panic!("openssl is needed for this test: {e}"));
+    assert!(status.success());
+    let public = std::process::Command::new("openssl")
+        .args(["rsa", "-RSAPublicKey_out", "-outform", "DER", "-in"])
+        .arg(&key)
+        .stderr(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    assert!(public.status.success());
+    let pem = std::fs::read_to_string(&key).unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+    (pem, public.stdout)
+}
+
+/// A fake GitHub: app creation, installation tokens (checks the app's RS256 JWT), OAuth,
+/// installations, repositories and contents of `acme/shop`.
+async fn fake_github(pem: String, public_key: Vec<u8>, manifest: String) -> String {
+    use axum::extract::Path as AxumPath;
+    use axum::http::HeaderMap;
+    use axum::routing::{get, post};
+
+    let bearer = |headers: &HeaderMap| {
+        headers
+            .get("authorization")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.strip_prefix("Bearer "))
+            .unwrap_or_default()
+            .to_owned()
+    };
+    let app = Router::new()
+        .route(
+            "/app-manifests/{code}/conversions",
+            post(move |AxumPath(code): AxumPath<String>| {
+                let pem = pem.clone();
+                async move {
+                    if code != "good" {
+                        return (StatusCode::NOT_FOUND, axum::Json(json!({ "message": "Not Found" })));
+                    }
+                    (
+                        StatusCode::CREATED,
+                        axum::Json(json!({
+                            "id": 42, "slug": "opngw-test",
+                            "html_url": "https://github.com/apps/opngw-test",
+                            "client_id": "Iv1.test", "client_secret": "client-secret",
+                            "webhook_secret": "webhook-secret", "pem": pem,
+                        })),
+                    )
+                }
+            }),
+        )
+        .route(
+            "/app/installations/{id}/access_tokens",
+            post(move |AxumPath(id): AxumPath<i64>, headers: HeaderMap| {
+                let public_key = public_key.clone();
+                async move {
+                    use base64::Engine;
+                    let jwt = bearer(&headers);
+                    let parts: Vec<&str> = jwt.split('.').collect();
+                    let signature = base64::engine::general_purpose::URL_SAFE_NO_PAD
+                        .decode(parts.get(2).copied().unwrap_or_default())
+                        .unwrap_or_default();
+                    let signed = format!("{}.{}", parts[0], parts.get(1).copied().unwrap_or_default());
+                    let valid = ring::signature::UnparsedPublicKey::new(
+                        &ring::signature::RSA_PKCS1_2048_8192_SHA256,
+                        &public_key,
+                    )
+                    .verify(signed.as_bytes(), &signature)
+                    .is_ok();
+                    let claims: Value = serde_json::from_slice(
+                        &base64::engine::general_purpose::URL_SAFE_NO_PAD
+                            .decode(parts.get(1).copied().unwrap_or_default())
+                            .unwrap_or_default(),
+                    )
+                    .unwrap_or(Value::Null);
+                    if !valid || claims["iss"] != "42" || id != 7 {
+                        return (StatusCode::UNAUTHORIZED, axum::Json(json!({ "message": "Bad credentials" })));
+                    }
+                    (StatusCode::CREATED, axum::Json(json!({ "token": "ghs_installation" })))
+                }
+            }),
+        )
+        .route(
+            "/login/oauth/access_token",
+            post(|axum::Json(body): axum::Json<Value>| async move {
+                axum::Json(if body["code"] == "oauth-ok" && body["client_secret"] == "client-secret" {
+                    json!({ "access_token": "gho_user" })
+                } else {
+                    json!({ "error": "bad_verification_code", "error_description": "The code is incorrect." })
+                })
+            }),
+        )
+        .route(
+            "/user/installations",
+            get(move |headers: HeaderMap| async move {
+                if bearer(&headers) != "gho_user" {
+                    return (StatusCode::UNAUTHORIZED, axum::Json(json!({})));
+                }
+                (
+                    StatusCode::OK,
+                    axum::Json(json!({ "installations": [{ "id": 7, "account": { "login": "acme" } }] })),
+                )
+            }),
+        )
+        .route(
+            "/installation/repositories",
+            get(move |headers: HeaderMap| async move {
+                if bearer(&headers) != "ghs_installation" {
+                    return (StatusCode::UNAUTHORIZED, axum::Json(json!({})));
+                }
+                (
+                    StatusCode::OK,
+                    axum::Json(json!({ "repositories": [{
+                        "full_name": "acme/shop", "html_url": "https://github.com/acme/shop",
+                        "default_branch": "main", "private": true
+                    }] })),
+                )
+            }),
+        )
+        .route(
+            "/repos/acme/shop/contents/opngw.yaml",
+            get(move |headers: HeaderMap| {
+                let manifest = manifest.clone();
+                async move {
+                    if bearer(&headers) == "ghs_installation" {
+                        (StatusCode::OK, manifest)
+                    } else {
+                        (StatusCode::NOT_FOUND, String::new())
+                    }
+                }
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    format!("http://{addr}")
+}
+
+/// Signs a webhook body like GitHub (`sha256=<hex>`).
+fn github_signature(secret: &str, body: &str) -> String {
+    let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, secret.as_bytes());
+    let tag = ring::hmac::sign(&key, body.as_bytes());
+    let hex = tag.as_ref().iter().fold(String::new(), |mut hex, b| {
+        use std::fmt::Write;
+        let _ = write!(hex, "{b:02x}");
+        hex
+    });
+    format!("sha256={hex}")
+}
+
+async fn github_event(app: &Router, event: &str, body: &str, signature: &str) -> StatusCode {
+    let request = Request::builder()
+        .method("POST")
+        .uri("/api/v1/github/webhook")
+        .header(header::CONTENT_TYPE, "application/json")
+        .header("x-github-event", event)
+        .header("x-github-delivery", "d-1")
+        .header("x-hub-signature-256", signature)
+        .body(Body::from(body.to_owned()))
+        .unwrap();
+    app.clone().oneshot(request).await.unwrap().status()
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn github_app_installations_and_push_deployments() {
+    let (pem, public_key) = rsa_key();
+    let manifest = "version: 1\nname: shop\ncomponents:\n  web:\n    kind: application\n    build: { context: ., dockerfile: Dockerfile }\n    port: 3000\n    routes:\n      - { host: shop.example.com, access: { public: true } }\n";
+    let github = fake_github(pem, public_key, manifest.into()).await;
+    let h = harness_with(true, Some(&github)).await;
+    let tenant = format!("/api/v1/tenants/{}", h.tenant);
+
+    // A platform administrator creates the app from the manifest opngw provides.
+    let (status, form) = call(
+        &h.app,
+        "POST",
+        "/api/v1/platform/github/manifest",
+        Some(&h.admin),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{form}");
+    assert!(
+        form["url"]
+            .as_str()
+            .unwrap()
+            .ends_with("/settings/apps/new")
+    );
+    let app_manifest: Value = serde_json::from_str(form["manifest"].as_str().unwrap()).unwrap();
+    assert_eq!(app_manifest["default_permissions"]["contents"], "read");
+    assert_eq!(app_manifest["request_oauth_on_install"], true);
+    assert!(
+        app_manifest["hook_attributes"]["url"]
+            .as_str()
+            .unwrap()
+            .ends_with("/api/github/webhook")
+    );
+    let (status, _) = call(
+        &h.app,
+        "POST",
+        "/api/v1/platform/github/conversion",
+        Some(&h.admin),
+        Some(json!({ "code": "expired" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY);
+    let (status, app) = call(
+        &h.app,
+        "POST",
+        "/api/v1/platform/github/conversion",
+        Some(&h.admin),
+        Some(json!({ "code": "good" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{app}");
+    assert_eq!(app["slug"], "opngw-test");
+    assert!(!app.to_string().contains("client-secret"));
+
+    // The tenant installs it; the binding needs GitHub's confirmation of the installing person.
+    let (_, connection) = call(
+        &h.app,
+        "GET",
+        &format!("{tenant}/github"),
+        Some(&h.admin),
+        None,
+    )
+    .await;
+    assert_eq!(
+        connection["install_url"],
+        format!(
+            "https://github.com/apps/opngw-test/installations/new?state={}",
+            h.tenant
+        )
+    );
+    let bind =
+        |installation: i64, code: &str| json!({ "installation_id": installation, "code": code });
+    let (status, body) = call(
+        &h.app,
+        "POST",
+        &format!("{tenant}/github/installations"),
+        Some(&h.admin),
+        Some(bind(99, "oauth-ok")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    let (status, _) = call(
+        &h.app,
+        "POST",
+        &format!("{tenant}/github/installations"),
+        Some(&h.admin),
+        Some(bind(7, "wrong")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY);
+    let (status, bound) = call(
+        &h.app,
+        "POST",
+        &format!("{tenant}/github/installations"),
+        Some(&h.admin),
+        Some(bind(7, "oauth-ok")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{bound}");
+    assert_eq!(bound["account"], "acme");
+
+    // Repositories come from the installation (token minted with the app's JWT).
+    let (status, repositories) = call(
+        &h.app,
+        "GET",
+        &format!("{tenant}/github/repositories"),
+        Some(&h.admin),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{repositories}");
+    assert_eq!(repositories[0]["full_name"], "acme/shop");
+    assert_eq!(repositories[0]["installation_id"], 7);
+
+    // Import through the installation with automatic deployment; then a runner exists.
+    let (status, created) = call(
+        &h.app,
+        "POST",
+        &format!("{tenant}/applications/import"),
+        Some(&h.admin),
+        Some(
+            json!({ "repository": "https://github.com/acme/shop", "branch": "main",
+                     "installation_id": 7, "auto_deploy": true }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    assert_eq!(created["source"]["installation_id"], 7);
+    assert_eq!(created["source"]["auto_deploy"], true);
+    let app_id = created["id"].as_str().unwrap();
+    let (status, _) = call(
+        &h.app,
+        "POST",
+        "/api/v1/nodes",
+        Some(&h.admin),
+        Some(json!({ "name": "runner-1", "role": "runner" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+
+    // A push to main deploys (unsigned or wrongly signed deliveries are refused).
+    let push = json!({ "ref": "refs/heads/main", "repository": { "html_url": "https://github.com/acme/shop" } }).to_string();
+    assert_eq!(
+        github_event(&h.tenant_app, "push", &push, "sha256=00").await,
+        StatusCode::UNAUTHORIZED
+    );
+    let other = json!({ "ref": "refs/heads/feature", "repository": { "html_url": "https://github.com/acme/shop" } }).to_string();
+    assert_eq!(
+        github_event(
+            &h.tenant_app,
+            "push",
+            &other,
+            &github_signature("webhook-secret", &other)
+        )
+        .await,
+        StatusCode::NO_CONTENT
+    );
+    let deployments = format!("{tenant}/applications/{app_id}/deployments");
+    let (_, page) = call(&h.app, "GET", &deployments, Some(&h.admin), None).await;
+    assert_eq!(page["total"], 0, "another branch deploys nothing");
+    assert_eq!(
+        github_event(
+            &h.tenant_app,
+            "push",
+            &push,
+            &github_signature("webhook-secret", &push)
+        )
+        .await,
+        StatusCode::NO_CONTENT
+    );
+    let (_, page) = call(&h.app, "GET", &deployments, Some(&h.admin), None).await;
+    assert_eq!(page["total"], 1, "{page}");
+    assert_eq!(page["deployments"][0]["status"], "building");
+    assert_eq!(page["deployments"][0]["created_by"], Value::Null);
+
+    // Uninstalling the app on GitHub unbinds it and stops automatic deployments.
+    let deleted = json!({ "action": "deleted", "installation": { "id": 7 } }).to_string();
+    assert_eq!(
+        github_event(
+            &h.tenant_app,
+            "installation",
+            &deleted,
+            &github_signature("webhook-secret", &deleted)
+        )
+        .await,
+        StatusCode::NO_CONTENT
+    );
+    let (_, connection) = call(
+        &h.app,
+        "GET",
+        &format!("{tenant}/github"),
+        Some(&h.admin),
+        None,
+    )
+    .await;
+    assert_eq!(connection["installations"], json!([]));
+    let (_, source) = call(
+        &h.app,
+        "GET",
+        &format!("{tenant}/applications/{app_id}/source"),
+        Some(&h.admin),
+        None,
+    )
+    .await;
+    assert_eq!(source["auto_deploy"], false);
+}
+
+/// ADR-0071: a tenant moves to another installation with its applications, secrets, buckets and
+/// databases; the archive needs the passphrase, and the tenant cannot be imported twice.
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn tenants_move_between_installations() {
+    let source = harness(true).await;
+    let base = format!("/api/v1/tenants/{}", source.tenant);
+    let manifest = format!(
+        "version: 1\nname: shop\ncomponents:\n  api:\n    kind: worker\n    image: ghcr.io/acme/api@sha256:{}\n    secrets:\n      TOKEN: api-token\n",
+        "a".repeat(64)
+    );
+    let (status, app) = call(
+        &source.app,
+        "POST",
+        &format!("{base}/applications"),
+        Some(&source.admin),
+        Some(json!({ "manifest": manifest })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{app}");
+    let app_id = app["id"].as_str().unwrap().to_owned();
+    let (status, _) = call(
+        &source.app,
+        "PUT",
+        &format!("{base}/applications/{app_id}/secrets/production/api-token"),
+        Some(&source.admin),
+        Some(json!({ "value": "s3cret-value" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, _) = call(
+        &source.app,
+        "POST",
+        &format!("{base}/storage/buckets"),
+        Some(&source.admin),
+        Some(json!({ "name": "shop-media" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let (status, key) = call(
+        &source.app,
+        "POST",
+        &format!("{base}/storage/keys"),
+        Some(&source.admin),
+        Some(json!({ "name": "uploads", "write": true, "buckets": ["shop-media"] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{key}");
+    let (status, _) = call(
+        &source.app,
+        "POST",
+        &format!("{base}/databases"),
+        Some(&source.admin),
+        Some(json!({ "name": "shop" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+
+    // A member who is not an owner or admin of the organization cannot export.
+    let (_, member) = member(&source, "dev@example.com").await;
+    let (status, _) = call(
+        &source.app,
+        "POST",
+        &format!("{base}/export"),
+        Some(&member),
+        Some(json!({ "passphrase": "correct horse battery" })),
+    )
+    .await;
+    assert!(
+        status == StatusCode::FORBIDDEN || status == StatusCode::NOT_FOUND,
+        "{status}"
+    );
+    let (status, _) = call(
+        &source.app,
+        "POST",
+        &format!("{base}/export"),
+        Some(&source.admin),
+        Some(json!({ "passphrase": "short" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    let request = Request::builder()
+        .method("POST")
+        .uri(format!("{base}/export"))
+        .header(header::COOKIE, format!("{SESSION_COOKIE}={}", source.admin))
+        .header(header::ORIGIN, ORIGIN)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            json!({ "passphrase": "correct horse battery" }).to_string(),
+        ))
+        .unwrap();
+    let response = source.app.clone().oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let archive = response.into_body().collect().await.unwrap().to_bytes();
+    assert!(archive.starts_with(b"OPNGWTX1"));
+    // Nothing readable in it.
+    assert!(!archive.windows(12).any(|w| w == b"s3cret-value"));
+
+    let target = harness(true).await;
+    let import = |passphrase: &'static str| {
+        Request::builder()
+            .method("POST")
+            .uri(format!(
+                "/api/v1/organizations/{}/tenants/import?slug=moved&name=Moved",
+                target.org
+            ))
+            .header(header::COOKIE, format!("{SESSION_COOKIE}={}", target.admin))
+            .header(header::ORIGIN, ORIGIN)
+            .header("x-opngw-passphrase", passphrase)
+            .body(Body::from(archive.clone()))
+            .unwrap()
+    };
+    let response = target
+        .app
+        .clone()
+        .oneshot(import("wrong passphrase!"))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let response = target
+        .app
+        .clone()
+        .oneshot(import("correct horse battery"))
+        .await
+        .unwrap();
+    let status = response.status();
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "{}",
+        String::from_utf8_lossy(&body)
+    );
+
+    let moved = format!("/api/v1/tenants/{}", source.tenant);
+    let (status, apps) = call(
+        &target.app,
+        "GET",
+        &format!("{moved}/applications"),
+        Some(&target.admin),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{apps}");
+    assert_eq!(apps["applications"][0]["name"], "shop");
+    let (_, secrets) = call(
+        &target.app,
+        "GET",
+        &format!("{moved}/applications/{app_id}/secrets"),
+        Some(&target.admin),
+        None,
+    )
+    .await;
+    assert_eq!(secrets[0]["name"], "api-token");
+    let (_, buckets) = call(
+        &target.app,
+        "GET",
+        &format!("{moved}/storage/buckets"),
+        Some(&target.admin),
+        None,
+    )
+    .await;
+    assert_eq!(buckets["buckets"][0]["name"], "shop-media");
+    let (_, keys) = call(
+        &target.app,
+        "GET",
+        &format!("{moved}/storage/keys"),
+        Some(&target.admin),
+        None,
+    )
+    .await;
+    assert_eq!(keys["keys"][0]["id"], key["id"]);
+    assert_eq!(keys["keys"][0]["buckets"], json!(["shop-media"]));
+    let (_, databases) = call(
+        &target.app,
+        "GET",
+        &format!("{moved}/databases"),
+        Some(&target.admin),
+        None,
+    )
+    .await;
+    assert_eq!(databases["databases"][0]["name"], "shop");
+
+    // The secret is readable with the target's vault.
+    let vault = opngw_pki::vault::Vault::from_key(&[9; 32]).unwrap();
+    let (sealed, _) = opngw_control::store::HostingStore::app_secret_value(
+        target.store.as_ref(),
+        Uuid::parse_str(&app_id).unwrap(),
+        "production",
+        "api-token",
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let value = opngw_control::hosting::open_secret(
+        &vault,
+        Uuid::parse_str(&app_id).unwrap(),
+        "production",
+        "api-token",
+        &sealed,
+    )
+    .unwrap();
+    assert_eq!(value, b"s3cret-value");
+
+    // A second import of the same tenant is refused.
+    let response = target
+        .app
+        .clone()
+        .oneshot(import("correct horse battery"))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    assert!(
+        String::from_utf8_lossy(&body).contains("the tenant exists here already"),
+        "{}",
+        String::from_utf8_lossy(&body)
+    );
+}
+
+/// An object storage node for a harness: serves S3 on `listener` and takes the installation's
+/// buckets and keys every 100 ms (as a storage node does over its Watch stream).
+async fn storage_node(store: Arc<SqliteStore>, listener: tokio::net::TcpListener) {
+    let dir = std::env::temp_dir().join(format!("opngw-node-{}", Uuid::new_v4().simple()));
+    let storage = opngw_storage::Storage::open(&dir).await.unwrap();
+    let vault = opngw_pki::vault::Vault::from_key(&[9; 32]).unwrap();
+    let synced = storage.clone();
+    tokio::spawn(async move {
+        loop {
+            if let Ok(state) = opngw_control::storage::opened(store.as_ref(), &vault, None).await {
+                let buckets = state
+                    .buckets
+                    .into_iter()
+                    .map(|b| opngw_storage::Bucket {
+                        id: Uuid::parse_str(&b.id).unwrap(),
+                        tenant: Uuid::parse_str(&b.tenant).unwrap(),
+                        key: b.data_key.as_slice().try_into().unwrap(),
+                        name: b.name,
+                    })
+                    .collect();
+                let keys = state
+                    .keys
+                    .into_iter()
+                    .map(|k| opngw_storage::AccessKey {
+                        tenant: Uuid::parse_str(&k.tenant).unwrap(),
+                        buckets: if k.all_buckets { Vec::new() } else { k.buckets },
+                        write: k.write,
+                        id: k.id,
+                        secret: k.secret,
+                    })
+                    .collect();
+                let _ = synced.sync(buckets, keys).await;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    });
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, opngw_storage::s3::router(storage)).await;
+    });
+}
+
+fn s3(endpoint: &str, bucket: &str, key: &str, secret: &str) -> opngw_database::s3::S3Store {
+    opngw_database::s3::S3Store::new(opngw_database::s3::S3Config {
+        endpoint: endpoint.to_owned(),
+        bucket: bucket.to_owned(),
+        region: "auto".to_owned(),
+        access_key_id: key.to_owned(),
+        secret_access_key: secret.to_owned(),
+    })
+    .unwrap()
+}
+
+/// A platform backup bucket of a harness.
+async fn backup_bucket(
+    h: &Harness,
+    endpoint: &str,
+    which: opngw_control::storage::BackupBucket,
+) -> opngw_database::s3::S3Store {
+    let vault = opngw_pki::vault::Vault::from_key(&[9; 32]).unwrap();
+    let credentials = opngw_control::storage::backup_credentials(h.store.as_ref(), &vault, which)
+        .await
+        .unwrap();
+    let (bucket, key) = which.names();
+    s3(endpoint, bucket, key, &credentials.secret)
+}
+
+/// Retries until the storage node knows the key.
+async fn eventually<T, F, Fut>(mut attempt: F) -> T
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<T, String>>,
+{
+    let mut last = String::new();
+    for _ in 0..50 {
+        match attempt().await {
+            Ok(value) => return value,
+            Err(error) => last = error,
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    panic!("{last}");
+}
+
+#[tokio::test]
+async fn tenant_data_moves_between_installations() {
+    use opngw_control::storage::BackupBucket;
+    use opngw_database::backup::ObjectStore as _;
+
+    let listener_a = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint_a = format!("http://{}", listener_a.local_addr().unwrap());
+    let source = harness_full(true, None, Some(endpoint_a.clone())).await;
+    storage_node(source.store.clone(), listener_a).await;
+    let base = format!("/api/v1/tenants/{}", source.tenant);
+
+    // An application with PostgreSQL, a bucket with objects, a SQLite database.
+    let manifest = format!(
+        "version: 1\nname: shop\nresources:\n  db: {{ kind: postgres }}\ncomponents:\n  api:\n    kind: worker\n    image: ghcr.io/acme/api@sha256:{}\n    depends_on: [db]\n",
+        "a".repeat(64)
+    );
+    let (status, app) = call(
+        &source.app,
+        "POST",
+        &format!("{base}/applications"),
+        Some(&source.admin),
+        Some(json!({ "manifest": manifest })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{app}");
+    let app_id = Uuid::parse_str(app["id"].as_str().unwrap()).unwrap();
+    let (status, _) = call(
+        &source.app,
+        "POST",
+        &format!("{base}/storage/buckets"),
+        Some(&source.admin),
+        Some(json!({ "name": "shop-media" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let (status, key) = call(
+        &source.app,
+        "POST",
+        &format!("{base}/storage/keys"),
+        Some(&source.admin),
+        Some(json!({ "name": "uploads", "write": true, "buckets": ["shop-media"] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{key}");
+    let (key_id, secret) = (
+        key["id"].as_str().unwrap().to_owned(),
+        key["secret"].as_str().unwrap().to_owned(),
+    );
+    let (status, database) = call(
+        &source.app,
+        "POST",
+        &format!("{base}/databases"),
+        Some(&source.admin),
+        Some(json!({ "name": "shop" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{database}");
+    let database_id = Uuid::parse_str(database["id"].as_str().unwrap()).unwrap();
+
+    let dir = std::env::temp_dir().join(format!("opngw-move-{}", Uuid::new_v4().simple()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let big: Vec<u8> = (0..12 * 1024 * 1024u32)
+        .map(|i| u8::try_from(i % 251).unwrap())
+        .collect();
+    std::fs::write(dir.join("big"), &big).unwrap();
+    std::fs::write(dir.join("page"), b"<h1>shop</h1>").unwrap();
+    let media = s3(&endpoint_a, "shop-media", &key_id, &secret);
+    let big_file = dir.join("big");
+    eventually(|| media.upload("images/big.bin", &big_file, Some("image/png"))).await;
+    media
+        .upload("index.html", &dir.join("page"), Some("text/html"))
+        .await
+        .unwrap();
+    // Backups as the nodes write them.
+    let sqlite = format!("databases/{}/0000000000001/snapshot", database_id.simple());
+    let backups = backup_bucket(&source, &endpoint_a, BackupBucket::Databases).await;
+    eventually(|| backups.put(&sqlite, b"SQLite format 3\0".to_vec())).await;
+    let hex = app_id.simple().to_string();
+    let workload = format!("{}-production-db", &hex[hex.len() - 12..]);
+    let postgres = backup_bucket(&source, &endpoint_a, BackupBucket::Postgres).await;
+    let pg_keys = [
+        format!("postgres/{workload}/base/0000000000001-000000010000000000000002.tar.gz"),
+        format!("postgres/{workload}/wal/000000010000000000000002.gz"),
+    ];
+    for key in &pg_keys {
+        eventually(|| postgres.put(key, b"pg".to_vec())).await;
+    }
+    // Another tenant's backups stay out of the archive.
+    postgres
+        .put(
+            "postgres/aaaaaaaaaaaa-production-db/wal/x.gz",
+            b"other".to_vec(),
+        )
+        .await
+        .unwrap();
+
+    let request = Request::builder()
+        .method("POST")
+        .uri(format!("{base}/export"))
+        .header(header::COOKIE, format!("{SESSION_COOKIE}={}", source.admin))
+        .header(header::ORIGIN, ORIGIN)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            json!({ "passphrase": "correct horse battery" }).to_string(),
+        ))
+        .unwrap();
+    let response = source.app.clone().oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let archive = response.into_body().collect().await.unwrap().to_bytes();
+    // Encrypted: the page is not readable in the archive.
+    assert!(!archive.windows(13).any(|w| w == b"<h1>shop</h1>"));
+    // The transfer key is gone again.
+    let (_, keys) = call(
+        &source.app,
+        "GET",
+        &format!("{base}/storage/keys"),
+        Some(&source.admin),
+        None,
+    )
+    .await;
+    assert_eq!(keys["keys"].as_array().unwrap().len(), 1, "{keys}");
+
+    let listener_b = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint_b = format!("http://{}", listener_b.local_addr().unwrap());
+    let target = harness_full(true, None, Some(endpoint_b.clone())).await;
+    storage_node(target.store.clone(), listener_b).await;
+    let request = Request::builder()
+        .method("POST")
+        .uri(format!(
+            "/api/v1/organizations/{}/tenants/import?slug=moved",
+            target.org
+        ))
+        .header(header::COOKIE, format!("{SESSION_COOKIE}={}", target.admin))
+        .header(header::ORIGIN, ORIGIN)
+        // Percent-encoded, as the console sends it.
+        .header("x-opngw-passphrase", "correct%20horse%20battery")
+        .body(Body::from(archive))
+        .unwrap();
+    let response = target.app.clone().oneshot(request).await.unwrap();
+    let status = response.status();
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    let imported: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "{}",
+        String::from_utf8_lossy(&body)
+    );
+    assert_eq!(imported["data"]["objects"], 2, "{imported}");
+    assert_eq!(imported["data"]["backup_files"], 3, "{imported}");
+
+    // The objects, with their content types, under the tenant's own key (it moved along).
+    let media = s3(&endpoint_b, "shop-media", &key_id, &secret);
+    let down = dir.join("down");
+    let content_type = eventually(|| media.download("images/big.bin", &down)).await;
+    assert_eq!(content_type.as_deref(), Some("image/png"));
+    assert_eq!(std::fs::read(dir.join("down")).unwrap(), big);
+    assert_eq!(
+        media
+            .download("index.html", &dir.join("down"))
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("text/html")
+    );
+    // The backups, under the same keys; the other tenant's are not there.
+    let backups = backup_bucket(&target, &endpoint_b, BackupBucket::Databases).await;
+    assert_eq!(
+        backups.get(&sqlite).await.unwrap().as_deref(),
+        Some(&b"SQLite format 3\0"[..])
+    );
+    let postgres = backup_bucket(&target, &endpoint_b, BackupBucket::Postgres).await;
+    assert_eq!(postgres.list("postgres/").await.unwrap(), pg_keys);
+    // PostgreSQL is restored from them when the application is deployed again.
+    let restores =
+        opngw_control::store::DatabaseStore::postgres_restores(target.store.as_ref(), app_id)
+            .await
+            .unwrap();
+    assert_eq!(restores.len(), 1);
+    assert_eq!(
+        (restores[0].0.as_str(), restores[0].1.as_str()),
+        ("production", "db")
+    );
+    assert_eq!(
+        u64::try_from(restores[0].3.unix_timestamp_nanos() / 1_000_000).unwrap(),
+        opngw_core::workload::RESTORE_LATEST_MS
+    );
+    // The transfer key is gone on the target too.
+    let (_, keys) = call(
+        &target.app,
+        "GET",
+        &format!("/api/v1/tenants/{}/storage/keys", source.tenant),
+        Some(&target.admin),
+        None,
+    )
+    .await;
+    assert_eq!(keys["keys"].as_array().unwrap().len(), 1, "{keys}");
+    let _ = std::fs::remove_dir_all(dir);
+}

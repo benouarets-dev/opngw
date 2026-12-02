@@ -1,0 +1,639 @@
+//! Configuration of `opngw-control` (TOML, same conventions as the gateway, ADR-0008).
+
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+
+use serde::Deserialize;
+use url::Url;
+
+/// Errors while loading the configuration.
+#[derive(Debug, thiserror::Error)]
+pub enum ConfigError {
+    /// The file could not be read.
+    #[error("cannot read {path}: {source}")]
+    Io {
+        /// File path.
+        path: PathBuf,
+        /// I/O error.
+        source: std::io::Error,
+    },
+    /// The file does not match the schema.
+    #[error("invalid configuration: {0}")]
+    Parse(#[from] toml::de::Error),
+    /// The configuration is semantically invalid.
+    #[error("invalid configuration: {0}")]
+    Invalid(String),
+}
+
+/// Complete control plane configuration.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ControlConfig {
+    /// Management API listener of the tenant console (public).
+    pub listener: ListenerConfig,
+    /// Origin under which the tenant console is served, e.g. `https://console.example.com`.
+    /// Used as WebAuthn origin, for the CSRF origin check and in invitation links.
+    pub public_origin: Url,
+    /// Platform API for the platform console (ADR-0017); keep it on a private network.
+    #[serde(default)]
+    pub platform: PlatformConfig,
+    /// WebAuthn relying party id (default: host of `public_origin`). Set the common parent domain
+    /// (e.g. `example.com`) when the two consoles run on different subdomains, so passkeys work on
+    /// both.
+    pub rp_id: Option<String>,
+    /// Database.
+    pub database: DatabaseConfig,
+    /// Sessions.
+    #[serde(default)]
+    pub sessions: SessionConfig,
+    /// PKCS#8 file of the Ed25519 key that signs configuration snapshots (created on first start).
+    pub signing_key: PathBuf,
+    /// Sync API for the nodes; without it, deployments are stored but not distributed.
+    pub sync: Option<SyncServerConfig>,
+    /// Sign-in pages of user directories (ADR-0048); needs `[pki]`.
+    pub login: Option<LoginConfig>,
+    /// Mail server for user directories; without it no mails are sent.
+    pub mail: Option<crate::mail::MailConfig>,
+    /// Own certificate authority; without it, the PKI endpoints are disabled.
+    pub pki: Option<PkiConfig>,
+    /// ACME client for public listener certificates (requires `[pki]` for sealing keys).
+    pub acme: Option<AcmeConfig>,
+    /// Staged rollout of new configuration versions by region (ADR-0027).
+    pub rollout: Option<crate::sync::RolloutPolicy>,
+    /// Setup keys declared in the file (unattended clusters, provisioning; ADR-0026).
+    #[serde(default, rename = "setup_key")]
+    pub setup_keys: Vec<DeclaredSetupKey>,
+    /// Platform services the gateways serve on their own host, such as the consoles (ADR-0056).
+    /// With `[acme]` the control plane obtains their certificates.
+    #[serde(default, rename = "platform_route")]
+    pub platform_routes: Vec<PlatformRoute>,
+    /// Builds of hosted applications (ADR-0058); without it, deployments need ready images.
+    pub hosting: Option<HostingConfig>,
+}
+
+/// Where built images go and where runners pull them from.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HostingConfig {
+    /// Registry the builder pushes to, e.g. `registry:5000`.
+    pub build_registry: String,
+    /// The same registry as runners pull from, e.g. `localhost:5000`.
+    pub pull_registry: String,
+    /// Public S3 endpoint of the object storage (e.g. `https://s3.example.com`), handed to
+    /// applications that declare buckets; without it such deployments are refused.
+    #[serde(default)]
+    pub storage_endpoint: Option<String>,
+    /// Public address of the database query API (e.g. `https://db.example.com`), handed to
+    /// applications that declare SQLite databases; without it such deployments are refused.
+    #[serde(default)]
+    pub database_endpoint: Option<String>,
+    /// S3 endpoint database nodes ship backups to (e.g. `http://storage:9000`, opngw's own
+    /// object storage); without it databases have no backups (ADR-0067).
+    #[serde(default)]
+    pub backup_endpoint: Option<String>,
+    /// Bytes each tenant may store in buckets (objects and unfinished uploads together, e.g.
+    /// `107374182400` for 100 GiB); without it there is no limit.
+    #[serde(default)]
+    pub storage_quota_bytes: Option<u64>,
+    /// PostgreSQL images by major version, pinned by digest (install.sh resolves them), e.g.
+    /// `{ "18" = "docker.io/library/postgres:18-alpine@sha256:…" }`; resources of
+    /// `kind: postgres` need their version here.
+    #[serde(default)]
+    pub postgres_images: std::collections::BTreeMap<String, String>,
+    /// GitHub REST API (only changed for tests).
+    #[serde(default = "default_github_api")]
+    pub github_api: String,
+    /// GitHub web address for OAuth and app creation (only changed for tests).
+    #[serde(default = "default_github_web")]
+    pub github_web: String,
+}
+
+fn default_github_web() -> String {
+    "https://github.com".into()
+}
+
+fn default_github_api() -> String {
+    "https://api.github.com".into()
+}
+
+/// A host the gateways route to a platform service (no tenant can route it).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PlatformRoute {
+    /// Fully qualified host, e.g. `console.example.com`.
+    pub host: String,
+    /// `host:port` of the service as the gateways reach it.
+    pub upstream: Vec<String>,
+    /// mTLS with the opngw CA towards `upstream`.
+    #[serde(default)]
+    pub upstream_tls: bool,
+    /// Largest request body; unlike tenant routes it may exceed the gateways'
+    /// `limits.max_body_bytes` (object storage uploads).
+    #[serde(default)]
+    pub max_body_bytes: Option<u64>,
+    /// Time to the response head (at most 300 000 ms); absent: the gateways' request timeout.
+    #[serde(default)]
+    pub timeout_ms: Option<u64>,
+}
+
+/// Platform API listener and the origin of the platform console.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct PlatformConfig {
+    /// Listener address, e.g. the VPN address (`100.64.0.10:8081`); loopback by default.
+    pub address: SocketAddr,
+    /// TLS; required unless bound to a loopback address.
+    pub tls: Option<TlsFiles>,
+    /// Origin of the platform console, e.g. `https://platform.example.com`.
+    pub public_origin: Url,
+}
+
+impl Default for PlatformConfig {
+    fn default() -> Self {
+        Self {
+            address: SocketAddr::from(([127, 0, 0, 1], 8081)),
+            tls: None,
+            public_origin: Url::parse("http://localhost:3001").unwrap_or_else(|_| unreachable!()),
+        }
+    }
+}
+
+/// Sign-in API of user directories and where gateways reach the sign-in application.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LoginConfig {
+    /// Listener of the sign-in API, for the sign-in application only.
+    pub address: SocketAddr,
+    /// TLS; required unless bound to a loopback address.
+    pub tls: Option<TlsFiles>,
+    /// `host:port` of the sign-in application as gateways reach it. Without it, gateways get no routes
+    /// for sign-in domains.
+    #[serde(default)]
+    pub upstream: Vec<String>,
+    /// Gateways use mTLS with the opngw CA towards `upstream`.
+    #[serde(default)]
+    pub upstream_tls: bool,
+    /// Development: domains `localhost[:port]` need no proof and no TLS.
+    #[serde(default)]
+    pub allow_localhost: bool,
+    /// Trusted HTTPS authorities for remote OIDC discovery, authorization, token and JWKS endpoints.
+    #[serde(default)]
+    pub oidc_upstream_hosts: Vec<String>,
+}
+
+/// ACME client (RFC 8555) for certificates of the public listener.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AcmeConfig {
+    /// Directory URL, e.g. `https://acme-v02.api.letsencrypt.org/directory`.
+    pub directory: Url,
+    /// Contact URIs for the account (e.g. `mailto:ops@example.com`).
+    #[serde(default)]
+    pub contact: Vec<String>,
+    /// Must be `true`: the terms of service of the CA are accepted.
+    pub accept_terms: bool,
+    /// PEM file with the root of the directory's TLS certificate (test CAs such as Pebble).
+    pub ca_bundle: Option<PathBuf>,
+    /// URL prefixes that tenants' webhook DNS providers may call (DNS-01). Empty: webhook providers
+    /// are disabled. Tenants choose the URL, so only list services meant for them.
+    #[serde(default)]
+    pub dns_webhooks: Vec<String>,
+    /// Cloudflare API base (only changed for tests).
+    #[serde(default = "default_cloudflare_api")]
+    pub cloudflare_api: String,
+}
+
+fn default_cloudflare_api() -> String {
+    crate::dns::CLOUDFLARE_API.to_owned()
+}
+
+impl AcmeConfig {
+    /// Allowed webhook prefixes, normalized (see [`crate::dns::normalize_prefix`]).
+    #[must_use]
+    pub fn webhook_prefixes(&self) -> Vec<String> {
+        self.dns_webhooks
+            .iter()
+            .filter_map(|p| crate::dns::normalize_prefix(p))
+            .collect()
+    }
+}
+
+/// Own PKI (ADR-0012).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PkiConfig {
+    /// File with the 256-bit master key that seals CA keys (created with mode 0600).
+    pub master_key: PathBuf,
+    /// Public base URL of the management API (e.g. `https://control.example.com`); written into
+    /// certificates as CRL distribution point.
+    pub public_url: Option<Url>,
+    /// Creates the certificate authorities on the first start instead of waiting for the console.
+    #[serde(default)]
+    pub auto_setup: bool,
+}
+
+/// A setup key from the configuration file; created on start if no key with this secret exists.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DeclaredSetupKey {
+    /// Label.
+    pub name: String,
+    /// `gateway` or `edge`.
+    pub role: opngw_core::NodeRole,
+    /// Region of the joining nodes.
+    pub region: Option<String>,
+    /// File with the secret (at least 32 characters).
+    pub secret_file: Option<PathBuf>,
+    /// Environment variable with the secret (at least 32 characters).
+    pub secret_env: Option<String>,
+    /// Joins allowed.
+    #[serde(default = "default_declared_uses")]
+    pub max_uses: i64,
+    /// Validity in days from its creation.
+    #[serde(default = "default_declared_days")]
+    pub valid_days: i64,
+    /// Nodes wait for approval.
+    #[serde(default)]
+    pub requires_approval: bool,
+}
+
+const fn default_declared_uses() -> i64 {
+    1000
+}
+const fn default_declared_days() -> i64 {
+    365
+}
+
+impl DeclaredSetupKey {
+    /// Reads the secret from its file or environment variable.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if neither is set, it cannot be read or it is shorter than 32 characters.
+    pub fn secret(&self) -> Result<String, String> {
+        let secret = match (&self.secret_file, &self.secret_env) {
+            (Some(path), None) => std::fs::read_to_string(path)
+                .map_err(|e| format!("setup key {}: {}: {e}", self.name, path.display()))?,
+            (None, Some(var)) => std::env::var(var)
+                .map_err(|_| format!("setup key {}: ${var} is not set", self.name))?,
+            _ => {
+                return Err(format!(
+                    "setup key {}: set exactly one of secret_file and secret_env",
+                    self.name
+                ));
+            }
+        };
+        let secret = secret.trim().to_owned();
+        if secret.len() < 32 {
+            return Err(format!(
+                "setup key {}: the secret must have at least 32 characters",
+                self.name
+            ));
+        }
+        Ok(secret)
+    }
+}
+
+/// Sync API listener (gRPC, always TLS 1.3).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SyncServerConfig {
+    /// Socket address.
+    pub address: SocketAddr,
+    /// TLS certificate of the sync API (nodes pin the issuing CA). Without it, the control plane
+    /// issues its own from the infrastructure CA (requires `[pki]`) and renews it.
+    pub tls: Option<TlsFiles>,
+    /// Host names (or IP addresses) of the issued certificate; nodes connect with one of them.
+    #[serde(default = "default_sync_names")]
+    pub names: Vec<String>,
+    /// Writes the root CA certificate here, for nodes' `sync.ca` (e.g. a shared volume).
+    pub ca_out: Option<PathBuf>,
+}
+
+fn default_sync_names() -> Vec<String> {
+    vec!["localhost".to_owned()]
+}
+
+/// Management API listener.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ListenerConfig {
+    /// Socket address.
+    pub address: SocketAddr,
+    /// TLS certificate; may only be omitted on loopback addresses (console BFF on the same host).
+    pub tls: Option<TlsFiles>,
+}
+
+/// PEM files of a TLS server certificate.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TlsFiles {
+    /// Certificate chain.
+    pub cert: PathBuf,
+    /// Private key.
+    pub key: PathBuf,
+}
+
+/// Database connection.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DatabaseConfig {
+    /// `sqlite://path/to/control.db` (PostgreSQL follows in M6).
+    pub url: String,
+}
+
+/// Session lifetimes.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct SessionConfig {
+    /// Absolute lifetime in minutes (sessions without "stay signed in").
+    pub lifetime_minutes: i64,
+    /// Idle timeout in minutes (sessions without "stay signed in").
+    pub idle_minutes: i64,
+    /// Absolute lifetime in days of "stay signed in" sessions.
+    pub persistent_lifetime_days: i64,
+    /// Idle timeout in days of "stay signed in" sessions.
+    pub persistent_idle_days: i64,
+}
+
+impl SessionConfig {
+    /// Absolute lifetime and idle timeout of a session.
+    #[must_use]
+    pub const fn limits(&self, persistent: bool) -> (time::Duration, time::Duration) {
+        if persistent {
+            (
+                time::Duration::days(self.persistent_lifetime_days),
+                time::Duration::days(self.persistent_idle_days),
+            )
+        } else {
+            (
+                time::Duration::minutes(self.lifetime_minutes),
+                time::Duration::minutes(self.idle_minutes),
+            )
+        }
+    }
+}
+
+impl Default for SessionConfig {
+    fn default() -> Self {
+        Self {
+            lifetime_minutes: 12 * 60,
+            idle_minutes: 60,
+            persistent_lifetime_days: 30,
+            persistent_idle_days: 7,
+        }
+    }
+}
+
+impl ControlConfig {
+    /// Reads and validates a TOML file.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the file cannot be read or is invalid.
+    pub fn load(path: &Path) -> Result<Self, ConfigError> {
+        let text = std::fs::read_to_string(path).map_err(|source| ConfigError::Io {
+            path: path.to_owned(),
+            source,
+        })?;
+        Self::from_toml(&text)
+    }
+
+    /// Parses and validates TOML.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the text is invalid.
+    pub fn from_toml(text: &str) -> Result<Self, ConfigError> {
+        let config: Self = toml::from_str(text)?;
+        config.validate()?;
+        Ok(config)
+    }
+
+    fn validate(&self) -> Result<(), ConfigError> {
+        let invalid = |m: &str| Err(ConfigError::Invalid(m.to_owned()));
+        if self.listener.tls.is_none() && !self.listener.address.ip().is_loopback() {
+            return invalid(
+                "listener.tls is required unless the listener is bound to a loopback address",
+            );
+        }
+        if self.platform.tls.is_none() && !self.platform.address.ip().is_loopback() {
+            return invalid(
+                "platform.tls is required unless the platform listener is bound to a loopback address",
+            );
+        }
+        for (name, origin) in [
+            ("public_origin", &self.public_origin),
+            ("platform.public_origin", &self.platform.public_origin),
+        ] {
+            let local = origin
+                .host_str()
+                .is_some_and(|h| h == "localhost" || h == "127.0.0.1");
+            if origin.scheme() != "https" && !local {
+                return invalid(&format!(
+                    "{name} must use https (http is only allowed for localhost)"
+                ));
+            }
+            if origin.path() != "/" || origin.query().is_some() || origin.fragment().is_some() {
+                return invalid(&format!(
+                    "{name} must be an origin without path, query or fragment"
+                ));
+            }
+        }
+        if self.platform.address == self.listener.address {
+            return invalid("listener and platform must use different addresses");
+        }
+        let s = &self.sessions;
+        if s.lifetime_minutes <= 0
+            || s.idle_minutes <= 0
+            || s.persistent_lifetime_days <= 0
+            || s.persistent_idle_days <= 0
+            || s.persistent_lifetime_days > 400
+        {
+            return invalid("session lifetimes must be positive");
+        }
+        if let Some(sync) = &self.sync
+            && sync.tls.is_none()
+            && (self.pki.is_none() || sync.names.is_empty())
+        {
+            return invalid("sync without tls needs [pki] and at least one name in sync.names");
+        }
+        if let Some(login) = &self.login {
+            if login.tls.is_none() && !login.address.ip().is_loopback() {
+                return invalid("login.tls is required unless it is bound to a loopback address");
+            }
+            if self.pki.is_none() {
+                return invalid("[login] requires [pki] (signing keys are sealed)");
+            }
+            if login
+                .upstream
+                .iter()
+                .any(|t| !opngw_core::config::is_host_port(t))
+            {
+                return invalid("login.upstream must contain host:port");
+            }
+        }
+        if let Some(Err(message)) = self.mail.as_ref().map(crate::mail::MailConfig::check) {
+            return invalid(message);
+        }
+        check_platform_routes(&self.platform_routes)?;
+        if let Some(hosting) = &self.hosting
+            && [&hosting.build_registry, &hosting.pull_registry]
+                .iter()
+                .any(|r| r.is_empty() || r.contains('/') || r.contains(char::is_whitespace))
+        {
+            return invalid("hosting registries are host[:port] without a path");
+        }
+        for key in &self.setup_keys {
+            if key.max_uses < 1 || key.valid_days < 1 {
+                return invalid("setup_key: max_uses and valid_days must be positive");
+            }
+            if key
+                .region
+                .as_deref()
+                .is_some_and(|r| !crate::domain::is_valid_slug(r))
+            {
+                return invalid("setup_key.region must be 1–63 characters a-z, 0-9 and '-'");
+            }
+        }
+        if let Some(acme) = &self.acme {
+            if self.pki.is_none() {
+                return invalid("[acme] requires [pki] (account and certificate keys are sealed)");
+            }
+            if !acme.accept_terms {
+                return invalid("acme.accept_terms must be true");
+            }
+            if acme.directory.scheme() != "https" {
+                return invalid("acme.directory must use https");
+            }
+            if acme.webhook_prefixes().len() != acme.dns_webhooks.len() {
+                return invalid("acme.dns_webhooks must contain absolute URLs");
+            }
+        }
+        Ok(())
+    }
+
+    /// The origin as sent by browsers in the `Origin` header (no trailing slash).
+    #[must_use]
+    pub fn origin(&self) -> String {
+        self.public_origin.origin().ascii_serialization()
+    }
+
+    /// Origin of the platform console (no trailing slash).
+    #[must_use]
+    pub fn platform_origin(&self) -> String {
+        self.platform.public_origin.origin().ascii_serialization()
+    }
+}
+
+/// Platform hosts: lowercase, fully qualified, unique, with `host:port` upstreams.
+fn check_platform_routes(routes: &[PlatformRoute]) -> Result<(), ConfigError> {
+    let invalid = |m: &str| Err(ConfigError::Invalid(m.to_owned()));
+    let mut hosts = std::collections::BTreeSet::new();
+    for route in routes {
+        let host = opngw_core::config::normalize_host(&route.host)
+            .filter(|h| h.contains('.') && !h.contains('*') && *h == route.host);
+        let Some(host) = host else {
+            return invalid("platform_route.host must be a lowercase fully qualified host");
+        };
+        if !hosts.insert(host) {
+            return invalid("platform_route.host must be unique");
+        }
+        if route.upstream.is_empty()
+            || route
+                .upstream
+                .iter()
+                .any(|t| !opngw_core::config::is_host_port(t))
+        {
+            return invalid("platform_route.upstream must contain host:port");
+        }
+        if route.max_body_bytes == Some(0) {
+            return invalid("platform_route.max_body_bytes must be positive");
+        }
+        if let Err(message) = opngw_core::config::validate_traffic(route.timeout_ms, None) {
+            return invalid(&format!("platform_route.{message}"));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn config(listener: &str, origin: &str) -> Result<ControlConfig, ConfigError> {
+        ControlConfig::from_toml(&format!(
+            "public_origin = \"{origin}\"\nsigning_key = \"k.pk8\"\n[listener]\n{listener}\n[database]\nurl = \"sqlite::memory:\"\n"
+        ))
+    }
+
+    #[test]
+    fn example_file_is_valid() {
+        let text = include_str!("../../../deploy/config/control.example.toml");
+        ControlConfig::from_toml(text).unwrap();
+    }
+
+    #[test]
+    fn plain_http_only_on_loopback() {
+        assert!(config("address = \"127.0.0.1:8080\"", "http://localhost:3000").is_ok());
+        assert!(config("address = \"0.0.0.0:8080\"", "https://console.example.com").is_err());
+        let tls = "address = \"0.0.0.0:8443\"\ntls = { cert = \"c.pem\", key = \"k.pem\" }";
+        assert!(config(tls, "https://console.example.com").is_ok());
+    }
+
+    #[test]
+    fn origin_rules() {
+        let l = "address = \"127.0.0.1:8080\"";
+        assert!(config(l, "http://console.example.com").is_err());
+        assert!(config(l, "https://console.example.com/app").is_err());
+        assert_eq!(
+            config(l, "https://console.example.com").unwrap().origin(),
+            "https://console.example.com"
+        );
+    }
+
+    #[test]
+    fn platform_routes_need_unique_hosts_and_upstreams() {
+        let base = "public_origin = \"http://localhost:3000\"\nsigning_key = \"k.pk8\"\n[listener]\naddress = \"127.0.0.1:8080\"\n[database]\nurl = \"sqlite::memory:\"\n";
+        let route = |host: &str, upstream: &str| {
+            format!("[[platform_route]]\nhost = \"{host}\"\nupstream = [\"{upstream}\"]\n")
+        };
+        // As install.sh writes them.
+        let storage = format!(
+            "{}max_body_bytes = 5905580032\ntimeout_ms = 300000\n",
+            route("s3.example.com", "storage:9000")
+        );
+        let ok = ControlConfig::from_toml(&format!(
+            "{base}{}{}{storage}",
+            route("console.example.com", "control:3000"),
+            route("platform.example.com", "control:3001")
+        ))
+        .unwrap();
+        assert_eq!(ok.platform_routes.len(), 3);
+        assert_eq!(ok.platform_routes[2].max_body_bytes, Some(5_905_580_032));
+        for bad in [
+            route("Console.example.com", "control:3000"),
+            route("*.example.com", "control:3000"),
+            route("localhost", "control:3000"),
+            route("console.example.com", "control"),
+            format!(
+                "{}timeout_ms = 0\n",
+                route("s3.example.com", "storage:9000")
+            ),
+            format!(
+                "{}max_body_bytes = 0\n",
+                route("s3.example.com", "storage:9000")
+            ),
+            format!(
+                "{}{}",
+                route("console.example.com", "control:3000"),
+                route("console.example.com", "control:3001")
+            ),
+        ] {
+            assert!(
+                ControlConfig::from_toml(&format!("{base}{bad}")).is_err(),
+                "{bad}"
+            );
+        }
+    }
+}

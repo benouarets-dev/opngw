@@ -1,0 +1,11 @@
+target
+**/node_modules
+**/.next
+fuzz/target
+fuzz/corpus
+fuzz/artifacts
+spikes
+graphify-out
+.tools
+.git
+**/.DS_Store

@@ -1,0 +1,983 @@
+//! Application secrets and deployments of hosted applications (M18, ADR-0054).
+
+use std::collections::BTreeMap;
+
+use async_trait::async_trait;
+use opngw_core::workload::Workload;
+use sqlx::FromRow;
+use time::OffsetDateTime;
+use uuid::Uuid;
+
+use super::sqlite::{append_audit, ts, uuid};
+use super::{SqliteStore, StoreError, StoreResult};
+use crate::audit::AuditEntry;
+use crate::clock;
+
+/// Metadata of an application secret; the value never leaves the store unsealed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppSecret {
+    pub environment: String,
+    pub name: String,
+    pub created_at: OffsetDateTime,
+    pub updated_at: OffsetDateTime,
+}
+
+/// Where a deployment stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeploymentStatus {
+    /// Images of components built from source are being built.
+    Building,
+    /// Created; the driver has not assigned anything yet.
+    Pending,
+    /// The release step runs next to the previous version.
+    Releasing,
+    /// The new containers start; the previous ones serve until they are ready.
+    RollingOut,
+    /// Live.
+    Succeeded,
+    /// Stopped; the previous version (if any) is assigned again.
+    Failed,
+    /// A newer deployment of the environment started before this one finished.
+    Superseded,
+}
+
+impl DeploymentStatus {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Building => "building",
+            Self::Pending => "pending",
+            Self::Releasing => "releasing",
+            Self::RollingOut => "rolling_out",
+            Self::Succeeded => "succeeded",
+            Self::Failed => "failed",
+            Self::Superseded => "superseded",
+        }
+    }
+
+    fn parse(text: &str) -> StoreResult<Self> {
+        Ok(match text {
+            "building" => Self::Building,
+            "pending" => Self::Pending,
+            "releasing" => Self::Releasing,
+            "rolling_out" => Self::RollingOut,
+            "succeeded" => Self::Succeeded,
+            "failed" => Self::Failed,
+            "superseded" => Self::Superseded,
+            other => return Err(StoreError::Corrupt(format!("deployment status {other}"))),
+        })
+    }
+
+    /// Whether the driver still works on it.
+    #[must_use]
+    pub const fn active(self) -> bool {
+        matches!(
+            self,
+            Self::Building | Self::Pending | Self::Releasing | Self::RollingOut
+        )
+    }
+}
+
+/// Where an application's code lives (ADR-0058).
+#[derive(Clone, PartialEq, Eq)]
+pub struct AppSource {
+    pub application_id: Uuid,
+    /// HTTPS URL of the Git repository.
+    pub repository: String,
+    pub branch: String,
+    /// Directory of `opngw.yaml` and the build contexts inside the repository; empty for the root.
+    pub path: String,
+    /// Access token for a private repository, sealed with the vault.
+    pub sealed_token: Option<Vec<u8>>,
+    /// GitHub App installation that reads the repository (instead of a token).
+    pub installation_id: Option<i64>,
+    /// Deploy when the branch receives a push (connected GitHub repositories).
+    pub auto_deploy: bool,
+    pub updated_at: OffsetDateTime,
+}
+
+impl std::fmt::Debug for AppSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AppSource")
+            .field("application_id", &self.application_id)
+            .field("repository", &self.repository)
+            .field("branch", &self.branch)
+            .field("path", &self.path)
+            .field("token", &self.sealed_token.as_ref().map(|_| "[sealed]"))
+            .field("installation_id", &self.installation_id)
+            .field("auto_deploy", &self.auto_deploy)
+            .finish_non_exhaustive()
+    }
+}
+
+/// What to build: the Git context and the image to push.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct BuildSpec {
+    pub repository: String,
+    /// Branch, tag or commit.
+    pub reference: String,
+    /// Context directory inside the repository.
+    pub context: String,
+    /// Dockerfile relative to the context.
+    pub dockerfile: String,
+    #[serde(default)]
+    pub args: BTreeMap<String, String>,
+    /// Name the image is pushed under (build registry).
+    pub image: String,
+}
+
+/// One image build of one component for one deployment.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppBuild {
+    pub id: Uuid,
+    pub deployment_id: Uuid,
+    pub application_id: Uuid,
+    pub node_id: Uuid,
+    pub component: String,
+    pub spec: BuildSpec,
+    /// `queued`, `running`, `succeeded` or `failed`.
+    pub status: String,
+    pub digest: Option<String>,
+    pub error: Option<String>,
+    pub log: Option<String>,
+    pub created_at: OffsetDateTime,
+    pub updated_at: OffsetDateTime,
+}
+
+/// One rollout of an application environment.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppDeployment {
+    pub id: Uuid,
+    pub tenant_id: Uuid,
+    pub application_id: Uuid,
+    pub environment: String,
+    /// The manifest as deployed.
+    pub manifest: String,
+    /// Image per component.
+    pub images: BTreeMap<String, String>,
+    /// Release steps, run once before the services start.
+    pub releases: Vec<Workload>,
+    pub services: Vec<Workload>,
+    /// Runner node.
+    pub node_id: Uuid,
+    pub status: DeploymentStatus,
+    pub message: Option<String>,
+    pub created_by: Option<Uuid>,
+    pub created_at: OffsetDateTime,
+    pub updated_at: OffsetDateTime,
+}
+
+#[async_trait]
+pub trait HostingStore: Send + Sync + std::fmt::Debug {
+    /// Secrets of an application, by environment and name.
+    async fn app_secrets(&self, application: Uuid) -> StoreResult<Vec<AppSecret>>;
+    /// The sealed value and its last change.
+    async fn app_secret_value(
+        &self,
+        application: Uuid,
+        environment: &str,
+        name: &str,
+    ) -> StoreResult<Option<(Vec<u8>, OffsetDateTime)>>;
+    /// Creates or replaces a secret.
+    async fn set_app_secret(
+        &self,
+        application: Uuid,
+        environment: &str,
+        name: &str,
+        sealed_value: &[u8],
+        audit: AuditEntry,
+    ) -> StoreResult<()>;
+    async fn delete_app_secret(
+        &self,
+        application: Uuid,
+        environment: &str,
+        name: &str,
+        audit: AuditEntry,
+    ) -> StoreResult<()>;
+
+    /// Variable values of an application: environment, name, value.
+    async fn app_variables(&self, application: Uuid) -> StoreResult<Vec<(String, String, String)>>;
+    async fn set_app_variable(
+        &self,
+        application: Uuid,
+        environment: &str,
+        name: &str,
+        value: &str,
+        audit: AuditEntry,
+    ) -> StoreResult<()>;
+    async fn delete_app_variable(
+        &self,
+        application: Uuid,
+        environment: &str,
+        name: &str,
+        audit: AuditEntry,
+    ) -> StoreResult<()>;
+
+    async fn app_source(&self, application: Uuid) -> StoreResult<Option<AppSource>>;
+    /// Sources with automatic deployment for a repository (any letter case) and branch, with
+    /// the tenant of each application.
+    async fn auto_deploy_sources(
+        &self,
+        repository: &str,
+        branch: &str,
+    ) -> StoreResult<Vec<(Uuid, AppSource)>>;
+    async fn set_app_source(&self, source: &AppSource, audit: AuditEntry) -> StoreResult<()>;
+    async fn delete_app_source(&self, application: Uuid, audit: AuditEntry) -> StoreResult<()>;
+
+    /// Stores a new deployment with its builds; unfinished deployments of the same environment
+    /// are superseded.
+    async fn create_app_deployment(
+        &self,
+        deployment: &AppDeployment,
+        builds: &[AppBuild],
+        audit: AuditEntry,
+    ) -> StoreResult<()>;
+    /// Builds of a deployment, by component.
+    async fn deployment_builds(&self, deployment: Uuid) -> StoreResult<Vec<AppBuild>>;
+    /// Hands out the queued builds of a runner (they become `running`). With `restart`, builds
+    /// the runner had taken before are queued again first (it lost them when it restarted).
+    async fn claim_builds(&self, node: Uuid, restart: bool) -> StoreResult<Vec<AppBuild>>;
+    /// Records the result of a running build of this runner; false if there is none.
+    async fn finish_build(
+        &self,
+        node: Uuid,
+        id: Uuid,
+        digest: Option<&str>,
+        error: Option<&str>,
+        log: &str,
+    ) -> StoreResult<bool>;
+    /// Gives a building deployment its images and workloads and moves it to `pending`.
+    async fn set_deployment_workloads(
+        &self,
+        id: Uuid,
+        images: &BTreeMap<String, String>,
+        releases: &[Workload],
+        services: &[Workload],
+    ) -> StoreResult<bool>;
+    /// A page of an application's deployments, newest first, and the total.
+    async fn app_deployments(
+        &self,
+        application: Uuid,
+        offset: i64,
+        limit: i64,
+    ) -> StoreResult<(Vec<AppDeployment>, i64)>;
+    async fn app_deployment(
+        &self,
+        application: Uuid,
+        id: Uuid,
+    ) -> StoreResult<Option<AppDeployment>>;
+    /// Deployments the driver still works on, oldest first.
+    async fn active_app_deployments(&self) -> StoreResult<Vec<AppDeployment>>;
+    /// The live deployment of an environment: the newest that succeeded.
+    async fn live_app_deployment(
+        &self,
+        application: Uuid,
+        environment: &str,
+    ) -> StoreResult<Option<AppDeployment>>;
+    /// The live deployment of every application environment.
+    async fn live_app_deployments(&self) -> StoreResult<Vec<AppDeployment>>;
+    /// Stored routing of live application environments: application, environment, tenant and
+    /// the JSON of `gateway::TenantRouting`.
+    async fn application_routing(&self) -> StoreResult<Vec<(Uuid, String, Uuid, String)>>;
+    /// Replaces all stored application routing.
+    async fn replace_application_routing(
+        &self,
+        rows: &[(Uuid, String, Uuid, String)],
+    ) -> StoreResult<()>;
+    /// Moves a deployment on; only while it is still active (a superseded one stays so).
+    /// Returns whether it changed.
+    async fn set_app_deployment_status(
+        &self,
+        id: Uuid,
+        status: DeploymentStatus,
+        message: Option<&str>,
+    ) -> StoreResult<bool>;
+}
+
+#[derive(FromRow)]
+struct SecretRow {
+    environment: String,
+    name: String,
+    created_at: String,
+    updated_at: String,
+}
+
+#[derive(FromRow)]
+struct DeploymentRow {
+    id: String,
+    tenant_id: String,
+    application_id: String,
+    environment: String,
+    manifest: String,
+    images: String,
+    releases: String,
+    services: String,
+    node_id: String,
+    status: String,
+    message: Option<String>,
+    created_by: Option<String>,
+    created_at: String,
+    updated_at: String,
+}
+
+fn json<T: serde::de::DeserializeOwned>(text: &str) -> StoreResult<T> {
+    serde_json::from_str(text).map_err(|e| StoreError::Corrupt(format!("deployment: {e}")))
+}
+
+fn text<T: serde::Serialize>(value: &T) -> StoreResult<String> {
+    serde_json::to_string(value).map_err(|e| StoreError::Corrupt(format!("deployment: {e}")))
+}
+
+impl DeploymentRow {
+    fn into_deployment(self) -> StoreResult<AppDeployment> {
+        Ok(AppDeployment {
+            id: uuid(&self.id)?,
+            tenant_id: uuid(&self.tenant_id)?,
+            application_id: uuid(&self.application_id)?,
+            environment: self.environment,
+            manifest: self.manifest,
+            images: json(&self.images)?,
+            releases: json(&self.releases)?,
+            services: json(&self.services)?,
+            node_id: uuid(&self.node_id)?,
+            status: DeploymentStatus::parse(&self.status)?,
+            message: self.message,
+            created_by: self.created_by.as_deref().map(uuid).transpose()?,
+            created_at: ts(&self.created_at)?,
+            updated_at: ts(&self.updated_at)?,
+        })
+    }
+}
+
+macro_rules! deployment_columns {
+    () => {
+        "id, tenant_id, application_id, environment, manifest, images, releases, services, \
+         node_id, status, message, created_by, created_at, updated_at"
+    };
+}
+
+macro_rules! source_columns {
+    () => {
+        "application_id, repository, branch, path, sealed_token, installation_id, auto_deploy, \
+         updated_at"
+    };
+}
+
+#[derive(FromRow)]
+struct SourceRow {
+    application_id: String,
+    repository: String,
+    branch: String,
+    path: String,
+    sealed_token: Option<Vec<u8>>,
+    installation_id: Option<i64>,
+    auto_deploy: bool,
+    updated_at: String,
+}
+
+#[derive(FromRow)]
+struct TenantSourceRow {
+    tenant_id: String,
+    #[sqlx(flatten)]
+    source: SourceRow,
+}
+
+impl SourceRow {
+    fn into_source(self) -> StoreResult<AppSource> {
+        Ok(AppSource {
+            application_id: uuid(&self.application_id)?,
+            repository: self.repository,
+            branch: self.branch,
+            path: self.path,
+            sealed_token: self.sealed_token,
+            installation_id: self.installation_id,
+            auto_deploy: self.auto_deploy,
+            updated_at: ts(&self.updated_at)?,
+        })
+    }
+}
+
+macro_rules! build_columns {
+    () => {
+        "id, deployment_id, application_id, node_id, component, spec, status, digest, error, \
+         log, created_at, updated_at"
+    };
+}
+
+#[derive(FromRow)]
+struct BuildRow {
+    id: String,
+    deployment_id: String,
+    application_id: String,
+    node_id: String,
+    component: String,
+    spec: String,
+    status: String,
+    digest: Option<String>,
+    error: Option<String>,
+    log: Option<String>,
+    created_at: String,
+    updated_at: String,
+}
+
+impl BuildRow {
+    fn into_build(self) -> StoreResult<AppBuild> {
+        Ok(AppBuild {
+            id: uuid(&self.id)?,
+            deployment_id: uuid(&self.deployment_id)?,
+            application_id: uuid(&self.application_id)?,
+            node_id: uuid(&self.node_id)?,
+            component: self.component,
+            spec: json(&self.spec)?,
+            status: self.status,
+            digest: self.digest,
+            error: self.error,
+            log: self.log,
+            created_at: ts(&self.created_at)?,
+            updated_at: ts(&self.updated_at)?,
+        })
+    }
+}
+
+fn deployments(rows: Vec<DeploymentRow>) -> StoreResult<Vec<AppDeployment>> {
+    rows.into_iter()
+        .map(DeploymentRow::into_deployment)
+        .collect()
+}
+
+#[async_trait]
+impl HostingStore for SqliteStore {
+    async fn app_secrets(&self, application: Uuid) -> StoreResult<Vec<AppSecret>> {
+        let rows: Vec<SecretRow> = sqlx::query_as(
+            "SELECT environment, name, created_at, updated_at FROM application_secrets \
+             WHERE application_id = ? ORDER BY environment, name",
+        )
+        .bind(application.to_string())
+        .fetch_all(&self.pool)
+        .await?;
+        rows.into_iter()
+            .map(|r| {
+                Ok(AppSecret {
+                    environment: r.environment,
+                    name: r.name,
+                    created_at: ts(&r.created_at)?,
+                    updated_at: ts(&r.updated_at)?,
+                })
+            })
+            .collect()
+    }
+
+    async fn app_secret_value(
+        &self,
+        application: Uuid,
+        environment: &str,
+        name: &str,
+    ) -> StoreResult<Option<(Vec<u8>, OffsetDateTime)>> {
+        let row: Option<(Vec<u8>, String)> = sqlx::query_as(
+            "SELECT sealed_value, updated_at FROM application_secrets \
+             WHERE application_id = ? AND environment = ? AND name = ?",
+        )
+        .bind(application.to_string())
+        .bind(environment)
+        .bind(name)
+        .fetch_optional(&self.pool)
+        .await?;
+        row.map(|(value, updated)| Ok((value, ts(&updated)?)))
+            .transpose()
+    }
+
+    async fn set_app_secret(
+        &self,
+        application: Uuid,
+        environment: &str,
+        name: &str,
+        sealed_value: &[u8],
+        audit: AuditEntry,
+    ) -> StoreResult<()> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let now = clock::format(clock::now());
+        sqlx::query(
+            "INSERT INTO application_secrets (application_id, environment, name, sealed_value, \
+             created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?) \
+             ON CONFLICT (application_id, environment, name) \
+             DO UPDATE SET sealed_value = excluded.sealed_value, updated_at = excluded.updated_at",
+        )
+        .bind(application.to_string())
+        .bind(environment)
+        .bind(name)
+        .bind(sealed_value)
+        .bind(&now)
+        .bind(&now)
+        .execute(&mut *tx)
+        .await?;
+        append_audit(&mut tx, audit).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn delete_app_secret(
+        &self,
+        application: Uuid,
+        environment: &str,
+        name: &str,
+        audit: AuditEntry,
+    ) -> StoreResult<()> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let result = sqlx::query(
+            "DELETE FROM application_secrets \
+             WHERE application_id = ? AND environment = ? AND name = ?",
+        )
+        .bind(application.to_string())
+        .bind(environment)
+        .bind(name)
+        .execute(&mut *tx)
+        .await?;
+        if result.rows_affected() == 0 {
+            return Err(StoreError::NotFound);
+        }
+        append_audit(&mut tx, audit).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn app_variables(&self, application: Uuid) -> StoreResult<Vec<(String, String, String)>> {
+        Ok(sqlx::query_as(
+            "SELECT environment, name, value FROM application_variables \
+             WHERE application_id = ? ORDER BY environment, name",
+        )
+        .bind(application.to_string())
+        .fetch_all(&self.pool)
+        .await?)
+    }
+
+    async fn set_app_variable(
+        &self,
+        application: Uuid,
+        environment: &str,
+        name: &str,
+        value: &str,
+        audit: AuditEntry,
+    ) -> StoreResult<()> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        sqlx::query(
+            "INSERT INTO application_variables (application_id, environment, name, value, \
+             updated_at) VALUES (?, ?, ?, ?, ?) ON CONFLICT (application_id, environment, name) \
+             DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+        )
+        .bind(application.to_string())
+        .bind(environment)
+        .bind(name)
+        .bind(value)
+        .bind(clock::format(clock::now()))
+        .execute(&mut *tx)
+        .await?;
+        append_audit(&mut tx, audit).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn delete_app_variable(
+        &self,
+        application: Uuid,
+        environment: &str,
+        name: &str,
+        audit: AuditEntry,
+    ) -> StoreResult<()> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let result = sqlx::query(
+            "DELETE FROM application_variables \
+             WHERE application_id = ? AND environment = ? AND name = ?",
+        )
+        .bind(application.to_string())
+        .bind(environment)
+        .bind(name)
+        .execute(&mut *tx)
+        .await?;
+        if result.rows_affected() == 0 {
+            return Err(StoreError::NotFound);
+        }
+        append_audit(&mut tx, audit).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn app_source(&self, application: Uuid) -> StoreResult<Option<AppSource>> {
+        let row: Option<SourceRow> = sqlx::query_as(concat!(
+            "SELECT ",
+            source_columns!(),
+            " FROM application_sources WHERE application_id = ?"
+        ))
+        .bind(application.to_string())
+        .fetch_optional(&self.pool)
+        .await?;
+        row.map(SourceRow::into_source).transpose()
+    }
+
+    async fn auto_deploy_sources(
+        &self,
+        repository: &str,
+        branch: &str,
+    ) -> StoreResult<Vec<(Uuid, AppSource)>> {
+        let normalize = |url: &str| {
+            let url = url.trim_end_matches('/');
+            url.strip_suffix(".git").unwrap_or(url).to_ascii_lowercase()
+        };
+        let wanted = normalize(repository);
+        let rows: Vec<TenantSourceRow> = sqlx::query_as(
+            "SELECT a.tenant_id, s.application_id, s.repository, s.branch, s.path, \
+             s.sealed_token, s.installation_id, s.auto_deploy, s.updated_at \
+             FROM application_sources s JOIN applications a ON a.id = s.application_id \
+             WHERE s.auto_deploy = 1 AND s.branch = ?",
+        )
+        .bind(branch)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.into_iter()
+            .filter(|r| normalize(&r.source.repository) == wanted)
+            .map(|r| Ok((uuid(&r.tenant_id)?, r.source.into_source()?)))
+            .collect()
+    }
+
+    async fn set_app_source(&self, source: &AppSource, audit: AuditEntry) -> StoreResult<()> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        sqlx::query(
+            "INSERT INTO application_sources (application_id, repository, branch, path, \
+             sealed_token, installation_id, auto_deploy, updated_at) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (application_id) \
+             DO UPDATE SET repository = excluded.repository, branch = excluded.branch, \
+             path = excluded.path, sealed_token = excluded.sealed_token, \
+             installation_id = excluded.installation_id, auto_deploy = excluded.auto_deploy, \
+             updated_at = excluded.updated_at",
+        )
+        .bind(source.application_id.to_string())
+        .bind(&source.repository)
+        .bind(&source.branch)
+        .bind(&source.path)
+        .bind(source.sealed_token.as_deref())
+        .bind(source.installation_id)
+        .bind(source.auto_deploy)
+        .bind(clock::format(source.updated_at))
+        .execute(&mut *tx)
+        .await?;
+        append_audit(&mut tx, audit).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn delete_app_source(&self, application: Uuid, audit: AuditEntry) -> StoreResult<()> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let result = sqlx::query("DELETE FROM application_sources WHERE application_id = ?")
+            .bind(application.to_string())
+            .execute(&mut *tx)
+            .await?;
+        if result.rows_affected() == 0 {
+            return Err(StoreError::NotFound);
+        }
+        append_audit(&mut tx, audit).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn deployment_builds(&self, deployment: Uuid) -> StoreResult<Vec<AppBuild>> {
+        let rows: Vec<BuildRow> = sqlx::query_as(concat!(
+            "SELECT ",
+            build_columns!(),
+            " FROM application_builds WHERE deployment_id = ? ORDER BY component"
+        ))
+        .bind(deployment.to_string())
+        .fetch_all(&self.pool)
+        .await?;
+        rows.into_iter().map(BuildRow::into_build).collect()
+    }
+
+    async fn claim_builds(&self, node: Uuid, restart: bool) -> StoreResult<Vec<AppBuild>> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let now = clock::format(clock::now());
+        if restart {
+            sqlx::query(
+                "UPDATE application_builds SET status = 'queued', updated_at = ? \
+                 WHERE node_id = ? AND status = 'running'",
+            )
+            .bind(&now)
+            .bind(node.to_string())
+            .execute(&mut *tx)
+            .await?;
+        }
+        let rows: Vec<BuildRow> = sqlx::query_as(concat!(
+            "SELECT ",
+            build_columns!(),
+            " FROM application_builds WHERE node_id = ? AND status = 'queued' \
+             ORDER BY created_at, id"
+        ))
+        .bind(node.to_string())
+        .fetch_all(&mut *tx)
+        .await?;
+        sqlx::query(
+            "UPDATE application_builds SET status = 'running', updated_at = ? \
+             WHERE node_id = ? AND status = 'queued'",
+        )
+        .bind(&now)
+        .bind(node.to_string())
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        rows.into_iter().map(BuildRow::into_build).collect()
+    }
+
+    async fn finish_build(
+        &self,
+        node: Uuid,
+        id: Uuid,
+        digest: Option<&str>,
+        error: Option<&str>,
+        log: &str,
+    ) -> StoreResult<bool> {
+        let status = if digest.is_some() {
+            "succeeded"
+        } else {
+            "failed"
+        };
+        let result = sqlx::query(
+            "UPDATE application_builds SET status = ?, digest = ?, error = ?, log = ?, \
+             updated_at = ? WHERE id = ? AND node_id = ? AND status = 'running'",
+        )
+        .bind(status)
+        .bind(digest)
+        .bind(error)
+        .bind(log)
+        .bind(clock::format(clock::now()))
+        .bind(id.to_string())
+        .bind(node.to_string())
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    async fn set_deployment_workloads(
+        &self,
+        id: Uuid,
+        images: &BTreeMap<String, String>,
+        releases: &[Workload],
+        services: &[Workload],
+    ) -> StoreResult<bool> {
+        let result = sqlx::query(
+            "UPDATE application_deployments SET images = ?, releases = ?, services = ?, \
+             status = 'pending', updated_at = ? WHERE id = ? AND status = 'building'",
+        )
+        .bind(text(images)?)
+        .bind(text(&releases)?)
+        .bind(text(&services)?)
+        .bind(clock::format(clock::now()))
+        .bind(id.to_string())
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    async fn create_app_deployment(
+        &self,
+        d: &AppDeployment,
+        builds: &[AppBuild],
+        audit: AuditEntry,
+    ) -> StoreResult<()> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        sqlx::query(
+            "UPDATE application_deployments SET status = 'superseded', updated_at = ? \
+             WHERE application_id = ? AND environment = ? \
+             AND status IN ('building', 'pending', 'releasing', 'rolling_out')",
+        )
+        .bind(clock::format(d.created_at))
+        .bind(d.application_id.to_string())
+        .bind(&d.environment)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(concat!(
+            "INSERT INTO application_deployments (",
+            deployment_columns!(),
+            ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+        ))
+        .bind(d.id.to_string())
+        .bind(d.tenant_id.to_string())
+        .bind(d.application_id.to_string())
+        .bind(&d.environment)
+        .bind(&d.manifest)
+        .bind(text(&d.images)?)
+        .bind(text(&d.releases)?)
+        .bind(text(&d.services)?)
+        .bind(d.node_id.to_string())
+        .bind(d.status.as_str())
+        .bind(d.message.as_deref())
+        .bind(d.created_by.map(|id| id.to_string()))
+        .bind(clock::format(d.created_at))
+        .bind(clock::format(d.updated_at))
+        .execute(&mut *tx)
+        .await?;
+        for b in builds {
+            sqlx::query(concat!(
+                "INSERT INTO application_builds (",
+                build_columns!(),
+                ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+            ))
+            .bind(b.id.to_string())
+            .bind(b.deployment_id.to_string())
+            .bind(b.application_id.to_string())
+            .bind(b.node_id.to_string())
+            .bind(&b.component)
+            .bind(text(&b.spec)?)
+            .bind(&b.status)
+            .bind(b.digest.as_deref())
+            .bind(b.error.as_deref())
+            .bind(b.log.as_deref())
+            .bind(clock::format(b.created_at))
+            .bind(clock::format(b.updated_at))
+            .execute(&mut *tx)
+            .await?;
+        }
+        append_audit(&mut tx, audit).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn app_deployments(
+        &self,
+        application: Uuid,
+        offset: i64,
+        limit: i64,
+    ) -> StoreResult<(Vec<AppDeployment>, i64)> {
+        let total: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM application_deployments WHERE application_id = ?",
+        )
+        .bind(application.to_string())
+        .fetch_one(&self.pool)
+        .await?;
+        let rows: Vec<DeploymentRow> = sqlx::query_as(concat!(
+            "SELECT ",
+            deployment_columns!(),
+            " FROM application_deployments WHERE application_id = ? \
+             ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?"
+        ))
+        .bind(application.to_string())
+        .bind(limit)
+        .bind(offset)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok((deployments(rows)?, total))
+    }
+
+    async fn app_deployment(
+        &self,
+        application: Uuid,
+        id: Uuid,
+    ) -> StoreResult<Option<AppDeployment>> {
+        let row: Option<DeploymentRow> = sqlx::query_as(concat!(
+            "SELECT ",
+            deployment_columns!(),
+            " FROM application_deployments WHERE application_id = ? AND id = ?"
+        ))
+        .bind(application.to_string())
+        .bind(id.to_string())
+        .fetch_optional(&self.pool)
+        .await?;
+        row.map(DeploymentRow::into_deployment).transpose()
+    }
+
+    async fn active_app_deployments(&self) -> StoreResult<Vec<AppDeployment>> {
+        let rows: Vec<DeploymentRow> = sqlx::query_as(concat!(
+            "SELECT ",
+            deployment_columns!(),
+            " FROM application_deployments \
+             WHERE status IN ('building', 'pending', 'releasing', 'rolling_out') ORDER BY created_at, id"
+        ))
+        .fetch_all(&self.pool)
+        .await?;
+        deployments(rows)
+    }
+
+    async fn live_app_deployment(
+        &self,
+        application: Uuid,
+        environment: &str,
+    ) -> StoreResult<Option<AppDeployment>> {
+        let row: Option<DeploymentRow> = sqlx::query_as(concat!(
+            "SELECT ",
+            deployment_columns!(),
+            " FROM application_deployments WHERE application_id = ? AND environment = ? \
+             AND status = 'succeeded' ORDER BY created_at DESC, id DESC LIMIT 1"
+        ))
+        .bind(application.to_string())
+        .bind(environment)
+        .fetch_optional(&self.pool)
+        .await?;
+        row.map(DeploymentRow::into_deployment).transpose()
+    }
+
+    async fn live_app_deployments(&self) -> StoreResult<Vec<AppDeployment>> {
+        let rows: Vec<DeploymentRow> = sqlx::query_as(concat!(
+            "SELECT ",
+            deployment_columns!(),
+            " FROM application_deployments d WHERE status = 'succeeded' AND NOT EXISTS \
+             (SELECT 1 FROM application_deployments n WHERE n.application_id = d.application_id \
+             AND n.environment = d.environment AND n.status = 'succeeded' \
+             AND (n.created_at > d.created_at OR (n.created_at = d.created_at AND n.id > d.id))) \
+             ORDER BY application_id, environment"
+        ))
+        .fetch_all(&self.pool)
+        .await?;
+        deployments(rows)
+    }
+
+    async fn application_routing(&self) -> StoreResult<Vec<(Uuid, String, Uuid, String)>> {
+        let rows: Vec<(String, String, String, String)> = sqlx::query_as(
+            "SELECT application_id, environment, tenant_id, routing FROM application_routing \
+             ORDER BY application_id, environment",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        rows.into_iter()
+            .map(|(app, env, tenant, routing)| Ok((uuid(&app)?, env, uuid(&tenant)?, routing)))
+            .collect()
+    }
+
+    async fn replace_application_routing(
+        &self,
+        rows: &[(Uuid, String, Uuid, String)],
+    ) -> StoreResult<()> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        sqlx::query("DELETE FROM application_routing")
+            .execute(&mut *tx)
+            .await?;
+        for (app, env, tenant, routing) in rows {
+            sqlx::query(
+                "INSERT INTO application_routing (application_id, environment, tenant_id, \
+                 routing) VALUES (?, ?, ?, ?)",
+            )
+            .bind(app.to_string())
+            .bind(env)
+            .bind(tenant.to_string())
+            .bind(routing)
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn set_app_deployment_status(
+        &self,
+        id: Uuid,
+        status: DeploymentStatus,
+        message: Option<&str>,
+    ) -> StoreResult<bool> {
+        let result = sqlx::query(
+            "UPDATE application_deployments SET status = ?, message = ?, updated_at = ? \
+             WHERE id = ? AND status IN ('building', 'pending', 'releasing', 'rolling_out')",
+        )
+        .bind(status.as_str())
+        .bind(message)
+        .bind(clock::format(clock::now()))
+        .bind(id.to_string())
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected() > 0)
+    }
+}

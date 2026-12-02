@@ -1,0 +1,27 @@
+# Rust
+/target/
+
+# graphify
+/graphify-out/
+
+# macOS
+.DS_Store
+
+# env / secrets
+.env*
+!.env.example
+*.pem
+*.key
+*.p12
+
+# Local tools (Pebble, oha)
+/.tools/
+/.opngw/
+dist/
+
+# Local only: working notes and private project material (never published)
+/HANDOFF.md
+/docs/guides/manduo.md
+/docs/guides/manduo-handoff.md
+/scripts/manduo-dev-gateway.sh
+/scripts/check-manduo-sign-up.py

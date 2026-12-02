@@ -1,0 +1,264 @@
+// Sync API between opngw-control and the network nodes (PLAN §3.5).
+syntax = "proto3";
+
+package opngw.sync.v1;
+
+// Authenticated with the node token (metadata "authorization: Bearer <token>") over TLS;
+// mTLS with node certificates follows with the PKI (M4/M6).
+service Sync {
+  // Streams the current configuration and every later version. Sends nothing until a version newer
+  // than `known_version` exists; resuming after a disconnect therefore only sends what is missing.
+  rpc Subscribe(SubscribeRequest) returns (stream ConfigUpdate);
+  // Acknowledges (ok = true) or rejects (ok = false, error) a received version.
+  rpc Report(ReportRequest) returns (ReportResponse);
+  // Issues the node's client certificate for mTLS to targets or its node identity from its CSR (the
+  // private key never leaves the node). Called on start and when a third of the lifetime is left.
+  rpc Certify(CertifyRequest) returns (CertifyResponse);
+  // Private key of a listener certificate from the snapshot (e.g. issued via ACME). The node keeps
+  // it in its state directory (mode 0600); the control plane keeps it sealed.
+  rpc ListenerKey(ListenerKeyRequest) returns (ListenerKeyResponse);
+  // Client secret of a token introspection endpoint from the snapshot (by its secret_id). The node
+  // keeps it in its state directory (mode 0600); the control plane keeps it sealed.
+  rpc IntrospectionSecret(IntrospectionSecretRequest) returns (IntrospectionSecretResponse);
+  // Security events (firewall and managed rule matches) collected since the last batch; best
+  // effort – the node drops events when its buffer is full and reports how many.
+  rpc Events(EventBatch) returns (EventsResponse);
+  // Traffic records (one per routed request) collected since the last batch; best effort like
+  // security events.
+  rpc Traffic(TrafficBatch) returns (TrafficResponse);
+  // Questions of the control plane about the logs this gateway keeps for tenants pinned to its
+  // region (ADR-0042): the gateway opens the stream and answers each query by its id.
+  rpc Queries(stream QueryAnswer) returns (stream Query);
+  // Quota usage and requests per API version counted since the last report; the answer carries
+  // the quota totals of all gateways for the reported entries.
+  rpc Usage(UsageReport) returns (UsageTotals);
+  // Registers a new node with a setup key ("authorization: Bearer <setup key>" instead of a node
+  // token). The node then authenticates with the returned token; nodes that need approval are
+  // rejected with FAILED_PRECONDITION until an administrator approves them.
+  rpc Join(JoinRequest) returns (JoinResponse);
+  // Called periodically: returns a new node token when the current one is due for rotation (the
+  // old one stays valid until the new one is used) and whether the node should renew its
+  // certificates now.
+  rpc Rotate(RotateRequest) returns (RotateResponse);
+}
+
+message JoinRequest {
+  // Suggested node name (e.g. the host name); the control plane makes it unique.
+  string name = 1;
+  string software_version = 2;
+}
+
+message JoinResponse {
+  string node_id = 1;
+  string name = 2;
+  string token = 3;
+  // Ed25519 public key (base64) of the control plane that signs snapshots.
+  string signing_key = 4;
+  // false: the node waits for approval in the console.
+  bool approved = 5;
+  string role = 6;
+  string region = 7;
+}
+
+message RotateRequest {}
+
+message RotateResponse {
+  // Empty unless the token is rotated.
+  string token = 1;
+  bool renew_certificates = 2;
+}
+
+message UsageEntry {
+  // Quota id (route and index).
+  string quota = 1;
+  string tenant = 2;
+  // Credential id or hashed client address.
+  string key = 3;
+  // Period label, e.g. 2026-11-22 or 2026-11.
+  string period = 4;
+  // Requests counted (report) or total (answer).
+  uint64 count = 5;
+}
+
+message UsageReport {
+  repeated UsageEntry entries = 1;
+  repeated VersionUsage versions = 2;
+}
+
+// Requests to one API version by one caller on one day (no client address, PLAN §5.10).
+message VersionUsage {
+  string tenant = 1;
+  // API id and version name.
+  string api = 2;
+  string version = 3;
+  // "key:<API key id>", "client:<OAuth client id>" or "" (no credential).
+  string caller = 4;
+  // UTC day, e.g. 2026-11-24.
+  string day = 5;
+  uint64 count = 6;
+  // Last request (Unix seconds).
+  int64 last_at = 7;
+}
+
+message UsageTotals {
+  repeated UsageEntry entries = 1;
+}
+
+message EventBatch {
+  repeated SecurityEvent events = 1;
+  // Events dropped on the node since the last batch (buffer full).
+  uint64 dropped = 2;
+}
+
+// No client address and no request content (data minimization): what matched, where, and the
+// request id to find the access log line.
+message SecurityEvent {
+  int64 at_ms = 1;
+  string tenant = 2;
+  string route = 3;
+  string request_id = 4;
+  string rule = 5;
+  string action = 6;
+  string location = 7;
+  string method = 8;
+}
+
+message EventsResponse {}
+
+message TrafficBatch {
+  repeated TrafficRecord records = 1;
+  // Records dropped on the node since the last batch (buffer full).
+  uint64 dropped = 2;
+}
+
+// One routed request (PLAN §5.10): no path, query, headers or bodies; the client address is
+// pseudonymized on the gateway (IPv4 /24, IPv6 /48).
+message TrafficRecord {
+  int64 at_ms = 1;
+  string tenant = 2;
+  string route = 3;
+  // API version name; empty for unversioned routes.
+  string version = 4;
+  string request_id = 5;
+  string method = 6;
+  uint32 status = 7;
+  uint64 duration_us = 8;
+  // "api_key", "oauth" or empty.
+  string auth = 9;
+  // API key id or OAuth client id.
+  string credential = 10;
+  // Pseudonymized client network, e.g. 203.0.113.0/24.
+  string client = 11;
+  // Target address that answered; empty if none did.
+  string upstream = 12;
+  // A tenant pinned to a data region: the record stays on the gateway; this copy (without
+  // credential, client, request id and target) only feeds the live metrics and is not stored.
+  bool regional = 13;
+}
+
+message Query {
+  uint64 id = 1;
+  string tenant = 2;
+  // "traffic", "security_events" or "erase_credential".
+  string kind = 3;
+  // JSON-encoded opngw_core::regional::QueryFilter.
+  bytes filter = 4;
+}
+
+message QueryAnswer {
+  uint64 id = 1;
+  // JSON: records (newest first) or, for an erasure, the number of records removed.
+  bytes payload = 2;
+  string error = 3;
+}
+
+message TrafficResponse {}
+
+message IntrospectionSecretRequest {
+  string secret_id = 1;
+}
+
+message IntrospectionSecretResponse {
+  string secret = 1;
+}
+
+message ListenerKeyRequest {
+  string id = 1;
+}
+
+message ListenerKeyResponse {
+  string key_pem = 1;
+}
+
+message CertifyRequest {
+  string csr_pem = 1;
+  // "" (default): client certificate for mTLS to targets (tenant CA). "node": the node's identity
+  // (infrastructure CA, URI SAN spiffe://opngw/<role>/<node id>) for node-to-node mTLS.
+  string purpose = 2;
+}
+
+message CertifyResponse {
+  // Leaf followed by the issuing intermediate (PEM).
+  string chain_pem = 1;
+}
+
+message SubscribeRequest {
+  uint64 known_version = 1;
+  string software_version = 2;
+  // Public keys this node signs identity headers with; the control plane distributes the keys of
+  // all nodes as JWKS (private keys never leave the node).
+  repeated IdentityKey identity_keys = 3;
+  // The node can rebuild snapshots from deltas against its active version. A node that fails to
+  // apply a delta subscribes again with false and gets the full snapshot.
+  bool accept_deltas = 4;
+  // Gateways: `host:port` of the edge listener for edge nodes. ":port" (or an unspecified host)
+  // means "the address I connect from".
+  string edge_address = 5;
+}
+
+message IdentityKey {
+  string kid = 1;
+  // Ed25519 public key, base64url without padding.
+  string x = 2;
+}
+
+message ConfigUpdate {
+  uint64 version = 1;
+  // JSON-encoded opngw_core::snapshot::RoutingSnapshot; the signature covers exactly these bytes.
+  // Empty when `delta` is set.
+  bytes snapshot = 2;
+  // Ed25519 signature of the full snapshot bytes by the control plane (also for deltas: it is
+  // verified over the rebuilt bytes).
+  bytes signature = 3;
+  // Instructions to rebuild the snapshot bytes from those of `delta.base_version`.
+  Delta delta = 4;
+}
+
+message Delta {
+  // Version the node runs; the delta only applies to exactly its bytes.
+  uint64 base_version = 1;
+  repeated DeltaOp ops = 2;
+}
+
+message DeltaOp {
+  oneof op {
+    DeltaCopy copy = 1;
+    bytes insert = 2;
+  }
+}
+
+message DeltaCopy {
+  uint64 offset = 1;
+  uint64 length = 2;
+}
+
+message ReportRequest {
+  uint64 version = 1;
+  // SHA-256 of the active snapshot bytes (drift detection).
+  bytes sha256 = 2;
+  bool ok = 3;
+  string error = 4;
+  string software_version = 5;
+}
+
+message ReportResponse {}

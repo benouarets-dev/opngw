@@ -1,0 +1,516 @@
+//! SQLite databases and their tokens (M19, ADR-0065). Tokens are stored as SHA-256 only; database
+//! nodes receive the same hashes.
+
+use std::collections::BTreeMap;
+
+use async_trait::async_trait;
+use time::OffsetDateTime;
+use uuid::Uuid;
+
+use super::sqlite::{append_audit, map_conflict, ts, uuid};
+use super::{SqliteStore, StoreError, StoreResult};
+use crate::audit::AuditEntry;
+use crate::clock;
+
+/// A database of a tenant.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostedDatabase {
+    pub id: Uuid,
+    pub tenant_id: Uuid,
+    /// Unique per tenant.
+    pub name: String,
+    /// Largest database file.
+    pub max_bytes: u64,
+    pub created_at: OffsetDateTime,
+    /// The last requested point-in-time restore: request id and time.
+    pub restore: Option<(Uuid, OffsetDateTime)>,
+}
+
+/// A token that may query a database (without the token itself).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DatabaseToken {
+    pub id: Uuid,
+    pub database_id: Uuid,
+    pub name: String,
+    pub created_at: OffsetDateTime,
+}
+
+/// The database of an application resource in one environment (it exists), and whether its
+/// token still exists.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppDatabase {
+    pub database_id: Uuid,
+    pub token_exists: bool,
+}
+
+/// Everything database nodes serve, at one version: each database with its token hashes.
+#[derive(Debug, Clone)]
+pub struct DatabaseState {
+    pub version: u64,
+    pub databases: Vec<(HostedDatabase, Vec<Vec<u8>>)>,
+}
+
+#[async_trait]
+pub trait DatabaseStore: Send + Sync + std::fmt::Debug {
+    /// A tenant's databases by name whose name contains `query` (any case), and how many match.
+    async fn databases(
+        &self,
+        tenant: Uuid,
+        query: &str,
+        offset: i64,
+        limit: i64,
+    ) -> StoreResult<(Vec<HostedDatabase>, i64)>;
+    async fn database(&self, tenant: Uuid, id: Uuid) -> StoreResult<Option<HostedDatabase>>;
+    /// Creates a database; `Conflict` if the tenant has one of this name.
+    async fn create_database(
+        &self,
+        database: &HostedDatabase,
+        audit: AuditEntry,
+    ) -> StoreResult<()>;
+    /// Removes a tenant's database with its tokens; database nodes delete its file.
+    async fn delete_database(&self, tenant: Uuid, id: Uuid, audit: AuditEntry) -> StoreResult<()>;
+    /// Requests a point-in-time restore of a tenant's database.
+    async fn request_database_restore(
+        &self,
+        tenant: Uuid,
+        id: Uuid,
+        restore: (Uuid, OffsetDateTime),
+        audit: AuditEntry,
+    ) -> StoreResult<()>;
+    /// The tokens of a database, by name.
+    async fn database_tokens(&self, database: Uuid) -> StoreResult<Vec<DatabaseToken>>;
+    async fn create_database_token(
+        &self,
+        token: &DatabaseToken,
+        hash: &[u8],
+        audit: AuditEntry,
+    ) -> StoreResult<()>;
+    async fn delete_database_token(
+        &self,
+        database: Uuid,
+        id: Uuid,
+        audit: AuditEntry,
+    ) -> StoreResult<()>;
+    /// The database of an application resource, if it still exists.
+    async fn app_database(
+        &self,
+        application: Uuid,
+        environment: &str,
+        resource: &str,
+    ) -> StoreResult<Option<AppDatabase>>;
+    /// Links a resource to a database (created when `new_database` is given, else
+    /// `token.database_id`) and a new token; the token it replaces is removed.
+    async fn bind_app_database(
+        &self,
+        (application, environment, resource): (Uuid, &str, &str),
+        new_database: Option<&HostedDatabase>,
+        token: &DatabaseToken,
+        hash: &[u8],
+        audit: AuditEntry,
+    ) -> StoreResult<()>;
+    /// Requests a point-in-time restore of an application's PostgreSQL resource.
+    async fn request_postgres_restore(
+        &self,
+        (application, environment, resource): (Uuid, &str, &str),
+        restore: (Uuid, OffsetDateTime),
+        audit: AuditEntry,
+    ) -> StoreResult<()>;
+    /// The last requested restores of an application's PostgreSQL resources:
+    /// `(environment, resource, id, time)`.
+    async fn postgres_restores(
+        &self,
+        application: Uuid,
+    ) -> StoreResult<Vec<(String, String, Uuid, OffsetDateTime)>>;
+    /// The version only (cheap check for changes).
+    async fn database_version(&self) -> StoreResult<u64>;
+    /// Every database with its token hashes, read consistently with their version.
+    async fn database_state(&self) -> StoreResult<DatabaseState>;
+}
+
+type DatabaseRow = (
+    String,
+    String,
+    String,
+    i64,
+    String,
+    Option<String>,
+    Option<String>,
+);
+
+fn database_row(
+    (id, tenant, name, max_bytes, created, restore_id, restore_at): DatabaseRow,
+) -> StoreResult<HostedDatabase> {
+    let restore = match (restore_id, restore_at) {
+        (Some(id), Some(at)) => Some((uuid(&id)?, ts(&at)?)),
+        _ => None,
+    };
+    Ok(HostedDatabase {
+        id: uuid(&id)?,
+        tenant_id: uuid(&tenant)?,
+        name,
+        max_bytes: u64::try_from(max_bytes)
+            .map_err(|_| StoreError::Corrupt(format!("max_bytes {max_bytes}")))?,
+        created_at: ts(&created)?,
+        restore,
+    })
+}
+
+fn version(raw: i64) -> StoreResult<u64> {
+    u64::try_from(raw).map_err(|_| StoreError::Corrupt(format!("database version {raw}")))
+}
+
+#[async_trait]
+impl DatabaseStore for SqliteStore {
+    async fn databases(
+        &self,
+        tenant: Uuid,
+        query: &str,
+        offset: i64,
+        limit: i64,
+    ) -> StoreResult<(Vec<HostedDatabase>, i64)> {
+        let rows: Vec<DatabaseRow> = sqlx::query_as(
+            "SELECT id, tenant_id, name, max_bytes, created_at, restore_id, restore_at FROM databases \
+             WHERE tenant_id = ? AND instr(lower(name), lower(?)) > 0 \
+             ORDER BY name LIMIT ? OFFSET ?",
+        )
+        .bind(tenant.to_string())
+        .bind(query)
+        .bind(limit)
+        .bind(offset)
+        .fetch_all(&self.pool)
+        .await?;
+        let total: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM databases WHERE tenant_id = ? AND instr(lower(name), lower(?)) > 0",
+        )
+        .bind(tenant.to_string())
+        .bind(query)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok((
+            rows.into_iter()
+                .map(database_row)
+                .collect::<StoreResult<_>>()?,
+            total,
+        ))
+    }
+
+    async fn database(&self, tenant: Uuid, id: Uuid) -> StoreResult<Option<HostedDatabase>> {
+        let row: Option<DatabaseRow> = sqlx::query_as(
+            "SELECT id, tenant_id, name, max_bytes, created_at, restore_id, restore_at FROM databases \
+             WHERE tenant_id = ? AND id = ?",
+        )
+        .bind(tenant.to_string())
+        .bind(id.to_string())
+        .fetch_optional(&self.pool)
+        .await?;
+        row.map(database_row).transpose()
+    }
+
+    async fn create_database(
+        &self,
+        database: &HostedDatabase,
+        audit: AuditEntry,
+    ) -> StoreResult<()> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        sqlx::query(
+            "INSERT INTO databases (id, tenant_id, name, max_bytes, created_at) \
+             VALUES (?, ?, ?, ?, ?)",
+        )
+        .bind(database.id.to_string())
+        .bind(database.tenant_id.to_string())
+        .bind(&database.name)
+        .bind(i64::try_from(database.max_bytes).unwrap_or(i64::MAX))
+        .bind(clock::format(database.created_at))
+        .execute(&mut *tx)
+        .await
+        .map_err(map_conflict)?;
+        append_audit(&mut tx, audit).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn delete_database(&self, tenant: Uuid, id: Uuid, audit: AuditEntry) -> StoreResult<()> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let removed = sqlx::query("DELETE FROM databases WHERE tenant_id = ? AND id = ?")
+            .bind(tenant.to_string())
+            .bind(id.to_string())
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+        if removed == 0 {
+            return Err(StoreError::NotFound);
+        }
+        append_audit(&mut tx, audit).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn request_database_restore(
+        &self,
+        tenant: Uuid,
+        id: Uuid,
+        (restore_id, at): (Uuid, OffsetDateTime),
+        audit: AuditEntry,
+    ) -> StoreResult<()> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let updated = sqlx::query(
+            "UPDATE databases SET restore_id = ?, restore_at = ? WHERE tenant_id = ? AND id = ?",
+        )
+        .bind(restore_id.to_string())
+        .bind(clock::format(at))
+        .bind(tenant.to_string())
+        .bind(id.to_string())
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        if updated == 0 {
+            return Err(StoreError::NotFound);
+        }
+        append_audit(&mut tx, audit).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn database_tokens(&self, database: Uuid) -> StoreResult<Vec<DatabaseToken>> {
+        let rows: Vec<(String, String, String)> = sqlx::query_as(
+            "SELECT id, name, created_at FROM database_tokens WHERE database_id = ? \
+             ORDER BY name, id",
+        )
+        .bind(database.to_string())
+        .fetch_all(&self.pool)
+        .await?;
+        rows.into_iter()
+            .map(|(id, name, created)| {
+                Ok(DatabaseToken {
+                    id: uuid(&id)?,
+                    database_id: database,
+                    name,
+                    created_at: ts(&created)?,
+                })
+            })
+            .collect()
+    }
+
+    async fn create_database_token(
+        &self,
+        token: &DatabaseToken,
+        hash: &[u8],
+        audit: AuditEntry,
+    ) -> StoreResult<()> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        sqlx::query(
+            "INSERT INTO database_tokens (id, database_id, name, token_hash, created_at) \
+             VALUES (?, ?, ?, ?, ?)",
+        )
+        .bind(token.id.to_string())
+        .bind(token.database_id.to_string())
+        .bind(&token.name)
+        .bind(hash)
+        .bind(clock::format(token.created_at))
+        .execute(&mut *tx)
+        .await
+        .map_err(map_conflict)?;
+        append_audit(&mut tx, audit).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn delete_database_token(
+        &self,
+        database: Uuid,
+        id: Uuid,
+        audit: AuditEntry,
+    ) -> StoreResult<()> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let removed = sqlx::query("DELETE FROM database_tokens WHERE database_id = ? AND id = ?")
+            .bind(database.to_string())
+            .bind(id.to_string())
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+        if removed == 0 {
+            return Err(StoreError::NotFound);
+        }
+        append_audit(&mut tx, audit).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn app_database(
+        &self,
+        application: Uuid,
+        environment: &str,
+        resource: &str,
+    ) -> StoreResult<Option<AppDatabase>> {
+        let row: Option<(String, Option<String>)> = sqlx::query_as(
+            "SELECT d.id, t.id FROM application_databases ad \
+             JOIN databases d ON d.id = ad.database_id \
+             LEFT JOIN database_tokens t ON t.id = ad.token_id \
+             WHERE ad.application_id = ? AND ad.environment = ? AND ad.resource = ?",
+        )
+        .bind(application.to_string())
+        .bind(environment)
+        .bind(resource)
+        .fetch_optional(&self.pool)
+        .await?;
+        row.map(|(id, token)| {
+            Ok(AppDatabase {
+                database_id: uuid(&id)?,
+                token_exists: token.is_some(),
+            })
+        })
+        .transpose()
+    }
+
+    async fn bind_app_database(
+        &self,
+        (application, environment, resource): (Uuid, &str, &str),
+        new_database: Option<&HostedDatabase>,
+        token: &DatabaseToken,
+        hash: &[u8],
+        audit: AuditEntry,
+    ) -> StoreResult<()> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        if let Some(database) = new_database {
+            sqlx::query(
+                "INSERT INTO databases (id, tenant_id, name, max_bytes, created_at) \
+                 VALUES (?, ?, ?, ?, ?)",
+            )
+            .bind(database.id.to_string())
+            .bind(database.tenant_id.to_string())
+            .bind(&database.name)
+            .bind(i64::try_from(database.max_bytes).unwrap_or(i64::MAX))
+            .bind(clock::format(database.created_at))
+            .execute(&mut *tx)
+            .await
+            .map_err(map_conflict)?;
+        }
+        let previous: Option<String> = sqlx::query_scalar(
+            "SELECT token_id FROM application_databases \
+             WHERE application_id = ? AND environment = ? AND resource = ?",
+        )
+        .bind(application.to_string())
+        .bind(environment)
+        .bind(resource)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if let Some(previous) = previous {
+            sqlx::query("DELETE FROM database_tokens WHERE id = ?")
+                .bind(previous)
+                .execute(&mut *tx)
+                .await?;
+        }
+        sqlx::query(
+            "INSERT INTO database_tokens (id, database_id, name, token_hash, created_at) \
+             VALUES (?, ?, ?, ?, ?)",
+        )
+        .bind(token.id.to_string())
+        .bind(token.database_id.to_string())
+        .bind(&token.name)
+        .bind(hash)
+        .bind(clock::format(token.created_at))
+        .execute(&mut *tx)
+        .await
+        .map_err(map_conflict)?;
+        sqlx::query(
+            "INSERT INTO application_databases (application_id, environment, resource, \
+             database_id, token_id) VALUES (?, ?, ?, ?, ?) \
+             ON CONFLICT (application_id, environment, resource) \
+             DO UPDATE SET database_id = excluded.database_id, token_id = excluded.token_id",
+        )
+        .bind(application.to_string())
+        .bind(environment)
+        .bind(resource)
+        .bind(token.database_id.to_string())
+        .bind(token.id.to_string())
+        .execute(&mut *tx)
+        .await?;
+        append_audit(&mut tx, audit).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn request_postgres_restore(
+        &self,
+        (application, environment, resource): (Uuid, &str, &str),
+        (id, at): (Uuid, OffsetDateTime),
+        audit: AuditEntry,
+    ) -> StoreResult<()> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        sqlx::query(
+            "INSERT INTO application_postgres_restores (application_id, environment, resource, \
+             restore_id, restore_at) VALUES (?, ?, ?, ?, ?) \
+             ON CONFLICT (application_id, environment, resource) \
+             DO UPDATE SET restore_id = excluded.restore_id, restore_at = excluded.restore_at",
+        )
+        .bind(application.to_string())
+        .bind(environment)
+        .bind(resource)
+        .bind(id.to_string())
+        .bind(clock::format(at))
+        .execute(&mut *tx)
+        .await
+        .map_err(map_conflict)?;
+        append_audit(&mut tx, audit).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn postgres_restores(
+        &self,
+        application: Uuid,
+    ) -> StoreResult<Vec<(String, String, Uuid, OffsetDateTime)>> {
+        let rows: Vec<(String, String, String, String)> = sqlx::query_as(
+            "SELECT environment, resource, restore_id, restore_at \
+             FROM application_postgres_restores WHERE application_id = ?",
+        )
+        .bind(application.to_string())
+        .fetch_all(&self.pool)
+        .await?;
+        rows.into_iter()
+            .map(|(environment, resource, id, at)| {
+                Ok((environment, resource, uuid(&id)?, ts(&at)?))
+            })
+            .collect()
+    }
+
+    async fn database_version(&self) -> StoreResult<u64> {
+        let raw: i64 = sqlx::query_scalar("SELECT version FROM database_version WHERE id = 1")
+            .fetch_one(&self.pool)
+            .await?;
+        version(raw)
+    }
+
+    async fn database_state(&self) -> StoreResult<DatabaseState> {
+        // One transaction: the version matches the rows read.
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let raw: i64 = sqlx::query_scalar("SELECT version FROM database_version WHERE id = 1")
+            .fetch_one(&mut *tx)
+            .await?;
+        let rows: Vec<DatabaseRow> = sqlx::query_as(
+            "SELECT id, tenant_id, name, max_bytes, created_at, restore_id, restore_at FROM databases ORDER BY id",
+        )
+        .fetch_all(&mut *tx)
+        .await?;
+        let hashes: Vec<(String, Vec<u8>)> =
+            sqlx::query_as("SELECT database_id, token_hash FROM database_tokens")
+                .fetch_all(&mut *tx)
+                .await?;
+        tx.commit().await?;
+        let mut by_database: BTreeMap<String, Vec<Vec<u8>>> = BTreeMap::new();
+        for (database, hash) in hashes {
+            by_database.entry(database).or_default().push(hash);
+        }
+        let databases = rows
+            .into_iter()
+            .map(|row| {
+                let hashes = by_database.remove(&row.0).unwrap_or_default();
+                Ok((database_row(row)?, hashes))
+            })
+            .collect::<StoreResult<_>>()?;
+        Ok(DatabaseState {
+            version: version(raw)?,
+            databases,
+        })
+    }
+}

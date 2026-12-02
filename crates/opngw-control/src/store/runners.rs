@@ -1,0 +1,237 @@
+//! Desired and reported state of runner nodes (M18, ADR-0053).
+
+use async_trait::async_trait;
+use opngw_core::workload::Workload;
+use sqlx::FromRow;
+use time::OffsetDateTime;
+use uuid::Uuid;
+
+use super::sqlite::{ts, uuid};
+use super::{SqliteStore, StoreError, StoreResult};
+use crate::clock;
+
+/// What a runner reported about one container.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContainerState {
+    pub node_id: Uuid,
+    pub workload_id: String,
+    pub replica: u32,
+    /// `pulling`, `starting`, `running`, `healthy`, `unhealthy`, `exited` or `failed`.
+    pub state: String,
+    /// Fingerprint of the workload the container was created from.
+    pub fingerprint: String,
+    /// Published `host:port` on the runner's private address.
+    pub address: Option<String>,
+    pub exit_code: Option<i64>,
+    pub message: Option<String>,
+    pub updated_at: OffsetDateTime,
+}
+
+#[async_trait]
+pub trait RunnerStore: Send + Sync + std::fmt::Debug {
+    /// The version and the workloads assigned to a runner, by id.
+    async fn assignment(&self, node: Uuid) -> StoreResult<(u64, Vec<Workload>)>;
+    /// Replaces the workloads of one application environment on a runner and increases the
+    /// runner's version; an empty list removes them. Returns the new version.
+    async fn assign(
+        &self,
+        node: Uuid,
+        tenant: Uuid,
+        application: Uuid,
+        environment: &str,
+        workloads: &[Workload],
+    ) -> StoreResult<u64>;
+    /// A workload assigned to this runner (the runner asks for its secrets).
+    async fn assigned_workload(&self, node: Uuid, id: &str) -> StoreResult<Option<Workload>>;
+    /// Replaces everything the runner reported, and records the version it applied.
+    async fn report_containers(
+        &self,
+        node: Uuid,
+        version: u64,
+        error: Option<&str>,
+        containers: &[ContainerState],
+    ) -> StoreResult<()>;
+    /// Reported containers of an application's workloads, by workload and replica.
+    async fn application_containers(&self, application: Uuid) -> StoreResult<Vec<ContainerState>>;
+}
+
+#[derive(FromRow)]
+struct ContainerRow {
+    node_id: String,
+    workload_id: String,
+    replica: i64,
+    state: String,
+    fingerprint: String,
+    address: Option<String>,
+    exit_code: Option<i64>,
+    message: Option<String>,
+    updated_at: String,
+}
+
+impl ContainerRow {
+    fn into_state(self) -> StoreResult<ContainerState> {
+        Ok(ContainerState {
+            node_id: uuid(&self.node_id)?,
+            workload_id: self.workload_id,
+            replica: u32::try_from(self.replica)
+                .map_err(|_| StoreError::Corrupt(format!("replica {}", self.replica)))?,
+            state: self.state,
+            fingerprint: self.fingerprint,
+            address: self.address,
+            exit_code: self.exit_code,
+            message: self.message,
+            updated_at: ts(&self.updated_at)?,
+        })
+    }
+}
+
+fn version(value: i64) -> StoreResult<u64> {
+    u64::try_from(value).map_err(|_| StoreError::Corrupt(format!("assignment version {value}")))
+}
+
+#[async_trait]
+impl RunnerStore for SqliteStore {
+    async fn assignment(&self, node: Uuid) -> StoreResult<(u64, Vec<Workload>)> {
+        let current: Option<i64> = sqlx::query_scalar(
+            "SELECT assignment_version FROM nodes WHERE id = ? AND role = 'runner'",
+        )
+        .bind(node.to_string())
+        .fetch_optional(&self.pool)
+        .await?;
+        let current = version(current.ok_or(StoreError::NotFound)?)?;
+        let specs: Vec<String> =
+            sqlx::query_scalar("SELECT spec FROM runner_workloads WHERE node_id = ? ORDER BY id")
+                .bind(node.to_string())
+                .fetch_all(&self.pool)
+                .await?;
+        let workloads = specs
+            .iter()
+            .map(|spec| {
+                serde_json::from_str(spec)
+                    .map_err(|e| StoreError::Corrupt(format!("workload: {e}")))
+            })
+            .collect::<StoreResult<_>>()?;
+        Ok((current, workloads))
+    }
+
+    async fn assign(
+        &self,
+        node: Uuid,
+        tenant: Uuid,
+        application: Uuid,
+        environment: &str,
+        workloads: &[Workload],
+    ) -> StoreResult<u64> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let next: Option<i64> = sqlx::query_scalar(
+            "UPDATE nodes SET assignment_version = assignment_version + 1 \
+             WHERE id = ? AND role = 'runner' RETURNING assignment_version",
+        )
+        .bind(node.to_string())
+        .fetch_optional(&mut *tx)
+        .await?;
+        let next = version(next.ok_or(StoreError::NotFound)?)?;
+        sqlx::query(
+            "DELETE FROM runner_workloads WHERE node_id = ? AND application_id = ? \
+             AND environment = ?",
+        )
+        .bind(node.to_string())
+        .bind(application.to_string())
+        .bind(environment)
+        .execute(&mut *tx)
+        .await?;
+        let now = clock::format(clock::now());
+        for workload in workloads {
+            let spec = serde_json::to_string(workload)
+                .map_err(|e| StoreError::Corrupt(format!("workload: {e}")))?;
+            sqlx::query(
+                "INSERT INTO runner_workloads (id, node_id, tenant_id, application_id, \
+                 environment, spec, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            )
+            .bind(&workload.id)
+            .bind(node.to_string())
+            .bind(tenant.to_string())
+            .bind(application.to_string())
+            .bind(environment)
+            .bind(spec)
+            .bind(&now)
+            .execute(&mut *tx)
+            .await
+            .map_err(super::sqlite::map_conflict)?;
+        }
+        tx.commit().await?;
+        Ok(next)
+    }
+
+    async fn assigned_workload(&self, node: Uuid, id: &str) -> StoreResult<Option<Workload>> {
+        let spec: Option<String> =
+            sqlx::query_scalar("SELECT spec FROM runner_workloads WHERE node_id = ? AND id = ?")
+                .bind(node.to_string())
+                .bind(id)
+                .fetch_optional(&self.pool)
+                .await?;
+        spec.map(|spec| {
+            serde_json::from_str(&spec).map_err(|e| StoreError::Corrupt(format!("workload: {e}")))
+        })
+        .transpose()
+    }
+
+    async fn report_containers(
+        &self,
+        node: Uuid,
+        version: u64,
+        error: Option<&str>,
+        containers: &[ContainerState],
+    ) -> StoreResult<()> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let now = clock::format(clock::now());
+        sqlx::query(
+            "UPDATE nodes SET reported_version = ?, report_ok = ?, report_error = ?, \
+             last_seen_at = ? WHERE id = ?",
+        )
+        .bind(i64::try_from(version).unwrap_or(i64::MAX))
+        .bind(error.is_none())
+        .bind(error)
+        .bind(&now)
+        .bind(node.to_string())
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query("DELETE FROM runner_containers WHERE node_id = ?")
+            .bind(node.to_string())
+            .execute(&mut *tx)
+            .await?;
+        for c in containers {
+            sqlx::query(
+                "INSERT OR REPLACE INTO runner_containers (node_id, workload_id, replica, state, \
+                 fingerprint, address, exit_code, message, updated_at) \
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            )
+            .bind(node.to_string())
+            .bind(&c.workload_id)
+            .bind(i64::from(c.replica))
+            .bind(&c.state)
+            .bind(&c.fingerprint)
+            .bind(c.address.as_deref())
+            .bind(c.exit_code)
+            .bind(c.message.as_deref())
+            .bind(&now)
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn application_containers(&self, application: Uuid) -> StoreResult<Vec<ContainerState>> {
+        let rows: Vec<ContainerRow> = sqlx::query_as(
+            "SELECT c.node_id, c.workload_id, c.replica, c.state, c.fingerprint, c.address, \
+             c.exit_code, c.message, c.updated_at FROM runner_containers c \
+             JOIN runner_workloads w ON w.id = c.workload_id AND w.node_id = c.node_id \
+             WHERE w.application_id = ? ORDER BY c.workload_id, c.replica",
+        )
+        .bind(application.to_string())
+        .fetch_all(&self.pool)
+        .await?;
+        rows.into_iter().map(ContainerRow::into_state).collect()
+    }
+}

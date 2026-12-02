@@ -1,0 +1,2 @@
+# systemd-sysusers: system user of all opngw services.
+u opngw - "opngw services" /var/lib/opngw /usr/sbin/nologin

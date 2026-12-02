@@ -1,0 +1,51 @@
+[Unit]
+Description=opngw control plane (management and sync API)
+Documentation=https://github.com/benouarets-dev/opngw
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=exec
+User=opngw
+Group=opngw
+ExecStart=/usr/bin/opngw-control --config /etc/opngw/control.toml
+Restart=on-failure
+RestartSec=2s
+# Secrets such as OPNGW_SETUP_KEY (mode 0600, root-owned).
+EnvironmentFile=-/etc/opngw/control.env
+StateDirectory=opngw/control
+StateDirectoryMode=0700
+ConfigurationDirectory=opngw
+WorkingDirectory=/var/lib/opngw/control
+LimitNOFILE=1048576
+TimeoutStopSec=40s
+
+# Hardening (PLAN §6.2): own user, read-only system, no privilege escalation.
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+ProcSubset=pid
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RemoveIPC=yes
+UMask=0077
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+CapabilityBoundingSet=
+
+[Install]
+WantedBy=multi-user.target

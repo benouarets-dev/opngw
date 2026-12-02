@@ -1,0 +1,27 @@
+public_origin = "http://localhost:3000"
+signing_key = "/var/lib/opngw/sync-signing.pk8"
+[listener]
+address = "127.0.0.1:8080"
+[database]
+url = "sqlite:///var/lib/opngw/control.db"
+[pki]
+master_key = "/var/lib/opngw/pki-master.key"
+auto_setup = true
+[sync]
+address = "0.0.0.0:8444"
+names = ["control"]
+ca_out = "/shared/sync-ca.pem"
+[[setup_key]]
+name = "gateways eu"
+role = "gateway"
+region = "eu"
+secret_env = "OPNGW_SETUP_KEY_EU"
+[[setup_key]]
+name = "gateways us"
+role = "gateway"
+region = "us"
+secret_env = "OPNGW_SETUP_KEY_US"
+[[setup_key]]
+name = "edges"
+role = "edge"
+secret_env = "OPNGW_SETUP_KEY_EDGE"

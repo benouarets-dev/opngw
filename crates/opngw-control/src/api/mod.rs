@@ -1,0 +1,1115 @@
+//! Management API (REST/JSON, OpenAPI 3.1). The preferred endpoint form is `/api/…?api-version=1`;
+//! `/api/v1/…` remains available for compatibility during the migration.
+
+mod account;
+mod acme;
+mod applications;
+mod github;
+mod hosting;
+pub(crate) use config::republish;
+mod cache;
+mod config;
+mod databases;
+mod declarative;
+mod discovery;
+mod dns;
+mod domains;
+mod exports;
+mod firewall;
+mod import;
+mod infrastructure;
+mod live;
+pub mod login;
+mod metering;
+mod nodes;
+mod organizations;
+mod pki;
+mod platform;
+mod portal;
+mod privacy;
+mod realm_attributes;
+mod realm_federation;
+mod realm_orgs;
+mod realms;
+mod retention;
+mod scim;
+mod scripts;
+mod secrets;
+mod simulate;
+mod sso;
+mod storage;
+mod tokens;
+mod traffic;
+mod transfer;
+mod versions;
+
+pub(crate) use pki::{TENANT_CA, authority, create_authorities, revocation, revocation_urls};
+
+use std::sync::{Arc, Mutex};
+
+use axum::Router;
+use axum::extract::{DefaultBodyLimit, FromRequestParts, Request, State};
+use axum::http::{HeaderValue, Method, StatusCode, header, request::Parts};
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{delete, get, post, put};
+use serde::Serialize;
+use time::Duration;
+use utoipa::{OpenApi, ToSchema};
+use webauthn_rs::Webauthn;
+
+use crate::auth::{self, Ceremonies};
+use crate::clock;
+use crate::config::SessionConfig;
+use crate::domain::{Actor, Permission, Scope, Surface};
+use crate::store::{
+    AcmeServerStore, AcmeStore, ConfigStore, InfrastructureStore, PkiStore, SecretStore, SsoStore,
+    Store, StoreError,
+};
+use crate::sync::{Signer, SyncHub};
+use opngw_pki::vault::Vault;
+
+/// Shared state of all handlers.
+#[derive(Debug)]
+pub struct AppState {
+    /// Persistence of accounts, organizations and audit log.
+    pub store: Arc<dyn Store>,
+    /// Persistence of the gateway configuration.
+    pub config: Arc<dyn ConfigStore>,
+    /// Signs configuration snapshots.
+    pub signer: Arc<Signer>,
+    /// Distributes new snapshots to the sync API subscribers.
+    pub hub: Arc<SyncHub>,
+    /// Persistence of the PKI.
+    pub pki: Arc<dyn PkiStore>,
+    /// Persistence of the ACME client.
+    pub acme: Arc<dyn AcmeStore>,
+    /// Persistence of infrastructure providers and their sealed credentials.
+    pub infrastructure: Arc<dyn InfrastructureStore>,
+    /// Persistence of platform-wide encrypted secrets.
+    pub secrets: Arc<dyn SecretStore>,
+    /// Hosted applications (M18).
+    pub applications: Arc<dyn crate::store::ApplicationStore>,
+    /// Registries for builds of hosted applications; `None`: no builds (ADR-0058).
+    pub hosting_config: Option<crate::config::HostingConfig>,
+    /// GitHub App and its installations (ADR-0059).
+    pub github: Arc<dyn crate::store::GitHubStore>,
+    /// Application secrets and deployments (M18).
+    pub hosting: Arc<dyn crate::store::HostingStore>,
+    /// Desired and reported state of runner nodes (M18).
+    pub runners: Arc<dyn crate::store::RunnerStore>,
+    /// Wakes connected runners when their assignment changes.
+    pub runner_hub: Arc<crate::runner::RunnerHub>,
+    /// Buckets and access keys of the object storage (M19).
+    pub storage: Arc<dyn crate::store::StorageStore>,
+    /// Wakes connected storage nodes when buckets or keys change.
+    pub storage_hub: Arc<crate::storage::StorageHub>,
+    /// SQLite databases and their tokens (M19).
+    pub databases: Arc<dyn crate::store::DatabaseStore>,
+    /// Rows of tenants for export and import (ADR-0071).
+    pub transfer: Arc<dyn crate::store::TransferStore>,
+    /// Where exports and uploaded imports are written (next to the database).
+    pub transfer_dir: std::path::PathBuf,
+    /// Wakes connected database nodes when databases or tokens change.
+    pub database_hub: Arc<crate::databases::DatabaseHub>,
+    /// Wakes the ACME issuer after a new request.
+    pub acme_wake: Arc<tokio::sync::Notify>,
+    /// Whether an `[acme]` section is configured.
+    pub acme_enabled: bool,
+    /// URL prefixes allowed for webhook DNS providers (`[acme] dns_webhooks`, normalized).
+    pub dns_webhooks: Vec<String>,
+    /// Persistence of console SSO.
+    pub sso: Arc<dyn SsoStore>,
+    /// Persistence of user directories.
+    pub realms: Arc<dyn crate::store::RealmStore>,
+    /// Persistence of organizations and roles of user directories.
+    pub realm_orgs: Arc<dyn crate::store::RealmOrgStore>,
+    /// Directory profile schemas and values.
+    pub realm_attributes: Arc<dyn crate::store::RealmAttributeStore>,
+    /// External providers of user directories.
+    pub realm_federation: Arc<dyn crate::store::RealmFederationStore>,
+    /// Pending passkey ceremonies of user directories.
+    pub realm_ceremonies: login::Ceremonies,
+    /// Sign-in pages of user directories.
+    pub login: login::LoginSettings,
+    /// Sends mails to people of user directories; `None` without `[mail]`.
+    pub mail: Option<crate::mail::Mailer>,
+    /// Persistence of SCIM provisioning.
+    pub scim: Arc<dyn crate::store::ScimStore>,
+    /// HTTP client for identity providers.
+    pub oidc: crate::sso::oidc::Client,
+    /// TXT lookups for domain verification (ADR-0043).
+    pub dns: Arc<dyn crate::domains::TxtLookup>,
+    /// Persistence of the internal ACME server.
+    pub acme_server: Arc<dyn AcmeServerStore>,
+    /// Seals CA keys; `None` if the PKI is not configured.
+    pub vault: Option<Arc<Vault>>,
+    /// Base URL for CRL distribution points.
+    pub pki_public_url: Option<String>,
+    /// WebAuthn relying party.
+    pub webauthn: Webauthn,
+    /// Pending WebAuthn ceremonies.
+    pub ceremonies: Ceremonies,
+    /// One-time setup token while the installation has no users.
+    pub setup_token: Mutex<Option<String>>,
+    /// Origin of the console this surface serves (CSRF check, SSO callback).
+    pub origin: String,
+    /// Origin of the tenant console (invitation links point there).
+    pub tenant_origin: String,
+    /// Which console this state serves (ADR-0017).
+    pub surface: Surface,
+    /// Session lifetimes.
+    pub sessions: SessionConfig,
+}
+
+pub(crate) type AppStateRef = Arc<AppState>;
+
+/// Error response: `{"error": "<code>", "message": "<text>"}`.
+#[derive(Debug)]
+pub struct ApiError {
+    status: StatusCode,
+    code: &'static str,
+    message: String,
+}
+
+#[derive(Serialize, ToSchema)]
+struct ErrorBody {
+    /// Machine-readable code.
+    error: &'static str,
+    /// Human-readable message.
+    message: String,
+}
+
+impl ApiError {
+    pub(crate) fn new(status: StatusCode, code: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            status,
+            code,
+            message: message.into(),
+        }
+    }
+    fn bad_request(message: impl Into<String>) -> Self {
+        Self::new(StatusCode::BAD_REQUEST, "bad_request", message)
+    }
+    /// Prefixes the message with the place in a document it refers to, e.g. `routes[2]`.
+    fn at(mut self, place: impl std::fmt::Display) -> Self {
+        self.message = format!("{place}: {}", self.message);
+        self
+    }
+    fn unauthorized() -> Self {
+        Self::new(StatusCode::UNAUTHORIZED, "unauthorized", "sign-in required")
+    }
+    fn forbidden() -> Self {
+        Self::new(StatusCode::FORBIDDEN, "forbidden", "missing permission")
+    }
+    fn not_found() -> Self {
+        Self::new(StatusCode::NOT_FOUND, "not_found", "not found")
+    }
+    fn sign_in_failed() -> Self {
+        Self::new(StatusCode::UNAUTHORIZED, "sign_in_failed", "sign-in failed")
+    }
+    /// Logs an unexpected failure and answers 500 without details.
+    fn internal(err: &dyn std::fmt::Display) -> Self {
+        tracing::error!(error = %err, "internal failure");
+        Self::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal",
+            "internal error",
+        )
+    }
+    fn unavailable(message: impl Into<String>) -> Self {
+        Self::new(StatusCode::SERVICE_UNAVAILABLE, "unavailable", message)
+    }
+}
+
+impl From<StoreError> for ApiError {
+    fn from(err: StoreError) -> Self {
+        match err {
+            StoreError::Conflict => Self::new(StatusCode::CONFLICT, "conflict", "already exists"),
+            StoreError::NotFound => Self::not_found(),
+            StoreError::Rejected(message) => {
+                Self::new(StatusCode::UNPROCESSABLE_ENTITY, "rejected", message)
+            }
+            StoreError::Invalid(message) => {
+                Self::new(StatusCode::UNPROCESSABLE_ENTITY, "invalid", message)
+            }
+            StoreError::Database(_) | StoreError::Corrupt(_) => {
+                tracing::error!(error = %err, "store failure");
+                Self::new(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "internal",
+                    "internal error",
+                )
+            }
+        }
+    }
+}
+
+impl From<webauthn_rs::prelude::WebauthnError> for ApiError {
+    fn from(err: webauthn_rs::prelude::WebauthnError) -> Self {
+        tracing::info!(error = %err, "webauthn ceremony rejected");
+        Self::new(
+            StatusCode::BAD_REQUEST,
+            "webauthn",
+            "the passkey ceremony failed",
+        )
+    }
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        let body = ErrorBody {
+            error: self.code,
+            message: self.message,
+        };
+        (self.status, axum::Json(body)).into_response()
+    }
+}
+
+/// Result type of handlers.
+type ApiResult<T> = Result<T, ApiError>;
+
+/// The signed-in user, resolved from the session cookie.
+#[derive(Debug)]
+pub struct Authed {
+    /// User with memberships.
+    pub actor: Actor,
+    /// Hash of the session token.
+    pub token_hash: Vec<u8>,
+}
+
+impl Authed {
+    /// Fails with 403 unless the actor holds the permission.
+    fn require(&self, permission: Permission, scope: Scope) -> ApiResult<()> {
+        if self.actor.can(permission, scope) {
+            Ok(())
+        } else {
+            Err(ApiError::forbidden())
+        }
+    }
+}
+
+impl FromRequestParts<AppStateRef> for Authed {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(parts: &mut Parts, state: &AppStateRef) -> Result<Self, ApiError> {
+        if let Some(bearer) = parts
+            .headers
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.strip_prefix("Bearer "))
+        {
+            return tokens::authenticate(state, parts.uri.path(), bearer.trim()).await;
+        }
+        let secret = parts
+            .headers
+            .get_all(header::COOKIE)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .find_map(auth::session_from_cookie_header)
+            .ok_or_else(ApiError::unauthorized)?;
+        let token_hash = auth::hash_token(secret);
+        let session = state
+            .store
+            .session(&token_hash)
+            .await?
+            .ok_or_else(ApiError::unauthorized)?;
+        let now = clock::now();
+        let (_, idle) = state.sessions.limits(session.persistent);
+        // A session is only valid on the surface it was created on (ADR-0017).
+        if session.surface != state.surface {
+            return Err(ApiError::unauthorized());
+        }
+        if session.expires_at <= now || session.last_seen_at + idle <= now {
+            state.store.delete_session(&token_hash).await?;
+            return Err(ApiError::unauthorized());
+        }
+        if now - session.last_seen_at > Duration::minutes(1) {
+            state.store.touch_session(&token_hash, now).await?;
+        }
+        let (user, orgs, tenants) = state
+            .store
+            .user_with_memberships(session.user_id)
+            .await?
+            .ok_or_else(ApiError::unauthorized)?;
+        Ok(Self {
+            actor: Actor {
+                platform: state.surface == Surface::Platform,
+                user,
+                orgs,
+                tenants,
+                grant: None,
+            },
+            token_hash,
+        })
+    }
+}
+
+/// Rejects state-changing requests and WebSocket upgrades (browsers send cookies with cross-site
+/// upgrades) whose `Origin` is not the console (CSRF, in addition to `SameSite=Strict`), and marks
+/// every response as not cacheable. Requests with a bearer token carry no ambient credential, so
+/// they need no origin.
+async fn guard(State(state): State<AppStateRef>, request: Request, next: Next) -> Response {
+    let websocket = request
+        .headers()
+        .get(header::UPGRADE)
+        .is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"websocket"));
+    let safe = (matches!(
+        *request.method(),
+        Method::GET | Method::HEAD | Method::OPTIONS
+    ) && !websocket)
+        || request
+            .headers()
+            .get(header::AUTHORIZATION)
+            .is_some_and(|v| v.as_bytes().starts_with(b"Bearer "));
+    let origin_ok = request
+        .headers()
+        .get(header::ORIGIN)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|o| o == state.origin);
+    let mut response = if safe || origin_ok {
+        next.run(request).await
+    } else {
+        ApiError::new(
+            StatusCode::FORBIDDEN,
+            "csrf",
+            "cross-origin request rejected",
+        )
+        .into_response()
+    };
+    let headers = response.headers_mut();
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    response
+}
+
+/// Requires an explicit management API version on the versionless `/api` surface.
+async fn require_api_version(request: Request, next: Next) -> Response {
+    let versions = request
+        .uri()
+        .query()
+        .into_iter()
+        .flat_map(|query| url::form_urlencoded::parse(query.as_bytes()))
+        .filter(|(key, _)| key == "api-version")
+        .map(|(_, value)| value.into_owned())
+        .collect::<Vec<_>>();
+    if versions.as_slice() != ["1"] {
+        return ApiError::bad_request(
+            "provide exactly one supported api-version query parameter (1)",
+        )
+        .into_response();
+    }
+    next.run(request).await
+}
+
+/// OpenAPI document of the management API.
+#[derive(Debug, OpenApi)]
+#[openapi(
+    info(title = "opngw management API", version = "1", license(name = "AGPL-3.0-only")),
+    paths(
+        account::setup_status, account::setup_start, account::setup_finish,
+        account::login_start, account::login_finish, account::logout, account::logout_everywhere,
+        account::sessions, account::revoke_session,
+        account::me, account::passkeys, account::passkey_start, account::passkey_finish,
+        account::passkey_delete, account::generate_recovery_codes, account::recovery_status,
+        account::recovery_login, tokens::list, tokens::create, tokens::revoke, tokens::current,
+        organizations::list, organizations::create, organizations::get, organizations::rename,
+        organizations::tenants, organizations::create_tenant, organizations::regions,
+        domains::list, domains::add, domains::verify, domains::set_home, domains::remove,
+        organizations::set_region,
+        organizations::members, organizations::set_member, organizations::remove_member,
+        organizations::tenant_members, organizations::set_tenant_member,
+        organizations::remove_tenant_member,
+        organizations::invite, organizations::invitations,
+        organizations::invitation_preview, organizations::invitation_start,
+        organizations::invitation_finish, organizations::invitation_accept,
+        organizations::org_audit, organizations::tenant_audit, organizations::verify_audit,
+        organizations::export_audit, organizations::export_tenant_audit,
+        config::pools, config::create_pool, config::update_pool, config::delete_pool,
+        config::apis, config::create_api, config::delete_api, config::set_api_schema,
+        versions::create_version, versions::update_version, versions::delete_version,
+        versions::set_version_schema, versions::delete_version_schema, versions::usage,
+        import::import,
+        config::delete_api_schema,
+        config::routes, config::create_route, config::update_route, config::set_route_crs, config::delete_route,
+        cache::purge,
+        metering::summary, metering::export,
+        portal::get_settings, portal::update_settings, portal::catalog, portal::openapi_spec,
+        portal::list_keys, portal::create_key, portal::delete_key,
+        dns::list_zones, dns::get_zone, dns::create_zone, dns::delete_zone,
+        dns::create_record, dns::update_record, dns::delete_record,
+        config::deployments, config::deploy, config::rollback, config::rollout,
+        config::changes, config::discard, declarative::export, declarative::apply,
+        config::nodes, config::create_node, config::delete_node, config::sync_info,
+        config::rollout_status, config::promote_rollout,
+        nodes::setup_keys, nodes::create_setup_key, nodes::revoke_setup_key, nodes::approve_node,
+        nodes::rotate_node,
+        config::api_keys, config::create_api_key, config::rotate_api_key, config::delete_api_key,
+        config::directories, config::create_directory, config::update_directory, config::delete_directory,
+        platform::admins, platform::grant, platform::revoke, platform::transfer,
+        privacy::export_me, privacy::erase_me, privacy::export_user, privacy::erase_user,
+        privacy::erase_credential,
+        sso::platform_idp, sso::save_platform_idp, sso::delete_platform_idp, sso::bind_platform,
+        sso::unbind_platform, sso::tenant_idp, sso::group_roles, sso::set_group_roles,
+        scim::view, scim::create_token, scim::delete_token,
+        realms::list, realms::create, realms::read, realms::update, realms::remove,
+        realms::verify_domain, realms::rotate_key, realms::branding, realms::set_asset,
+        realms::delete_asset, realms::clients, realms::client, realms::create_client,
+        realms::update_client, realms::delete_client, realms::new_secret, realms::client_branding,
+        realms::users, realms::user, realms::update_user, realm_orgs::roles, realm_orgs::create_role, realm_orgs::update_role, realm_orgs::delete_role,
+        realm_attributes::list, realm_attributes::save, realm_attributes::remove,
+        realm_attributes::values, realm_attributes::set_values,
+        realm_federation::list, realm_federation::create, realm_federation::remove,
+        realm_federation::links, realm_federation::link, realm_federation::unlink,
+        realm_orgs::user_roles, realm_orgs::set_user_roles, realm_orgs::groups,
+        realm_orgs::create_group, realm_orgs::delete_group, realm_orgs::user_groups,
+        realm_orgs::set_user_groups, realm_orgs::organizations,
+        realm_orgs::create_organization, realm_orgs::organization, realm_orgs::update_organization,
+        realm_orgs::delete_organization, realm_orgs::members, realm_orgs::set_member,
+        realm_orgs::remove_member, realms::sign_out_user, realms::export_user, realms::recover_user, realms::remove_totp,
+        realms::delete_user, realms::invitations, realms::invite, realms::withdraw, sso::save_tenant_idp, sso::delete_tenant_idp,
+        sso::bind_tenant, sso::unbind_tenant, sso::finish, sso::finish_saml,
+        pki::status, pki::setup, pki::root_offline, pki::root_online, pki::ca_pem, pki::crl, pki::ocsp_post, pki::ocsp_get, pki::certificates, pki::issue, pki::revoke,
+        infrastructure::list, infrastructure::create, infrastructure::update, infrastructure::delete, infrastructure::catalog,
+        secrets::list, secrets::create, secrets::replace, secrets::delete,
+        applications::list, applications::create, applications::validate, applications::read,
+        applications::update, applications::remove,
+        hosting::secrets, hosting::set_secret, hosting::delete_secret, hosting::deployments,
+        hosting::deploy, hosting::deployment, hosting::redeploy, hosting::restore_postgres,
+        hosting::inputs,
+        hosting::set_variable, hosting::delete_variable,
+        hosting::source, hosting::set_source, hosting::delete_source, hosting::import,
+        hosting::logs, hosting::managed_routes, github::app, github::manifest, github::conversion, github::delete_app,
+        github::connection, github::bind, github::unbind, github::repositories,
+        storage::buckets, storage::create_bucket, storage::delete_bucket, storage::keys,
+        storage::create_key, storage::delete_key,
+        databases::databases, databases::database, databases::create_database,
+        databases::delete_database, databases::tokens, databases::create_token,
+        databases::delete_token, databases::restore, transfer::export, transfer::import,
+        pki::certificate_pem, acme::list, acme::create, acme::delete,
+        acme::server_info, acme::create_eab_key, acme::delete_eab_key,
+        acme::list_dns_providers, acme::create_dns_provider, acme::delete_dns_provider, acme::preview_dns_record,
+        acme::managed_dns_records, acme::managed_dns_drift, acme::reconcile_managed_dns,
+        acme::create_managed_dns_record,
+        acme::update_managed_dns_record, acme::delete_managed_dns_record,
+        acme::preview_deployment_dns, acme::preview_saved_deployment_dns,
+        acme::apply_saved_deployment_dns,
+        acme::dns_declarations, acme::save_dns_declarations, acme::deployment_dns_declarations,
+        firewall::rules, firewall::create_rule, firewall::update_rule, firewall::delete_rule,
+        firewall::lists, firewall::create_list, firewall::update_list, firewall::delete_list,
+        firewall::waf, firewall::set_waf, firewall::security_events, simulate::simulate,
+        discovery::list, discovery::schema, scripts::inventory, traffic::traffic,
+        retention::retention, retention::set_retention, exports::list, exports::create,
+        exports::update, exports::delete, live::live, live::live_ws,
+    ),
+    components(schemas(ErrorBody)),
+    tags((name = "account", description = "Setup, sign-in and own account"),
+         (name = "organizations", description = "Organizations, tenants, members, audit"),
+         (name = "configuration", description = "Gateway configuration, deployments, nodes"),
+         (name = "pki", description = "Certificate authority and certificates"),
+         (name = "firewall", description = "Custom firewall rules and named lists (draft)"),
+         (name = "applications", description = "Hosted applications and their manifests"),
+         (name = "storage", description = "Object storage buckets and access keys"),
+         (name = "databases", description = "SQLite databases and their tokens"),
+         (name = "logs", description = "Traffic log, retention periods and log export"))
+)]
+pub struct ApiDoc;
+
+/// Largest request with the metadata of an identity provider.
+const METADATA_LIMIT: usize = 512 * 1024;
+/// Largest request with a SAML response.
+const SAML_LIMIT: usize = 256 * 1024;
+
+/// Routes of the platform surface only (ADR-0017): installation setup, platform admins and IdP,
+/// nodes, CA lifecycle, organizations, audit verification.
+fn platform_routes() -> Router<AppStateRef> {
+    Router::new()
+        .route("/setup", get(account::setup_status))
+        .route("/setup/start", post(account::setup_start))
+        .route("/setup/finish", post(account::setup_finish))
+        .route(
+            "/platform/admins",
+            get(platform::admins).post(platform::grant),
+        )
+        .route("/platform/admins/{user}", delete(platform::revoke))
+        .route("/platform/super-admin", post(platform::transfer))
+        .route(
+            "/platform/infrastructure/providers",
+            get(infrastructure::list).post(infrastructure::create),
+        )
+        .route(
+            "/platform/infrastructure/providers/catalog",
+            post(infrastructure::catalog),
+        )
+        .route(
+            "/platform/infrastructure/providers/{id}",
+            put(infrastructure::update).delete(infrastructure::delete),
+        )
+        .route(
+            "/platform/secrets",
+            get(secrets::list).post(secrets::create),
+        )
+        .route(
+            "/platform/secrets/{id}",
+            put(secrets::replace).delete(secrets::delete),
+        )
+        .route("/platform/users/export", get(privacy::export_user))
+        .route("/platform/users/erase", post(privacy::erase_user))
+        .route(
+            "/platform/idp",
+            get(sso::platform_idp)
+                .put(sso::save_platform_idp)
+                .delete(sso::delete_platform_idp)
+                .layer(DefaultBodyLimit::max(METADATA_LIMIT)),
+        )
+        .route("/platform/idp/bind", post(sso::bind_platform))
+        .route(
+            "/platform/idp/bindings/{user}",
+            delete(sso::unbind_platform),
+        )
+        .route("/nodes", get(config::nodes).post(config::create_node))
+        .route("/nodes/{id}", delete(config::delete_node))
+        .route("/nodes/{id}/approve", post(nodes::approve_node))
+        .route("/nodes/{id}/rotate", post(nodes::rotate_node))
+        .route(
+            "/setup-keys",
+            get(nodes::setup_keys).post(nodes::create_setup_key),
+        )
+        .route("/setup-keys/{id}", delete(nodes::revoke_setup_key))
+        .route("/sync", get(config::sync_info))
+        .route("/rollout", get(config::rollout_status))
+        .route("/rollout/promote", post(config::promote_rollout))
+        .route("/pki/setup", post(pki::setup))
+        .route("/pki/ca/root/offline", post(pki::root_offline))
+        .route("/pki/ca/root/online", post(pki::root_online))
+        .route(
+            "/organizations",
+            get(organizations::list).post(organizations::create),
+        )
+        .route("/audit/verify", get(organizations::verify_audit))
+        .route("/audit/export", get(organizations::export_audit))
+}
+
+fn account_routes() -> Router<AppStateRef> {
+    Router::new()
+        .route(
+            "/tenants/{tenant}/idp",
+            get(sso::tenant_idp)
+                .put(sso::save_tenant_idp)
+                .delete(sso::delete_tenant_idp)
+                .layer(DefaultBodyLimit::max(METADATA_LIMIT)),
+        )
+        .route(
+            "/tenants/{tenant}/idp/groups",
+            get(sso::group_roles).put(sso::set_group_roles),
+        )
+        .route("/tenants/{tenant}/idp/scim", get(scim::view))
+        .route(
+            "/tenants/{tenant}/idp/scim/tokens",
+            post(scim::create_token),
+        )
+        .route(
+            "/tenants/{tenant}/idp/scim/tokens/{id}",
+            delete(scim::delete_token),
+        )
+        .route("/tenants/{tenant}/idp/bind", post(sso::bind_tenant))
+        .route(
+            "/tenants/{tenant}/idp/bindings/{user}",
+            delete(sso::unbind_tenant),
+        )
+        .route("/auth/sso/finish", post(sso::finish))
+        .route(
+            "/auth/saml/finish",
+            post(sso::finish_saml).layer(DefaultBodyLimit::max(SAML_LIMIT)),
+        )
+        .route("/auth/login/start", post(account::login_start))
+        .route("/auth/login/finish", post(account::login_finish))
+        .route("/auth/logout", post(account::logout))
+        .route("/auth/recovery", post(account::recovery_login))
+        .route(
+            "/me/recovery-codes",
+            get(account::recovery_status).post(account::generate_recovery_codes),
+        )
+        .route("/auth/logout-everywhere", post(account::logout_everywhere))
+        .route("/account/sessions", get(account::sessions))
+        .route("/account/sessions/{id}", delete(account::revoke_session))
+        .route("/me", get(account::me).delete(privacy::erase_me))
+        .route("/me/export", get(privacy::export_me))
+        .route("/me/passkeys", get(account::passkeys))
+        .route("/me/passkeys/start", post(account::passkey_start))
+        .route("/me/passkeys/finish", post(account::passkey_finish))
+        .route("/me/passkeys/{id}", delete(account::passkey_delete))
+        .route("/me/tokens", get(tokens::list).post(tokens::create))
+        .route("/me/tokens/{id}", delete(tokens::revoke))
+        .route("/token", get(tokens::current))
+}
+
+fn organization_routes() -> Router<AppStateRef> {
+    Router::new()
+        .route(
+            "/organizations/{org}",
+            get(organizations::get).patch(organizations::rename),
+        )
+        .route(
+            "/organizations/{org}/tenants",
+            get(organizations::tenants).post(organizations::create_tenant),
+        )
+        .route(
+            "/organizations/{org}/tenants/{tenant}/region",
+            put(organizations::set_region),
+        )
+        .route("/regions", get(organizations::regions))
+        .route(
+            "/organizations/{org}/domains",
+            get(domains::list).post(domains::add),
+        )
+        .route(
+            "/organizations/{org}/domains/{domain}",
+            delete(domains::remove),
+        )
+        .route(
+            "/organizations/{org}/domains/{domain}/verify",
+            post(domains::verify),
+        )
+        .route(
+            "/organizations/{org}/domains/{domain}/home",
+            put(domains::set_home),
+        )
+        .route("/organizations/{org}/members", get(organizations::members))
+        .route(
+            "/organizations/{org}/members/{user}",
+            put(organizations::set_member).delete(organizations::remove_member),
+        )
+        .route(
+            "/organizations/{org}/invitations",
+            get(organizations::invitations).post(organizations::invite),
+        )
+        .route("/organizations/{org}/audit", get(organizations::org_audit))
+        .route(
+            "/tenants/{tenant}/members",
+            get(organizations::tenant_members),
+        )
+        .route(
+            "/tenants/{tenant}/members/{user}",
+            put(organizations::set_tenant_member).delete(organizations::remove_tenant_member),
+        )
+        .route("/tenants/{tenant}/audit", get(organizations::tenant_audit))
+        .route(
+            "/tenants/{tenant}/audit/export",
+            get(organizations::export_tenant_audit),
+        )
+        .route(
+            "/invitations/{token}",
+            get(organizations::invitation_preview),
+        )
+        .route(
+            "/invitations/{token}/start",
+            post(organizations::invitation_start),
+        )
+        .route(
+            "/invitations/{token}/finish",
+            post(organizations::invitation_finish),
+        )
+        .route(
+            "/invitations/{token}/accept",
+            post(organizations::invitation_accept),
+        )
+}
+
+/// API documents, versions (ADR-0028), the OpenAPI import (ADR-0032) and the declarative
+/// configuration (ADR-0033).
+fn version_routes() -> Router<AppStateRef> {
+    Router::new()
+        .route(
+            "/tenants/{tenant}/apis/{id}/schema",
+            put(config::set_api_schema)
+                .delete(config::delete_api_schema)
+                .layer(document_limit()),
+        )
+        .route(
+            "/tenants/{tenant}/apis/{id}/versions",
+            post(versions::create_version),
+        )
+        .route("/tenants/{tenant}/apis/{id}/usage", get(versions::usage))
+        .route(
+            "/tenants/{tenant}/apis/{id}/versions/{name}",
+            put(versions::update_version).delete(versions::delete_version),
+        )
+        .route(
+            "/tenants/{tenant}/apis/{id}/versions/{name}/schema",
+            put(versions::set_version_schema)
+                .delete(versions::delete_version_schema)
+                .layer(document_limit()),
+        )
+        .route(
+            "/tenants/{tenant}/apis/import",
+            post(import::import).layer(document_limit()),
+        )
+        .route(
+            "/tenants/{tenant}/config",
+            get(declarative::export)
+                .put(declarative::apply)
+                .layer(DefaultBodyLimit::max(CONFIG_LIMIT)),
+        )
+}
+
+/// Body limit of a declarative configuration (ADR-0033); it carries the OpenAPI documents of all
+/// APIs of a tenant.
+const CONFIG_LIMIT: usize = 16 * 1024 * 1024;
+
+/// Body limit of endpoints that take an OpenAPI document (2 MiB plus the request around it).
+fn document_limit() -> DefaultBodyLimit {
+    DefaultBodyLimit::max(opngw_waf::openapi::MAX_DOCUMENT_BYTES + 64 * 1024)
+}
+
+#[allow(clippy::too_many_lines)]
+fn config_routes() -> Router<AppStateRef> {
+    Router::new()
+        .route(
+            "/tenants/{tenant}/public-certificates",
+            get(acme::list).post(acme::create),
+        )
+        .route(
+            "/tenants/{tenant}/public-certificates/{id}",
+            axum::routing::delete(acme::delete),
+        )
+        .route("/tenants/{tenant}/acme-server", get(acme::server_info))
+        .route(
+            "/tenants/{tenant}/dns-providers",
+            get(acme::list_dns_providers).post(acme::create_dns_provider),
+        )
+        .route(
+            "/tenants/{tenant}/dns-providers/{id}",
+            axum::routing::delete(acme::delete_dns_provider),
+        )
+        .route(
+            "/tenants/{tenant}/dns-providers/{id}/records/preview",
+            post(acme::preview_dns_record),
+        )
+        .route(
+            "/tenants/{tenant}/dns-providers/{id}/records",
+            post(acme::create_managed_dns_record),
+        )
+        .route(
+            "/tenants/{tenant}/managed-dns-records",
+            get(acme::managed_dns_records),
+        )
+        .route(
+            "/tenants/{tenant}/managed-dns-records/drift",
+            get(acme::managed_dns_drift),
+        )
+        .route(
+            "/tenants/{tenant}/managed-dns-records/reconcile",
+            post(acme::reconcile_managed_dns),
+        )
+        .route(
+            "/tenants/{tenant}/managed-dns-records/{id}",
+            put(acme::update_managed_dns_record).delete(acme::delete_managed_dns_record),
+        )
+        .route(
+            "/tenants/{tenant}/deployments/{revision}/dns/preview",
+            get(acme::preview_saved_deployment_dns).post(acme::preview_deployment_dns),
+        )
+        .route(
+            "/tenants/{tenant}/deployments/{revision}/dns/apply",
+            post(acme::apply_saved_deployment_dns),
+        )
+        .route(
+            "/tenants/{tenant}/dns-declarations",
+            get(acme::dns_declarations).put(acme::save_dns_declarations),
+        )
+        .route(
+            "/tenants/{tenant}/deployments/{revision}/dns-declarations",
+            get(acme::deployment_dns_declarations),
+        )
+        .route(
+            "/tenants/{tenant}/acme-server/eab-keys",
+            post(acme::create_eab_key),
+        )
+        .route(
+            "/tenants/{tenant}/acme-server/eab-keys/{id}",
+            axum::routing::delete(acme::delete_eab_key),
+        )
+        .route("/pki", get(pki::status))
+        .route(
+            "/tenants/{tenant}/certificates",
+            get(pki::certificates).post(pki::issue),
+        )
+        .route(
+            "/tenants/{tenant}/certificates/{serial}/revoke",
+            post(pki::revoke),
+        )
+        .route(
+            "/tenants/{tenant}/certificates/{serial}/pem",
+            get(pki::certificate_pem),
+        )
+        .route(
+            "/tenants/{tenant}/api-keys",
+            get(config::api_keys).post(config::create_api_key),
+        )
+        .route(
+            "/tenants/{tenant}/api-keys/{id}",
+            delete(config::delete_api_key),
+        )
+        .route(
+            "/tenants/{tenant}/api-keys/{id}/rotate",
+            post(config::rotate_api_key),
+        )
+        .route(
+            "/tenants/{tenant}/directories",
+            get(config::directories).post(config::create_directory),
+        )
+        .route(
+            "/tenants/{tenant}/directories/{id}",
+            put(config::update_directory).delete(config::delete_directory),
+        )
+        .route(
+            "/tenants/{tenant}/pools",
+            get(config::pools).post(config::create_pool),
+        )
+        .route(
+            "/tenants/{tenant}/pools/{id}",
+            put(config::update_pool).delete(config::delete_pool),
+        )
+        .route(
+            "/tenants/{tenant}/apis",
+            get(config::apis).post(config::create_api),
+        )
+        .route("/tenants/{tenant}/apis/{id}", delete(config::delete_api))
+        .route(
+            "/tenants/{tenant}/routes",
+            get(config::routes).post(config::create_route),
+        )
+        .route(
+            "/tenants/{tenant}/routes/{id}",
+            put(config::update_route).delete(config::delete_route),
+        )
+        .route(
+            "/tenants/{tenant}/routes/{id}/crs",
+            put(config::set_route_crs),
+        )
+        .route("/tenants/{tenant}/cache/purge", post(cache::purge))
+        .route(
+            "/tenants/{tenant}/deployments",
+            get(config::deployments).post(config::deploy),
+        )
+        .route("/tenants/{tenant}/changes", get(config::changes))
+        .route("/tenants/{tenant}/changes/discard", post(config::discard))
+        .route(
+            "/tenants/{tenant}/deployments/{revision}/rollback",
+            post(config::rollback),
+        )
+        .route("/tenants/{tenant}/rollout", get(config::rollout))
+        .route("/openapi.json", get(openapi_document))
+}
+
+async fn openapi_document() -> axum::Json<serde_json::Value> {
+    let mut document = serde_json::to_value(ApiDoc::openapi()).unwrap_or_default();
+    if let Some(paths) = document
+        .get_mut("paths")
+        .and_then(serde_json::Value::as_object_mut)
+    {
+        let old_paths = std::mem::take(paths);
+        for (path, item) in old_paths {
+            let Some(suffix) = path.strip_prefix("/api/v1") else {
+                paths.insert(path, item);
+                continue;
+            };
+            let canonical_path = format!("/api{suffix}");
+            let mut canonical_item = item.clone();
+            if let Some(operations) = canonical_item.as_object_mut() {
+                for operation in operations
+                    .values_mut()
+                    .filter_map(serde_json::Value::as_object_mut)
+                {
+                    let parameters = operation
+                        .entry("parameters")
+                        .or_insert_with(|| serde_json::Value::Array(Vec::new()));
+                    if let Some(parameters) = parameters.as_array_mut() {
+                        parameters.push(serde_json::json!({
+                            "name": "api-version",
+                            "in": "query",
+                            "required": true,
+                            "schema": { "type": "string", "enum": ["1"] }
+                        }));
+                    }
+                }
+            }
+            // Keep the legacy entries in the document until the path-based compatibility API is
+            // removed, and publish the version-query form beside them.
+            paths.insert(path, item);
+            paths.insert(canonical_path, canonical_item);
+        }
+    }
+    axum::Json(document)
+}
+
+/// Custom firewall rules and named lists of a tenant (draft).
+fn firewall_routes() -> Router<AppStateRef> {
+    Router::new()
+        .route(
+            "/tenants/{tenant}/firewall/rules",
+            get(firewall::rules).post(firewall::create_rule),
+        )
+        .route(
+            "/tenants/{tenant}/firewall/rules/{id}",
+            put(firewall::update_rule).delete(firewall::delete_rule),
+        )
+        .route(
+            "/tenants/{tenant}/firewall/lists",
+            get(firewall::lists).post(firewall::create_list),
+        )
+        .route(
+            "/tenants/{tenant}/firewall/lists/{id}",
+            put(firewall::update_list).delete(firewall::delete_list),
+        )
+        .route(
+            "/tenants/{tenant}/firewall/waf",
+            get(firewall::waf).put(firewall::set_waf),
+        )
+        .route(
+            "/tenants/{tenant}/firewall/simulate",
+            post(simulate::simulate),
+        )
+        .route("/tenants/{tenant}/apis/discovery", get(discovery::list))
+        .route(
+            "/tenants/{tenant}/apis/discovery/schema",
+            get(discovery::schema),
+        )
+        .route(
+            "/tenants/{tenant}/security/scripts",
+            get(scripts::inventory),
+        )
+        .route(
+            "/tenants/{tenant}/security-events",
+            get(firewall::security_events),
+        )
+        .route("/tenants/{tenant}/traffic", get(traffic::traffic))
+        .route(
+            "/tenants/{tenant}/credentials/{credential}/data",
+            delete(privacy::erase_credential),
+        )
+        .route(
+            "/tenants/{tenant}/retention",
+            get(retention::retention).put(retention::set_retention),
+        )
+        .route("/tenants/{tenant}/live", get(live::live))
+        .route("/tenants/{tenant}/live/ws", get(live::live_ws))
+        .route(
+            "/tenants/{tenant}/log-exports",
+            get(exports::list).post(exports::create),
+        )
+        .route(
+            "/tenants/{tenant}/log-exports/{id}",
+            put(exports::update).delete(exports::delete),
+        )
+}
+
+/// Public PKI endpoints for relying parties: no session, no console origin, cacheable.
+fn pki_public_routes() -> Router<AppStateRef> {
+    Router::new()
+        .route("/pki/ca/{id}", get(pki::ca_pem))
+        .route("/pki/crl/{id}", get(pki::crl))
+        .route("/pki/ocsp/{id}", post(pki::ocsp_post))
+        .route("/pki/ocsp/{id}/{*request}", get(pki::ocsp_get))
+}
+
+/// Usage metering and self-hosted developer portal management routes (M13).
+fn portal_and_metering_routes() -> Router<AppStateRef> {
+    Router::new()
+        .route("/tenants/{tenant}/usage", get(metering::summary))
+        .route("/tenants/{tenant}/usage/export", get(metering::export))
+        .route(
+            "/tenants/{tenant}/portal",
+            get(portal::get_settings).put(portal::update_settings),
+        )
+        .route("/tenants/{tenant}/portal/catalog", get(portal::catalog))
+        .route(
+            "/tenants/{tenant}/portal/apis/{id}/openapi.json",
+            get(portal::openapi_spec),
+        )
+        .route(
+            "/tenants/{tenant}/portal/keys",
+            get(portal::list_keys).post(portal::create_key),
+        )
+        .route(
+            "/tenants/{tenant}/portal/keys/{id}",
+            delete(portal::delete_key),
+        )
+        .route(
+            "/tenants/{tenant}/dns/zones",
+            get(dns::list_zones).post(dns::create_zone),
+        )
+        .route(
+            "/tenants/{tenant}/dns/zones/{id}",
+            get(dns::get_zone).delete(dns::delete_zone),
+        )
+        .route(
+            "/tenants/{tenant}/dns/zones/{id}/records",
+            post(dns::create_record),
+        )
+        .route(
+            "/tenants/{tenant}/dns/zones/{id}/records/{record_id}",
+            put(dns::update_record).delete(dns::delete_record),
+        )
+}
+
+/// Builds the router with all routes, the origin guard and a 64 KiB body limit.
+pub fn router(state: AppStateRef) -> Router {
+    let mut api = account_routes()
+        .merge(organization_routes())
+        .merge(config_routes())
+        .merge(portal_and_metering_routes())
+        .merge(version_routes())
+        .merge(firewall_routes())
+        .merge(realms::routes())
+        .merge(realm_orgs::routes())
+        .merge(realm_attributes::routes())
+        .merge(realm_federation::routes())
+        .merge(applications::routes())
+        .merge(hosting::routes())
+        .merge(storage::routes())
+        .merge(databases::routes())
+        .merge(transfer::routes())
+        .merge(github::tenant_routes());
+    let platform = state.surface == Surface::Platform;
+    if platform {
+        api = api
+            .merge(platform_routes())
+            .merge(github::platform_routes());
+    } else {
+        // Tenant members see their organizations; creating them is a platform task.
+        api = api.route("/organizations", get(organizations::list));
+    }
+    let mut router = Router::new()
+        // New canonical management API: resources have stable paths and version is a query value,
+        // e.g. `/api/tenants/{tenant}/pools?api-version=1`.
+        .nest(
+            "/api",
+            api.clone()
+                .layer(middleware::from_fn(require_api_version))
+                .layer(middleware::from_fn_with_state(Arc::clone(&state), guard)),
+        )
+        // Keep the established path form operational while clients migrate.
+        .nest(
+            "/api/v1",
+            api.layer(middleware::from_fn_with_state(Arc::clone(&state), guard)),
+        )
+        .merge(Router::new().nest("/api/v1", pki_public_routes()));
+    if !platform {
+        // ACME clients of targets use the public API (pki.public_url).
+        router = router.merge(crate::acme_server::router());
+        // Identity providers of tenants provision people and groups (SCIM).
+        router = router.merge(scim::router());
+        // Push and installation events of the GitHub App (signed, no session).
+        router = router.merge(github::webhook_router());
+        // Optional unauthenticated self-hosted developer portal pages.
+        router = router.merge(portal::public_router());
+    }
+    router
+        .layer(DefaultBodyLimit::max(64 * 1024))
+        .with_state(state)
+}

@@ -1,0 +1,94 @@
+# Fuzz targets for the parsers (PLAN §13), run by scripts/check.sh with cargo-fuzz (nightly).
+# Standalone workspace: libFuzzer needs nightly and must not affect the main workspace.
+[workspace]
+
+[package]
+name = "opngw-fuzz"
+version = "0.0.0"
+edition = "2024"
+license = "AGPL-3.0-only"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+opngw-core = { path = "../crates/opngw-core" }
+opngw-proxy = { path = "../crates/opngw-proxy" }
+opngw-pki = { path = "../crates/opngw-pki" }
+opngw-saml = { path = "../crates/opngw-saml" }
+opngw-waf = { path = "../crates/opngw-waf" }
+http = "1"
+serde_json = "1"
+time = "0.3"
+
+[[bin]]
+name = "config"
+path = "fuzz_targets/config.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "router"
+path = "fuzz_targets/router.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "jwt"
+path = "fuzz_targets/jwt.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ocsp"
+path = "fuzz_targets/ocsp.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "expr"
+path = "fuzz_targets/expr.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "waf"
+path = "fuzz_targets/waf.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "tls"
+path = "fuzz_targets/tls.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "manifest"
+path = "fuzz_targets/manifest.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "openapi"
+path = "fuzz_targets/openapi.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "saml"
+path = "fuzz_targets/saml.rs"
+test = false
+doc = false
+bench = false

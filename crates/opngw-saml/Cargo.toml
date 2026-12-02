@@ -1,0 +1,22 @@
+[package]
+name = "opngw-saml"
+description = "Strict SAML 2.0 service provider: XML signatures, responses, metadata (D18)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+base64.workspace = true
+ring.workspace = true
+thiserror.workspace = true
+time.workspace = true
+x509-parser.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+
+[lints]
+workspace = true

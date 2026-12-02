@@ -1,0 +1,56 @@
+# deb and rpm packages (PLAN §6.2), built by scripts/package.sh with nfpm:
+#   (binaries in target/dist/bin) OPNGW_VERSION=0.1.0 OPNGW_ARCH=amd64 nfpm package -f … -p deb
+# One package with all three binaries; the services stay disabled until configured.
+name: opngw
+arch: ${OPNGW_ARCH}
+platform: linux
+version: ${OPNGW_VERSION}
+release: 1
+section: net
+priority: optional
+maintainer: opngw maintainers
+description: |
+  opngw – API gateway, WAF and control plane.
+  Binaries opngw-control, opngw-gateway and opngw-edge with hardened systemd units.
+vendor: opngw
+homepage: https://github.com/benouarets-dev/opngw
+license: AGPL-3.0-only
+
+contents:
+  - src: target/dist/bin/opngw-control
+    dst: /usr/bin/opngw-control
+    file_info: { mode: 0755 }
+  - src: target/dist/bin/opngw-gateway
+    dst: /usr/bin/opngw-gateway
+    file_info: { mode: 0755 }
+  - src: target/dist/bin/opngw-edge
+    dst: /usr/bin/opngw-edge
+    file_info: { mode: 0755 }
+  - src: deploy/systemd/opngw-control.service
+    dst: /usr/lib/systemd/system/opngw-control.service
+  - src: deploy/systemd/opngw-gateway.service
+    dst: /usr/lib/systemd/system/opngw-gateway.service
+  - src: deploy/systemd/opngw-edge.service
+    dst: /usr/lib/systemd/system/opngw-edge.service
+  - src: deploy/systemd/opngw.sysusers
+    dst: /usr/lib/sysusers.d/opngw.conf
+  - src: deploy/config/control.example.toml
+    dst: /usr/share/doc/opngw/examples/control.toml
+  - src: deploy/config/gateway.example.toml
+    dst: /usr/share/doc/opngw/examples/gateway.toml
+  - src: deploy/config/edge.example.toml
+    dst: /usr/share/doc/opngw/examples/edge.toml
+  - dst: /etc/opngw
+    type: dir
+    file_info: { mode: 0750, owner: root, group: opngw }
+  - src: LICENSE
+    dst: /usr/share/doc/opngw/LICENSE
+
+scripts:
+  postinstall: deploy/packaging/postinstall.sh
+
+overrides:
+  deb:
+    depends: [systemd]
+  rpm:
+    depends: [systemd]

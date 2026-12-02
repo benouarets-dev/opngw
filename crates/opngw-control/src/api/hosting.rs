@@ -1,0 +1,1625 @@
+//! Secrets and deployments of hosted applications (M18, ADR-0054). Secret values are write-only;
+//! a deployment takes the stored manifest and one image digest per built component and runs on
+//! a runner node.
+
+use std::collections::BTreeMap;
+
+use axum::extract::{Path, Query, State};
+use axum::http::StatusCode;
+use axum::routing::{get, post, put};
+use axum::{Json, Router};
+use opngw_core::NodeRole;
+use serde::{Deserialize, Serialize};
+use utoipa::ToSchema;
+use uuid::Uuid;
+
+use super::config::{audit, tenant_scope};
+use super::realms::PageQuery;
+use super::{ApiError, ApiResult, AppStateRef, Authed};
+use crate::audit::AuditEntry;
+use crate::domain::Permission;
+use crate::store::{AppDeployment, Application, DeploymentStatus};
+
+/// Longest secret value.
+const MAX_SECRET_BYTES: usize = 64 * 1024;
+
+pub(super) fn routes() -> Router<AppStateRef> {
+    Router::new()
+        .route("/tenants/{tenant}/applications/{id}/secrets", get(secrets))
+        .route("/tenants/{tenant}/applications/{id}/inputs", get(inputs))
+        .route(
+            "/tenants/{tenant}/applications/{id}/source",
+            get(source).put(set_source).delete(delete_source),
+        )
+        .route("/tenants/{tenant}/applications/import", post(import))
+        .route("/tenants/{tenant}/applications/{id}/logs", get(logs))
+        .route("/tenants/{tenant}/managed-routes", get(managed_routes))
+        .route(
+            "/tenants/{tenant}/applications/{id}/variables/{environment}/{name}",
+            put(set_variable).delete(delete_variable),
+        )
+        .route(
+            "/tenants/{tenant}/applications/{id}/secrets/{environment}/{name}",
+            put(set_secret).delete(delete_secret),
+        )
+        .route(
+            "/tenants/{tenant}/applications/{id}/deployments",
+            get(deployments).post(deploy),
+        )
+        .route(
+            "/tenants/{tenant}/applications/{id}/deployments/{deployment}",
+            get(deployment),
+        )
+        .route(
+            "/tenants/{tenant}/applications/{id}/deployments/{deployment}/redeploy",
+            post(redeploy),
+        )
+        .route(
+            "/tenants/{tenant}/applications/{id}/postgres/{environment}/{resource}/restore",
+            post(restore_postgres),
+        )
+}
+
+/// A point in time to restore a PostgreSQL resource to.
+#[derive(Debug, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PostgresRestoreInput {
+    /// RFC 3339; within the last seven days (the backups kept).
+    pub at: String,
+}
+
+/// Restores an environment's PostgreSQL resource to a point in time (ADR-0070): the request is
+/// recorded and the environment's latest deployment is rolled out again; the runner stops the
+/// instance, rebuilds its data from the backups, and the instance recovers to that time. Every
+/// change after it is lost.
+#[utoipa::path(post,
+    path = "/api/v1/tenants/{tenant}/applications/{id}/postgres/{environment}/{resource}/restore",
+    tag = "applications", request_body = PostgresRestoreInput,
+    params(("tenant" = Uuid, Path), ("id" = Uuid, Path), ("environment" = String, Path),
+        ("resource" = String, Path)),
+    responses((status = 201, body = DeploymentView)))]
+pub async fn restore_postgres(
+    State(state): State<AppStateRef>,
+    authed: Authed,
+    Path((tenant, id, environment, resource)): Path<(Uuid, Uuid, String, String)>,
+    Json(input): Json<PostgresRestoreInput>,
+) -> ApiResult<(StatusCode, Json<DeploymentView>)> {
+    let (org, scope) = tenant_scope(&state, &authed, tenant).await?;
+    authed.require(Permission::ConfigDeploy, scope)?;
+    let app = application(&state, tenant, id).await?;
+    let manifest = opngw_core::manifest::parse(&app.manifest)
+        .map_err(|_| ApiError::bad_request("the stored manifest is not valid for this opngw"))?;
+    if manifest
+        .resources
+        .get(&resource)
+        .is_none_or(|r| !r.runs_postgres())
+    {
+        return Err(ApiError::not_found());
+    }
+    let at = time::OffsetDateTime::parse(
+        input.at.trim(),
+        &time::format_description::well_known::Rfc3339,
+    )
+    .map_err(|_| ApiError::bad_request("at is an RFC 3339 time"))?;
+    let now = crate::clock::now();
+    if at > now || at < now - time::Duration::days(7) {
+        return Err(ApiError::bad_request(
+            "PostgreSQL can be restored to a time within the last seven days",
+        ));
+    }
+    let (deployments, _) = state.hosting.app_deployments(id, 0, 200).await?;
+    let earlier = deployments
+        .into_iter()
+        .find(|d| d.environment == environment)
+        .ok_or_else(|| ApiError::bad_request("the environment has no deployment to restore"))?;
+    let entry = audit(
+        &authed,
+        org,
+        tenant,
+        "application.postgres.restore",
+        format!("application:{id}"),
+    )
+    .after(serde_json::json!({
+        "environment": environment,
+        "resource": resource,
+        "at": crate::clock::format(at),
+    }));
+    state
+        .databases
+        .request_postgres_restore((id, &environment, &resource), (Uuid::new_v4(), at), entry)
+        .await?;
+    let input = DeployInput {
+        environment: earlier.environment,
+        images: earlier.images,
+    };
+    let deployer = Deployer::Person {
+        authed: &authed,
+        org,
+    };
+    let deployment = start(&state, &deployer, &app, &earlier.manifest, input).await?;
+    Ok((StatusCode::CREATED, Json(view(deployment))))
+}
+
+/// A secret without its value.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct SecretView {
+    pub environment: String,
+    /// The name the manifest references.
+    pub name: String,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+/// A secret value (write-only).
+#[derive(Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SecretInput {
+    /// Up to 64 KiB of text.
+    pub value: String,
+}
+
+impl std::fmt::Debug for SecretInput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SecretInput").finish_non_exhaustive()
+    }
+}
+
+/// Which environment's inputs to show.
+#[derive(Debug, Deserialize, utoipa::IntoParams)]
+pub struct InputsQuery {
+    /// Default: the first environment of the manifest.
+    pub environment: Option<String>,
+}
+
+/// A secret the manifest declares or references.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct SecretInputView {
+    pub name: String,
+    /// `generated` (opngw creates it), `computed` (from other values at every deployment) or
+    /// `input` (has to be provided).
+    pub source: &'static str,
+    pub description: Option<String>,
+    /// Whether the environment has a value.
+    pub set: bool,
+}
+
+/// A variable the manifest declares.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct VariableInputView {
+    pub name: String,
+    pub description: Option<String>,
+    pub default: Option<String>,
+    /// Value set for the environment.
+    pub value: Option<String>,
+}
+
+/// What an environment needs, and what it has.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct InputsView {
+    pub environment: String,
+    pub secrets: Vec<SecretInputView>,
+    pub variables: Vec<VariableInputView>,
+    /// Inputs without a value; a deployment is refused until they are set.
+    pub missing: Vec<crate::hosting::MissingInput>,
+}
+
+/// A variable value.
+#[derive(Debug, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct VariableInput {
+    pub value: String,
+}
+
+/// A new deployment.
+#[derive(Debug, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DeployInput {
+    /// Environment from the manifest, e.g. `production`.
+    pub environment: String,
+    /// Image per component, pinned by digest (`registry/name@sha256:…`); required for
+    /// components built from source, optional for those with an `image`.
+    #[serde(default)]
+    pub images: BTreeMap<String, String>,
+}
+
+/// State of one container of a deployment.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct ContainerView {
+    pub component: String,
+    pub replica: u32,
+    /// `pulling`, `starting`, `running`, `healthy`, `unhealthy`, `exited` or `failed`.
+    pub state: String,
+    /// Whether the container runs this deployment's version.
+    pub current: bool,
+    pub exit_code: Option<i64>,
+    pub message: Option<String>,
+    pub updated_at: String,
+}
+
+/// A deployment.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct DeploymentView {
+    pub id: Uuid,
+    pub environment: String,
+    /// `pending`, `releasing`, `rolling_out`, `succeeded`, `failed` or `superseded`.
+    pub status: &'static str,
+    pub message: Option<String>,
+    /// Image per component.
+    pub images: BTreeMap<String, String>,
+    /// Runner node.
+    pub node_id: Uuid,
+    pub created_by: Option<Uuid>,
+    pub created_at: String,
+    pub updated_at: String,
+    /// Containers on the runner (only on single reads).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub containers: Option<Vec<ContainerView>>,
+    /// Image builds (only on single reads).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub builds: Option<Vec<BuildView>>,
+}
+
+/// One image build of a deployment.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct BuildView {
+    pub component: String,
+    /// `queued`, `running`, `succeeded` or `failed`.
+    pub status: String,
+    pub digest: Option<String>,
+    pub error: Option<String>,
+    /// End of the build output.
+    pub log: Option<String>,
+    pub updated_at: String,
+}
+
+/// Where an application's code lives; the token is never returned.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct SourceView {
+    pub repository: String,
+    pub branch: String,
+    /// Directory of `opngw.yaml` and the build contexts; empty for the root.
+    pub path: String,
+    /// Whether a token for a private repository is stored.
+    pub has_token: bool,
+    /// GitHub installation that reads the repository.
+    pub installation_id: Option<i64>,
+    /// Pushes to the branch deploy.
+    pub auto_deploy: bool,
+    pub updated_at: String,
+}
+
+/// A repository to build from.
+#[derive(Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SourceInput {
+    /// HTTPS URL, e.g. `https://github.com/acme/shop`.
+    pub repository: String,
+    #[serde(default = "default_branch")]
+    pub branch: String,
+    #[serde(default)]
+    pub path: String,
+    /// Token for a private repository: absent keeps the stored one, empty removes it.
+    #[serde(default)]
+    pub token: Option<String>,
+    /// Read the repository through this GitHub installation of the tenant (instead of a token).
+    #[serde(default)]
+    pub installation_id: Option<i64>,
+    /// Deploy on every push to the branch (only with an installation).
+    #[serde(default)]
+    pub auto_deploy: bool,
+}
+
+impl std::fmt::Debug for SourceInput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SourceInput")
+            .field("repository", &self.repository)
+            .field("branch", &self.branch)
+            .field("path", &self.path)
+            .finish_non_exhaustive()
+    }
+}
+
+fn default_branch() -> String {
+    "main".into()
+}
+
+/// A page of deployments, newest first.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct DeploymentPage {
+    pub deployments: Vec<DeploymentView>,
+    pub total: i64,
+}
+
+fn view(d: AppDeployment) -> DeploymentView {
+    DeploymentView {
+        id: d.id,
+        environment: d.environment,
+        status: d.status.as_str(),
+        message: d.message,
+        images: d.images,
+        node_id: d.node_id,
+        created_by: d.created_by,
+        created_at: crate::clock::format(d.created_at),
+        updated_at: crate::clock::format(d.updated_at),
+        containers: None,
+        builds: None,
+    }
+}
+
+/// Checks a repository URL, branch and path; no credentials in the URL.
+fn checked_source(input: &SourceInput) -> ApiResult<()> {
+    let url = &input.repository;
+    let host = url
+        .strip_prefix("https://")
+        .and_then(|rest| rest.split('/').next())
+        .unwrap_or_default();
+    if url.len() > 400
+        || host.is_empty()
+        || host.contains('@')
+        || url.contains(char::is_whitespace)
+        || url.contains(['#', '?'])
+    {
+        return Err(ApiError::bad_request(
+            "repository: an https:// URL without credentials (use token)",
+        ));
+    }
+    if input.branch.is_empty()
+        || input.branch.len() > 200
+        || input.branch.contains(char::is_whitespace)
+        || input.branch.contains("..")
+        || input.branch.starts_with('-')
+    {
+        return Err(ApiError::bad_request("branch: a branch, tag or commit"));
+    }
+    if input.path.len() > 200
+        || input.path.split('/').any(|p| p == "..")
+        || input.path.starts_with('/')
+        || input.path.contains(char::is_whitespace)
+    {
+        return Err(ApiError::bad_request(
+            "path: a directory inside the repository",
+        ));
+    }
+    if input
+        .token
+        .as_ref()
+        .is_some_and(|t| t.len() > 1024 || t.contains(char::is_whitespace))
+    {
+        return Err(ApiError::bad_request(
+            "token: at most 1024 characters, no spaces",
+        ));
+    }
+    Ok(())
+}
+
+/// The installation of a source must belong to the tenant; automatic deployment needs one.
+async fn checked_installation(
+    state: &AppStateRef,
+    tenant: Uuid,
+    input: &SourceInput,
+) -> ApiResult<Option<i64>> {
+    let Some(id) = input.installation_id else {
+        if input.auto_deploy {
+            return Err(ApiError::bad_request(
+                "auto_deploy needs a connected GitHub installation",
+            ));
+        }
+        return Ok(None);
+    };
+    match state.github.github_installation(id).await? {
+        Some(installation) if installation.tenant_id == tenant => Ok(Some(id)),
+        _ => Err(ApiError::bad_request(
+            "installation_id is not a GitHub installation of this tenant",
+        )),
+    }
+}
+
+fn source_view(source: crate::store::AppSource) -> SourceView {
+    SourceView {
+        repository: source.repository,
+        branch: source.branch,
+        path: source.path,
+        has_token: source.sealed_token.is_some(),
+        installation_id: source.installation_id,
+        auto_deploy: source.auto_deploy,
+        updated_at: crate::clock::format(source.updated_at),
+    }
+}
+
+async fn application(state: &AppStateRef, tenant: Uuid, id: Uuid) -> ApiResult<Application> {
+    state
+        .applications
+        .application(tenant, id)
+        .await?
+        .ok_or_else(ApiError::not_found)
+}
+
+fn environments(app: &Application) -> Vec<String> {
+    opngw_core::manifest::parse(&app.manifest).map_or_else(
+        |_| Vec::new(),
+        |m| m.environments.into_iter().map(|e| e.name).collect(),
+    )
+}
+
+fn secret_name(name: &str) -> ApiResult<()> {
+    if name.is_empty()
+        || name.len() > 128
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return Err(ApiError::bad_request(
+            "secret names use letters, digits, - and _ (at most 128)",
+        ));
+    }
+    Ok(())
+}
+
+/// Secrets of an application (names only).
+#[utoipa::path(get, path = "/api/v1/tenants/{tenant}/applications/{id}/secrets",
+    tag = "applications", params(("tenant" = Uuid, Path), ("id" = Uuid, Path)),
+    responses((status = 200, body = [SecretView])))]
+pub async fn secrets(
+    State(state): State<AppStateRef>,
+    authed: Authed,
+    Path((tenant, id)): Path<(Uuid, Uuid)>,
+) -> ApiResult<Json<Vec<SecretView>>> {
+    tenant_scope(&state, &authed, tenant).await?;
+    application(&state, tenant, id).await?;
+    let secrets = state.hosting.app_secrets(id).await?;
+    Ok(Json(
+        secrets
+            .into_iter()
+            .map(|s| SecretView {
+                environment: s.environment,
+                name: s.name,
+                created_at: crate::clock::format(s.created_at),
+                updated_at: crate::clock::format(s.updated_at),
+            })
+            .collect(),
+    ))
+}
+
+/// Sets a secret value of one environment; containers that use it are replaced on the next
+/// deployment.
+#[utoipa::path(put, path = "/api/v1/tenants/{tenant}/applications/{id}/secrets/{environment}/{name}",
+    tag = "applications", request_body = SecretInput,
+    params(("tenant" = Uuid, Path), ("id" = Uuid, Path), ("environment" = String, Path),
+        ("name" = String, Path)),
+    responses((status = 204)))]
+pub async fn set_secret(
+    State(state): State<AppStateRef>,
+    authed: Authed,
+    Path((tenant, id, environment, name)): Path<(Uuid, Uuid, String, String)>,
+    Json(input): Json<SecretInput>,
+) -> ApiResult<StatusCode> {
+    let (org, scope) = tenant_scope(&state, &authed, tenant).await?;
+    authed.require(Permission::ConfigWrite, scope)?;
+    let app = application(&state, tenant, id).await?;
+    secret_name(&name)?;
+    if !environments(&app).contains(&environment) {
+        return Err(ApiError::bad_request(format!(
+            "no environment {environment:?} in the manifest"
+        )));
+    }
+    if input.value.is_empty() || input.value.len() > MAX_SECRET_BYTES {
+        return Err(ApiError::bad_request("a secret value has 1 byte to 64 KiB"));
+    }
+    // The URL of an external database is read at every deployment; refuse a broken one now.
+    if let Some(spec) = opngw_core::manifest::parse(&app.manifest)
+        .ok()
+        .and_then(|m| {
+            name.strip_suffix("-url")
+                .and_then(|r| m.resources.get(r).cloned())
+        })
+        .filter(|s| {
+            s.provider == opngw_core::manifest::ResourceProvider::External
+                && matches!(
+                    s.kind,
+                    opngw_core::manifest::ResourceKind::Postgres
+                        | opngw_core::manifest::ResourceKind::Mysql
+                )
+        })
+    {
+        crate::provision::connection(spec.kind, &input.value)
+            .map_err(|e| ApiError::bad_request(format!("{name}: {e}")))?;
+    }
+    let vault = state
+        .vault
+        .as_ref()
+        .ok_or_else(|| ApiError::unavailable("the vault is not configured"))?;
+    let sealed =
+        crate::hosting::seal_secret(vault, id, &environment, &name, input.value.as_bytes())
+            .map_err(|e| ApiError::internal(&e))?;
+    let entry = audit(
+        &authed,
+        org,
+        tenant,
+        "application.secret.set",
+        format!("application:{id}"),
+    )
+    .after(serde_json::json!({ "environment": environment, "name": name }));
+    state
+        .hosting
+        .set_app_secret(id, &environment, &name, &sealed, entry)
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Deletes a secret.
+#[utoipa::path(delete, path = "/api/v1/tenants/{tenant}/applications/{id}/secrets/{environment}/{name}",
+    tag = "applications",
+    params(("tenant" = Uuid, Path), ("id" = Uuid, Path), ("environment" = String, Path),
+        ("name" = String, Path)),
+    responses((status = 204)))]
+pub async fn delete_secret(
+    State(state): State<AppStateRef>,
+    authed: Authed,
+    Path((tenant, id, environment, name)): Path<(Uuid, Uuid, String, String)>,
+) -> ApiResult<StatusCode> {
+    let (org, scope) = tenant_scope(&state, &authed, tenant).await?;
+    authed.require(Permission::ConfigWrite, scope)?;
+    application(&state, tenant, id).await?;
+    let entry = audit(
+        &authed,
+        org,
+        tenant,
+        "application.secret.delete",
+        format!("application:{id}"),
+    )
+    .before(serde_json::json!({ "environment": environment, "name": name }));
+    state
+        .hosting
+        .delete_app_secret(id, &environment, &name, entry)
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Deployments of an application, newest first.
+#[utoipa::path(get, path = "/api/v1/tenants/{tenant}/applications/{id}/deployments",
+    tag = "applications", params(("tenant" = Uuid, Path), ("id" = Uuid, Path), PageQuery),
+    responses((status = 200, body = DeploymentPage)))]
+pub async fn deployments(
+    State(state): State<AppStateRef>,
+    authed: Authed,
+    Path((tenant, id)): Path<(Uuid, Uuid)>,
+    Query(query): Query<PageQuery>,
+) -> ApiResult<Json<DeploymentPage>> {
+    tenant_scope(&state, &authed, tenant).await?;
+    application(&state, tenant, id).await?;
+    let (offset, limit) = query.range();
+    let (list, total) = state.hosting.app_deployments(id, offset, limit).await?;
+    Ok(Json(DeploymentPage {
+        deployments: list.into_iter().map(view).collect(),
+        total,
+    }))
+}
+
+/// One deployment with the state of its containers.
+#[utoipa::path(get, path = "/api/v1/tenants/{tenant}/applications/{id}/deployments/{deployment}",
+    tag = "applications",
+    params(("tenant" = Uuid, Path), ("id" = Uuid, Path), ("deployment" = Uuid, Path)),
+    responses((status = 200, body = DeploymentView)))]
+pub async fn deployment(
+    State(state): State<AppStateRef>,
+    authed: Authed,
+    Path((tenant, id, deployment)): Path<(Uuid, Uuid, Uuid)>,
+) -> ApiResult<Json<DeploymentView>> {
+    tenant_scope(&state, &authed, tenant).await?;
+    application(&state, tenant, id).await?;
+    let d = state
+        .hosting
+        .app_deployment(id, deployment)
+        .await?
+        .ok_or_else(ApiError::not_found)?;
+    let fingerprints: BTreeMap<String, (String, String)> = d
+        .releases
+        .iter()
+        .chain(&d.services)
+        .map(|w| (w.id.clone(), (w.component.clone(), w.fingerprint())))
+        .collect();
+    let containers = state
+        .runners
+        .application_containers(id)
+        .await?
+        .into_iter()
+        .filter(|c| c.node_id == d.node_id)
+        .filter_map(|c| {
+            let (component, fingerprint) = fingerprints.get(&c.workload_id)?;
+            Some(ContainerView {
+                component: component.clone(),
+                replica: c.replica,
+                current: &c.fingerprint == fingerprint,
+                state: c.state,
+                exit_code: c.exit_code,
+                message: c.message,
+                updated_at: crate::clock::format(c.updated_at),
+            })
+        })
+        .collect();
+    let builds = state
+        .hosting
+        .deployment_builds(d.id)
+        .await?
+        .into_iter()
+        .map(|b| BuildView {
+            component: b.component,
+            status: b.status,
+            digest: b.digest,
+            error: b.error,
+            log: b.log,
+            updated_at: crate::clock::format(b.updated_at),
+        })
+        .collect();
+    Ok(Json(DeploymentView {
+        containers: Some(containers),
+        builds: Some(builds),
+        ..view(d)
+    }))
+}
+
+fn prepare_error(error: crate::hosting::PrepareError) -> ApiError {
+    use crate::hosting::PrepareError;
+    match error {
+        PrepareError::Missing(missing) => ApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "missing_inputs",
+            missing
+                .iter()
+                .map(|m| match &m.description {
+                    Some(d) => format!("{} {}: {d}", m.kind, m.name),
+                    None => format!("{} {}", m.kind, m.name),
+                })
+                .collect::<Vec<_>>()
+                .join("\n"),
+        ),
+        PrepareError::NoVault => ApiError::unavailable("the vault is not configured"),
+        PrepareError::Internal(e) => ApiError::internal(&e),
+    }
+}
+
+/// The runner of an environment: the live deployment's, else an approved runner with the
+/// fewest workloads.
+async fn runner(state: &AppStateRef, app: Uuid, environment: &str) -> ApiResult<Uuid> {
+    if let Some(live) = state.hosting.live_app_deployment(app, environment).await? {
+        return Ok(live.node_id);
+    }
+    let mut best: Option<(usize, Uuid)> = None;
+    for node in state.config.nodes().await? {
+        if node.role != NodeRole::Runner || !node.approved {
+            continue;
+        }
+        let load = state.runners.assignment(node.id).await?.1.len();
+        if best.is_none_or(|(least, _)| load < least) {
+            best = Some((load, node.id));
+        }
+    }
+    best.map(|(_, id)| id).ok_or_else(|| {
+        ApiError::new(
+            StatusCode::CONFLICT,
+            "no_runner",
+            "no approved runner node; join one with a runner setup key",
+        )
+    })
+}
+
+/// Validates and stores a deployment; the driver rolls it out.
+/// Who starts a deployment.
+pub(super) enum Deployer<'a> {
+    Person {
+        authed: &'a Authed,
+        org: Uuid,
+    },
+    /// A push to the connected branch (GitHub delivery id).
+    Push {
+        delivery: &'a str,
+    },
+}
+
+impl Deployer<'_> {
+    fn audit(&self, tenant: Uuid, action: &'static str, subject: String) -> AuditEntry {
+        match self {
+            Self::Person { authed, org } => audit(authed, *org, tenant, action, subject),
+            Self::Push { delivery } => AuditEntry::new(None, action, subject)
+                .tenant(tenant)
+                .before(serde_json::json!({ "github_delivery": delivery })),
+        }
+    }
+
+    fn user(&self) -> Option<Uuid> {
+        match self {
+            Self::Person { authed, .. } => Some(authed.actor.user.id),
+            Self::Push { .. } => None,
+        }
+    }
+}
+
+/// The requested images plus the pinned image of every PostgreSQL resource (ADR-0068).
+fn postgres_images(
+    state: &AppStateRef,
+    manifest: &opngw_core::manifest::Manifest,
+    requested: &BTreeMap<String, String>,
+) -> Result<BTreeMap<String, String>, Vec<String>> {
+    let mut images = requested.clone();
+    for (name, spec) in &manifest.resources {
+        if !spec.runs_postgres() {
+            continue;
+        }
+        let version = spec.version.as_deref().unwrap_or_default();
+        let image = state
+            .hosting_config
+            .as_ref()
+            .and_then(|h| h.postgres_images.get(version))
+            .ok_or_else(|| {
+                vec![format!(
+                    "resources.{name}: PostgreSQL {version} is not configured \
+                     ([hosting] postgres_images)"
+                )]
+            })?;
+        images.insert(name.clone(), image.clone());
+    }
+    Ok(images)
+}
+
+async fn start(
+    state: &AppStateRef,
+    deployer: &Deployer<'_>,
+    app: &Application,
+    manifest_text: &str,
+    input: DeployInput,
+) -> ApiResult<AppDeployment> {
+    let invalid = |problems: Vec<String>| {
+        ApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid_deployment",
+            problems.join("\n"),
+        )
+    };
+    let manifest = opngw_core::manifest::parse(manifest_text)
+        .map_err(|problems| invalid(problems.iter().map(ToString::to_string).collect()))?;
+    let requested = postgres_images(state, &manifest, &input.images).map_err(invalid)?;
+    let (images, unbuilt) = crate::hosting::plan_images(&manifest, &requested).map_err(invalid)?;
+    let tenant = app.tenant_id;
+    let subject = format!("application:{}", app.id);
+    let entry = |action: &'static str| deployer.audit(tenant, action, subject.clone());
+    let variables = crate::hosting::prepare(
+        state,
+        (app.tenant_id, app.id),
+        &manifest,
+        &input.environment,
+        &entry,
+    )
+    .await
+    .map_err(prepare_error)?;
+    let secrets: BTreeMap<String, time::OffsetDateTime> = state
+        .hosting
+        .app_secrets(app.id)
+        .await?
+        .into_iter()
+        .filter(|s| s.environment == input.environment)
+        .map(|s| (s.name, s.updated_at))
+        .collect();
+    let node_id = runner(state, app.id, &input.environment).await?;
+    let now = crate::clock::now();
+    let id = Uuid::now_v7();
+    let builds = if unbuilt.is_empty() {
+        Vec::new()
+    } else {
+        builds(state, app, &manifest, &unbuilt, (id, node_id))
+            .await
+            .map_err(invalid)?
+    };
+    // With builds, the workloads follow once the images exist (the driver builds them then).
+    let (releases, services) = if builds.is_empty() {
+        crate::hosting::workloads(
+            app.tenant_id,
+            app.id,
+            &manifest,
+            &input.environment,
+            &images,
+            &secrets,
+            &variables,
+        )
+        .map_err(invalid)?
+    } else {
+        (Vec::new(), Vec::new())
+    };
+    let mut services = services;
+    crate::provision::postgres_restores(state, app.id, &input.environment, &mut services)
+        .await
+        .map_err(|e| ApiError::internal(&e))?;
+    let deployment = AppDeployment {
+        id,
+        tenant_id: app.tenant_id,
+        application_id: app.id,
+        environment: input.environment,
+        manifest: manifest_text.to_owned(),
+        images,
+        releases,
+        services,
+        node_id,
+        status: if builds.is_empty() {
+            DeploymentStatus::Pending
+        } else {
+            DeploymentStatus::Building
+        },
+        message: None,
+        created_by: deployer.user(),
+        created_at: now,
+        updated_at: now,
+    };
+    let entry = deployer
+        .audit(
+            app.tenant_id,
+            "application.deploy",
+            format!("application:{}", app.id),
+        )
+        .after(serde_json::json!({
+            "deployment": deployment.id,
+            "environment": deployment.environment,
+            "images": deployment.images,
+        }));
+    state
+        .hosting
+        .create_app_deployment(&deployment, &builds, entry)
+        .await?;
+    // Wake the runner for its builds.
+    state.runner_hub.notify();
+    Ok(deployment)
+}
+
+/// Build jobs for the components without an image, from the application's repository.
+async fn builds(
+    state: &AppStateRef,
+    app: &Application,
+    manifest: &opngw_core::manifest::Manifest,
+    unbuilt: &[String],
+    (deployment, node): (Uuid, Uuid),
+) -> Result<Vec<crate::store::AppBuild>, Vec<String>> {
+    let required = || {
+        unbuilt
+            .iter()
+            .map(|c| format!("images.{c}: an image is required (components built from source)"))
+            .collect::<Vec<_>>()
+    };
+    let Some(registries) = &state.hosting_config else {
+        return Err(required());
+    };
+    let Ok(Some(source)) = state.hosting.app_source(app.id).await else {
+        let mut problems = required();
+        problems.push("or connect a repository to build them".into());
+        return Err(problems);
+    };
+    let tenant = app.tenant_id.simple().to_string();
+    let tag = deployment.simple().to_string();
+    let now = crate::clock::now();
+    let mut builds = Vec::new();
+    let mut problems = Vec::new();
+    for name in unbuilt {
+        let Some(component) = manifest.components.iter().find(|c| &c.name == name) else {
+            continue;
+        };
+        let image = format!(
+            "{}/{}/{}/{}:{}",
+            registries.build_registry,
+            &tenant[tenant.len() - 12..],
+            app.name,
+            component.name,
+            &tag[tag.len() - 12..]
+        );
+        match crate::hosting::build_spec(component, &source, image) {
+            Ok(spec) => builds.push(crate::store::AppBuild {
+                id: Uuid::now_v7(),
+                deployment_id: deployment,
+                application_id: app.id,
+                node_id: node,
+                component: component.name.clone(),
+                spec,
+                status: "queued".into(),
+                digest: None,
+                error: None,
+                log: None,
+                created_at: now,
+                updated_at: now,
+            }),
+            Err(problem) => problems.push(problem),
+        }
+    }
+    if problems.is_empty() {
+        Ok(builds)
+    } else {
+        Err(problems)
+    }
+}
+
+/// Deploys the stored manifest to an environment.
+#[utoipa::path(post, path = "/api/v1/tenants/{tenant}/applications/{id}/deployments",
+    tag = "applications", request_body = DeployInput,
+    params(("tenant" = Uuid, Path), ("id" = Uuid, Path)),
+    responses((status = 201, body = DeploymentView)))]
+pub async fn deploy(
+    State(state): State<AppStateRef>,
+    authed: Authed,
+    Path((tenant, id)): Path<(Uuid, Uuid)>,
+    Json(input): Json<DeployInput>,
+) -> ApiResult<(StatusCode, Json<DeploymentView>)> {
+    let (org, scope) = tenant_scope(&state, &authed, tenant).await?;
+    authed.require(Permission::ConfigDeploy, scope)?;
+    let app = application(&state, tenant, id).await?;
+    let manifest = app.manifest.clone();
+    let deployer = Deployer::Person {
+        authed: &authed,
+        org,
+    };
+    let deployment = start(&state, &deployer, &app, &manifest, input).await?;
+    Ok((StatusCode::CREATED, Json(view(deployment))))
+}
+
+/// Deploys the manifest and images of an earlier deployment again (rollback).
+#[utoipa::path(post,
+    path = "/api/v1/tenants/{tenant}/applications/{id}/deployments/{deployment}/redeploy",
+    tag = "applications",
+    params(("tenant" = Uuid, Path), ("id" = Uuid, Path), ("deployment" = Uuid, Path)),
+    responses((status = 201, body = DeploymentView)))]
+pub async fn redeploy(
+    State(state): State<AppStateRef>,
+    authed: Authed,
+    Path((tenant, id, deployment)): Path<(Uuid, Uuid, Uuid)>,
+) -> ApiResult<(StatusCode, Json<DeploymentView>)> {
+    let (org, scope) = tenant_scope(&state, &authed, tenant).await?;
+    authed.require(Permission::ConfigDeploy, scope)?;
+    let app = application(&state, tenant, id).await?;
+    let earlier = state
+        .hosting
+        .app_deployment(id, deployment)
+        .await?
+        .ok_or_else(ApiError::not_found)?;
+    let input = DeployInput {
+        environment: earlier.environment,
+        images: earlier.images,
+    };
+    let deployer = Deployer::Person {
+        authed: &authed,
+        org,
+    };
+    let deployment = start(&state, &deployer, &app, &earlier.manifest, input).await?;
+    Ok((StatusCode::CREATED, Json(view(deployment))))
+}
+
+/// Secrets and variables an environment needs: generated, computed and those to provide.
+#[utoipa::path(get, path = "/api/v1/tenants/{tenant}/applications/{id}/inputs",
+    tag = "applications", params(("tenant" = Uuid, Path), ("id" = Uuid, Path), InputsQuery),
+    responses((status = 200, body = InputsView)))]
+pub async fn inputs(
+    State(state): State<AppStateRef>,
+    authed: Authed,
+    Path((tenant, id)): Path<(Uuid, Uuid)>,
+    Query(query): Query<InputsQuery>,
+) -> ApiResult<Json<InputsView>> {
+    use opngw_core::manifest::SecretSource;
+    tenant_scope(&state, &authed, tenant).await?;
+    let app = application(&state, tenant, id).await?;
+    let manifest = opngw_core::manifest::parse(&app.manifest).map_err(|_| {
+        ApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid_manifest",
+            "the stored manifest is not valid for this opngw",
+        )
+    })?;
+    let environment = match query.environment {
+        Some(env) if manifest.environments.iter().any(|e| e.name == env) => env,
+        Some(env) => {
+            return Err(ApiError::bad_request(format!(
+                "no environment {env:?} in the manifest"
+            )));
+        }
+        None => manifest
+            .environments
+            .first()
+            .map_or_else(String::new, |e| e.name.clone()),
+    };
+    let set: std::collections::BTreeSet<String> = state
+        .hosting
+        .app_secrets(id)
+        .await?
+        .into_iter()
+        .filter(|s| s.environment == environment)
+        .map(|s| s.name)
+        .collect();
+    let values: BTreeMap<String, String> = state
+        .hosting
+        .app_variables(id)
+        .await?
+        .into_iter()
+        .filter(|(env, ..)| *env == environment)
+        .map(|(_, name, value)| (name, value))
+        .collect();
+    let mut secrets: Vec<SecretInputView> = manifest
+        .secrets
+        .iter()
+        .map(|(name, spec)| SecretInputView {
+            name: name.clone(),
+            source: match spec.source {
+                SecretSource::Generate { .. } => "generated",
+                SecretSource::Template(_) => "computed",
+                SecretSource::Input => "input",
+            },
+            description: spec.description.clone(),
+            set: set.contains(name),
+        })
+        .collect();
+    secrets.extend(
+        crate::hosting::referenced(&manifest)
+            .into_iter()
+            .map(|name| SecretInputView {
+                set: set.contains(&name),
+                name,
+                source: "input",
+                description: None,
+            }),
+    );
+    let variables: Vec<VariableInputView> = manifest
+        .variables
+        .iter()
+        .map(|(name, spec)| VariableInputView {
+            name: name.clone(),
+            description: spec.description.clone(),
+            default: spec.default.clone(),
+            value: values.get(name).cloned(),
+        })
+        .collect();
+    let missing = secrets
+        .iter()
+        .filter(|s| s.source == "input" && !s.set)
+        .map(|s| crate::hosting::MissingInput {
+            kind: "secret",
+            name: s.name.clone(),
+            description: s.description.clone(),
+        })
+        .chain(
+            variables
+                .iter()
+                .filter(|v| v.value.is_none() && v.default.is_none())
+                .map(|v| crate::hosting::MissingInput {
+                    kind: "variable",
+                    name: v.name.clone(),
+                    description: v.description.clone(),
+                }),
+        )
+        .collect();
+    Ok(Json(InputsView {
+        environment,
+        secrets,
+        variables,
+        missing,
+    }))
+}
+
+/// Sets a variable of one environment.
+#[utoipa::path(put, path = "/api/v1/tenants/{tenant}/applications/{id}/variables/{environment}/{name}",
+    tag = "applications", request_body = VariableInput,
+    params(("tenant" = Uuid, Path), ("id" = Uuid, Path), ("environment" = String, Path),
+        ("name" = String, Path)),
+    responses((status = 204)))]
+pub async fn set_variable(
+    State(state): State<AppStateRef>,
+    authed: Authed,
+    Path((tenant, id, environment, name)): Path<(Uuid, Uuid, String, String)>,
+    Json(input): Json<VariableInput>,
+) -> ApiResult<StatusCode> {
+    let (org, scope) = tenant_scope(&state, &authed, tenant).await?;
+    authed.require(Permission::ConfigWrite, scope)?;
+    let app = application(&state, tenant, id).await?;
+    let manifest = opngw_core::manifest::parse(&app.manifest).ok();
+    if !manifest
+        .as_ref()
+        .is_some_and(|m| m.variables.contains_key(&name))
+    {
+        return Err(ApiError::bad_request(format!(
+            "the manifest declares no variable {name:?}"
+        )));
+    }
+    if !environments(&app).contains(&environment) {
+        return Err(ApiError::bad_request(format!(
+            "no environment {environment:?} in the manifest"
+        )));
+    }
+    if input.value.len() > 4096 || input.value.contains('\0') {
+        return Err(ApiError::bad_request("a value has at most 4096 bytes"));
+    }
+    let entry = audit(
+        &authed,
+        org,
+        tenant,
+        "application.variable.set",
+        format!("application:{id}"),
+    )
+    .after(serde_json::json!({ "environment": environment, "name": name, "value": input.value }));
+    state
+        .hosting
+        .set_app_variable(id, &environment, &name, &input.value, entry)
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Removes a variable value (its default applies again).
+#[utoipa::path(delete, path = "/api/v1/tenants/{tenant}/applications/{id}/variables/{environment}/{name}",
+    tag = "applications",
+    params(("tenant" = Uuid, Path), ("id" = Uuid, Path), ("environment" = String, Path),
+        ("name" = String, Path)),
+    responses((status = 204)))]
+pub async fn delete_variable(
+    State(state): State<AppStateRef>,
+    authed: Authed,
+    Path((tenant, id, environment, name)): Path<(Uuid, Uuid, String, String)>,
+) -> ApiResult<StatusCode> {
+    let (org, scope) = tenant_scope(&state, &authed, tenant).await?;
+    authed.require(Permission::ConfigWrite, scope)?;
+    application(&state, tenant, id).await?;
+    let entry = audit(
+        &authed,
+        org,
+        tenant,
+        "application.variable.delete",
+        format!("application:{id}"),
+    )
+    .before(serde_json::json!({ "environment": environment, "name": name }));
+    state
+        .hosting
+        .delete_app_variable(id, &environment, &name, entry)
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// The repository an application is built from.
+#[utoipa::path(get, path = "/api/v1/tenants/{tenant}/applications/{id}/source",
+    tag = "applications", params(("tenant" = Uuid, Path), ("id" = Uuid, Path)),
+    responses((status = 200, body = SourceView)))]
+pub async fn source(
+    State(state): State<AppStateRef>,
+    authed: Authed,
+    Path((tenant, id)): Path<(Uuid, Uuid)>,
+) -> ApiResult<Json<SourceView>> {
+    tenant_scope(&state, &authed, tenant).await?;
+    application(&state, tenant, id).await?;
+    let source = state
+        .hosting
+        .app_source(id)
+        .await?
+        .ok_or_else(ApiError::not_found)?;
+    Ok(Json(source_view(source)))
+}
+
+/// Seals a token for an application's source, keeping or removing the stored one as asked.
+fn sealed_token(
+    state: &AppStateRef,
+    application: Uuid,
+    token: Option<&str>,
+    current: Option<Vec<u8>>,
+) -> ApiResult<Option<Vec<u8>>> {
+    match token {
+        None => Ok(current),
+        Some("") => Ok(None),
+        Some(token) => {
+            let vault = state
+                .vault
+                .as_ref()
+                .ok_or_else(|| ApiError::unavailable("the vault is not configured"))?;
+            crate::hosting::seal_source_token(vault, application, token)
+                .map(Some)
+                .map_err(|e| ApiError::internal(&e))
+        }
+    }
+}
+
+/// Connects (or changes) the repository an application is built from.
+#[utoipa::path(put, path = "/api/v1/tenants/{tenant}/applications/{id}/source",
+    tag = "applications", request_body = SourceInput,
+    params(("tenant" = Uuid, Path), ("id" = Uuid, Path)),
+    responses((status = 200, body = SourceView)))]
+pub async fn set_source(
+    State(state): State<AppStateRef>,
+    authed: Authed,
+    Path((tenant, id)): Path<(Uuid, Uuid)>,
+    Json(input): Json<SourceInput>,
+) -> ApiResult<Json<SourceView>> {
+    let (org, scope) = tenant_scope(&state, &authed, tenant).await?;
+    authed.require(Permission::ConfigWrite, scope)?;
+    application(&state, tenant, id).await?;
+    checked_source(&input)?;
+    let installation_id = checked_installation(&state, tenant, &input).await?;
+    let current = state
+        .hosting
+        .app_source(id)
+        .await?
+        .and_then(|s| s.sealed_token);
+    let source = crate::store::AppSource {
+        application_id: id,
+        repository: input.repository.trim_end_matches('/').to_owned(),
+        branch: input.branch,
+        path: input.path.trim_matches('/').to_owned(),
+        sealed_token: sealed_token(&state, id, input.token.as_deref(), current)?,
+        installation_id,
+        auto_deploy: input.auto_deploy,
+        updated_at: crate::clock::now(),
+    };
+    let entry = audit(
+        &authed,
+        org,
+        tenant,
+        "application.source.set",
+        format!("application:{id}"),
+    )
+    .after(serde_json::json!({
+        "repository": source.repository,
+        "branch": source.branch,
+        "path": source.path,
+        "token": source.sealed_token.is_some(),
+        "installation_id": source.installation_id,
+        "auto_deploy": source.auto_deploy,
+    }));
+    state.hosting.set_app_source(&source, entry).await?;
+    Ok(Json(source_view(source)))
+}
+
+/// Disconnects the repository.
+#[utoipa::path(delete, path = "/api/v1/tenants/{tenant}/applications/{id}/source",
+    tag = "applications", params(("tenant" = Uuid, Path), ("id" = Uuid, Path)),
+    responses((status = 204)))]
+pub async fn delete_source(
+    State(state): State<AppStateRef>,
+    authed: Authed,
+    Path((tenant, id)): Path<(Uuid, Uuid)>,
+) -> ApiResult<StatusCode> {
+    let (org, scope) = tenant_scope(&state, &authed, tenant).await?;
+    authed.require(Permission::ConfigWrite, scope)?;
+    application(&state, tenant, id).await?;
+    let entry = audit(
+        &authed,
+        org,
+        tenant,
+        "application.source.delete",
+        format!("application:{id}"),
+    );
+    state.hosting.delete_app_source(id, entry).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Reads and parses `opngw.yaml` of a GitHub repository (through the installation if given).
+async fn read_manifest(
+    state: &AppStateRef,
+    input: &SourceInput,
+    installation_id: Option<i64>,
+) -> ApiResult<(String, opngw_core::manifest::Manifest)> {
+    let repository = crate::github::Repository::parse(&input.repository).ok_or_else(|| {
+        ApiError::bad_request(
+            "only GitHub repositories can be imported directly; create the application from its \
+             opngw.yaml and connect the repository",
+        )
+    })?;
+    let api = state
+        .hosting_config
+        .as_ref()
+        .map_or("https://api.github.com", |h| h.github_api.as_str());
+    let path = input.path.trim_matches('/');
+    let file = if path.is_empty() {
+        "opngw.yaml".to_owned()
+    } else {
+        format!("{path}/opngw.yaml")
+    };
+    let installation_token = match installation_id {
+        Some(id) => Some(
+            super::github::installation_token(state, id)
+                .await
+                .map_err(|e| ApiError::new(StatusCode::BAD_GATEWAY, "repository_unreachable", e))?,
+        ),
+        None => None,
+    };
+    let token = input.token.as_deref().filter(|t| !t.is_empty());
+    let read_token = installation_token.as_deref().or(token);
+    let text = crate::github::GitHub::new(api)
+        .file(&repository, &input.branch, &file, read_token)
+        .await
+        .map_err(|e| ApiError::new(StatusCode::BAD_GATEWAY, "repository_unreachable", e))?
+        .ok_or_else(|| {
+            ApiError::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "no_manifest",
+                format!(
+                    "{file} not found on {} (a private repository needs a token)",
+                    input.branch
+                ),
+            )
+        })?;
+    let manifest = opngw_core::manifest::parse(&text).map_err(|problems| {
+        let lines: Vec<String> = problems.iter().map(ToString::to_string).collect();
+        ApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid_manifest",
+            format!("{file}:\n{}", lines.join("\n")),
+        )
+    })?;
+    Ok((text, manifest))
+}
+
+/// Creates an application from a GitHub repository: reads its `opngw.yaml` and connects the
+/// repository for builds.
+#[utoipa::path(post, path = "/api/v1/tenants/{tenant}/applications/import",
+    tag = "applications", request_body = SourceInput, params(("tenant" = Uuid, Path)),
+    responses((status = 201, body = SourceView)))]
+pub async fn import(
+    State(state): State<AppStateRef>,
+    authed: Authed,
+    Path(tenant): Path<Uuid>,
+    Json(input): Json<SourceInput>,
+) -> ApiResult<(StatusCode, Json<serde_json::Value>)> {
+    let (org, scope) = tenant_scope(&state, &authed, tenant).await?;
+    authed.require(Permission::ConfigWrite, scope)?;
+    checked_source(&input)?;
+    let installation_id = checked_installation(&state, tenant, &input).await?;
+    let (text, manifest) = read_manifest(&state, &input, installation_id).await?;
+    let path = input.path.trim_matches('/');
+    let token = input.token.as_deref().filter(|t| !t.is_empty());
+    let now = crate::clock::now();
+    let app = Application {
+        id: Uuid::now_v7(),
+        tenant_id: tenant,
+        name: manifest.name,
+        manifest: text,
+        created_at: now,
+        updated_at: now,
+    };
+    let entry = audit(
+        &authed,
+        org,
+        tenant,
+        "application.create",
+        format!("application:{}", app.id),
+    )
+    .after(serde_json::json!({ "name": app.name, "repository": input.repository }));
+    state.applications.create_application(&app, entry).await?;
+    let source = crate::store::AppSource {
+        application_id: app.id,
+        repository: input.repository.trim_end_matches('/').to_owned(),
+        branch: input.branch,
+        path: path.to_owned(),
+        sealed_token: sealed_token(&state, app.id, token, None)?,
+        installation_id,
+        auto_deploy: input.auto_deploy,
+        updated_at: now,
+    };
+    let entry = audit(
+        &authed,
+        org,
+        tenant,
+        "application.source.set",
+        format!("application:{}", app.id),
+    )
+    .after(serde_json::json!({
+        "repository": source.repository,
+        "branch": source.branch,
+        "path": source.path,
+        "token": source.sealed_token.is_some(),
+        "installation_id": source.installation_id,
+        "auto_deploy": source.auto_deploy,
+    }));
+    state.hosting.set_app_source(&source, entry).await?;
+    Ok((
+        StatusCode::CREATED,
+        Json(serde_json::json!({ "id": app.id, "name": app.name, "source": source_view(source) })),
+    ))
+}
+
+/// Which logs to show.
+#[derive(Debug, Deserialize, utoipa::IntoParams)]
+pub struct LogsQuery {
+    /// Default: the first environment of the manifest.
+    pub environment: Option<String>,
+    pub component: String,
+    /// Lines per container (default 200, at most 1000).
+    pub tail: Option<u32>,
+}
+
+/// A line of a container's output.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct LogLineView {
+    pub replica: u32,
+    /// `stdout` or `stderr`.
+    pub stream: String,
+    pub time: String,
+    pub text: String,
+}
+
+/// Recent output of a component's containers.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct LogsView {
+    pub environment: String,
+    pub component: String,
+    /// Oldest first.
+    pub lines: Vec<LogLineView>,
+}
+
+/// Recent output of a component's running containers, read from the runner on request (logs are
+/// not stored by the control plane). Needs `config:deploy`: output may contain personal data.
+#[utoipa::path(get, path = "/api/v1/tenants/{tenant}/applications/{id}/logs",
+    tag = "applications", params(("tenant" = Uuid, Path), ("id" = Uuid, Path), LogsQuery),
+    responses((status = 200, body = LogsView)))]
+pub async fn logs(
+    State(state): State<AppStateRef>,
+    authed: Authed,
+    Path((tenant, id)): Path<(Uuid, Uuid)>,
+    Query(query): Query<LogsQuery>,
+) -> ApiResult<Json<LogsView>> {
+    let (_, scope) = tenant_scope(&state, &authed, tenant).await?;
+    authed.require(Permission::ConfigDeploy, scope)?;
+    let app = application(&state, tenant, id).await?;
+    let environment = match query.environment {
+        Some(env) => env,
+        None => environments(&app).into_iter().next().unwrap_or_default(),
+    };
+    // The live version, else the newest deployment that has workloads.
+    let deployment = match state.hosting.live_app_deployment(id, &environment).await? {
+        Some(live) => Some(live),
+        None => state
+            .hosting
+            .app_deployments(id, 0, 50)
+            .await?
+            .0
+            .into_iter()
+            .find(|d| d.environment == environment && !d.services.is_empty()),
+    };
+    let deployment = deployment.ok_or_else(|| {
+        ApiError::new(
+            StatusCode::NOT_FOUND,
+            "not_deployed",
+            format!("{environment} has not been deployed yet"),
+        )
+    })?;
+    let workload = deployment
+        .services
+        .iter()
+        .find(|w| w.component == query.component)
+        .ok_or_else(|| ApiError::bad_request(format!("no component {:?}", query.component)))?;
+    let mut lines = state
+        .runner_hub
+        .logs(deployment.node_id, &workload.id, query.tail.unwrap_or(200))
+        .await
+        .map_err(|e| ApiError::new(StatusCode::BAD_GATEWAY, "runner_unavailable", e))?;
+    lines.sort_by(|a, b| a.time.cmp(&b.time));
+    Ok(Json(LogsView {
+        environment,
+        component: query.component,
+        lines: lines
+            .into_iter()
+            .map(|l| LogLineView {
+                replica: l.replica,
+                stream: l.stream,
+                time: l.time,
+                text: l.text,
+            })
+            .collect(),
+    }))
+}
+
+/// Deploys every application whose connected source has automatic deployment for this repository
+/// and branch: the environment that follows the branch, else the default one when the branch is
+/// the source's. Failures are logged per application; the webhook answers anyway.
+pub(super) async fn deploy_push(
+    state: &AppStateRef,
+    repository: &str,
+    branch: &str,
+    delivery: &str,
+) -> ApiResult<()> {
+    for (tenant, source) in state
+        .hosting
+        .auto_deploy_sources(repository, branch)
+        .await?
+    {
+        let Some(app) = state
+            .applications
+            .application(tenant, source.application_id)
+            .await?
+        else {
+            continue;
+        };
+        let Ok(manifest) = opngw_core::manifest::parse(&app.manifest) else {
+            continue;
+        };
+        let environment = manifest
+            .environments
+            .iter()
+            .find(|e| e.branch.as_deref() == Some(branch))
+            .or_else(|| {
+                manifest
+                    .environments
+                    .iter()
+                    .find(|e| e.branch.is_none() && !e.pull_requests)
+            })
+            .map(|e| e.name.clone());
+        let Some(environment) = environment else {
+            continue;
+        };
+        let input = DeployInput {
+            environment,
+            images: BTreeMap::new(),
+        };
+        let deployer = Deployer::Push { delivery };
+        match start(state, &deployer, &app, &app.manifest, input).await {
+            Ok(d) => {
+                tracing::info!(application = %app.id, deployment = %d.id, branch, "push deployed");
+            }
+            Err(err) => {
+                tracing::warn!(application = %app.id, error = ?err, "push deployment refused");
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A route the gateway serves for a hosted application (managed by its deployment).
+#[derive(Debug, Serialize, ToSchema)]
+pub struct ManagedRouteView {
+    pub application_id: Uuid,
+    pub application: String,
+    pub environment: String,
+    pub host: Option<String>,
+    pub prefix: String,
+    /// Public, or which credentials it needs (`api_key`, `oauth`, `mtls`, `zero_trust`).
+    pub access: Vec<&'static str>,
+    /// Ready containers behind it.
+    pub targets: usize,
+}
+
+/// Routes of the tenant's live applications, as the gateway serves them.
+#[utoipa::path(get, path = "/api/v1/tenants/{tenant}/managed-routes", tag = "applications",
+    params(("tenant" = Uuid, Path)), responses((status = 200, body = [ManagedRouteView])))]
+pub async fn managed_routes(
+    State(state): State<AppStateRef>,
+    authed: Authed,
+    Path(tenant): Path<Uuid>,
+) -> ApiResult<Json<Vec<ManagedRouteView>>> {
+    tenant_scope(&state, &authed, tenant).await?;
+    let mut list = Vec::new();
+    for (application, environment, owner, text) in state.hosting.application_routing().await? {
+        if owner != tenant {
+            continue;
+        }
+        let Ok(routing) = serde_json::from_str::<crate::gateway::TenantRouting>(&text) else {
+            continue;
+        };
+        let name = state
+            .applications
+            .application(tenant, application)
+            .await?
+            .map_or_else(|| application.to_string(), |a| a.name);
+        for route in routing.routes {
+            let targets = routing
+                .pools
+                .iter()
+                .find(|p| p.name == route.pool)
+                .map_or(0, |p| p.targets.len());
+            let a = &route.access;
+            let access = [
+                (a.public, "public"),
+                (a.api_key.is_some(), "api_key"),
+                (a.oauth.is_some(), "oauth"),
+                (a.mtls.is_some(), "mtls"),
+                (a.zero_trust.is_some(), "zero_trust"),
+            ]
+            .into_iter()
+            .filter_map(|(on, name)| on.then_some(name))
+            .collect();
+            list.push(ManagedRouteView {
+                application_id: application,
+                application: name.clone(),
+                environment: environment.clone(),
+                host: route.host,
+                prefix: route.prefix,
+                access,
+                targets,
+            });
+        }
+    }
+    list.sort_by(|a, b| (&a.host, &a.prefix).cmp(&(&b.host, &b.prefix)));
+    Ok(Json(list))
+}

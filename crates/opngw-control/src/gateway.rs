@@ -1,0 +1,1730 @@
+//! Gateway configuration managed by the control plane: pools, APIs, routes, deployments, nodes,
+//! and the signed snapshots built from them (PLAN §3.5, §5.2).
+
+use std::collections::{HashMap, HashSet};
+
+use opngw_core::NodeRole;
+use opngw_core::auth::{ApiKeyConfig, DirectoryConfig, IdentityKey, RouteAccess, validate_access};
+use opngw_core::config::{
+    CircuitBreakerConfig, CrsConfig, CrsUpstream, HealthCheckConfig, PoolConfig, RetryConfig,
+    RouteConfig, RouteVersion, UpstreamProtocol, VersionStatus, validate_routing,
+};
+use opngw_core::firewall::{ListConfig, RuleAction, RuleConfig, WafConfig, WafException, WafMode};
+use opngw_core::ratelimit::RateLimit;
+use opngw_core::snapshot::RoutingSnapshot;
+use opngw_core::transform::{CorsConfig, RewriteConfig};
+use serde::{Deserialize, Serialize};
+use time::OffsetDateTime;
+use utoipa::ToSchema;
+use uuid::Uuid;
+
+/// A target pool of a tenant.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct Pool {
+    /// Id; used as pool name in snapshots (globally unique).
+    pub id: Uuid,
+    /// Tenant.
+    pub tenant_id: Uuid,
+    /// Name, unique within the tenant.
+    pub name: String,
+    /// Target addresses `host:port`.
+    pub targets: Vec<String>,
+    /// Active health check.
+    #[schema(value_type = Option<Object>)]
+    pub health_check: Option<HealthCheckConfig>,
+    /// mTLS to the targets.
+    pub tls: bool,
+    /// Passive circuit breaker per target (ADR-0029).
+    #[serde(default)]
+    #[schema(value_type = Option<Object>)]
+    pub circuit_breaker: Option<CircuitBreakerConfig>,
+    /// Slow start in ms for targets returning to rotation (ADR-0029).
+    #[serde(default)]
+    pub slow_start_ms: Option<u64>,
+    /// HTTP version towards the targets: `http1` or `http2` (gRPC, ADR-0031).
+    #[serde(default)]
+    #[schema(value_type = String)]
+    pub protocol: UpstreamProtocol,
+    /// Last change.
+    #[serde(with = "time::serde::rfc3339")]
+    pub updated_at: OffsetDateTime,
+}
+
+/// An API groups routes (versions follow in M7).
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct Api {
+    /// Id.
+    pub id: Uuid,
+    /// Tenant.
+    pub tenant_id: Uuid,
+    /// Name, unique within the tenant.
+    pub name: String,
+    /// OpenAPI document and validation mode.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schema: Option<ApiSchema>,
+    /// Versions with their lifecycle (ADR-0028).
+    #[serde(default)]
+    pub versions: Vec<ApiVersion>,
+    /// Creation time.
+    #[serde(with = "time::serde::rfc3339")]
+    pub created_at: OffsetDateTime,
+}
+
+/// Self-hosted developer portal settings of a tenant (PLAN §9.1, M13).
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct PortalSettings {
+    /// Owning tenant.
+    pub tenant_id: Uuid,
+    /// Whether the developer portal is active.
+    pub enabled: bool,
+    /// Portal heading shown to developers.
+    pub title: String,
+    /// Short description shown on the portal landing page.
+    pub description: String,
+    /// Allow unauthenticated read-only access to the HTML catalog and `OpenAPI` specs at `/portal/{tenant}`.
+    pub public_docs: bool,
+    /// Allow authenticated tenant members to mint and revoke their own scoped API keys.
+    pub self_service_keys: bool,
+    /// Scopes developers may request when creating self-service API keys.
+    pub allowed_scopes: Vec<String>,
+    /// Maximum active self-service keys per developer user (1–50).
+    pub max_keys_per_user: u32,
+    /// Default lifetime in days for self-service API keys (1–365).
+    pub default_key_ttl_days: u32,
+    /// Last change.
+    #[serde(with = "time::serde::rfc3339")]
+    pub updated_at: OffsetDateTime,
+}
+
+impl PortalSettings {
+    /// Default disabled portal settings for a tenant.
+    #[must_use]
+    pub fn disabled(tenant_id: Uuid, now: OffsetDateTime) -> Self {
+        Self {
+            tenant_id,
+            enabled: false,
+            title: String::new(),
+            description: String::new(),
+            public_docs: true,
+            self_service_keys: false,
+            allowed_scopes: Vec::new(),
+            max_keys_per_user: 5,
+            default_key_ttl_days: 90,
+            updated_at: now,
+        }
+    }
+}
+
+/// A version of an API (PLAN §5.3).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct ApiVersion {
+    /// Name, e.g. `2` (path `/v2/…`, header `Api-Version: 2`).
+    pub name: String,
+    /// `draft`, `beta`, `stable`, `deprecated` or `retired`.
+    #[schema(value_type = String)]
+    pub status: VersionStatus,
+    /// When it was deprecated (`Deprecation` header).
+    #[serde(default, with = "time::serde::rfc3339::option")]
+    pub deprecated_at: Option<OffsetDateTime>,
+    /// Planned end (`Sunset` header).
+    #[serde(default, with = "time::serde::rfc3339::option")]
+    pub sunset_at: Option<OffsetDateTime>,
+    /// Migration documentation (`Link: <…>; rel="deprecation"`).
+    #[serde(default)]
+    pub link: Option<String>,
+    /// OpenAPI document of this version; replaces the API's document for its routes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schema: Option<ApiSchema>,
+}
+
+impl ApiVersion {
+    /// The version of API `api` as carried by a deployed route.
+    #[must_use]
+    pub fn to_config(&self, api: Uuid) -> RouteVersion {
+        RouteVersion {
+            api: api.to_string(),
+            name: self.name.clone(),
+            status: self.status,
+            deprecated_at: self.deprecated_at.map(OffsetDateTime::unix_timestamp),
+            sunset_at: self.sunset_at.map(OffsetDateTime::unix_timestamp),
+            link: self.link.clone(),
+        }
+    }
+}
+
+/// OpenAPI document of an API and what happens to requests it does not describe.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct ApiSchema {
+    /// `off`, `monitor` (violations are security events) or `block` (400).
+    #[schema(value_type = String)]
+    pub mode: WafMode,
+    /// The OpenAPI 3.x document (JSON).
+    #[schema(value_type = Object)]
+    pub document: serde_json::Value,
+}
+
+/// A route of a tenant.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct Route {
+    /// Id.
+    pub id: Uuid,
+    /// Tenant.
+    pub tenant_id: Uuid,
+    /// API the route belongs to.
+    pub api_id: Uuid,
+    /// Exact or wildcard host; `None` = any host.
+    pub host: Option<String>,
+    /// Path prefix.
+    pub prefix: String,
+    /// Target pool.
+    pub pool_id: Uuid,
+    /// Remove the prefix before forwarding.
+    pub strip_prefix: bool,
+    /// Who may call the route (`oauth.directory` is a directory id).
+    #[schema(value_type = Object)]
+    pub access: RouteAccess,
+    /// Rate limits (all must pass).
+    #[schema(value_type = Vec<Object>)]
+    pub rate_limits: Vec<RateLimit>,
+    /// Quotas per day or month (counted centrally).
+    #[serde(default)]
+    #[schema(value_type = Vec<Object>)]
+    pub quotas: Vec<opngw_core::ratelimit::Quota>,
+    /// Largest request body in bytes; `None` = the node's limit.
+    #[serde(default)]
+    pub max_body_bytes: Option<u64>,
+    /// Optional inbound anomaly rules in this route's draft.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = Option<Object>)]
+    pub crs: Option<CrsConfig>,
+    /// Version of the route's API it belongs to; `None` = unversioned.
+    #[serde(default)]
+    pub version: Option<String>,
+    /// Time to the response head in ms, all attempts included; `None` = the node's timeout.
+    #[serde(default)]
+    pub timeout_ms: Option<u64>,
+    /// Retries of failed upstream requests (ADR-0029).
+    #[serde(default)]
+    #[schema(value_type = Option<Object>)]
+    pub retries: Option<RetryConfig>,
+    /// Path and header rewrites (ADR-0030).
+    #[serde(default)]
+    #[schema(value_type = Option<Object>)]
+    pub rewrite: Option<RewriteConfig>,
+    /// Cross-origin resource sharing (ADR-0030).
+    #[serde(default)]
+    #[schema(value_type = Option<Object>)]
+    pub cors: Option<CorsConfig>,
+    /// Forward WebSocket upgrades (ADR-0031).
+    #[serde(default)]
+    pub websockets: bool,
+    /// Waiting room for traffic peaks (M12).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = Option<Object>)]
+    pub waiting_room: Option<opngw_core::config::WaitingRoomConfig>,
+    /// Tenant-isolated response caching (M13).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = Option<Object>)]
+    pub cache: Option<opngw_core::config::CacheConfig>,
+    /// `proxy-wasm` plugins attached to this route (M13).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schema(value_type = Vec<Object>)]
+    pub wasm_plugins: Vec<opngw_core::config::WasmPluginConfig>,
+    /// Last change.
+    #[serde(with = "time::serde::rfc3339")]
+    pub updated_at: OffsetDateTime,
+}
+
+/// Checks the route CRS settings with the same importers as the gateway.
+pub(crate) fn validate_crs(config: &CrsConfig) -> Result<(), String> {
+    if config
+        .paranoia
+        .is_some_and(|level| !(1..=4).contains(&level))
+    {
+        return Err("paranoia must be between 1 and 4".into());
+    }
+    match config.upstream {
+        None => opngw_waf::crs::RuleSet::import(&config.rules),
+        Some(CrsUpstream::OwaspCrs4252ProtocolSubset) => {
+            opngw_waf::crs::RuleSet::import_owasp_crs_4_25_2_protocol_subset(&config.rules)
+        }
+    }
+    .map(|_| ())
+    .map_err(|error| error.to_string())
+}
+
+/// A custom firewall rule of a tenant (PLAN §5.8, ADR-0019).
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct Rule {
+    /// Id.
+    pub id: Uuid,
+    /// Tenant.
+    pub tenant_id: Uuid,
+    /// Order: lower runs first.
+    pub position: i64,
+    /// Shown in security events.
+    pub description: String,
+    /// Condition, e.g. `http.path starts_with "/admin" and not ip.src in $office`.
+    pub expression: String,
+    /// `{"type": "block", "status": 403}`, `{"type": "log"}`, `{"type": "skip"}` or
+    /// `{"type": "set_header", "name": …, "value": …}`.
+    #[schema(value_type = Object)]
+    pub action: RuleAction,
+    /// Disabled rules are kept but not deployed.
+    pub enabled: bool,
+    /// Last change.
+    #[serde(with = "time::serde::rfc3339")]
+    pub updated_at: OffsetDateTime,
+}
+
+/// A named list of a tenant for rule expressions (`$name`).
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct RuleList {
+    /// Id.
+    pub id: Uuid,
+    /// Tenant.
+    pub tenant_id: Uuid,
+    /// Name (`a-z`, `0-9`, `_`), unique per tenant.
+    pub name: String,
+    /// Items, e.g. IP addresses and networks.
+    pub items: Vec<String>,
+    /// Last change.
+    #[serde(with = "time::serde::rfc3339")]
+    pub updated_at: OffsetDateTime,
+}
+
+/// Managed ruleset settings of a tenant (without settings: monitor mode, all categories).
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct WafSettings {
+    /// Tenant.
+    pub tenant_id: Uuid,
+    /// `off`, `monitor` or `block`.
+    #[schema(value_type = String)]
+    pub mode: WafMode,
+    /// Disabled categories.
+    pub disabled: Vec<String>,
+    /// Ignored findings: `{"rule": "sqli", "path_prefix": "/search", "location": "arg:q"}`.
+    #[schema(value_type = Vec<Object>)]
+    pub exceptions: Vec<WafException>,
+    /// Spam heuristics.
+    #[serde(default)]
+    #[schema(value_type = Object)]
+    pub spam: opngw_core::firewall::SpamConfig,
+    /// Response inspection (sensitive data detection and masking).
+    #[serde(default)]
+    #[schema(value_type = Object)]
+    pub response: opngw_core::firewall::ResponseInspectionConfig,
+    /// Leaked-credential checks for sign-in endpoints (local hash list).
+    #[serde(default)]
+    #[schema(value_type = Object)]
+    pub leaked_credentials: opngw_core::firewall::LeakedCredentialsConfig,
+    /// Multi-step abuse sequence detection rules.
+    #[serde(default)]
+    #[schema(value_type = Vec<Object>)]
+    pub sequences: Vec<opngw_core::firewall::SequenceRuleConfig>,
+    /// Client-side script monitoring (CSP reports and script inventory).
+    #[serde(default)]
+    #[schema(value_type = Object)]
+    pub script_monitoring: opngw_core::firewall::ScriptMonitoringConfig,
+    /// Adaptive L7 `DDoS` protection (edge and gateway, M12).
+    #[serde(default)]
+    #[schema(value_type = Object)]
+    pub ddos: opngw_core::firewall::DdosConfig,
+    /// Last change.
+    #[serde(with = "time::serde::rfc3339")]
+    pub updated_at: OffsetDateTime,
+}
+
+/// A security event reported by a node (rule match); no client address, no request content.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct SecurityEvent {
+    /// Id (increasing; used for paging).
+    pub id: i64,
+    /// Tenant.
+    pub tenant_id: String,
+    /// Time on the node.
+    #[serde(with = "time::serde::rfc3339")]
+    pub at: OffsetDateTime,
+    /// Request id (also in the gateway's access log and in the response header).
+    pub request_id: String,
+    /// Route (host and prefix).
+    pub route: String,
+    /// Rule id; managed rules as `managed:<id>`.
+    pub rule: String,
+    /// `block`, `log`, `skip` or `set_header`.
+    pub action: String,
+    /// Where a managed rule matched (`arg:q`, `body:comment`, …); empty for custom rules.
+    pub location: String,
+    /// HTTP method.
+    pub method: String,
+}
+
+/// One routed request in the traffic log (PLAN §5.10): no path, query, headers or bodies.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
+pub struct TrafficEntry {
+    /// Id (increasing; used for paging).
+    pub id: i64,
+    /// Time on the node.
+    #[serde(with = "time::serde::rfc3339")]
+    pub at: OffsetDateTime,
+    /// Request id (also in the response header `x-request-id`).
+    pub request_id: String,
+    /// Route (host and prefix, `@v<version>` for versioned routes).
+    pub route: String,
+    /// API version name; empty for unversioned routes.
+    pub version: String,
+    /// HTTP method.
+    pub method: String,
+    /// Response status.
+    pub status: u16,
+    /// Time to the response head in microseconds.
+    pub duration_us: u64,
+    /// `api_key`, `oauth` or empty.
+    pub auth: String,
+    /// API key id or OAuth client id; empty without a credential.
+    pub credential: String,
+    /// Pseudonymized client network (`203.0.113.0/24`, `2001:db8:1::/48`).
+    pub client: String,
+    /// Target address that answered; empty if none did.
+    pub upstream: String,
+}
+
+/// How long a tenant's operational data is kept, in days (PLAN §8.2, ADR-0038). The audit log is
+/// not part of it: it is evidence and its hash chain covers all tenants.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Retention {
+    /// Traffic log: 1–90 days (default 14).
+    pub traffic_days: u16,
+    /// Security events: 1–365 days (default 90).
+    pub security_event_days: u16,
+    /// Requests per API version: 30–400 days (default 90).
+    pub usage_days: u16,
+}
+
+impl Default for Retention {
+    fn default() -> Self {
+        Self {
+            traffic_days: 14,
+            security_event_days: 90,
+            usage_days: 90,
+        }
+    }
+}
+
+impl Retention {
+    /// Checks the limits.
+    ///
+    /// # Errors
+    ///
+    /// Returns a message for the first period out of range.
+    pub fn validate(&self) -> Result<(), String> {
+        for (name, days, range) in [
+            ("traffic_days", self.traffic_days, 1..=90),
+            ("security_event_days", self.security_event_days, 1..=365),
+            ("usage_days", self.usage_days, 30..=400),
+        ] {
+            if !range.contains(&days) {
+                return Err(format!(
+                    "{name} must be {}–{} days",
+                    range.start(),
+                    range.end()
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// One deletion of expired data of a tenant (recorded in the audit log as evidence).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RetentionRun {
+    /// Tenant.
+    pub tenant: Uuid,
+    /// `traffic_log`, `security_events` or `version_usage`.
+    pub kind: &'static str,
+    /// Records before this time (or day) were deleted.
+    pub cutoff: String,
+    /// Records deleted.
+    pub deleted: u64,
+}
+
+impl TrafficEntry {
+    /// A record kept on a gateway of a data region (ADR-0042); `id` is that gateway's.
+    #[must_use]
+    pub fn from_line(line: opngw_core::regional::TrafficLine) -> Self {
+        Self {
+            id: line.id,
+            at: from_ms(line.at_ms),
+            request_id: line.request_id,
+            route: line.route,
+            version: line.version,
+            method: line.method,
+            status: line.status,
+            duration_us: line.duration_us,
+            auth: line.auth,
+            credential: line.credential,
+            client: line.client,
+            upstream: line.upstream,
+        }
+    }
+}
+
+impl SecurityEvent {
+    /// An event kept on a gateway of a data region (ADR-0042).
+    #[must_use]
+    pub fn from_line(tenant: Uuid, line: opngw_core::regional::EventLine) -> Self {
+        Self {
+            id: line.id,
+            tenant_id: tenant.to_string(),
+            at: from_ms(line.at_ms),
+            request_id: line.request_id,
+            route: line.route,
+            rule: line.rule,
+            action: line.action,
+            location: line.location,
+            method: line.method,
+        }
+    }
+}
+
+/// Unix milliseconds as a time.
+#[must_use]
+pub fn from_ms(ms: i64) -> OffsetDateTime {
+    OffsetDateTime::from_unix_timestamp_nanos(i128::from(ms) * 1_000_000)
+        .unwrap_or(OffsetDateTime::UNIX_EPOCH)
+}
+
+/// Filter for listing the traffic log.
+#[derive(Debug, Clone, Default)]
+pub struct TrafficFilter {
+    /// Only entries with an id below (next page).
+    pub before: Option<i64>,
+    /// Only entries before this time (paging across gateways, ADR-0042).
+    pub before_at: Option<OffsetDateTime>,
+    /// Status range `[from, to]`, e.g. 500–599.
+    pub status: Option<(u16, u16)>,
+    /// Route prefix.
+    pub route: Option<String>,
+    /// Exact request id.
+    pub request_id: Option<String>,
+    /// Exact credential id.
+    pub credential: Option<String>,
+    /// Page size.
+    pub limit: i64,
+}
+
+/// Quota usage of one key in one period (reported by a node, or the total of all nodes).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UsageCount {
+    /// Quota id (`<route>#q<index>`).
+    pub quota: String,
+    /// Tenant.
+    pub tenant: String,
+    /// Credential id or hashed client address.
+    pub key: String,
+    /// Period label.
+    pub period: String,
+    /// Requests.
+    pub count: u64,
+}
+
+/// Requests to one API version by one caller on one UTC day (reported by a node, or the sum of
+/// all nodes).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VersionUsageCount {
+    /// Tenant.
+    pub tenant: String,
+    /// API id.
+    pub api: String,
+    /// Version name.
+    pub version: String,
+    /// `key:<API key id>`, `client:<OAuth client id>` or empty (no credential).
+    pub caller: String,
+    /// Day, e.g. `2026-11-24`.
+    pub day: String,
+    /// Requests.
+    pub count: u64,
+    /// Last request (Unix seconds).
+    pub last_at: i64,
+}
+
+/// Filter for listing security events.
+#[derive(Debug, Clone, Default)]
+pub struct EventFilter {
+    /// Only ids below this (next page).
+    pub before: Option<i64>,
+    /// Only events before this time (paging across gateways, ADR-0042).
+    pub before_at: Option<OffsetDateTime>,
+    /// Only this action.
+    pub action: Option<String>,
+    /// Only rules starting with this.
+    pub rule: Option<String>,
+    /// At most this many (1–500).
+    pub limit: i64,
+}
+
+/// Compiles the key expressions of a `rate_limit` action (other actions have none).
+///
+/// # Errors
+///
+/// Returns the first key that does not compile, with its position.
+pub fn check_rule_keys(action: &RuleAction) -> Result<(), String> {
+    if let RuleAction::RateLimit { keys, .. } = action {
+        for key in keys {
+            opngw_waf::expr::ValueExpression::compile(key)
+                .map_err(|e| format!("key {key:?} {e}"))?;
+        }
+    }
+    Ok(())
+}
+
+/// Lists of a tenant in the form rule expressions resolve `$name` with.
+#[must_use]
+pub fn expression_lists(lists: &[RuleList]) -> opngw_waf::expr::Lists {
+    lists
+        .iter()
+        .map(|l| (l.name.clone(), l.items.clone()))
+        .collect()
+}
+
+/// An API key of a tenant (the secret is only shown once, on creation).
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct ApiKey {
+    /// Public key id (part of `opngw_live_<id>_<secret>`).
+    pub id: String,
+    /// Tenant.
+    pub tenant_id: Uuid,
+    /// Label.
+    pub name: String,
+    /// SHA-256 of the secret part (never returned by the API).
+    #[serde(skip)]
+    pub sha256: String,
+    /// Granted scopes.
+    pub scopes: Vec<String>,
+    /// Creation time.
+    #[serde(with = "time::serde::rfc3339")]
+    pub created_at: OffsetDateTime,
+    /// Creating user.
+    pub created_by: Uuid,
+    /// Expiry.
+    #[serde(with = "time::serde::rfc3339::option")]
+    pub expires_at: Option<OffsetDateTime>,
+}
+
+/// An OAuth 2.0 / OIDC directory of a tenant.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct Directory {
+    /// Id (used in route access rules).
+    pub id: Uuid,
+    /// Tenant.
+    pub tenant_id: Uuid,
+    /// Name, unique within the tenant.
+    pub name: String,
+    /// Expected `iss`.
+    pub issuer: String,
+    /// HTTPS URL of the JWKS.
+    pub jwks_uri: String,
+    /// Accepted audiences.
+    pub audiences: Vec<String>,
+    /// Accepted algorithms.
+    pub algorithms: Vec<String>,
+    /// Token introspection for opaque tokens (the secret is never returned).
+    pub introspection: Option<Introspection>,
+    /// Last change.
+    #[serde(with = "time::serde::rfc3339")]
+    pub updated_at: OffsetDateTime,
+}
+
+/// Token introspection endpoint of a directory (RFC 7662).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
+pub struct Introspection {
+    /// HTTPS URL of the endpoint.
+    pub endpoint: String,
+    /// Client id (HTTP Basic).
+    pub client_id: String,
+    /// Reference of the sealed client secret (changes with the secret).
+    pub secret_id: String,
+}
+
+impl Directory {
+    /// Form distributed to the gateways (name = id).
+    #[must_use]
+    pub fn to_config(&self) -> DirectoryConfig {
+        DirectoryConfig {
+            name: self.id.to_string(),
+            tenant: Some(self.tenant_id.to_string()),
+            issuer: self.issuer.clone(),
+            jwks_uri: self.jwks_uri.clone(),
+            audiences: self.audiences.clone(),
+            algorithms: self.algorithms.clone(),
+            introspection: self.introspection.as_ref().map(|i| {
+                opngw_core::auth::IntrospectionConfig {
+                    endpoint: i.endpoint.clone(),
+                    client_id: i.client_id.clone(),
+                    secret_id: i.secret_id.clone(),
+                }
+            }),
+            keys: Vec::new(),
+        }
+    }
+}
+
+impl ApiKey {
+    /// Form distributed to the gateways.
+    #[must_use]
+    pub fn to_config(&self) -> ApiKeyConfig {
+        ApiKeyConfig {
+            id: self.id.clone(),
+            tenant: Some(self.tenant_id.to_string()),
+            sha256: self.sha256.clone(),
+            scopes: self.scopes.clone(),
+            expires_at: self
+                .expires_at
+                .map(|t| u64::try_from(t.unix_timestamp()).unwrap_or(0)),
+        }
+    }
+}
+
+/// Everything a snapshot is built from (loaded in the publishing transaction).
+#[derive(Debug, Clone, Default)]
+pub struct SnapshotInput {
+    /// Newest deployed revision of every tenant.
+    pub tenants: Vec<TenantRouting>,
+    /// API keys of all tenants that have not expired.
+    pub api_keys: Vec<ApiKeyConfig>,
+    /// Directories of all tenants.
+    pub directories: Vec<DirectoryConfig>,
+    /// Identity keys reported by all nodes.
+    pub identity_keys: Vec<IdentityKey>,
+    /// Root CA (PEM) for target certificates, once the PKI is set up.
+    pub upstream_trust: Vec<String>,
+    /// Valid public listener certificates (ACME).
+    pub listener_certificates: Vec<opngw_core::snapshot::ListenerCertificate>,
+    /// Pending ACME challenges.
+    pub acme_challenges: Vec<opngw_core::snapshot::AcmeChallenge>,
+    /// Pending TLS-ALPN-01 challenges.
+    pub acme_tls_alpn: Vec<opngw_core::snapshot::AcmeTlsAlpnChallenge>,
+    /// Trust for node-to-node mTLS (once the PKI is set up).
+    pub node_trust: Option<opngw_core::snapshot::NodeTrust>,
+    /// Data region per pinned tenant (ADR-0042).
+    pub tenant_regions: HashMap<String, String>,
+    /// Retention of the regional logs of pinned tenants.
+    pub regional_retention: Vec<opngw_core::snapshot::RegionalRetention>,
+    /// Consumer mTLS client trust per tenant (M11).
+    pub client_trust: Vec<opngw_core::snapshot::ClientTrust>,
+    /// User directories with a proven domain (ADR-0048).
+    pub realms: Vec<RealmRouting>,
+    /// Authoritative DNS zones with optional sealed `DNSSEC` keys (M14).
+    pub dns_zones: Vec<SnapshotDnsZone>,
+    /// Pools and routes of live hosted application environments (M18, ADR-0054).
+    pub applications: Vec<TenantRouting>,
+}
+
+/// Public `DNSSEC` metadata of an authoritative DNS zone (never contains the private key).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct DnssecInfo {
+    /// RFC 4034 key tag.
+    pub key_tag: u16,
+    /// `DNSSEC` algorithm number (`13` = `ECDSAP256SHA256`).
+    pub algorithm: u8,
+    /// `DNSKEY` flags (`257` = CSK/SEP).
+    pub flags: u16,
+    /// Base64 of the 64-byte raw P-256 public key.
+    pub public_key: String,
+    /// Delegation Signer (`DS`) record ready for registrar upload.
+    pub ds_record: String,
+}
+
+/// Authoritative DNS record set stored in the control plane (M14).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct DnsRecord {
+    /// Record id.
+    pub id: Uuid,
+    /// Owning zone id.
+    pub zone_id: Uuid,
+    /// Owner name relative to the zone (`"@"` for apex).
+    pub name: String,
+    /// Record type (`A`, `AAAA`, `CNAME`, `TXT`, `MX`, `NS`, `SRV`, `CAA`).
+    #[schema(value_type = String)]
+    pub rtype: opngw_core::dns::DnsRecordType,
+    /// Record TTL in seconds.
+    pub ttl: u32,
+    /// Record values in presentation format.
+    pub values: Vec<String>,
+    /// Optional target pool id or `"@gateways"` for live health-based resolution.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub health_pool: Option<String>,
+    /// Last modification time.
+    #[serde(with = "time::serde::rfc3339")]
+    #[schema(value_type = String)]
+    pub updated_at: OffsetDateTime,
+}
+
+/// Authoritative DNS zone stored in the control plane (M14).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct DnsZone {
+    /// Zone id.
+    pub id: Uuid,
+    /// Owning tenant id.
+    pub tenant_id: Uuid,
+    /// Zone apex domain (e.g. `example.com`).
+    pub name: String,
+    /// Default zone & SOA TTL in seconds.
+    pub ttl: u32,
+    /// Monotonic SOA serial number.
+    pub soa_serial: u32,
+    /// Primary nameserver FQDN in SOA.
+    pub soa_mname: String,
+    /// Responsible mailbox in SOA DNS format.
+    pub soa_rname: String,
+    /// Optional public `DNSSEC` metadata and `DS` record.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dnssec: Option<DnssecInfo>,
+    /// Records in this zone.
+    #[serde(default)]
+    pub records: Vec<DnsRecord>,
+    /// Creation time.
+    #[serde(with = "time::serde::rfc3339")]
+    #[schema(value_type = String)]
+    pub created_at: OffsetDateTime,
+    /// Last modification time.
+    #[serde(with = "time::serde::rfc3339")]
+    #[schema(value_type = String)]
+    pub updated_at: OffsetDateTime,
+}
+
+/// DNS zone loaded during snapshot publication, carrying its optional Vault-sealed `DNSSEC` key.
+#[derive(Debug, Clone)]
+pub struct SnapshotDnsZone {
+    /// Zone id (AAD context for unsealing).
+    pub id: Uuid,
+    /// Public zone config (without private signing key until unsealed).
+    pub config: opngw_core::dns::DnsZoneConfig,
+    /// Optional Vault-sealed P-256 PKCS#8 signing key.
+    pub sealed_dnssec_key: Option<Vec<u8>>,
+    /// Public `DNSSEC` metadata if `DNSSEC` is enabled.
+    pub dnssec_info: Option<DnssecInfo>,
+}
+
+/// A user directory as gateways need it.
+#[derive(Debug, Clone)]
+pub struct RealmRouting {
+    /// Id (the name of its directory).
+    pub id: Uuid,
+    /// Tenant.
+    pub tenant: Uuid,
+    /// Host of the sign-in pages.
+    pub domain: String,
+    /// Issuer.
+    pub issuer: String,
+    /// `aud` of access tokens.
+    pub audience: String,
+    /// Keys that sign or signed until recently.
+    pub keys: Vec<opngw_core::auth::TokenKey>,
+}
+
+/// Where gateways reach the sign-in application.
+#[derive(Debug, Clone, Default)]
+pub struct LoginUpstream {
+    /// `host:port` of the sign-in application.
+    pub targets: Vec<String>,
+    /// TLS with the opngw CA towards it.
+    pub tls: bool,
+    /// Platform services on their own hosts, such as the consoles (ADR-0056).
+    pub platform_routes: Vec<crate::config::PlatformRoute>,
+}
+
+impl RealmRouting {
+    fn directory(&self) -> DirectoryConfig {
+        DirectoryConfig {
+            name: self.id.to_string(),
+            tenant: Some(self.tenant.to_string()),
+            issuer: self.issuer.clone(),
+            jwks_uri: format!("{}/oauth2/jwks", self.issuer),
+            audiences: vec![self.audience.clone()],
+            algorithms: vec!["ES256".into()],
+            introspection: None,
+            keys: self.keys.clone(),
+        }
+    }
+
+    /// The route of the sign-in pages.
+    fn route(&self) -> RouteConfig {
+        RouteConfig {
+            host: Some(self.domain.clone()),
+            prefix: "/".into(),
+            pool: LOGIN_POOL.into(),
+            strip_prefix: false,
+            access: opngw_core::auth::RouteAccess {
+                public: true,
+                ..Default::default()
+            },
+            tenant: Some(self.tenant.to_string()),
+            api: None,
+            rate_limits: vec![opngw_core::ratelimit::RateLimit {
+                key: opngw_core::ratelimit::RateKey::Ip,
+                requests: 300,
+                window_seconds: 60,
+            }],
+            quotas: Vec::new(),
+            max_body_bytes: Some(256 * 1024),
+            schema: None,
+            crs: None,
+            version: None,
+            timeout_ms: None,
+            retries: None,
+            rewrite: None,
+            cors: None,
+            websockets: false,
+            region: None,
+            waiting_room: None,
+            cache: None,
+            wasm_plugins: Vec::new(),
+        }
+    }
+}
+
+/// Pool of the sign-in application in every snapshot that has sign-in domains.
+const LOGIN_POOL: &str = "opngw-login";
+
+/// Routes every platform host (a console) to its service. Tenants cannot route these hosts.
+fn add_platform_routes(
+    snapshot: &mut RoutingSnapshot,
+    login: &LoginUpstream,
+) -> Result<(), String> {
+    for route in &login.platform_routes {
+        if snapshot
+            .routes
+            .iter()
+            .any(|r| r.host.as_deref() == Some(route.host.as_str()))
+        {
+            return Err(format!(
+                "{} is a host of the platform and cannot have routes",
+                route.host
+            ));
+        }
+        let pool = format!("opngw-platform-{}", route.host.replace('.', "-"));
+        snapshot.pools.push(opngw_core::config::PoolConfig {
+            name: pool.clone(),
+            targets: route.upstream.clone(),
+            health_check: None,
+            tls: route.upstream_tls,
+            circuit_breaker: None,
+            slow_start_ms: None,
+            protocol: opngw_core::config::UpstreamProtocol::Http1,
+        });
+        let config = serde_json::json!({
+            "host": route.host,
+            "prefix": "/",
+            "pool": pool,
+            // The services authenticate themselves (passkeys and sessions, S3 signatures).
+            "access": { "public": true },
+            "websockets": true,
+            "max_body_bytes": route.max_body_bytes,
+            "timeout_ms": route.timeout_ms,
+        });
+        snapshot
+            .routes
+            .push(serde_json::from_value(config).map_err(|e| e.to_string())?);
+    }
+    Ok(())
+}
+
+/// The editable configuration of a tenant. Stored with every deployment, so that the draft can be
+/// reset to what is deployed ("discard").
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Draft {
+    /// APIs.
+    pub apis: Vec<Api>,
+    /// Pools.
+    pub pools: Vec<Pool>,
+    /// Routes.
+    pub routes: Vec<Route>,
+    /// Firewall rules (stored drafts from before rules existed have none).
+    #[serde(default)]
+    pub rules: Vec<Rule>,
+    /// Named lists.
+    #[serde(default)]
+    pub lists: Vec<RuleList>,
+    /// Managed ruleset settings.
+    #[serde(default)]
+    pub waf: Option<WafSettings>,
+    /// Public DNS declarations; provider writes occur only through a separate apply step.
+    #[serde(default)]
+    pub dns: Vec<DnsDeclaration>,
+}
+
+/// One desired public record linked to a configured tenant DNS provider.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct DnsDeclaration {
+    pub dns_provider_id: Uuid,
+    pub name: String,
+    pub kind: String,
+    pub content: String,
+}
+
+#[cfg(test)]
+mod dns_declaration_tests {
+    use super::*;
+
+    #[test]
+    fn old_deployment_drafts_default_to_no_dns_and_new_drafts_track_changes() {
+        let old: Draft = serde_json::from_str(
+            r#"{"apis":[],"pools":[],"routes":[],"rules":[],"lists":[],"waf":null}"#,
+        )
+        .unwrap();
+        assert_eq!(old.dns, []);
+        let mut new = old.clone();
+        new.dns.push(DnsDeclaration {
+            dns_provider_id: Uuid::now_v7(),
+            name: "api.example.com".into(),
+            kind: "A".into(),
+            content: "192.0.2.10".into(),
+        });
+        assert_eq!(DraftChanges::between(&new, &old).dns.added, 1);
+        let round_trip: Draft =
+            serde_json::from_value(serde_json::to_value(&new).unwrap()).unwrap();
+        assert_eq!(round_trip.dns, new.dns);
+    }
+}
+
+/// An object as JSON without its timestamps (`created_at`, `updated_at`).
+fn untimed<T: Serialize>(item: &T) -> Option<serde_json::Value> {
+    let mut value = serde_json::to_value(item).ok()?;
+    let object = value.as_object_mut()?;
+    object.remove("created_at");
+    object.remove("updated_at");
+    Some(value)
+}
+
+/// Whether two objects are equal apart from their timestamps.
+#[must_use]
+pub fn same_content<T: Serialize>(a: &T, b: &T) -> bool {
+    untimed(a).is_some_and(|a| untimed(b).is_some_and(|b| a == b))
+}
+
+/// Differences of one kind of object between draft and deployment.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, ToSchema)]
+pub struct Changes {
+    /// Only in the draft.
+    pub added: usize,
+    /// In both, but different.
+    pub changed: usize,
+    /// Only in the deployment.
+    pub removed: usize,
+}
+
+impl Changes {
+    /// Compares two lists by `id`, ignoring timestamps.
+    fn of<T: Serialize>(draft: &[T], deployed: &[T]) -> Self {
+        let index = |items: &[T]| -> std::collections::HashMap<String, serde_json::Value> {
+            items
+                .iter()
+                .filter_map(|item| {
+                    let value = untimed(item)?;
+                    Some((value.get("id")?.as_str()?.to_owned(), value))
+                })
+                .collect()
+        };
+        let (now, then) = (index(draft), index(deployed));
+        Self {
+            added: now.keys().filter(|id| !then.contains_key(*id)).count(),
+            changed: now
+                .iter()
+                .filter(|(id, v)| then.get(*id).is_some_and(|t| t != *v))
+                .count(),
+            removed: then.keys().filter(|id| !now.contains_key(*id)).count(),
+        }
+    }
+
+    /// Whether anything differs.
+    #[must_use]
+    pub const fn any(&self) -> bool {
+        self.added + self.changed + self.removed > 0
+    }
+}
+
+/// Differences between two drafts, per kind of object.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, ToSchema)]
+pub struct DraftChanges {
+    /// APIs.
+    pub apis: Changes,
+    /// Pools.
+    pub pools: Changes,
+    /// Routes.
+    pub routes: Changes,
+    /// Firewall rules.
+    pub rules: Changes,
+    /// Named lists.
+    pub lists: Changes,
+    /// Managed ruleset settings (`changed` is 1 when they differ).
+    pub waf: Changes,
+    /// Public DNS declarations.
+    pub dns: Changes,
+}
+
+impl DraftChanges {
+    /// What differs in `draft` compared with `base`.
+    #[must_use]
+    pub fn between(draft: &Draft, base: &Draft) -> Self {
+        Self {
+            apis: Changes::of(&draft.apis, &base.apis),
+            pools: Changes::of(&draft.pools, &base.pools),
+            routes: Changes::of(&draft.routes, &base.routes),
+            rules: Changes::of(&draft.rules, &base.rules),
+            lists: Changes::of(&draft.lists, &base.lists),
+            waf: waf_changes(draft.waf.as_ref(), base.waf.as_ref()),
+            dns: dns_changes(&draft.dns, &base.dns),
+        }
+    }
+
+    /// Whether anything differs.
+    #[must_use]
+    pub const fn any(&self) -> bool {
+        self.apis.any()
+            || self.pools.any()
+            || self.routes.any()
+            || self.rules.any()
+            || self.lists.any()
+            || self.waf.any()
+            || self.dns.any()
+    }
+}
+
+/// Undeployed changes of a tenant.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct PendingChanges {
+    /// Newest deployed revision; `None` before the first deployment.
+    pub deployed_revision: Option<i64>,
+    /// Differences per kind of object.
+    #[serde(flatten)]
+    pub changes: DraftChanges,
+    /// Whether the draft can be reset to the deployed revision (revisions deployed before this
+    /// feature have no stored draft).
+    pub discardable: bool,
+}
+
+impl PendingChanges {
+    /// Compares the current draft with the draft of the newest deployment.
+    #[must_use]
+    pub fn compare(draft: &Draft, deployed: Option<(i64, Option<&Draft>)>) -> Self {
+        let empty = Draft::default();
+        let (revision, base) = match deployed {
+            Some((revision, base)) => (Some(revision), base),
+            None => (None, Some(&empty)),
+        };
+        Self {
+            deployed_revision: revision,
+            changes: DraftChanges::between(draft, base.unwrap_or(&empty)),
+            discardable: revision.is_some() && base.is_some(),
+        }
+    }
+
+    /// Whether the draft differs from the deployment.
+    #[must_use]
+    pub const fn pending(&self) -> bool {
+        self.changes.any()
+    }
+}
+
+/// Whether the managed ruleset settings differ (the time of the change does not count).
+fn waf_changes(draft: Option<&WafSettings>, deployed: Option<&WafSettings>) -> Changes {
+    let key = |w: Option<&WafSettings>| {
+        w.map(|w| {
+            (
+                w.mode,
+                w.disabled.clone(),
+                w.exceptions.clone(),
+                w.spam.clone(),
+                w.response.clone(),
+                w.leaked_credentials.clone(),
+                w.sequences.clone(),
+                w.script_monitoring.clone(),
+                w.ddos.clone(),
+            )
+        })
+    };
+    Changes {
+        changed: usize::from(key(draft) != key(deployed)),
+        ..Changes::default()
+    }
+}
+
+fn dns_changes(draft: &[DnsDeclaration], deployed: &[DnsDeclaration]) -> Changes {
+    let index = |records: &[DnsDeclaration]| {
+        records
+            .iter()
+            .map(|record| {
+                (
+                    (
+                        record.dns_provider_id,
+                        record.name.clone(),
+                        record.kind.clone(),
+                    ),
+                    record.content.clone(),
+                )
+            })
+            .collect::<std::collections::HashMap<_, _>>()
+    };
+    let (now, then) = (index(draft), index(deployed));
+    Changes {
+        added: now.keys().filter(|key| !then.contains_key(*key)).count(),
+        changed: now
+            .iter()
+            .filter(|(key, value)| then.get(*key).is_some_and(|old| old != *value))
+            .count(),
+        removed: then.keys().filter(|key| !now.contains_key(*key)).count(),
+    }
+}
+
+/// Pools and routes of one tenant as deployed (pool names are pool ids).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TenantRouting {
+    /// Pools.
+    pub pools: Vec<PoolConfig>,
+    /// Routes.
+    pub routes: Vec<RouteConfig>,
+    /// Enabled firewall rules in order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rules: Vec<RuleConfig>,
+    /// Named lists.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lists: Vec<ListConfig>,
+    /// Managed ruleset settings.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waf: Option<WafConfig>,
+    /// OpenAPI request validation of the tenant's APIs.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub schemas: Vec<opngw_core::firewall::SchemaConfig>,
+}
+
+impl TenantRouting {
+    /// Builds the deployable configuration from the draft; fails on invalid entries.
+    ///
+    /// # Errors
+    ///
+    /// Returns a message describing the first invalid pool or route.
+    pub fn from_draft(draft: &Draft, directories: &[Directory]) -> Result<Self, String> {
+        let (pools, routes) = (&draft.pools, &draft.routes);
+        let used: HashSet<Uuid> = routes.iter().map(|r| r.pool_id).collect();
+        let mut routing = Self {
+            // Unused pools are not deployed (no health checks against them).
+            pools: pools
+                .iter()
+                .filter(|p| used.contains(&p.id))
+                .map(|p| PoolConfig {
+                    name: p.id.to_string(),
+                    targets: p.targets.clone(),
+                    health_check: p.health_check.clone(),
+                    tls: p.tls,
+                    circuit_breaker: p.circuit_breaker,
+                    slow_start_ms: p.slow_start_ms,
+                    protocol: p.protocol,
+                })
+                .collect(),
+            routes: routes
+                .iter()
+                .filter_map(|r| Some((r, route_version(draft, r).ok()?)))
+                .map(|(r, version)| RouteConfig {
+                    host: r.host.clone(),
+                    prefix: r.prefix.clone(),
+                    pool: r.pool_id.to_string(),
+                    strip_prefix: r.strip_prefix,
+                    access: r.access.clone(),
+                    tenant: Some(r.tenant_id.to_string()),
+                    api: Some(r.api_id.to_string()),
+                    rate_limits: r.rate_limits.clone(),
+                    quotas: r.quotas.clone(),
+                    max_body_bytes: r.max_body_bytes,
+                    schema: route_schema(draft, r),
+                    crs: r.crs.clone(),
+                    version,
+                    timeout_ms: r.timeout_ms,
+                    retries: r.retries.clone(),
+                    rewrite: r.rewrite.clone(),
+                    cors: r.cors.clone(),
+                    websockets: r.websockets,
+                    region: None,
+                    waiting_room: r.waiting_room.clone(),
+                    cache: r.cache.clone(),
+                    wasm_plugins: r.wasm_plugins.clone(),
+                })
+                .collect(),
+            rules: firewall_rules(&draft.rules),
+            lists: draft
+                .lists
+                .iter()
+                .map(|l| ListConfig {
+                    name: l.name.clone(),
+                    tenant: Some(l.tenant_id.to_string()),
+                    items: l.items.clone(),
+                })
+                .collect(),
+            waf: draft.waf.as_ref().map(|w| WafConfig {
+                tenant: Some(w.tenant_id.to_string()),
+                mode: w.mode,
+                disabled: w.disabled.clone(),
+                exceptions: w.exceptions.clone(),
+                spam: w.spam.clone(),
+                response: w.response.clone(),
+                leaked_credentials: w.leaked_credentials.clone(),
+                sequences: w.sequences.clone(),
+                script_monitoring: w.script_monitoring.clone(),
+                ddos: w.ddos.clone(),
+            }),
+            schemas: draft.apis.iter().flat_map(api_schemas).collect(),
+        };
+        validate_routing(&routing.pools, &mut routing.routes).map_err(|e| e.to_string())?;
+        let dirs: Vec<DirectoryConfig> = directories.iter().map(Directory::to_config).collect();
+        validate_access(&routing.routes, &[], &dirs).map_err(|e| e.to_string())?;
+        opngw_core::firewall::validate(&routing.rules, &routing.lists)
+            .map_err(|e| e.to_string())?;
+        if let Some(waf) = &routing.waf {
+            opngw_core::firewall::validate_waf(waf).map_err(|e| e.to_string())?;
+        }
+        let lists = expression_lists(&draft.lists);
+        for rule in &draft.rules {
+            opngw_waf::expr::Expression::compile(&rule.expression, &lists)
+                .map_err(|e| format!("firewall rule {:?}: {e}", rule.description))?;
+            check_rule_keys(&rule.action)
+                .map_err(|e| format!("firewall rule {:?}: {e}", rule.description))?;
+        }
+        Ok(routing)
+    }
+}
+
+/// A route that is not deployed: its version is a draft or no longer exists.
+struct Undeployed;
+
+/// The deployed version of a route (`None` = unversioned).
+fn route_version(draft: &Draft, route: &Route) -> Result<Option<RouteVersion>, Undeployed> {
+    let Some(name) = &route.version else {
+        return Ok(None);
+    };
+    let version = draft
+        .apis
+        .iter()
+        .find(|a| a.id == route.api_id)
+        .and_then(|a| a.versions.iter().find(|v| &v.name == name))
+        .ok_or(Undeployed)?;
+    if version.status == VersionStatus::Draft {
+        return Err(Undeployed);
+    }
+    Ok(Some(version.to_config(route.api_id)))
+}
+
+/// Id of the OpenAPI document a route is validated against: its version's document if it has one,
+/// else its API's; `None` without a document or in mode `off`.
+fn route_schema(draft: &Draft, route: &Route) -> Option<String> {
+    let api = draft.apis.iter().find(|a| a.id == route.api_id)?;
+    let version = route
+        .version
+        .as_ref()
+        .and_then(|name| api.versions.iter().find(|v| &v.name == name))
+        .filter(|v| v.schema.is_some());
+    match version {
+        Some(v) => v
+            .schema
+            .as_ref()
+            .filter(|s| s.mode != WafMode::Off)
+            .map(|_| format!("{}@{}", api.id, v.name)),
+        None => api
+            .schema
+            .as_ref()
+            .filter(|s| s.mode != WafMode::Off)
+            .map(|_| api.id.to_string()),
+    }
+}
+
+/// Deployed OpenAPI documents of an API: its own and those of its versions that are not drafts.
+fn api_schemas(api: &Api) -> Vec<opngw_core::firewall::SchemaConfig> {
+    let config = |id: String, s: &ApiSchema| opngw_core::firewall::SchemaConfig {
+        id,
+        tenant: Some(api.tenant_id.to_string()),
+        mode: s.mode,
+        document: s.document.clone(),
+    };
+    let versions = api
+        .versions
+        .iter()
+        .filter(|v| v.status != VersionStatus::Draft)
+        .filter_map(|v| Some((v, v.schema.as_ref()?)))
+        .map(|(v, s)| (format!("{}@{}", api.id, v.name), s));
+    api.schema
+        .as_ref()
+        .map(|s| (api.id.to_string(), s))
+        .into_iter()
+        .chain(versions)
+        .filter(|(_, s)| s.mode != WafMode::Off)
+        .map(|(id, s)| config(id, s))
+        .collect()
+}
+
+/// Enabled rules in deployment order.
+fn firewall_rules(rules: &[Rule]) -> Vec<RuleConfig> {
+    let mut enabled: Vec<&Rule> = rules.iter().filter(|r| r.enabled).collect();
+    enabled.sort_by_key(|r| (r.position, r.id));
+    enabled
+        .into_iter()
+        .map(|r| RuleConfig {
+            id: r.id.to_string(),
+            tenant: Some(r.tenant_id.to_string()),
+            description: r.description.clone(),
+            expression: r.expression.clone(),
+            action: r.action.clone(),
+        })
+        .collect()
+}
+
+/// User directories: their tokens are known to every gateway, and their domains lead to the sign-in
+/// pages alone.
+fn add_realms(
+    snapshot: &mut RoutingSnapshot,
+    input: &SnapshotInput,
+    login: &LoginUpstream,
+) -> Result<(), String> {
+    snapshot
+        .directories
+        .extend(input.realms.iter().map(RealmRouting::directory));
+    let public: Vec<&RealmRouting> = input
+        .realms
+        .iter()
+        .filter(|r| !crate::realm::is_localhost(&r.domain))
+        .collect();
+    for realm in &public {
+        if snapshot
+            .routes
+            .iter()
+            .any(|r| r.host.as_deref() == Some(realm.domain.as_str()))
+        {
+            return Err(format!(
+                "{} is the domain of sign-in pages and cannot have routes",
+                realm.domain
+            ));
+        }
+    }
+    if login.targets.is_empty() || public.is_empty() {
+        return Ok(());
+    }
+    snapshot.pools.push(opngw_core::config::PoolConfig {
+        name: LOGIN_POOL.into(),
+        targets: login.targets.clone(),
+        health_check: serde_json::from_value(serde_json::json!({ "path": "/healthz" })).ok(),
+        tls: login.tls,
+        circuit_breaker: None,
+        slow_start_ms: None,
+        protocol: opngw_core::config::UpstreamProtocol::Http1,
+    });
+    snapshot
+        .routes
+        .extend(public.iter().map(|realm| realm.route()));
+    Ok(())
+}
+
+/// Adds the routing of hosted applications. A host and prefix the tenant configuration (or an
+/// earlier application) already routes stays theirs; the application's routing is left out
+/// instead of failing the whole snapshot.
+fn add_applications(snapshot: &mut RoutingSnapshot, input: &SnapshotInput) {
+    for app in &input.applications {
+        let taken = app.routes.iter().find(|r| {
+            snapshot
+                .routes
+                .iter()
+                .any(|t| t.host == r.host && t.prefix == r.prefix)
+        });
+        if let Some(route) = taken {
+            tracing::warn!(
+                host = route.host.as_deref().unwrap_or_default(),
+                prefix = route.prefix,
+                "application route already routed elsewhere; left out"
+            );
+            continue;
+        }
+        snapshot.pools.extend(app.pools.iter().cloned());
+        snapshot
+            .routes
+            .extend(app.routes.iter().cloned().map(|mut r| {
+                r.region = r
+                    .tenant
+                    .as_ref()
+                    .and_then(|t| input.tenant_regions.get(t).cloned());
+                r
+            }));
+    }
+}
+
+/// Merges the deployed configurations of all tenants into one snapshot. Fails if two tenants use
+/// the same host + prefix.
+///
+/// # Errors
+///
+/// Returns a message describing the conflict.
+pub fn merge(
+    version: u64,
+    input: &SnapshotInput,
+    login: &LoginUpstream,
+) -> Result<RoutingSnapshot, String> {
+    let mut snapshot = RoutingSnapshot {
+        version,
+        pools: input.tenants.iter().flat_map(|t| t.pools.clone()).collect(),
+        routes: input
+            .tenants
+            .iter()
+            .flat_map(|t| t.routes.clone())
+            .map(|mut r| {
+                r.region = r
+                    .tenant
+                    .as_ref()
+                    .and_then(|t| input.tenant_regions.get(t).cloned());
+                r
+            })
+            .collect(),
+        api_keys: input.api_keys.clone(),
+        directories: input.directories.clone(),
+        identity_keys: input.identity_keys.clone(),
+        upstream_trust: input.upstream_trust.clone(),
+        listener_certificates: input.listener_certificates.clone(),
+        acme_challenges: input.acme_challenges.clone(),
+        acme_tls_alpn: input.acme_tls_alpn.clone(),
+        rules: input.tenants.iter().flat_map(|t| t.rules.clone()).collect(),
+        lists: input.tenants.iter().flat_map(|t| t.lists.clone()).collect(),
+        waf: input.tenants.iter().filter_map(|t| t.waf.clone()).collect(),
+        schemas: input
+            .tenants
+            .iter()
+            .flat_map(|t| t.schemas.clone())
+            .collect(),
+        node_trust: input.node_trust.clone(),
+        regional_retention: input.regional_retention.clone(),
+        client_trust: input.client_trust.clone(),
+        dns_zones: input.dns_zones.iter().map(|z| z.config.clone()).collect(),
+    };
+    add_platform_routes(&mut snapshot, login)?;
+    add_applications(&mut snapshot, input);
+    add_realms(&mut snapshot, input, login)?;
+    validate_routing(&snapshot.pools, &mut snapshot.routes)
+        .map_err(|e| format!("conflicts with the deployed configuration of another tenant: {e}"))?;
+    // Versions share host and prefix only within a tenant.
+    let mut owners: std::collections::HashMap<(Option<&str>, &str), Option<&str>> =
+        std::collections::HashMap::new();
+    for route in &snapshot.routes {
+        let owner = owners
+            .entry((route.host.as_deref(), route.prefix.as_str()))
+            .or_insert(route.tenant.as_deref());
+        if *owner != route.tenant.as_deref() {
+            return Err(format!(
+                "conflicts with the deployed configuration of another tenant: route {:?} (host {:?}) is defined twice",
+                route.prefix, route.host
+            ));
+        }
+    }
+    validate_access(&snapshot.routes, &snapshot.api_keys, &snapshot.directories)
+        .map_err(|e| e.to_string())?;
+    opngw_core::dns::validate_dns_zones(&mut snapshot.dns_zones).map_err(|e| e.to_string())?;
+    Ok(snapshot)
+}
+
+/// A signed configuration version.
+#[derive(Debug, Clone)]
+pub struct SignedSnapshot {
+    /// Version.
+    pub version: u64,
+    /// JSON bytes of the [`RoutingSnapshot`].
+    pub bytes: Vec<u8>,
+    /// SHA-256 of `bytes`.
+    pub sha256: Vec<u8>,
+    /// Ed25519 signature of `bytes`.
+    pub signature: Vec<u8>,
+}
+
+/// A deployed revision of a tenant.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct Deployment {
+    /// Revision within the tenant (1, 2, …).
+    pub revision: i64,
+    /// Global configuration version that first contained it.
+    pub config_version: i64,
+    /// Time of the deployment.
+    #[serde(with = "time::serde::rfc3339")]
+    pub created_at: OffsetDateTime,
+    /// Deploying user.
+    pub created_by: Uuid,
+    /// Number of routes.
+    pub routes: usize,
+}
+
+/// A registered node and its last report (rollout status).
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct Node {
+    /// Id.
+    pub id: Uuid,
+    /// Unique name.
+    pub name: String,
+    /// Role.
+    #[schema(value_type = String)]
+    pub role: NodeRole,
+    /// Registration time.
+    #[serde(with = "time::serde::rfc3339")]
+    pub created_at: OffsetDateTime,
+    /// Last contact with the sync API.
+    #[serde(with = "time::serde::rfc3339::option")]
+    pub last_seen_at: Option<OffsetDateTime>,
+    /// Reported software version.
+    pub software_version: Option<String>,
+    /// Last reported configuration version.
+    pub reported_version: Option<i64>,
+    /// Whether that version was activated (`false` = rejected, see `report_error`).
+    pub report_ok: Option<bool>,
+    /// Reason of the last rejection.
+    pub report_error: Option<String>,
+    /// Region (PLAN §6.1); `None` = not assigned.
+    pub region: Option<String>,
+    /// `false` while the node waits for approval (joined with an approval-requiring setup key).
+    pub approved: bool,
+    /// An administrator asked for new credentials; cleared when the node picks them up.
+    pub rotate_requested: bool,
+    /// When the current node token was issued.
+    #[serde(with = "time::serde::rfc3339")]
+    pub token_issued_at: OffsetDateTime,
+}
+
+/// A setup key for joining nodes (PLAN §6.5). The secret is shown once and stored as a hash.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct SetupKey {
+    /// Id.
+    pub id: Uuid,
+    /// Label.
+    pub name: String,
+    /// Role of the nodes that join with it.
+    #[schema(value_type = String)]
+    pub role: NodeRole,
+    /// Region of the nodes that join with it.
+    pub region: Option<String>,
+    /// End of validity.
+    #[serde(with = "time::serde::rfc3339")]
+    pub expires_at: OffsetDateTime,
+    /// Joins allowed.
+    pub max_uses: i64,
+    /// Joins so far.
+    pub uses: i64,
+    /// Nodes that join with it wait for approval.
+    pub requires_approval: bool,
+    /// Revocation time.
+    #[serde(with = "time::serde::rfc3339::option")]
+    pub revoked_at: Option<OffsetDateTime>,
+    /// Creation time.
+    #[serde(with = "time::serde::rfc3339")]
+    pub created_at: OffsetDateTime,
+}
+
+/// Whether nodes can join with a setup key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SetupKeyState {
+    /// Usable.
+    Active,
+    /// Past its lifetime.
+    Expired,
+    /// All uses taken.
+    UsedUp,
+    /// Revoked by an administrator.
+    Revoked,
+}
+
+impl SetupKey {
+    /// The state of the key at `now`.
+    #[must_use]
+    pub fn state(&self, now: OffsetDateTime) -> SetupKeyState {
+        if self.revoked_at.is_some() {
+            SetupKeyState::Revoked
+        } else if now >= self.expires_at {
+            SetupKeyState::Expired
+        } else if self.uses >= self.max_uses {
+            SetupKeyState::UsedUp
+        } else {
+            SetupKeyState::Active
+        }
+    }
+
+    /// Whether a node can still join with this key at `now`.
+    #[must_use]
+    pub fn usable(&self, now: OffsetDateTime) -> bool {
+        self.state(now) == SetupKeyState::Active
+    }
+}
+
+#[cfg(test)]
+mod application_routing_tests {
+    use super::*;
+
+    fn routing(pool: &str, host: &str) -> TenantRouting {
+        serde_json::from_value(serde_json::json!({
+            "pools": [{ "name": pool, "targets": ["127.0.0.1:30000"], "health_check": null }],
+            "routes": [{ "host": host, "prefix": "/", "pool": pool, "tenant": "t",
+                         "access": { "public": true } }],
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn application_routes_never_take_over_routed_hosts() {
+        let input = SnapshotInput {
+            tenants: vec![routing("tenant-pool", "taken.example.com")],
+            applications: vec![
+                routing("app-a", "taken.example.com"),
+                routing("app-b", "free.example.com"),
+            ],
+            ..SnapshotInput::default()
+        };
+        let snapshot = merge(1, &input, &LoginUpstream::default()).unwrap();
+        let pools: Vec<&str> = snapshot.pools.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(pools, ["tenant-pool", "app-b"]);
+        let taken = snapshot
+            .routes
+            .iter()
+            .find(|r| r.host.as_deref() == Some("taken.example.com"))
+            .unwrap();
+        assert_eq!(taken.pool, "tenant-pool");
+    }
+
+    #[test]
+    fn platform_hosts_belong_to_the_platform() {
+        let login = LoginUpstream {
+            platform_routes: vec![crate::config::PlatformRoute {
+                host: "console.example.com".into(),
+                upstream: vec!["control:3000".into()],
+                upstream_tls: false,
+                max_body_bytes: None,
+                timeout_ms: None,
+            }],
+            ..LoginUpstream::default()
+        };
+        let input = SnapshotInput {
+            applications: vec![routing("app-a", "console.example.com")],
+            ..SnapshotInput::default()
+        };
+        let snapshot = merge(1, &input, &login).unwrap();
+        assert_eq!(
+            snapshot.routes.len(),
+            1,
+            "the application route is left out"
+        );
+        assert_eq!(
+            snapshot.routes[0].pool,
+            "opngw-platform-console-example-com"
+        );
+        assert!(snapshot.routes[0].access.public);
+        assert!(snapshot.routes[0].websockets);
+        assert_eq!(snapshot.pools[0].targets, ["control:3000"]);
+        let tenant = SnapshotInput {
+            tenants: vec![routing("tenant-pool", "console.example.com")],
+            ..SnapshotInput::default()
+        };
+        assert!(
+            merge(1, &tenant, &login)
+                .unwrap_err()
+                .contains("host of the platform")
+        );
+    }
+}

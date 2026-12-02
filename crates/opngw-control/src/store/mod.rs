@@ -1,0 +1,499 @@
+//! Repository layer (ADR-0003): business logic talks to [`Store`] only, never to SQL.
+//!
+//! Every mutating method takes the [`AuditEntry`] describing it and writes both in one transaction.
+
+mod acme;
+mod acme_server;
+mod applications;
+mod config;
+mod databases;
+mod domains;
+mod export;
+mod firewall;
+mod github;
+mod hosting;
+mod infrastructure;
+mod nodes;
+mod pki;
+mod privacy;
+mod realm;
+mod realm_attributes;
+mod realm_federation;
+mod realm_org;
+mod retention;
+mod runners;
+mod scim;
+mod secrets;
+mod sqlite;
+mod sso;
+mod storage;
+
+pub use applications::{Application, ApplicationStore};
+pub use databases::{AppDatabase, DatabaseState, DatabaseStore, DatabaseToken, HostedDatabase};
+pub use domains::JitMember;
+pub use privacy::CredentialErasure;
+pub use realm::{
+    Asset, AuthRequest, Grant, LinkKind, RealmKey, RealmLink, RealmPasskey, RealmSession,
+    RealmStore, RealmTotp,
+};
+pub use realm_attributes::RealmAttributeStore;
+pub use realm_federation::{FederationRequest, RealmFederationStore};
+pub use realm_org::RealmOrgStore;
+pub use runners::{ContainerState, RunnerStore};
+pub use scim::{AccountChange, GroupFilter, ScimAccount, ScimStore, ScimToken, UserFilter};
+pub use secrets::SecretStore;
+pub use storage::{AppBucket, StorageBucket, StorageKey, StorageState, StorageStore};
+pub use transfer::{
+    EXCLUDED as TRANSFER_EXCLUDED, Row as TransferRow, TABLES as TRANSFER_TABLES, TableSpec,
+    Tables as TransferTables, TransferStore, blob as transfer_blob,
+    blob_bytes as transfer_blob_bytes,
+};
+mod traffic;
+mod transfer;
+
+use async_trait::async_trait;
+use time::OffsetDateTime;
+use uuid::Uuid;
+
+pub use acme::{
+    AcmeStore, Challenge, DnsProviderRecord, GatewayChallenge, ManagedDnsRecord, PublicCert,
+};
+pub use acme_server::{AcmeServerStore, EabKey, Identifier, ServerAccount, ServerOrder};
+pub use config::{ConfigStore, SnapshotBuilder};
+pub use github::{GitHubApp, GitHubInstallation, GitHubStore};
+pub use hosting::{
+    AppBuild, AppDeployment, AppSecret, AppSource, BuildSpec, DeploymentStatus, HostingStore,
+};
+pub use infrastructure::InfrastructureStore;
+pub use pki::{PkiStore, StoredCa, StoredCert};
+pub use sqlite::SqliteStore;
+pub use sso::{BindTarget, SsoStore};
+
+use crate::audit::{AuditEntry, AuditRecord};
+use crate::domain::{
+    OrgMembership, OrgRole, Organization, Tenant, TenantMembership, TenantRole, User,
+};
+
+/// Storage errors.
+#[derive(Debug, thiserror::Error)]
+pub enum StoreError {
+    /// A unique constraint was violated (e.g. slug or e-mail already taken).
+    #[error("already exists")]
+    Conflict,
+    /// The referenced object does not exist.
+    #[error("not found")]
+    NotFound,
+    /// A business rule prevents the change (e.g. removing the last owner).
+    #[error("{0}")]
+    Rejected(&'static str),
+    /// The data is invalid; the message explains why (e.g. a route conflict on deployment).
+    #[error("{0}")]
+    Invalid(String),
+    /// Database failure.
+    #[error("database error: {0}")]
+    Database(#[from] sqlx::Error),
+    /// Stored data could not be decoded.
+    #[error("corrupt data: {0}")]
+    Corrupt(String),
+}
+
+/// Result alias for store operations.
+pub type StoreResult<T> = Result<T, StoreError>;
+
+/// A registered passkey (public key material only).
+#[derive(Debug, Clone)]
+pub struct StoredPasskey {
+    /// Id of the record.
+    pub id: Uuid,
+    /// Owner.
+    pub user_id: Uuid,
+    /// User-chosen label.
+    pub name: String,
+    /// Credential id (base64url), unique across all users.
+    pub credential_id: String,
+    /// `webauthn_rs::prelude::Passkey` as JSON.
+    pub credential: String,
+    /// Registration time.
+    pub created_at: OffsetDateTime,
+    /// Last successful sign-in.
+    pub last_used_at: Option<OffsetDateTime>,
+}
+
+/// A session; only the token hash is stored.
+#[derive(Debug, Clone)]
+pub struct Session {
+    /// SHA-256 of the token.
+    pub token_hash: Vec<u8>,
+    /// Owner.
+    pub user_id: Uuid,
+    /// Absolute expiry.
+    pub expires_at: OffsetDateTime,
+    /// Last activity (idle timeout).
+    pub last_seen_at: OffsetDateTime,
+    /// Start of the session.
+    pub created_at: OffsetDateTime,
+    /// "Stay signed in": long lifetimes, cookie survives browser restarts.
+    pub persistent: bool,
+    /// Console the session was created in.
+    pub surface: crate::domain::Surface,
+}
+
+/// A management API token (ADR-0034); only the hash of the secret is stored.
+#[derive(Debug, Clone)]
+pub struct ManagementToken {
+    /// Id.
+    pub id: Uuid,
+    /// SHA-256 of the token.
+    pub token_hash: Vec<u8>,
+    /// Owner; the token acts with the owner's rights.
+    pub user_id: Uuid,
+    /// The only tenant the token works for.
+    pub tenant_id: Uuid,
+    /// Label.
+    pub name: String,
+    /// Granted scopes.
+    pub scopes: Vec<crate::domain::TokenScope>,
+    /// Creation time.
+    pub created_at: OffsetDateTime,
+    /// Expiry.
+    pub expires_at: OffsetDateTime,
+    /// Last request made with it.
+    pub last_used_at: Option<OffsetDateTime>,
+}
+
+/// A pending or accepted invitation.
+#[derive(Debug, Clone)]
+pub struct Invitation {
+    /// SHA-256 of the invitation token.
+    pub token_hash: Vec<u8>,
+    /// Invited e-mail address.
+    pub email: String,
+    /// Organization to join.
+    pub organization_id: Uuid,
+    /// Role in the organization.
+    pub org_role: OrgRole,
+    /// Optional tenant to join.
+    pub tenant_id: Option<Uuid>,
+    /// Role in that tenant.
+    pub tenant_role: Option<TenantRole>,
+    /// Inviting user.
+    pub invited_by: Uuid,
+    /// Creation time.
+    pub created_at: OffsetDateTime,
+    /// Expiry.
+    pub expires_at: OffsetDateTime,
+    /// Acceptance time.
+    pub accepted_at: Option<OffsetDateTime>,
+}
+
+/// Everything created by the initial setup.
+#[derive(Debug)]
+pub struct Bootstrap {
+    /// First user (super admin).
+    pub user: User,
+    /// Its first passkey.
+    pub passkey: StoredPasskey,
+    /// First organization (user is owner).
+    pub organization: Organization,
+    /// First tenant.
+    pub tenant: Tenant,
+}
+
+/// Filter for audit queries.
+#[derive(Debug, Clone, Copy)]
+pub enum AuditScope {
+    /// All records of an organization (including its tenants).
+    Org(Uuid),
+    /// Records of one tenant.
+    Tenant(Uuid),
+}
+
+/// Persistence of the control plane.
+#[async_trait]
+pub trait Store: Send + Sync + std::fmt::Debug {
+    /// Number of users; zero means the installation still needs setup.
+    async fn user_count(&self) -> StoreResult<i64>;
+    /// Creates first user, organization, tenant and passkey atomically.
+    async fn bootstrap(&self, data: &Bootstrap) -> StoreResult<()>;
+
+    /// Finds a user by (normalized) e-mail.
+    async fn user_by_email(&self, email: &str) -> StoreResult<Option<User>>;
+    /// Platform administrators (super admin first).
+    async fn platform_admins(&self) -> StoreResult<Vec<User>>;
+    /// Grants or revokes platform administration; the super admin cannot lose it.
+    async fn set_platform_admin(
+        &self,
+        user: Uuid,
+        admin: bool,
+        audit: AuditEntry,
+    ) -> StoreResult<()>;
+    /// Hands the super admin role from `from` to `to` (who must have a passkey); `from` stays a
+    /// platform admin.
+    async fn transfer_super_admin(
+        &self,
+        from: Uuid,
+        to: Uuid,
+        audit: AuditEntry,
+    ) -> StoreResult<()>;
+    /// Loads a user with all memberships.
+    async fn user_with_memberships(
+        &self,
+        id: Uuid,
+    ) -> StoreResult<Option<(User, Vec<OrgMembership>, Vec<TenantMembership>)>>;
+
+    /// Passkeys of a user.
+    async fn passkeys(&self, user: Uuid) -> StoreResult<Vec<StoredPasskey>>;
+    /// Adds a passkey.
+    async fn add_passkey(&self, passkey: &StoredPasskey, audit: AuditEntry) -> StoreResult<()>;
+    /// Deletes a passkey; the last passkey of a user cannot be deleted.
+    async fn delete_passkey(&self, user: Uuid, id: Uuid, audit: AuditEntry) -> StoreResult<()>;
+    /// Stores the updated credential (sign counter, backup state) after a sign-in.
+    async fn update_passkey(
+        &self,
+        id: Uuid,
+        credential: &str,
+        used_at: OffsetDateTime,
+    ) -> StoreResult<()>;
+
+    /// Creates a session (recorded in the audit log as sign-in history).
+    async fn create_session(&self, session: &Session, audit: AuditEntry) -> StoreResult<()>;
+    /// Loads a session by token hash.
+    async fn session(&self, token_hash: &[u8]) -> StoreResult<Option<Session>>;
+    /// Updates the last activity of a session.
+    async fn touch_session(&self, token_hash: &[u8], at: OffsetDateTime) -> StoreResult<()>;
+    /// Deletes one session.
+    async fn delete_session(&self, token_hash: &[u8]) -> StoreResult<()>;
+    /// Active sessions of a user, newest first.
+    async fn user_sessions(&self, user: Uuid) -> StoreResult<Vec<Session>>;
+    /// Ends one session of a user.
+    async fn delete_user_session(
+        &self,
+        user: Uuid,
+        token_hash: &[u8],
+        audit: AuditEntry,
+    ) -> StoreResult<()>;
+    /// Stores a management token.
+    async fn create_management_token(
+        &self,
+        token: &ManagementToken,
+        audit: AuditEntry,
+    ) -> StoreResult<()>;
+    /// Loads a management token by the hash of its secret.
+    async fn management_token(&self, token_hash: &[u8]) -> StoreResult<Option<ManagementToken>>;
+    /// Management tokens of a user, newest first (expired ones included).
+    async fn management_tokens(&self, user: Uuid) -> StoreResult<Vec<ManagementToken>>;
+    /// Records the use of a management token.
+    async fn touch_management_token(&self, id: Uuid, at: OffsetDateTime) -> StoreResult<()>;
+    /// Revokes a management token of a user.
+    async fn delete_management_token(
+        &self,
+        user: Uuid,
+        id: Uuid,
+        audit: AuditEntry,
+    ) -> StoreResult<()>;
+    /// Deletes all sessions of a user ("sign out everywhere").
+    async fn delete_user_sessions(&self, user: Uuid, audit: AuditEntry) -> StoreResult<u64>;
+
+    /// Replaces all recovery codes of a user (the old ones stop working).
+    async fn replace_recovery_codes(
+        &self,
+        user: Uuid,
+        hashes: &[Vec<u8>],
+        audit: AuditEntry,
+    ) -> StoreResult<()>;
+    /// Number of unused recovery codes.
+    async fn recovery_codes_left(&self, user: Uuid) -> StoreResult<i64>;
+    /// Marks a recovery code as used; `false` if it does not exist or was used before.
+    async fn use_recovery_code(
+        &self,
+        user: Uuid,
+        hash: &[u8],
+        audit: AuditEntry,
+    ) -> StoreResult<bool>;
+
+    /// All organizations (super admins).
+    async fn organizations(&self) -> StoreResult<Vec<Organization>>;
+    /// One organization.
+    async fn organization(&self, id: Uuid) -> StoreResult<Option<Organization>>;
+    /// Creates an organization with its first owner.
+    async fn create_organization(
+        &self,
+        org: &Organization,
+        owner: Uuid,
+        audit: AuditEntry,
+    ) -> StoreResult<()>;
+    /// Renames an organization.
+    async fn rename_organization(&self, id: Uuid, name: &str, audit: AuditEntry)
+    -> StoreResult<()>;
+
+    /// Tenants of an organization.
+    async fn tenants(&self, org: Uuid) -> StoreResult<Vec<Tenant>>;
+    /// One tenant.
+    async fn tenant(&self, id: Uuid) -> StoreResult<Option<Tenant>>;
+    /// Creates a tenant.
+    async fn create_tenant(&self, tenant: &Tenant, audit: AuditEntry) -> StoreResult<()>;
+
+    /// Members of an organization with their roles.
+    async fn org_members(&self, org: Uuid) -> StoreResult<Vec<(User, OrgRole)>>;
+    /// Adds a member or changes the role; the last owner cannot be demoted.
+    async fn set_org_member(
+        &self,
+        org: Uuid,
+        user: Uuid,
+        role: OrgRole,
+        audit: AuditEntry,
+    ) -> StoreResult<()>;
+    /// Removes a member and all its tenant memberships in the organization; never the last owner.
+    async fn remove_org_member(&self, org: Uuid, user: Uuid, audit: AuditEntry) -> StoreResult<()>;
+
+    /// Explicit members of a tenant with their roles.
+    async fn tenant_members(&self, tenant: Uuid) -> StoreResult<Vec<(User, TenantRole)>>;
+    /// Adds a tenant member or changes the role (user must be an org member).
+    async fn set_tenant_member(
+        &self,
+        tenant: Uuid,
+        user: Uuid,
+        role: TenantRole,
+        audit: AuditEntry,
+    ) -> StoreResult<()>;
+    /// Removes a tenant member.
+    async fn remove_tenant_member(
+        &self,
+        tenant: Uuid,
+        user: Uuid,
+        audit: AuditEntry,
+    ) -> StoreResult<()>;
+
+    /// Stores a new invitation.
+    async fn create_invitation(
+        &self,
+        invitation: &Invitation,
+        audit: AuditEntry,
+    ) -> StoreResult<()>;
+    /// Loads an invitation by token hash.
+    async fn invitation(&self, token_hash: &[u8]) -> StoreResult<Option<Invitation>>;
+    /// Pending invitations of an organization.
+    async fn invitations(&self, org: Uuid) -> StoreResult<Vec<Invitation>>;
+    /// Accepts an invitation: creates the user (with passkey) if `new_user` is given, adds the
+    /// memberships and marks the invitation accepted – atomically.
+    async fn accept_invitation(
+        &self,
+        token_hash: &[u8],
+        user: Uuid,
+        new_user: Option<(&User, &StoredPasskey)>,
+        audit: AuditEntry,
+    ) -> StoreResult<()>;
+
+    /// Audit records after `after_seq`, oldest first, or the newest ones first with
+    /// `filter.newest`; optionally only one action.
+    async fn audit_records(
+        &self,
+        scope: AuditScope,
+        after_seq: i64,
+        limit: i64,
+        filter: &AuditFilter,
+    ) -> StoreResult<Vec<AuditRecord>>;
+    /// Verifies the whole hash chain; returns the first broken sequence number.
+    async fn verify_audit_chain(&self) -> StoreResult<Option<i64>>;
+    /// Records an action that changes no stored object (e.g. promoting a rollout).
+    async fn record_audit(&self, audit: AuditEntry) -> StoreResult<()>;
+    /// Records of the whole log (`None`) or of a scope as stored, for export, oldest first.
+    async fn audit_export(
+        &self,
+        scope: Option<AuditScope>,
+    ) -> StoreResult<Vec<opngw_core::audit::ExportRecord>>;
+    /// Domains of an organization (ADR-0043).
+    async fn org_domains(&self, org: Uuid) -> StoreResult<Vec<crate::domains::OrgDomain>>;
+    /// The organization that verified a domain.
+    async fn verified_domain(&self, domain: &str)
+    -> StoreResult<Option<crate::domains::OrgDomain>>;
+    /// Adds an unverified domain; `Conflict` if the organization has it already.
+    async fn add_org_domain(
+        &self,
+        org: Uuid,
+        domain: &str,
+        token: &str,
+        audit: AuditEntry,
+    ) -> StoreResult<()>;
+    /// The verification token of a domain.
+    async fn domain_token(&self, org: Uuid, domain: &str) -> StoreResult<String>;
+    /// Marks a domain verified; `Conflict` if another organization verified it.
+    async fn verify_org_domain(
+        &self,
+        org: Uuid,
+        domain: &str,
+        audit: AuditEntry,
+    ) -> StoreResult<()>;
+    /// Sets or clears the home tenant and role of a verified domain.
+    async fn set_domain_home(
+        &self,
+        org: Uuid,
+        domain: &str,
+        home: Option<(Uuid, TenantRole)>,
+        audit: AuditEntry,
+    ) -> StoreResult<()>;
+    /// Removes a domain.
+    async fn delete_org_domain(
+        &self,
+        org: Uuid,
+        domain: &str,
+        audit: AuditEntry,
+    ) -> StoreResult<()>;
+    /// Creates a just-in-time member: account, memberships, IdP binding and subject link.
+    async fn create_jit_member(&self, member: &JitMember, audit: AuditEntry) -> StoreResult<()>;
+    /// Pins a tenant to a data region (once; ADR-0042). `Conflict` if it already has one.
+    async fn set_tenant_region(
+        &self,
+        tenant: Uuid,
+        region: &str,
+        audit: AuditEntry,
+    ) -> StoreResult<()>;
+    /// Regions with at least one approved gateway.
+    async fn gateway_regions(&self) -> StoreResult<Vec<String>>;
+    /// Audit records an account made or is the subject of (data export, GDPR Art. 15).
+    async fn audit_about_user(
+        &self,
+        user: Uuid,
+    ) -> StoreResult<Vec<opngw_core::audit::ExportRecord>>;
+    /// Erases an account (GDPR Art. 17); the audit records keep its id.
+    async fn erase_user(&self, user: Uuid, audit: AuditEntry) -> StoreResult<()>;
+    /// Erases the traffic records, usage and quota counters of one credential of a tenant.
+    async fn erase_credential(
+        &self,
+        tenant: Uuid,
+        credential: &str,
+        audit: AuditEntry,
+    ) -> StoreResult<CredentialErasure>;
+    /// Sequence number and hash of the newest audit record.
+    async fn audit_head(&self) -> StoreResult<Option<(i64, Vec<u8>)>>;
+    /// Stores a signed checkpoint.
+    async fn add_audit_checkpoint(&self, checkpoint: &AuditCheckpoint) -> StoreResult<()>;
+    /// All checkpoints, oldest first.
+    async fn audit_checkpoints(&self) -> StoreResult<Vec<AuditCheckpoint>>;
+}
+
+/// Narrows an audit record listing.
+#[derive(Debug, Clone, Default)]
+pub struct AuditFilter {
+    /// Only records with this action, e.g. `retention.delete`.
+    pub action: Option<String>,
+    /// Newest records first (`after_seq` is ignored).
+    pub newest: bool,
+    /// Only records before this sequence number (next page of the newest records).
+    pub before: Option<i64>,
+}
+
+/// A signed audit checkpoint (ADR-0037).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuditCheckpoint {
+    /// Sequence number of the newest record covered.
+    pub seq: i64,
+    /// Its hash.
+    pub hash: Vec<u8>,
+    /// Time of the checkpoint.
+    pub at: OffsetDateTime,
+    /// Ed25519 signature over `opngw_core::audit::checkpoint_message`.
+    pub signature: Vec<u8>,
+    /// Public key (base64) of the signing key.
+    pub public_key: String,
+}

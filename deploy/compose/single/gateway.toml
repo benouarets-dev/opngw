@@ -1,0 +1,9 @@
+[listener]
+address = "0.0.0.0:8443"
+[admin]
+address = "0.0.0.0:9090"
+[sync]
+endpoint = "https://control:8444"
+ca = "/shared/sync-ca.pem"
+node_name = "gateway"
+state_dir = "/var/lib/opngw"

@@ -1,0 +1,25 @@
+# Development additions: sign-in pages on localhost and Mailpit, which shows every mail instead of
+# delivering it.
+#
+#   docker compose -f compose.yaml -f compose.dev.yaml up -d
+#
+# Mails: http://localhost:8025 · sign-in pages of a directory on the domain `localhost:3002`:
+# http://localhost:3002
+services:
+  control:
+    ports:
+      - "127.0.0.1:3002:3002"
+
+  mailpit:
+    image: axllent/mailpit:v1.34.0
+    read_only: true
+    restart: unless-stopped
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    tmpfs: [/tmp]
+    ports:
+      - "127.0.0.1:8025:8025"
+
+configs:
+  control:
+    file: ./control.dev.toml

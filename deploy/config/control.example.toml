@@ -1,0 +1,87 @@
+# opngw-control configuration.
+# Run: opngw-control --config deploy/config/control.example.toml
+
+# Origin of the console (WebAuthn relying party, CSRF origin check). http is allowed for localhost only.
+public_origin = "http://localhost:3000"
+
+# Ed25519 key that signs configuration snapshots; created with mode 0600 on first start.
+# Nodes pin its public key (shown in the console under Cluster → Nodes and in the log).
+signing_key = "data/sync-signing.pk8"
+
+[listener]
+# The console (Next.js) proxies /api to this address. Plain HTTP is only accepted on loopback
+# addresses; otherwise set tls = { cert = "...", key = "..." }.
+address = "127.0.0.1:8080"
+
+# Platform API for the platform console (ADR-0017). Bind it to a private address (e.g. the Netbird
+# interface); TLS is required unless it is a loopback address. Default: 127.0.0.1:8081.
+# [platform]
+# address = "100.64.0.10:8081"
+# tls = { cert = "certs/platform.pem", key = "certs/platform-key.pem" }
+# public_origin = "https://platform.example.com"
+
+# WebAuthn relying party id; set the common parent domain if the consoles use different subdomains.
+# rp_id = "example.com"
+
+[database]
+url = "sqlite://data/control.db"
+
+[sessions]
+lifetime_minutes = 720           # without "stay signed in"
+idle_minutes = 60
+persistent_lifetime_days = 30    # "stay signed in" (checkbox on the sign-in page)
+persistent_idle_days = 7
+
+# Sync API for gateways and edges (gRPC, TLS 1.3 only). Without this section deployments are stored
+# but not distributed.
+# [sync]
+# address = "0.0.0.0:8444"
+# tls = { cert = "certs/control-sync.pem", key = "certs/control-sync-key.pem" }
+
+# Own certificate authority (M4): CA keys are sealed with this master key (mode 0600, back it up!).
+[pki]
+master_key = "data/pki-master.key"
+# public_url = "https://control.example.com"   # CRL distribution point in issued certificates
+
+# Sign-in pages of user directories (ADR-0048); requires [pki]. The address is for the sign-in pages
+# (login/) only and needs TLS unless it is a loopback address.
+# [login]
+# address = "127.0.0.1:8082"
+# upstream = ["127.0.0.1:3002"]   # sign-in pages as gateways reach them
+# upstream_tls = false            # mTLS with certificates of the own CA towards the pages
+# allow_localhost = false         # development: directories on localhost without proof and TLS
+# oidc_upstream_hosts = ["accounts.google.com", "oauth2.googleapis.com", "www.googleapis.com"]
+
+# Mail server for user directories (ADR-0049): invitations, sign-up, regaining access, notices. Without it
+# no mails are sent. `security` is "tls" (usually port 465), "starttls" (587) or, for a local development
+# server such as Mailpit only, "none".
+# [mail]
+# host = "smtp.example.com"
+# port = 587
+# security = "starttls"
+# from = "no-reply@example.com"
+# username = "opngw"
+# password_file = "secrets/smtp-password"
+# ca = "certs/mail-ca.pem"        # additional certificate authority
+
+# ACME client for public listener certificates (ADR-0013); requires [pki] and gateways with
+# listener.http_address on port 80.
+# [acme]
+# directory = "https://acme-v02.api.letsencrypt.org/directory"
+# contact = ["mailto:ops@example.com"]
+# accept_terms = true
+# ca_bundle = "certs/acme-test-root.pem"   # only for test CAs such as Pebble
+# # URL prefixes tenants' webhook DNS providers (DNS-01) may call; empty = webhooks disabled.
+# dns_webhooks = ["https://dns-hook.example.com/acme/"]
+
+# Staged rollout (ADR-0027): new versions reach the nodes of these regions first and the others
+# once every connected canary node activated them and the bake time passed.
+# [rollout]
+# canary_regions = ["eu"]
+# bake_seconds = 60
+
+# Hosts the gateways serve for the platform, such as the consoles (ADR-0056). With [acme] the
+# control plane obtains their certificates; no other reverse proxy is needed.
+# [[platform_route]]
+# host = "console.example.com"
+# upstream = ["control:3000"]

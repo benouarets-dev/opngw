@@ -1,0 +1,76 @@
+#!/usr/bin/env bash
+# All quality and security gates of opngw (PLAN §13).
+# There is deliberately no CI – run this script locally before every push.
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$ROOT"
+
+# rustup is keg-only in Homebrew
+export PATH="/opt/homebrew/opt/rustup/bin:$HOME/.cargo/bin:$PATH"
+# Keep dev/test disk footprint and RAM usage minimal across all Cargo invocations.
+export CARGO_INCREMENTAL=0
+
+step() { printf '\n\033[1;34m==> %s\033[0m\n' "$*"; }
+
+require() {
+  command -v "$1" >/dev/null 2>&1 || { echo "missing: $1 (brew install $2)" >&2; exit 1; }
+}
+require cargo rustup
+require cargo-deny cargo-deny
+require cargo-audit cargo-audit
+require gitleaks gitleaks
+require cargo-fuzz cargo-fuzz
+rustup toolchain list | grep -q '^nightly' || { echo "missing: nightly toolchain (rustup toolchain install nightly)" >&2; exit 1; }
+
+step "Rust: formatting"
+cargo fmt --all --check
+cargo fmt --manifest-path fuzz/Cargo.toml --check
+
+step "Rust: Clippy"
+cargo clippy --workspace --all-targets --locked -- -D warnings
+
+# The agent skills live in benouarets-dev/opngw-skills; the facts test of opngw-control reads a
+# checkout next to this one (or OPNGW_SKILLS_DIR) and skips without it, so require it here.
+SKILLS="${OPNGW_SKILLS_DIR:-$ROOT/../opngw-skills}"
+if [ "${OPNGW_SKIP_SKILLS:-0}" != 1 ]; then
+  [ -f "$SKILLS/opngw/SKILL.md" ] || {
+    echo "missing: opngw-skills next to this checkout (git clone https://github.com/benouarets-dev/opngw-skills ../opngw-skills), or OPNGW_SKIP_SKILLS=1" >&2
+    exit 1
+  }
+  export OPNGW_SKILLS_DIR="$SKILLS"
+fi
+
+step "Rust: tests"
+cargo test --workspace --locked
+
+if [ "${OPNGW_SKIP_SKILLS:-0}" != 1 ]; then
+  step "Agent skills: installer and starters"
+  cargo build -q -p opngw-gateway --locked
+  OPNGW_GATEWAY="$ROOT/target/debug/opngw-gateway" "$SKILLS/scripts/check.sh"
+fi
+
+step "ACME: end to end against Pebble"
+scripts/pebble.sh
+OPNGW_PEBBLE="$PWD/.tools/pebble" cargo test -p opngw-gateway --test sync --locked -- --ignored acme
+
+step "Rust: cargo deny"
+cargo deny --locked check
+
+step "Rust: cargo audit"
+cargo audit --deny warnings
+
+
+step "Fuzzing: short run per target (OPNGW_FUZZ_SECONDS, default 15)"
+for target in $(cargo +nightly fuzz list --fuzz-dir fuzz); do
+  cargo +nightly fuzz run --fuzz-dir fuzz "$target" -- \
+    -max_total_time="${OPNGW_FUZZ_SECONDS:-15}" -print_final_stats=0 2>&1 | tail -1
+done
+
+step "Secret scan"
+gitleaks dir --no-banner --redact --config .gitleaks.toml .
+
+step "Clean build artifacts"
+"$ROOT/scripts/clean.sh"
+
+printf '\n\033[1;32mAll gates green.\033[0m\n'

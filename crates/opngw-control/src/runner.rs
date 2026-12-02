@@ -1,0 +1,680 @@
+//! Runner API (M18, ADR-0053): streams each runner its signed assignment and records what its
+//! containers report. Served next to the sync API on the same listener.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use opngw_core::NodeRole;
+use opngw_core::workload::Assignment;
+use opngw_proto::runner::runner_server::Runner;
+use opngw_proto::runner::{
+    BackupTargetRequest, BackupTargetResponse, BuildJob, BuildReport, BuildReportResponse,
+    BuildsRequest, LogAnswer, LogLine, LogQuery, RunnerReport, RunnerReportResponse,
+    SecretsRequest, SecretsResponse, SignedAssignment, WatchRequest,
+};
+use tokio::sync::{mpsc, watch};
+use tokio_stream::wrappers::ReceiverStream;
+use tonic::{Request, Response, Status};
+use uuid::Uuid;
+
+use crate::auth::hash_token;
+use crate::gateway::Node;
+use crate::store::{ConfigStore, ContainerState, HostingStore, RunnerStore, StoreError};
+use crate::sync::Signer;
+
+/// Without a change notification the runner's assignment is still read this often, so a change
+/// made by another control-plane instance arrives as well.
+const POLL: Duration = Duration::from_secs(30);
+/// Most containers one report may list.
+const MAX_CONTAINERS: usize = 4096;
+const STATES: [&str; 7] = [
+    "pulling",
+    "starting",
+    "running",
+    "healthy",
+    "unhealthy",
+    "exited",
+    "failed",
+];
+
+/// Wakes the connected runners when assignments change; each one reads its own assignment and
+/// sends it if the version increased. Also carries log queries to connected runners.
+#[derive(Debug)]
+pub struct RunnerHub {
+    changed: watch::Sender<u64>,
+    logs: LogRouter,
+}
+
+impl Default for RunnerHub {
+    fn default() -> Self {
+        Self {
+            changed: watch::channel(0).0,
+            logs: LogRouter::default(),
+        }
+    }
+}
+
+/// How long a log query waits for the runner.
+const LOG_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Open log streams of runners and the queries waiting for an answer.
+#[derive(Debug, Default)]
+struct LogRouter {
+    next: std::sync::atomic::AtomicU64,
+    runners: std::sync::Mutex<std::collections::HashMap<Uuid, (u64, mpsc::Sender<LogQuery>)>>,
+    /// Query id → the runner asked and where its answer goes.
+    waiting: std::sync::Mutex<
+        std::collections::HashMap<u64, (Uuid, tokio::sync::oneshot::Sender<LogAnswer>)>,
+    >,
+}
+
+impl LogRouter {
+    fn id(&self) -> u64 {
+        self.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1
+    }
+
+    /// Registers a runner's stream; returns its generation (a newer stream replaces it).
+    fn register(&self, node: Uuid, sender: mpsc::Sender<LogQuery>) -> u64 {
+        let generation = self.id();
+        self.runners
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(node, (generation, sender));
+        generation
+    }
+
+    fn unregister(&self, node: Uuid, generation: u64) {
+        let mut runners = self
+            .runners
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if runners.get(&node).is_some_and(|(g, _)| *g == generation) {
+            runners.remove(&node);
+        }
+    }
+
+    /// Passes on an answer of `node`; answers to queries sent to another runner are ignored, so a
+    /// runner cannot speak for another runner's workloads.
+    fn answer(&self, node: Uuid, answer: LogAnswer) {
+        let mut waiting = self
+            .waiting
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if waiting
+            .get(&answer.id)
+            .is_some_and(|(asked, _)| *asked == node)
+            && let Some((_, sender)) = waiting.remove(&answer.id)
+        {
+            let _ = sender.send(answer);
+        }
+    }
+}
+
+impl RunnerHub {
+    /// Recent output of a workload's containers on a runner.
+    ///
+    /// # Errors
+    ///
+    /// The runner is not connected, does not answer in time, or reports an error.
+    pub async fn logs(
+        &self,
+        node: Uuid,
+        workload: &str,
+        tail: u32,
+    ) -> Result<Vec<LogLine>, String> {
+        let sender = self
+            .logs
+            .runners
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&node)
+            .map(|(_, sender)| sender.clone())
+            .ok_or("the runner is not connected")?;
+        let id = self.logs.id();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.logs
+            .waiting
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(id, (node, tx));
+        let query = LogQuery {
+            id,
+            workload: workload.to_owned(),
+            tail: tail.min(1000),
+        };
+        let result = async {
+            sender
+                .send(query)
+                .await
+                .map_err(|_| "the runner is not connected".to_owned())?;
+            tokio::time::timeout(LOG_TIMEOUT, rx)
+                .await
+                .map_err(|_| "the runner did not answer in time".to_owned())?
+                .map_err(|_| "the runner closed the log stream".to_owned())
+        }
+        .await;
+        self.logs
+            .waiting
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&id);
+        let answer = result?;
+        if answer.error.is_empty() {
+            Ok(answer.lines)
+        } else {
+            Err(answer.error)
+        }
+    }
+}
+
+impl RunnerHub {
+    /// Tells every connected runner to check its assignment.
+    pub fn notify(&self) {
+        self.changed.send_modify(|n| *n = n.wrapping_add(1));
+    }
+}
+
+/// gRPC service for runner nodes.
+#[derive(Debug, Clone)]
+pub struct RunnerService {
+    nodes: Arc<dyn ConfigStore>,
+    runners: Arc<dyn RunnerStore>,
+    hub: Arc<RunnerHub>,
+    signer: Arc<Signer>,
+    secrets: Option<(Arc<dyn HostingStore>, Arc<opngw_pki::vault::Vault>)>,
+    github: Option<(Arc<dyn crate::store::GitHubStore>, crate::github::GitHub)>,
+    backup: Option<crate::databases::BackupTarget>,
+}
+
+impl RunnerService {
+    /// Hands out application secrets to runners (needs the vault).
+    #[must_use]
+    pub fn with_secrets(
+        mut self,
+        hosting: Arc<dyn HostingStore>,
+        vault: Option<Arc<opngw_pki::vault::Vault>>,
+    ) -> Self {
+        self.secrets = vault.map(|vault| (hosting, vault));
+        self
+    }
+
+    /// Creates the service.
+    #[must_use]
+    pub fn new(
+        nodes: Arc<dyn ConfigStore>,
+        runners: Arc<dyn RunnerStore>,
+        hub: Arc<RunnerHub>,
+        signer: Arc<Signer>,
+    ) -> Self {
+        Self {
+            nodes,
+            runners,
+            hub,
+            signer,
+            secrets: None,
+            github: None,
+            backup: None,
+        }
+    }
+
+    /// Hands runners the bucket of PostgreSQL backups (ADR-0069).
+    #[must_use]
+    pub fn with_backup(mut self, backup: Option<crate::databases::BackupTarget>) -> Self {
+        self.backup = backup;
+        self
+    }
+
+    /// Builds of sources read through a GitHub installation get an installation token.
+    #[must_use]
+    pub fn with_github(
+        mut self,
+        store: Arc<dyn crate::store::GitHubStore>,
+        client: crate::github::GitHub,
+    ) -> Self {
+        self.github = Some((store, client));
+        self
+    }
+
+    /// The approved runner node behind the node token.
+    async fn authenticate<T>(&self, request: &Request<T>) -> Result<Node, Status> {
+        let token = request
+            .metadata()
+            .get("authorization")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.strip_prefix("Bearer "))
+            .ok_or_else(|| Status::unauthenticated("node token required"))?;
+        match self.nodes.node_by_token(&hash_token(token)).await {
+            Ok(Some(node)) if !node.approved => Err(Status::failed_precondition(
+                "the node waits for approval in the console",
+            )),
+            Ok(Some(node)) if node.role != NodeRole::Runner => {
+                Err(Status::permission_denied("only runner nodes run workloads"))
+            }
+            Ok(Some(node)) => Ok(node),
+            Ok(None) => Err(Status::unauthenticated("unknown node token")),
+            Err(err) => {
+                tracing::error!(error = %err, "node lookup failed");
+                Err(Status::internal("internal error"))
+            }
+        }
+    }
+}
+
+/// Signs the runner's current assignment.
+async fn signed(
+    runners: &dyn RunnerStore,
+    signer: &Signer,
+    node: Uuid,
+) -> Result<SignedAssignment, Status> {
+    let (version, workloads) = runners.assignment(node).await.map_err(|err| match err {
+        StoreError::NotFound => Status::unauthenticated("node removed"),
+        err => {
+            tracing::error!(error = %err, "cannot read the assignment");
+            Status::internal("internal error")
+        }
+    })?;
+    let bytes = serde_json::to_vec(&Assignment { version, workloads })
+        .map_err(|_| Status::internal("internal error"))?;
+    Ok(SignedAssignment {
+        version,
+        signature: signer.sign_message(&bytes),
+        assignment: bytes,
+    })
+}
+
+fn container(
+    node: Uuid,
+    c: opngw_proto::runner::Container,
+) -> Result<ContainerState, &'static str> {
+    if c.workload.is_empty() || c.workload.len() > 63 || c.fingerprint.len() > 64 {
+        return Err("invalid workload or fingerprint");
+    }
+    let state = STATES
+        .iter()
+        .find(|s| **s == c.state)
+        .ok_or("unknown container state")?;
+    let short = |text: String| {
+        let text: String = text.chars().take(512).collect();
+        (!text.is_empty()).then_some(text)
+    };
+    Ok(ContainerState {
+        node_id: node,
+        workload_id: c.workload,
+        replica: c.replica,
+        state: (*state).to_owned(),
+        fingerprint: c.fingerprint,
+        address: short(c.address),
+        exit_code: c.exit_code,
+        message: short(c.message),
+        updated_at: crate::clock::now(),
+    })
+}
+
+impl RunnerService {
+    /// The job for a build, with the source token opened for this build only.
+    async fn job(&self, build: crate::store::AppBuild) -> BuildJob {
+        let mut git_token = String::new();
+        if let Some((hosting, vault)) = &self.secrets
+            && let Ok(Some(source)) = hosting.app_source(build.application_id).await
+        {
+            if let (Some(installation), Some((store, client))) =
+                (source.installation_id, &self.github)
+            {
+                match crate::github::app_installation_token(
+                    store.as_ref(),
+                    vault,
+                    client,
+                    installation,
+                )
+                .await
+                {
+                    Ok(token) => git_token = token,
+                    Err(err) => tracing::error!(error = %err, "cannot get an installation token"),
+                }
+            } else if let Some(sealed) = &source.sealed_token {
+                match crate::hosting::open_source_token(vault, build.application_id, sealed) {
+                    Ok(token) => git_token = token,
+                    Err(err) => tracing::error!(error = %err, "cannot open the source token"),
+                }
+            }
+        }
+        BuildJob {
+            id: build.id.to_string(),
+            repository: build.spec.repository,
+            reference: build.spec.reference,
+            context: build.spec.context,
+            dockerfile: build.spec.dockerfile,
+            args: build.spec.args.into_iter().collect(),
+            image: build.spec.image,
+            git_token,
+        }
+    }
+}
+
+#[tonic::async_trait]
+impl Runner for RunnerService {
+    async fn backup_target(
+        &self,
+        request: Request<BackupTargetRequest>,
+    ) -> Result<Response<BackupTargetResponse>, Status> {
+        self.authenticate(&request).await?;
+        let Some(target) = &self.backup else {
+            return Ok(Response::new(BackupTargetResponse::default()));
+        };
+        let credentials = crate::storage::backup_credentials(
+            target.storage.as_ref(),
+            &target.vault,
+            crate::storage::BackupBucket::Postgres,
+        )
+        .await
+        .map_err(|error| {
+            tracing::error!(error, "cannot derive the backup credentials");
+            Status::internal("internal error")
+        })?;
+        let (bucket, key) = crate::storage::BackupBucket::Postgres.names();
+        Ok(Response::new(BackupTargetResponse {
+            endpoint: target.endpoint.clone(),
+            bucket: bucket.to_owned(),
+            region: "auto".to_owned(),
+            access_key_id: key.to_owned(),
+            secret_access_key: credentials.secret,
+        }))
+    }
+
+    type WatchStream = ReceiverStream<Result<SignedAssignment, Status>>;
+    type BuildsStream = ReceiverStream<Result<BuildJob, Status>>;
+    type LogsStream = ReceiverStream<Result<LogQuery, Status>>;
+
+    async fn logs(
+        &self,
+        request: Request<tonic::Streaming<LogAnswer>>,
+    ) -> Result<Response<Self::LogsStream>, Status> {
+        let node = self.authenticate(&request).await?;
+        let mut answers = request.into_inner();
+        let (tx, mut rx) = mpsc::channel::<LogQuery>(16);
+        let (out_tx, out_rx) = mpsc::channel::<Result<LogQuery, Status>>(16);
+        let generation = self.hub.logs.register(node.id, tx);
+        let hub = Arc::clone(&self.hub);
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    query = rx.recv() => match query {
+                        Some(query) => if out_tx.send(Ok(query)).await.is_err() { break },
+                        None => break,
+                    },
+                    answer = answers.message() => match answer {
+                        Ok(Some(answer)) => hub.logs.answer(node.id, answer),
+                        _ => break,
+                    },
+                }
+            }
+            hub.logs.unregister(node.id, generation);
+        });
+        Ok(Response::new(ReceiverStream::new(out_rx)))
+    }
+
+    async fn builds(
+        &self,
+        request: Request<BuildsRequest>,
+    ) -> Result<Response<Self::BuildsStream>, Status> {
+        let node = self.authenticate(&request).await?;
+        tracing::info!(node = %node.name, "runner takes builds");
+        let service = self.clone();
+        let mut changed = self.hub.changed.subscribe();
+        let (tx, rx) = mpsc::channel(4);
+        tokio::spawn(async move {
+            // A runner that opens the stream again lost the builds it had taken.
+            let mut restart = true;
+            loop {
+                match service.runners_builds(node.id, restart).await {
+                    Ok(builds) => {
+                        for build in builds {
+                            let job = service.job(build).await;
+                            if tx.send(Ok(job)).await.is_err() {
+                                return;
+                            }
+                        }
+                    }
+                    Err(status) => {
+                        let _ = tx.send(Err(status)).await;
+                        return;
+                    }
+                }
+                restart = false;
+                tokio::select! {
+                    result = changed.changed() => if result.is_err() { return },
+                    () = tokio::time::sleep(POLL) => {}
+                    () = tx.closed() => return,
+                }
+            }
+        });
+        Ok(Response::new(ReceiverStream::new(rx)))
+    }
+
+    async fn build_result(
+        &self,
+        request: Request<BuildReport>,
+    ) -> Result<Response<BuildReportResponse>, Status> {
+        let node = self.authenticate(&request).await?;
+        let report = request.into_inner();
+        let id: Uuid = report
+            .id
+            .parse()
+            .map_err(|_| Status::invalid_argument("invalid build id"))?;
+        let (hosting, _) = self
+            .secrets
+            .as_ref()
+            .ok_or_else(|| Status::failed_precondition("builds are not configured"))?;
+        let digest =
+            Some(report.digest.as_str()).filter(|d| d.starts_with("sha256:") && d.len() == 71);
+        let error: String = report.error.chars().take(1024).collect();
+        let error = (digest.is_none()).then(|| {
+            if error.is_empty() {
+                "the build failed".to_owned()
+            } else {
+                error
+            }
+        });
+        let log: String = {
+            let chars: Vec<char> = report.log.chars().collect();
+            chars[chars.len().saturating_sub(64 * 1024)..]
+                .iter()
+                .collect()
+        };
+        let known = hosting
+            .finish_build(node.id, id, digest, error.as_deref(), &log)
+            .await
+            .map_err(|err| {
+                tracing::error!(error = %err, "cannot store the build result");
+                Status::internal("internal error")
+            })?;
+        if !known {
+            return Err(Status::not_found(
+                "no running build with this id on this runner",
+            ));
+        }
+        tracing::info!(node = %node.name, build = %id, ok = digest.is_some(), "build finished");
+        Ok(Response::new(BuildReportResponse {}))
+    }
+
+    async fn watch(
+        &self,
+        request: Request<WatchRequest>,
+    ) -> Result<Response<Self::WatchStream>, Status> {
+        let node = self.authenticate(&request).await?;
+        let request = request.into_inner();
+        let _ = self
+            .nodes
+            .node_seen(node.id, &request.software_version)
+            .await;
+        tracing::info!(node = %node.name, known_version = request.known_version, "runner watching");
+        let runners = Arc::clone(&self.runners);
+        let signer = Arc::clone(&self.signer);
+        let mut changed = self.hub.changed.subscribe();
+        let (tx, rx) = mpsc::channel(2);
+        tokio::spawn(async move {
+            let mut sent = request.known_version;
+            loop {
+                match signed(runners.as_ref(), &signer, node.id).await {
+                    Ok(assignment) if assignment.version > sent => {
+                        sent = assignment.version;
+                        if tx.send(Ok(assignment)).await.is_err() {
+                            return;
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(status) => {
+                        let _ = tx.send(Err(status)).await;
+                        return;
+                    }
+                }
+                tokio::select! {
+                    result = changed.changed() => if result.is_err() { return },
+                    () = tokio::time::sleep(POLL) => {}
+                    () = tx.closed() => return,
+                }
+            }
+        });
+        Ok(Response::new(ReceiverStream::new(rx)))
+    }
+
+    async fn report(
+        &self,
+        request: Request<RunnerReport>,
+    ) -> Result<Response<RunnerReportResponse>, Status> {
+        let node = self.authenticate(&request).await?;
+        let report = request.into_inner();
+        if report.containers.len() > MAX_CONTAINERS {
+            return Err(Status::invalid_argument("too many containers"));
+        }
+        let containers = report
+            .containers
+            .into_iter()
+            .map(|c| container(node.id, c))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(Status::invalid_argument)?;
+        let error: String = report.error.chars().take(1024).collect();
+        let error = (!error.is_empty()).then_some(error);
+        if let Some(error) = &error {
+            tracing::warn!(node = %node.name, version = report.version, error, "runner could not apply its assignment");
+        }
+        self.runners
+            .report_containers(node.id, report.version, error.as_deref(), &containers)
+            .await
+            .map_err(|err| {
+                tracing::error!(error = %err, "cannot store the runner report");
+                Status::internal("internal error")
+            })?;
+        Ok(Response::new(RunnerReportResponse {}))
+    }
+
+    async fn secrets(
+        &self,
+        request: Request<SecretsRequest>,
+    ) -> Result<Response<SecretsResponse>, Status> {
+        let node = self.authenticate(&request).await?;
+        let values = self
+            .secret_values(&node, &request.into_inner().workload)
+            .await?;
+        Ok(Response::new(SecretsResponse { values }))
+    }
+}
+
+impl RunnerService {
+    async fn runners_builds(
+        &self,
+        node: Uuid,
+        restart: bool,
+    ) -> Result<Vec<crate::store::AppBuild>, Status> {
+        let Some((hosting, _)) = &self.secrets else {
+            return Ok(Vec::new());
+        };
+        hosting.claim_builds(node, restart).await.map_err(|err| {
+            tracing::error!(error = %err, "cannot hand out builds");
+            Status::internal("internal error")
+        })
+    }
+
+    async fn secret_values(
+        &self,
+        node: &Node,
+        workload: &str,
+    ) -> Result<std::collections::HashMap<String, String>, Status> {
+        let (hosting, vault) = self
+            .secrets
+            .as_ref()
+            .ok_or_else(|| Status::failed_precondition("the vault is not configured"))?;
+        let internal = |err: &dyn std::fmt::Display| {
+            tracing::error!(error = %err, "cannot read application secrets");
+            Status::internal("internal error")
+        };
+        let workload = self
+            .runners
+            .assigned_workload(node.id, workload)
+            .await
+            .map_err(|e| internal(&e))?
+            .ok_or_else(|| Status::not_found("no such workload on this runner"))?;
+        let application: Uuid = workload
+            .application
+            .parse()
+            .map_err(|_| Status::internal("internal error"))?;
+        let mut values = std::collections::HashMap::new();
+        for (variable, name) in &workload.secrets {
+            let (sealed, _) = hosting
+                .app_secret_value(application, &workload.environment, name)
+                .await
+                .map_err(|e| internal(&e))?
+                .ok_or_else(|| {
+                    Status::failed_precondition(format!(
+                        "secret {name} is not set for {}",
+                        workload.environment
+                    ))
+                })?;
+            let value = crate::hosting::open_secret(
+                vault,
+                application,
+                &workload.environment,
+                name,
+                &sealed,
+            )
+            .map_err(|e| internal(&e))?;
+            let value = String::from_utf8(value)
+                .map_err(|_| Status::failed_precondition(format!("secret {name} is not text")))?;
+            values.insert(variable.clone(), value);
+        }
+        tracing::info!(node = %node.name, workload = workload.id, count = values.len(), "secrets handed out");
+        Ok(values)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reports_are_checked() {
+        let node = Uuid::nil();
+        let ok = opngw_proto::runner::Container {
+            workload: "w-1".into(),
+            replica: 0,
+            state: "healthy".into(),
+            fingerprint: "ab".into(),
+            address: "10.0.0.2:32768".into(),
+            exit_code: None,
+            message: String::new(),
+        };
+        let state = container(node, ok.clone()).unwrap();
+        assert_eq!(state.address.as_deref(), Some("10.0.0.2:32768"));
+        assert_eq!(state.message, None);
+        let unknown = opngw_proto::runner::Container {
+            state: "dancing".into(),
+            ..ok.clone()
+        };
+        assert!(container(node, unknown).is_err());
+        let long = opngw_proto::runner::Container {
+            workload: "w".repeat(64),
+            ..ok
+        };
+        assert!(container(node, long).is_err());
+    }
+}

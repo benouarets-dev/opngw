@@ -1,0 +1,47 @@
+// Storage API between opngw-control and storage nodes (M19, ADR-0061).
+syntax = "proto3";
+
+package opngw.storage.v1;
+
+// Authenticated like the sync API ("authorization: Bearer <node token>" over TLS) by a node in the
+// role `storage`. Enrollment, token rotation and the node certificate use the sync API (Join,
+// Rotate, Certify); storage nodes cannot call the other sync methods.
+service Storage {
+  // Streams the complete state once a version newer than `known_version` exists, and every later
+  // version. Buckets the state no longer lists are deleted with their objects. Data keys and
+  // secrets travel only over this stream; the node keeps them in memory.
+  rpc Watch(WatchRequest) returns (stream StorageState);
+}
+
+message WatchRequest {
+  uint64 known_version = 1;
+  string software_version = 2;
+}
+
+message StorageState {
+  uint64 version = 1;
+  repeated Bucket buckets = 2;
+  repeated AccessKey keys = 3;
+  // Bytes each tenant (by id) may store, objects and unfinished uploads together; tenants not
+  // listed have no limit.
+  map<string, uint64> quotas = 4;
+}
+
+message Bucket {
+  // Changes when a bucket is removed and created again under the same name.
+  string id = 1;
+  string name = 2;
+  string tenant = 3;
+  // 32 bytes; encrypts the bucket's objects.
+  bytes data_key = 4;
+}
+
+message AccessKey {
+  string id = 1;
+  string secret = 2;
+  string tenant = 3;
+  // Bucket names; empty with `all_buckets`: every bucket of the tenant.
+  repeated string buckets = 4;
+  bool all_buckets = 5;
+  bool write = 6;
+}

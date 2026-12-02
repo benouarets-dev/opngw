@@ -1,0 +1,223 @@
+//! Database API (M19, ADR-0065): streams database nodes the databases with the hashes of their
+//! tokens. Served next to the sync API on the same listener.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use opngw_core::NodeRole;
+use opngw_proto::database::database_server::Database;
+use opngw_proto::database::{DatabaseState, HostedDatabase, WatchRequest};
+use tokio::sync::{mpsc, watch};
+use tokio_stream::wrappers::ReceiverStream;
+use tonic::{Request, Response, Status};
+
+use crate::auth::hash_token;
+use crate::gateway::Node;
+use crate::store::{ConfigStore, DatabaseStore};
+
+/// Without a change notification the version is still read this often, so a change made by
+/// another control-plane instance (or a removed tenant) arrives as well.
+const POLL: Duration = Duration::from_secs(30);
+/// Size limit of a database unless chosen otherwise.
+pub const DEFAULT_MAX_BYTES: u64 = 1024 * 1024 * 1024;
+/// Largest size limit a tenant may choose.
+pub const MAX_BYTES: u64 = 10 * 1024 * 1024 * 1024;
+
+/// Wakes the connected database nodes when databases or tokens change.
+#[derive(Debug)]
+pub struct DatabaseHub {
+    changed: watch::Sender<u64>,
+}
+
+impl Default for DatabaseHub {
+    fn default() -> Self {
+        Self {
+            changed: watch::channel(0).0,
+        }
+    }
+}
+
+impl DatabaseHub {
+    /// Tells every connected database node to check the version.
+    pub fn notify(&self) {
+        self.changed.send_modify(|n| *n = n.wrapping_add(1));
+    }
+}
+
+/// Where database nodes ship backups: the S3 endpoint, the store of the backup seed and the
+/// vault that opens it.
+#[derive(Debug, Clone)]
+pub struct BackupTarget {
+    pub endpoint: String,
+    pub storage: Arc<dyn crate::store::StorageStore>,
+    pub vault: Arc<opngw_pki::vault::Vault>,
+}
+
+/// gRPC service for database nodes.
+#[derive(Debug, Clone)]
+pub struct DatabaseService {
+    nodes: Arc<dyn ConfigStore>,
+    store: Arc<dyn DatabaseStore>,
+    hub: Arc<DatabaseHub>,
+    backup: Option<BackupTarget>,
+}
+
+impl DatabaseService {
+    /// Creates the service.
+    #[must_use]
+    pub fn new(
+        nodes: Arc<dyn ConfigStore>,
+        store: Arc<dyn DatabaseStore>,
+        hub: Arc<DatabaseHub>,
+    ) -> Self {
+        Self {
+            nodes,
+            store,
+            hub,
+            backup: None,
+        }
+    }
+
+    /// Hands database nodes the backup bucket (ADR-0067).
+    #[must_use]
+    pub fn with_backup(mut self, backup: Option<BackupTarget>) -> Self {
+        self.backup = backup;
+        self
+    }
+
+    /// The approved database node behind the node token.
+    async fn authenticate<T>(&self, request: &Request<T>) -> Result<Node, Status> {
+        let token = request
+            .metadata()
+            .get("authorization")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.strip_prefix("Bearer "))
+            .ok_or_else(|| Status::unauthenticated("node token required"))?;
+        match self.nodes.node_by_token(&hash_token(token)).await {
+            Ok(Some(node)) if !node.approved => Err(Status::failed_precondition(
+                "the node waits for approval in the console",
+            )),
+            Ok(Some(node)) if node.role != NodeRole::Database => Err(Status::permission_denied(
+                "only database nodes receive databases",
+            )),
+            Ok(Some(node)) => Ok(node),
+            Ok(None) => Err(Status::unauthenticated("unknown node token")),
+            Err(err) => {
+                tracing::error!(error = %err, "node lookup failed");
+                Err(Status::internal("internal error"))
+            }
+        }
+    }
+}
+
+async fn state(
+    store: &dyn DatabaseStore,
+    target: Option<&BackupTarget>,
+) -> Result<DatabaseState, Status> {
+    let backup = match target {
+        Some(target) => {
+            let credentials = crate::storage::backup_credentials(
+                target.storage.as_ref(),
+                &target.vault,
+                crate::storage::BackupBucket::Databases,
+            )
+            .await
+            .map_err(|error| {
+                tracing::error!(error, "cannot derive the backup credentials");
+                Status::internal("internal error")
+            })?;
+            Some(opngw_proto::database::Backup {
+                endpoint: target.endpoint.clone(),
+                bucket: crate::storage::BACKUP_BUCKET.to_owned(),
+                region: "auto".to_owned(),
+                access_key_id: crate::storage::BACKUP_KEY_ID.to_owned(),
+                secret_access_key: credentials.secret,
+            })
+        }
+        None => None,
+    };
+    let state = store.database_state().await.map_err(|err| {
+        tracing::error!(error = %err, "cannot read the database state");
+        Status::internal("internal error")
+    })?;
+    Ok(DatabaseState {
+        version: state.version,
+        backup,
+        databases: state
+            .databases
+            .into_iter()
+            .map(|(d, token_hashes)| HostedDatabase {
+                id: d.id.to_string(),
+                tenant: d.tenant_id.to_string(),
+                max_bytes: d.max_bytes,
+                token_hashes,
+                restore_id: d.restore.map_or_else(String::new, |(id, _)| id.to_string()),
+                restore_at_ms: d.restore.map_or(0, |(_, at)| {
+                    u64::try_from(at.unix_timestamp_nanos() / 1_000_000).unwrap_or(0)
+                }),
+            })
+            .collect(),
+    })
+}
+
+#[tonic::async_trait]
+impl Database for DatabaseService {
+    type WatchStream = ReceiverStream<Result<DatabaseState, Status>>;
+
+    async fn watch(
+        &self,
+        request: Request<WatchRequest>,
+    ) -> Result<Response<Self::WatchStream>, Status> {
+        let node = self.authenticate(&request).await?;
+        let request = request.into_inner();
+        let _ = self
+            .nodes
+            .node_seen(node.id, &request.software_version)
+            .await;
+        tracing::info!(node = %node.name, known_version = request.known_version, "database node watching");
+        let nodes = Arc::clone(&self.nodes);
+        let store = Arc::clone(&self.store);
+        let backup = self.backup.clone();
+        let mut changed = self.hub.changed.subscribe();
+        let (tx, rx) = mpsc::channel(2);
+        tokio::spawn(async move {
+            // A node that knows nothing gets the state even at version 0.
+            let mut sent = (request.known_version > 0).then_some(request.known_version);
+            loop {
+                // A removed node stops receiving databases on its open stream.
+                match nodes.node(node.id).await {
+                    Ok(Some(current)) if current.approved => {}
+                    Ok(_) => {
+                        let _ = tx.send(Err(Status::unauthenticated("node removed"))).await;
+                        return;
+                    }
+                    Err(err) => tracing::warn!(error = %err, "node lookup failed"),
+                }
+                match store.database_version().await {
+                    Ok(version) if sent.is_none_or(|sent| version > sent) => {
+                        match state(store.as_ref(), backup.as_ref()).await {
+                            Ok(state) => {
+                                sent = Some(state.version);
+                                if tx.send(Ok(state)).await.is_err() {
+                                    return;
+                                }
+                            }
+                            Err(status) => {
+                                let _ = tx.send(Err(status)).await;
+                                return;
+                            }
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(err) => tracing::warn!(error = %err, "cannot read the database version"),
+                }
+                tokio::select! {
+                    result = changed.changed() => if result.is_err() { return },
+                    () = tokio::time::sleep(POLL) => {}
+                    () = tx.closed() => return,
+                }
+            }
+        });
+        Ok(Response::new(ReceiverStream::new(rx)))
+    }
+}

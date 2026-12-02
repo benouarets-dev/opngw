@@ -1,0 +1,1647 @@
+//! Deployments of hosted applications (M18, ADR-0054): turns a manifest, the image per component
+//! and the environment's secrets into runner workloads, and drives each deployment through its
+//! release step and rollout. A failed deployment assigns the previous version again.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::time::Duration;
+
+use std::collections::BTreeSet;
+
+use opngw_core::manifest::{ComponentKind, Generate, Manifest, Protocol, SecretSource};
+use opngw_core::workload::{self, Health, Mount, Workload, WorkloadKind};
+use time::OffsetDateTime;
+use tokio::sync::watch;
+use uuid::Uuid;
+
+use opngw_core::config::{PoolConfig, RouteConfig, UpstreamProtocol};
+
+use crate::api::AppState;
+use crate::gateway::TenantRouting;
+use crate::store::{AppDeployment, ContainerState, DeploymentStatus};
+
+/// How often the driver looks at unfinished deployments.
+const TICK: Duration = Duration::from_secs(2);
+/// Longest the new containers may take to become ready (including image pulls).
+const ROLLOUT_TIMEOUT: time::Duration = time::Duration::minutes(15);
+/// Longest the builds of a deployment may take together.
+const BUILD_TIMEOUT: time::Duration = time::Duration::minutes(60);
+/// Added to a release step's own timeout for pulling the image.
+const PULL_ALLOWANCE: time::Duration = time::Duration::minutes(10);
+
+/// Seals a secret value for one application environment and name (authenticated context).
+///
+/// # Errors
+///
+/// Returns the vault's error if encryption fails.
+pub fn seal_secret(
+    vault: &opngw_pki::vault::Vault,
+    application: Uuid,
+    environment: &str,
+    name: &str,
+    value: &[u8],
+) -> Result<Vec<u8>, opngw_pki::PkiError> {
+    vault.seal(
+        &format!("application-secret:{application}:{environment}:{name}"),
+        value,
+    )
+}
+
+/// Opens a value sealed by [`seal_secret`]; only for the runner that creates the container.
+///
+/// # Errors
+///
+/// Returns the vault's error if the value does not decrypt for this context.
+pub fn open_secret(
+    vault: &opngw_pki::vault::Vault,
+    application: Uuid,
+    environment: &str,
+    name: &str,
+    sealed: &[u8],
+) -> Result<Vec<u8>, opngw_pki::PkiError> {
+    vault.open(
+        &format!("application-secret:{application}:{environment}:{name}"),
+        sealed,
+    )
+}
+
+/// A value opngw generates for a declared secret.
+#[must_use]
+pub fn generate_value(kind: Generate, length: u32) -> String {
+    use base64::Engine;
+    use ring::rand::SecureRandom;
+    const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+    let rng = ring::rand::SystemRandom::new();
+    let length = length as usize;
+    let mut bytes = vec![0u8; length];
+    // The system generator does not fail in practice; a zeroed value would be caught by tests.
+    let _ = rng.fill(&mut bytes);
+    match kind {
+        Generate::Hex => bytes
+            .iter()
+            .fold(String::with_capacity(length * 2), |mut hex, b| {
+                use std::fmt::Write;
+                let _ = write!(hex, "{b:02x}");
+                hex
+            }),
+        Generate::Base64 => base64::engine::general_purpose::STANDARD.encode(&bytes),
+        Generate::Password => {
+            // Rejection sampling keeps every character equally likely (62 symbols).
+            let mut out = String::with_capacity(length);
+            let mut byte = [0u8; 1];
+            while out.len() < length {
+                let _ = rng.fill(&mut byte);
+                if byte[0] < 248 {
+                    out.push(char::from(ALPHABET[usize::from(byte[0] % 62)]));
+                }
+            }
+            out
+        }
+    }
+}
+
+/// Something an environment needs before it can be deployed.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, utoipa::ToSchema)]
+pub struct MissingInput {
+    /// `secret` or `variable`.
+    pub kind: &'static str,
+    pub name: String,
+    pub description: Option<String>,
+}
+
+/// Why an environment cannot be prepared.
+#[derive(Debug)]
+pub enum PrepareError {
+    Missing(Vec<MissingInput>),
+    NoVault,
+    Internal(String),
+}
+
+/// Secrets the components reference without declaring them: asked for like declared inputs.
+pub(crate) fn referenced(manifest: &Manifest) -> BTreeSet<String> {
+    manifest
+        .components
+        .iter()
+        .flat_map(|c| c.secrets.values())
+        .chain(
+            manifest
+                .environments
+                .iter()
+                .flat_map(|e| e.overrides.values())
+                .flat_map(|o| o.secrets.values()),
+        )
+        .filter(|name| !manifest.secrets.contains_key(*name))
+        .filter(|name| !manifest.resource_secrets().contains(*name))
+        .cloned()
+        .collect()
+}
+
+/// Gets an environment ready for a deployment: generates declared secrets that have no value
+/// yet, recomputes template secrets, and resolves the variables (stored value, else default).
+/// Returns the variables, or everything that still has to be provided.
+///
+/// # Errors
+///
+/// Missing inputs, no vault (when secrets are needed) or a store failure.
+pub async fn prepare(
+    state: &AppState,
+    (tenant, application): (Uuid, Uuid),
+    manifest: &Manifest,
+    environment: &str,
+    audit: &(dyn Fn(&'static str) -> crate::audit::AuditEntry + Sync),
+) -> Result<BTreeMap<String, String>, PrepareError> {
+    let internal = |e: &dyn std::fmt::Display| PrepareError::Internal(e.to_string());
+    let stored: BTreeMap<String, String> = state
+        .hosting
+        .app_variables(application)
+        .await
+        .map_err(|e| internal(&e))?
+        .into_iter()
+        .filter(|(env, ..)| env == environment)
+        .map(|(_, name, value)| (name, value))
+        .collect();
+    let mut missing = Vec::new();
+    let mut variables = BTreeMap::new();
+    for (name, spec) in &manifest.variables {
+        match stored.get(name).or(spec.default.as_ref()) {
+            Some(value) => {
+                variables.insert(name.clone(), value.clone());
+            }
+            None => missing.push(MissingInput {
+                kind: "variable",
+                name: name.clone(),
+                description: spec.description.clone(),
+            }),
+        }
+    }
+    let present: BTreeSet<String> = state
+        .hosting
+        .app_secrets(application)
+        .await
+        .map_err(|e| internal(&e))?
+        .into_iter()
+        .filter(|s| s.environment == environment)
+        .map(|s| s.name)
+        .collect();
+    variables.extend(
+        crate::provision::resources(
+            state,
+            (tenant, application, environment),
+            manifest,
+            &present,
+            audit,
+        )
+        .await?,
+    );
+    for name in referenced(manifest) {
+        if !present.contains(&name) {
+            missing.push(MissingInput {
+                kind: "secret",
+                name,
+                description: None,
+            });
+        }
+    }
+    for (name, spec) in &manifest.secrets {
+        if spec.source == SecretSource::Input && !present.contains(name) {
+            missing.push(MissingInput {
+                kind: "secret",
+                name: name.clone(),
+                description: spec.description.clone(),
+            });
+        }
+    }
+    if !missing.is_empty() {
+        return Err(PrepareError::Missing(missing));
+    }
+    if manifest.secrets.is_empty() {
+        return Ok(variables);
+    }
+    let vault = state.vault.as_ref().ok_or(PrepareError::NoVault)?;
+    for (name, spec) in &manifest.secrets {
+        if let SecretSource::Generate { kind, length } = spec.source
+            && !present.contains(name)
+        {
+            let value = generate_value(kind, length);
+            let entry = audit("application.secret.generate");
+            store_secret(
+                state,
+                vault,
+                (application, environment, name),
+                &value,
+                entry,
+            )
+            .await?;
+        }
+    }
+    compute_templates(
+        state,
+        vault,
+        (application, environment),
+        manifest,
+        &variables,
+        audit,
+    )
+    .await?;
+    Ok(variables)
+}
+
+pub(crate) async fn store_secret(
+    state: &AppState,
+    vault: &opngw_pki::vault::Vault,
+    (application, environment, name): (Uuid, &str, &str),
+    value: &str,
+    audit: crate::audit::AuditEntry,
+) -> Result<(), PrepareError> {
+    let sealed = seal_secret(vault, application, environment, name, value.as_bytes())
+        .map_err(|e| PrepareError::Internal(e.to_string()))?;
+    state
+        .hosting
+        .set_app_secret(application, environment, name, &sealed, audit)
+        .await
+        .map_err(|e| PrepareError::Internal(e.to_string()))
+}
+
+/// Computes the template secrets; templates may use other templates, so in rounds.
+async fn compute_templates(
+    state: &AppState,
+    vault: &opngw_pki::vault::Vault,
+    (application, environment): (Uuid, &str),
+    manifest: &Manifest,
+    variables: &BTreeMap<String, String>,
+    audit: &(dyn Fn(&'static str) -> crate::audit::AuditEntry + Sync),
+) -> Result<(), PrepareError> {
+    let mut values: BTreeMap<String, String> = BTreeMap::new();
+    let mut pending: Vec<(&String, &String)> = manifest
+        .secrets
+        .iter()
+        .filter_map(|(name, spec)| match &spec.source {
+            SecretSource::Template(text) => Some((name, text)),
+            _ => None,
+        })
+        .collect();
+    while !pending.is_empty() {
+        let before = pending.len();
+        let mut next = Vec::new();
+        for (name, text) in pending {
+            let mut needed = BTreeMap::new();
+            let mut ready = true;
+            for r in opngw_core::manifest::placeholders(text).unwrap_or_default() {
+                if let Some(value) = variables.get(&r).or(values.get(&r)) {
+                    needed.insert(r, value.clone());
+                } else if pending_template(manifest, &r) && !values.contains_key(&r) {
+                    ready = false;
+                } else {
+                    let value = open_stored(state, vault, application, environment, &r).await?;
+                    values.insert(r.clone(), value.clone());
+                    needed.insert(r, value);
+                }
+            }
+            if !ready {
+                next.push((name, text));
+                continue;
+            }
+            let value = opngw_core::manifest::expand(text, &|r| needed.get(r).cloned())
+                .map_err(PrepareError::Internal)?;
+            let current = open_stored(state, vault, application, environment, name)
+                .await
+                .ok();
+            if current.as_deref() != Some(value.as_str()) {
+                let entry = audit("application.secret.compute");
+                store_secret(
+                    state,
+                    vault,
+                    (application, environment, name),
+                    &value,
+                    entry,
+                )
+                .await?;
+            }
+            values.insert(name.clone(), value);
+        }
+        if next.len() == before {
+            return Err(PrepareError::Internal(
+                "template secrets refer to each other".into(),
+            ));
+        }
+        pending = next;
+    }
+    Ok(())
+}
+
+fn pending_template(manifest: &Manifest, name: &str) -> bool {
+    manifest
+        .secrets
+        .get(name)
+        .is_some_and(|s| matches!(s.source, SecretSource::Template(_)))
+}
+
+pub(crate) async fn open_stored(
+    state: &AppState,
+    vault: &opngw_pki::vault::Vault,
+    application: Uuid,
+    environment: &str,
+    name: &str,
+) -> Result<String, PrepareError> {
+    let (sealed, _) = state
+        .hosting
+        .app_secret_value(application, environment, name)
+        .await
+        .map_err(|e| PrepareError::Internal(e.to_string()))?
+        .ok_or_else(|| PrepareError::Internal(format!("secret {name} is missing")))?;
+    let value = open_secret(vault, application, environment, name, &sealed)
+        .map_err(|e| PrepareError::Internal(e.to_string()))?;
+    String::from_utf8(value)
+        .map_err(|_| PrepareError::Internal(format!("secret {name} is not text")))
+}
+
+/// Seals the access token of an application's source repository.
+///
+/// # Errors
+///
+/// Returns the vault's error if encryption fails.
+pub fn seal_source_token(
+    vault: &opngw_pki::vault::Vault,
+    application: Uuid,
+    token: &str,
+) -> Result<Vec<u8>, opngw_pki::PkiError> {
+    vault.seal(
+        &format!("application-source:{application}"),
+        token.as_bytes(),
+    )
+}
+
+/// Opens a token sealed by [`seal_source_token`]; only for a build or a manifest fetch.
+///
+/// # Errors
+///
+/// Returns why the token cannot be opened.
+pub fn open_source_token(
+    vault: &opngw_pki::vault::Vault,
+    application: Uuid,
+    sealed: &[u8],
+) -> Result<String, String> {
+    let bytes = vault
+        .open(&format!("application-source:{application}"), sealed)
+        .map_err(|e| e.to_string())?;
+    String::from_utf8(bytes).map_err(|_| "the token is not text".to_owned())
+}
+
+/// Name of the gateway pool of a routed component; also the audience of the identity header the
+/// gateway signs for it.
+#[must_use]
+pub fn pool_name(application: Uuid, environment: &str, component: &str) -> String {
+    label(&["app", &short(application), environment, component])
+}
+
+/// The last 12 hex digits of an id (the random part of a v7 UUID).
+fn short(id: Uuid) -> String {
+    let hex = id.simple().to_string();
+    hex[hex.len() - 12..].to_owned()
+}
+
+/// Hex of the first `bytes` bytes of the SHA-256 of `text`.
+fn hash(text: &str, bytes: usize) -> String {
+    use std::fmt::Write;
+    let digest = ring::digest::digest(&ring::digest::SHA256, text.as_bytes());
+    digest.as_ref()[..bytes]
+        .iter()
+        .fold(String::with_capacity(bytes * 2), |mut hex, b| {
+            let _ = write!(hex, "{b:02x}");
+            hex
+        })
+}
+
+/// A DNS label from parts; too long ones end in a hash of the parts instead.
+/// Id of a component's workload in an environment (also the key prefix of its PostgreSQL
+/// backups).
+pub(crate) fn workload_id(application: Uuid, environment: &str, component: &str) -> String {
+    label(&[&short(application), environment, component])
+}
+
+fn label(parts: &[&str]) -> String {
+    let joined = parts.join("-");
+    if joined.len() <= 63 {
+        return joined;
+    }
+    format!("{}-{}", parts[0], hash(&joined, 8))
+}
+
+/// The image of each deployable component: from the request, else the manifest's own pinned
+/// image.
+///
+/// # Errors
+///
+/// Lists every component without a pinned image and every unknown component in `images`.
+pub fn images(
+    manifest: &Manifest,
+    requested: &BTreeMap<String, String>,
+) -> Result<BTreeMap<String, String>, Vec<String>> {
+    let (images, unbuilt, mut problems) = plan(manifest, requested);
+    problems.extend(
+        unbuilt
+            .iter()
+            .map(|c| format!("images.{c}: an image is required (components built from source)")),
+    );
+    if problems.is_empty() {
+        Ok(images)
+    } else {
+        Err(problems)
+    }
+}
+
+/// Ready images by component, and the components that still need a build.
+pub type ImagePlan = (BTreeMap<String, String>, Vec<String>);
+
+/// Like [`images`], but components built from source without an image are returned separately:
+/// they can be built from the application's repository.
+///
+/// # Errors
+///
+/// Lists unpinned images and unknown components in `requested`.
+pub fn plan_images(
+    manifest: &Manifest,
+    requested: &BTreeMap<String, String>,
+) -> Result<ImagePlan, Vec<String>> {
+    let (images, unbuilt, problems) = plan(manifest, requested);
+    if problems.is_empty() {
+        Ok((images, unbuilt))
+    } else {
+        Err(problems)
+    }
+}
+
+/// Ready images, components without one, and problems.
+fn plan(
+    manifest: &Manifest,
+    requested: &BTreeMap<String, String>,
+) -> (BTreeMap<String, String>, Vec<String>, Vec<String>) {
+    let mut unbuilt = Vec::new();
+    let mut problems = Vec::new();
+    for name in requested.keys() {
+        if !manifest.components.iter().any(|c| &c.name == name) {
+            problems.push(format!("images.{name}: no such component"));
+        }
+    }
+    let mut images = BTreeMap::new();
+    for component in &manifest.components {
+        if component.kind == ComponentKind::Workflow {
+            continue;
+        }
+        let image = requested
+            .get(&component.name)
+            .cloned()
+            .or_else(|| match &component.source {
+                opngw_core::manifest::Source::Image(image) => Some(image.clone()),
+                opngw_core::manifest::Source::Build(_) => None,
+            });
+        match image {
+            Some(image) if workload::pinned(&image) => {
+                images.insert(component.name.clone(), image);
+            }
+            Some(image) => problems.push(format!(
+                "images.{}: {image:?} is not pinned by digest (name@sha256:…)",
+                component.name
+            )),
+            None => unbuilt.push(component.name.clone()),
+        }
+    }
+    (images, unbuilt, problems)
+}
+
+/// What to build for a component from the application's repository.
+///
+/// # Errors
+///
+/// A component without a Dockerfile (presets are not built yet) or with a path outside the
+/// repository.
+pub fn build_spec(
+    component: &opngw_core::manifest::Component,
+    source: &crate::store::AppSource,
+    image: String,
+) -> Result<crate::store::BuildSpec, String> {
+    let opngw_core::manifest::Source::Build(build) = &component.source else {
+        return Err(format!("components.{}: uses a ready image", component.name));
+    };
+    let Some(dockerfile) = &build.dockerfile else {
+        return Err(format!(
+            "components.{}: presets cannot be built yet; add build.dockerfile",
+            component.name
+        ));
+    };
+    let join = |base: &str, rel: &str| {
+        let parts: Vec<&str> = base
+            .split('/')
+            .chain(rel.split('/'))
+            .filter(|p| !p.is_empty() && *p != ".")
+            .collect();
+        parts.join("/")
+    };
+    Ok(crate::store::BuildSpec {
+        repository: source.repository.clone(),
+        reference: source.branch.clone(),
+        context: join(&source.path, &build.context),
+        dockerfile: dockerfile.clone(),
+        args: build.args.clone(),
+        image,
+    })
+}
+
+/// Release steps and services of one environment.
+///
+/// `secrets` holds the last change of every secret of the environment; a referenced secret
+/// that does not exist is a problem.
+///
+/// # Errors
+///
+/// Lists every problem (unknown environment, workflows, missing secrets, invalid workloads).
+#[allow(clippy::too_many_lines)]
+pub fn workloads(
+    tenant: Uuid,
+    application: Uuid,
+    manifest: &Manifest,
+    environment: &str,
+    images: &BTreeMap<String, String>,
+    secrets: &BTreeMap<String, OffsetDateTime>,
+    variables: &BTreeMap<String, String>,
+) -> Result<(Vec<Workload>, Vec<Workload>), Vec<String>> {
+    let Some(env) = manifest.environments.iter().find(|e| e.name == environment) else {
+        return Err(vec![format!(
+            "no environment {environment:?} in the manifest"
+        )]);
+    };
+    let app = short(application);
+    let network = label(&[&app, environment]);
+    let mut problems = Vec::new();
+    let mut releases = Vec::new();
+    let mut services = Vec::new();
+    for component in &manifest.components {
+        if component.kind == ComponentKind::Workflow {
+            problems.push(format!(
+                "components.{}: workflows cannot be deployed yet",
+                component.name
+            ));
+            continue;
+        }
+        let Some(image) = images.get(&component.name) else {
+            problems.push(format!("images.{}: missing", component.name));
+            continue;
+        };
+        let overrides = env.overrides.get(&component.name);
+        let mut vars = component.env.clone();
+        let mut refs = component.secrets.clone();
+        if let Some(o) = overrides {
+            vars.extend(o.env.clone());
+            refs.extend(o.secrets.clone());
+        }
+        // A variable comes from one place: an override wins over the other kind.
+        for key in overrides.map(|o| o.env.keys()).into_iter().flatten() {
+            refs.remove(key);
+        }
+        for key in overrides.map(|o| o.secrets.keys()).into_iter().flatten() {
+            vars.remove(key);
+        }
+        let builtin = |name: &str| match name {
+            "OPNGW_IDENTITY_AUDIENCE" => Some(pool_name(application, environment, &component.name)),
+            "OPNGW_APPLICATION" => Some(application.to_string()),
+            "OPNGW_ENVIRONMENT" => Some(environment.to_owned()),
+            "OPNGW_COMPONENT" => Some(component.name.clone()),
+            _ => None,
+        };
+        for (key, value) in &mut vars {
+            match opngw_core::manifest::expand(value, &|name| {
+                variables.get(name).cloned().or_else(|| builtin(name))
+            }) {
+                Ok(expanded) => *value = expanded,
+                Err(e) => problems.push(format!("components.{}.env.{key}: {e}", component.name)),
+            }
+        }
+        let mut revision = String::new();
+        for (key, name) in &refs {
+            match secrets.get(name) {
+                Some(updated) => {
+                    use std::fmt::Write;
+                    let _ = write!(revision, "{name}@{};", updated.unix_timestamp_nanos());
+                }
+                None => problems.push(format!(
+                    "components.{}.secrets.{key}: secret {name:?} is not set for {environment}",
+                    component.name
+                )),
+            }
+        }
+        let secret_revision = if revision.is_empty() {
+            String::new()
+        } else {
+            hash(&revision, 12)
+        };
+        let resources = overrides
+            .and_then(|o| o.resources)
+            .unwrap_or(component.resources);
+        let base = Workload {
+            id: workload_id(application, environment, &component.name),
+            tenant: tenant.to_string(),
+            application: application.to_string(),
+            environment: environment.to_owned(),
+            component: component.name.clone(),
+            kind: WorkloadKind::Service,
+            image: image.clone(),
+            command: Vec::new(),
+            env: vars,
+            secrets: refs,
+            secret_revision,
+            port: None,
+            publish: false,
+            replicas: 1,
+            cpu_millis: resources.cpu_millis,
+            memory_bytes: resources.memory_bytes,
+            volumes: Vec::new(),
+            health: None,
+            network: network.clone(),
+            postgres_backup: component.postgres,
+            postgres_restore: None,
+        };
+        if let Some(release) = &component.release {
+            releases.push(Workload {
+                id: label(&[&app, environment, &component.name, "release"]),
+                kind: WorkloadKind::Release,
+                command: release
+                    .command
+                    .split_whitespace()
+                    .map(str::to_owned)
+                    .collect(),
+                ..base.clone()
+            });
+        }
+        let routed = !component.routes.is_empty() && component.protocol != Protocol::Tcp;
+        services.push(Workload {
+            command: if component.command.is_empty() {
+                component.start.as_deref().map_or_else(Vec::new, |s| {
+                    s.split_whitespace().map(str::to_owned).collect()
+                })
+            } else {
+                component.command.clone()
+            },
+            port: component.port,
+            publish: routed,
+            replicas: overrides
+                .and_then(|o| o.replicas)
+                .unwrap_or(component.replicas),
+            volumes: component
+                .volumes
+                .iter()
+                .map(|v| Mount {
+                    name: label(&[&app, environment, &v.name]),
+                    path: v.path.clone(),
+                })
+                .collect(),
+            health: component
+                .health
+                .as_ref()
+                .filter(|_| routed)
+                .map(|h| Health {
+                    path: h.path.clone(),
+                    interval_seconds: u32::try_from(h.interval_seconds).unwrap_or(u32::MAX),
+                    timeout_seconds: u32::try_from(h.timeout_seconds).unwrap_or(u32::MAX),
+                }),
+            ..base
+        });
+    }
+    for w in releases.iter().chain(&services) {
+        if let Err(e) = w.check() {
+            problems.push(format!("components.{}: {e}", w.component));
+        }
+    }
+    if problems.is_empty() {
+        Ok((releases, services))
+    } else {
+        Err(problems)
+    }
+}
+
+/// What the reported containers say about a set of workloads.
+#[derive(Debug, PartialEq, Eq)]
+enum Progress {
+    Waiting,
+    Done,
+    Failed(String),
+}
+
+/// Release steps: done when each exited with 0, failed when one failed.
+fn release_progress(releases: &[Workload], containers: &[ContainerState]) -> Progress {
+    let mut done = true;
+    for w in releases {
+        let fingerprint = w.fingerprint();
+        let state = containers
+            .iter()
+            .find(|c| c.workload_id == w.id && c.fingerprint == fingerprint);
+        match state {
+            Some(c) if c.state == "exited" => {}
+            Some(c) if c.state == "failed" => {
+                let detail = c
+                    .exit_code
+                    .map(|code| format!("exit code {code}"))
+                    .or_else(|| c.message.clone())
+                    .unwrap_or_default();
+                return Progress::Failed(format!(
+                    "release step of {} failed: {detail}",
+                    w.component
+                ));
+            }
+            _ => done = false,
+        }
+    }
+    if done {
+        Progress::Done
+    } else {
+        Progress::Waiting
+    }
+}
+
+/// Services: done when every replica of the new version runs (and passes its readiness check).
+fn service_progress(services: &[Workload], containers: &[ContainerState]) -> Progress {
+    for w in services {
+        let fingerprint = w.fingerprint();
+        for replica in 0..w.replicas {
+            let ready = containers.iter().any(|c| {
+                c.workload_id == w.id
+                    && c.replica == replica
+                    && c.fingerprint == fingerprint
+                    && match c.state.as_str() {
+                        "healthy" => true,
+                        "running" => w.health.is_none(),
+                        _ => false,
+                    }
+            });
+            if !ready {
+                return Progress::Waiting;
+            }
+        }
+    }
+    Progress::Done
+}
+
+/// The last problem reported for the new version, for the message of a timed-out deployment.
+fn last_problem(workloads: &[Workload], containers: &[ContainerState]) -> Option<String> {
+    workloads.iter().find_map(|w| {
+        let fingerprint = w.fingerprint();
+        containers
+            .iter()
+            .filter(|c| c.workload_id == w.id && c.fingerprint == fingerprint)
+            .find(|c| matches!(c.state.as_str(), "failed" | "unhealthy"))
+            .map(|c| {
+                format!(
+                    "{} replica {}: {}{}",
+                    w.component,
+                    c.replica,
+                    c.state,
+                    c.message
+                        .as_deref()
+                        .map_or_else(String::new, |m| format!(" ({m})"))
+                )
+            })
+    })
+}
+
+/// Pools and routes of a live deployment: one pool per routed component with the published
+/// addresses of its ready containers (of any version, so the gateway keeps reaching old
+/// containers while new ones take over), and the manifest's routes in the normal route model.
+/// Components without a ready container are left out.
+fn routing(d: &AppDeployment, containers: &[ContainerState]) -> Option<TenantRouting> {
+    let manifest = opngw_core::manifest::parse(&d.manifest).ok()?;
+    let mut routing = TenantRouting::default();
+    for component in &manifest.components {
+        if component.routes.is_empty() || component.protocol == Protocol::Tcp {
+            continue;
+        }
+        let Some(workload) = d.services.iter().find(|w| w.component == component.name) else {
+            continue;
+        };
+        let mut targets: Vec<String> = containers
+            .iter()
+            .filter(|c| c.node_id == d.node_id && c.workload_id == workload.id)
+            .filter(|c| match c.state.as_str() {
+                "healthy" => true,
+                "running" => workload.health.is_none(),
+                _ => false,
+            })
+            .filter_map(|c| c.address.clone())
+            .collect();
+        targets.sort();
+        targets.dedup();
+        if targets.is_empty() {
+            continue;
+        }
+        let pool = pool_name(d.application_id, &d.environment, &component.name);
+        routing.pools.push(PoolConfig {
+            name: pool.clone(),
+            targets,
+            // The runner checks readiness (any 2xx/3xx) and only ready containers become
+            // targets; a second check by the gateway would only disagree with it.
+            health_check: None,
+            tls: false,
+            circuit_breaker: None,
+            slow_start_ms: None,
+            protocol: match component.protocol {
+                Protocol::Http2 | Protocol::Grpc => UpstreamProtocol::Http2,
+                Protocol::Http | Protocol::Tcp => UpstreamProtocol::Http1,
+            },
+        });
+        for route in &component.routes {
+            let config = serde_json::json!({
+                "host": route.host,
+                "prefix": route.prefix,
+                "pool": pool,
+                "access": route.access,
+                "rate_limits": route.rate_limits,
+                "tenant": d.tenant_id.to_string(),
+            });
+            match serde_json::from_value::<RouteConfig>(config) {
+                Ok(route) => routing.routes.push(route),
+                Err(err) => tracing::error!(error = %err, "cannot build an application route"),
+            }
+        }
+    }
+    Some(routing)
+}
+
+/// Rebuilds the routing of all live deployments and publishes a new snapshot when it changed
+/// (also when an application was deleted with its routing).
+async fn sync_routing(state: &AppState, published: &mut Option<String>) -> Result<(), String> {
+    let mut rows = Vec::new();
+    for d in state
+        .hosting
+        .live_app_deployments()
+        .await
+        .map_err(|e| e.to_string())?
+    {
+        let containers = state
+            .runners
+            .application_containers(d.application_id)
+            .await
+            .map_err(|e| e.to_string())?;
+        if let Some(routing) = routing(&d, &containers).filter(|r| !r.routes.is_empty()) {
+            let text = serde_json::to_string(&routing).map_err(|e| e.to_string())?;
+            rows.push((d.application_id, d.environment.clone(), d.tenant_id, text));
+        }
+    }
+    let stored = state
+        .hosting
+        .application_routing()
+        .await
+        .map_err(|e| e.to_string())?;
+    if stored != rows {
+        state
+            .hosting
+            .replace_application_routing(&rows)
+            .await
+            .map_err(|e| e.to_string())?;
+    }
+    let digest = format!("{rows:?}");
+    if published.as_ref() != Some(&digest) {
+        if published.is_some() || !rows.is_empty() {
+            let version = crate::api::republish(state, None)
+                .await
+                .map_err(|e| format!("{e:?}"))?;
+            tracing::info!(
+                version,
+                applications = rows.len(),
+                "application routing published"
+            );
+        }
+        *published = Some(digest);
+    }
+    Ok(())
+}
+
+/// Whether a certificate for `hosts` serves `host` (a wildcard covers one label).
+#[must_use]
+pub fn certificate_covers(hosts: &[String], host: &str) -> bool {
+    hosts.iter().any(|h| {
+        h == host
+            || h.strip_prefix("*.").is_some_and(|base| {
+                !host.starts_with("*.")
+                    && host
+                        .split_once('.')
+                        .is_some_and(|(_, parent)| parent == base)
+            })
+    })
+}
+
+/// Requests a certificate for every host of a live application that none covers: HTTP-01 for a
+/// host, DNS-01 with the tenant's DNS provider for a wildcard (only when the tenant has exactly
+/// one; otherwise the certificate has to be requested by hand). `asked` remembers hosts already
+/// handled, so the store is only read when the set of hosts changes.
+async fn ensure_certificates(
+    state: &AppState,
+    asked: &mut BTreeSet<(Uuid, String)>,
+) -> Result<(), String> {
+    let mut wanted = BTreeSet::new();
+    for d in state
+        .hosting
+        .live_app_deployments()
+        .await
+        .map_err(|e| e.to_string())?
+    {
+        let Ok(manifest) = opngw_core::manifest::parse(&d.manifest) else {
+            continue;
+        };
+        for component in &manifest.components {
+            if component.protocol == Protocol::Tcp {
+                continue;
+            }
+            for route in &component.routes {
+                wanted.insert((d.tenant_id, route.host.clone()));
+            }
+        }
+    }
+    let new: Vec<(Uuid, String)> = wanted.difference(asked).cloned().collect();
+    if new.is_empty() {
+        return Ok(());
+    }
+    let certs = state.acme.public_certs().await.map_err(|e| e.to_string())?;
+    let mut requested = false;
+    for (tenant, host) in new {
+        if certs.iter().any(|c| certificate_covers(&c.hosts, &host)) {
+            asked.insert((tenant, host));
+            continue;
+        }
+        let (challenge, provider) = if host.starts_with("*.") {
+            let providers = state
+                .acme
+                .dns_providers(tenant)
+                .await
+                .map_err(|e| e.to_string())?;
+            let [only] = providers.as_slice() else {
+                tracing::warn!(
+                    host,
+                    providers = providers.len(),
+                    "a wildcard host needs a certificate via DNS-01: add exactly one DNS \
+                     provider to the tenant or request the certificate by hand"
+                );
+                asked.insert((tenant, host));
+                continue;
+            };
+            (crate::store::Challenge::Dns01, Some(only.id))
+        } else {
+            (crate::store::Challenge::Http01, None)
+        };
+        let cert = crate::store::PublicCert {
+            id: Uuid::now_v7(),
+            tenant_id: Some(tenant),
+            hosts: vec![host.clone()],
+            status: "pending".into(),
+            chain_pem: None,
+            sealed_key: None,
+            not_before: None,
+            not_after: None,
+            last_error: None,
+            attempted_at: None,
+            created_at: crate::clock::now(),
+            challenge,
+            dns_provider_id: provider,
+        };
+        let entry = crate::audit::AuditEntry::new(
+            None,
+            "public_certificate.request",
+            format!("public_certificate:{}", cert.id),
+        )
+        .tenant(tenant)
+        .after(serde_json::json!({ "hosts": cert.hosts, "application": true }));
+        match state.acme.create_public_cert(&cert, entry).await {
+            Ok(()) => {
+                tracing::info!(host, "certificate requested for an application host");
+                requested = true;
+            }
+            Err(err) => tracing::warn!(host, error = %err, "cannot request a certificate"),
+        }
+        asked.insert((tenant, host));
+    }
+    if requested {
+        state.acme_wake.notify_one();
+    }
+    Ok(())
+}
+
+/// Drives unfinished deployments until `stop` changes.
+pub async fn run(state: Arc<AppState>, mut stop: watch::Receiver<bool>) {
+    let mut published = None;
+    let mut certificates = BTreeSet::new();
+    loop {
+        if let Err(error) = sync_routing(&state, &mut published).await {
+            tracing::error!(error, "cannot update the application routing");
+        }
+        if let Err(error) = ensure_certificates(&state, &mut certificates).await {
+            tracing::error!(error, "cannot request certificates for applications");
+        }
+        match state.hosting.active_app_deployments().await {
+            Ok(active) => {
+                for deployment in active {
+                    if let Err(error) = step(&state, &deployment).await {
+                        tracing::error!(deployment = %deployment.id, error, "deployment step failed");
+                    }
+                }
+            }
+            Err(err) => tracing::error!(error = %err, "cannot list deployments"),
+        }
+        tokio::select! {
+            () = tokio::time::sleep(TICK) => {}
+            _ = stop.changed() => return,
+        }
+    }
+}
+
+async fn assign(state: &AppState, d: &AppDeployment, workloads: &[Workload]) -> Result<(), String> {
+    state
+        .runners
+        .assign(
+            d.node_id,
+            d.tenant_id,
+            d.application_id,
+            &d.environment,
+            workloads,
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+    state.runner_hub.notify();
+    Ok(())
+}
+
+/// Services of the live deployment, kept while the release step runs and restored on failure.
+async fn previous(state: &AppState, d: &AppDeployment) -> Result<Vec<Workload>, String> {
+    let live = state
+        .hosting
+        .live_app_deployment(d.application_id, &d.environment)
+        .await
+        .map_err(|e| e.to_string())?;
+    // On another runner the old version keeps running there; this runner starts empty.
+    Ok(live
+        .filter(|live| live.node_id == d.node_id)
+        .map_or_else(Vec::new, |live| live.services))
+}
+
+async fn fail(state: &AppState, d: &AppDeployment, message: &str) -> Result<(), String> {
+    let restore = previous(state, d).await?;
+    if state
+        .hosting
+        .set_app_deployment_status(d.id, DeploymentStatus::Failed, Some(message))
+        .await
+        .map_err(|e| e.to_string())?
+    {
+        assign(state, d, &restore).await?;
+        tracing::warn!(deployment = %d.id, message, "deployment failed");
+    }
+    Ok(())
+}
+
+async fn advance(
+    state: &AppState,
+    d: &AppDeployment,
+    status: DeploymentStatus,
+) -> Result<bool, String> {
+    state
+        .hosting
+        .set_app_deployment_status(d.id, status, None)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// One look at one deployment.
+async fn step(state: &AppState, d: &AppDeployment) -> Result<(), String> {
+    let elapsed = crate::clock::now() - d.updated_at;
+    match d.status {
+        DeploymentStatus::Building => {
+            let builds = state
+                .hosting
+                .deployment_builds(d.id)
+                .await
+                .map_err(|e| e.to_string())?;
+            if let Some(failed) = builds.iter().find(|b| b.status == "failed") {
+                let reason = failed.error.as_deref().unwrap_or("failed");
+                fail(
+                    state,
+                    d,
+                    &format!("build of {}: {reason}", failed.component),
+                )
+                .await?;
+            } else if builds.iter().all(|b| b.status == "succeeded") {
+                if let Err(message) = built(state, d, &builds).await {
+                    fail(state, d, &message).await?;
+                }
+            } else if elapsed > BUILD_TIMEOUT {
+                fail(state, d, "the builds did not finish within an hour").await?;
+            }
+        }
+        DeploymentStatus::Pending => {
+            if d.releases.is_empty() {
+                if advance(state, d, DeploymentStatus::RollingOut).await? {
+                    assign(state, d, &d.services).await?;
+                }
+            } else if advance(state, d, DeploymentStatus::Releasing).await? {
+                let mut workloads = previous(state, d).await?;
+                workloads.extend(d.releases.iter().cloned());
+                assign(state, d, &workloads).await?;
+            }
+        }
+        DeploymentStatus::Releasing => {
+            let containers = containers(state, d).await?;
+            match release_progress(&d.releases, &containers) {
+                Progress::Done => {
+                    if advance(state, d, DeploymentStatus::RollingOut).await? {
+                        assign(state, d, &d.services).await?;
+                    }
+                }
+                Progress::Failed(message) => fail(state, d, &message).await?,
+                Progress::Waiting => {
+                    let limit = release_timeout(d) + PULL_ALLOWANCE;
+                    if elapsed > limit {
+                        fail(state, d, "the release step did not finish in time").await?;
+                    }
+                }
+            }
+        }
+        DeploymentStatus::RollingOut => {
+            let containers = containers(state, d).await?;
+            match service_progress(&d.services, &containers) {
+                Progress::Done => {
+                    if advance(state, d, DeploymentStatus::Succeeded).await? {
+                        tracing::info!(deployment = %d.id, environment = d.environment, "deployment live");
+                    }
+                }
+                Progress::Failed(message) => fail(state, d, &message).await?,
+                Progress::Waiting if elapsed > ROLLOUT_TIMEOUT => {
+                    let detail = last_problem(&d.services, &containers)
+                        .map_or_else(String::new, |p| format!(": {p}"));
+                    fail(
+                        state,
+                        d,
+                        &format!("the new version did not become ready{detail}"),
+                    )
+                    .await?;
+                }
+                Progress::Waiting => {}
+            }
+        }
+        DeploymentStatus::Succeeded | DeploymentStatus::Failed | DeploymentStatus::Superseded => {}
+    }
+    Ok(())
+}
+
+/// The image a runner pulls for a build: the pushed name in the pull registry, by digest.
+#[must_use]
+pub fn pulled_image(
+    pushed: &str,
+    build_registry: &str,
+    pull_registry: &str,
+    digest: &str,
+) -> String {
+    let path = pushed
+        .strip_prefix(build_registry)
+        .and_then(|rest| rest.strip_prefix('/'))
+        .unwrap_or(pushed);
+    // Drop the tag of the last path segment; the digest pins the image.
+    let path = match path.rsplit_once('/') {
+        Some((head, last)) => format!("{head}/{}", last.split(':').next().unwrap_or(last)),
+        None => path.split(':').next().unwrap_or(path).to_owned(),
+    };
+    format!("{pull_registry}/{path}@{digest}")
+}
+
+/// All builds succeeded: fill in the images, build the workloads, continue with the rollout.
+async fn built(
+    state: &AppState,
+    d: &AppDeployment,
+    builds: &[crate::store::AppBuild],
+) -> Result<(), String> {
+    let registries = state
+        .hosting_config
+        .as_ref()
+        .ok_or("builds are not configured")?;
+    let mut images = d.images.clone();
+    for b in builds {
+        let digest = b.digest.as_deref().ok_or("a build has no digest")?;
+        images.insert(
+            b.component.clone(),
+            pulled_image(
+                &b.spec.image,
+                &registries.build_registry,
+                &registries.pull_registry,
+                digest,
+            ),
+        );
+    }
+    let manifest = opngw_core::manifest::parse(&d.manifest)
+        .map_err(|_| "the deployed manifest is not valid for this opngw".to_owned())?;
+    let subject = format!("application:{}", d.application_id);
+    let tenant = d.tenant_id;
+    let audit = |action: &'static str| {
+        crate::audit::AuditEntry::new(None, action, subject.clone()).tenant(tenant)
+    };
+    let variables = match prepare(
+        state,
+        (d.tenant_id, d.application_id),
+        &manifest,
+        &d.environment,
+        &audit,
+    )
+    .await
+    {
+        Ok(variables) => variables,
+        Err(PrepareError::Missing(missing)) => {
+            let names: Vec<&str> = missing.iter().map(|m| m.name.as_str()).collect();
+            return Err(format!("missing inputs: {}", names.join(", ")));
+        }
+        Err(PrepareError::NoVault) => return Err("the vault is not configured".into()),
+        Err(PrepareError::Internal(e)) => return Err(e),
+    };
+    let secrets: BTreeMap<String, OffsetDateTime> = state
+        .hosting
+        .app_secrets(d.application_id)
+        .await
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .filter(|s| s.environment == d.environment)
+        .map(|s| (s.name, s.updated_at))
+        .collect();
+    let (releases, services) = workloads(
+        d.tenant_id,
+        d.application_id,
+        &manifest,
+        &d.environment,
+        &images,
+        &secrets,
+        &variables,
+    )
+    .map_err(|problems| problems.join("; "))?;
+    let mut services = services;
+    crate::provision::postgres_restores(state, d.application_id, &d.environment, &mut services)
+        .await?;
+    state
+        .hosting
+        .set_deployment_workloads(d.id, &images, &releases, &services)
+        .await
+        .map_err(|e| e.to_string())?;
+    tracing::info!(deployment = %d.id, "images built");
+    Ok(())
+}
+
+async fn containers(state: &AppState, d: &AppDeployment) -> Result<Vec<ContainerState>, String> {
+    state
+        .runners
+        .application_containers(d.application_id)
+        .await
+        .map(|all| all.into_iter().filter(|c| c.node_id == d.node_id).collect())
+        .map_err(|e| e.to_string())
+}
+
+/// The longest release timeout of the deployed manifest.
+fn release_timeout(d: &AppDeployment) -> time::Duration {
+    let seconds = opngw_core::manifest::parse(&d.manifest)
+        .ok()
+        .and_then(|m| {
+            m.components
+                .iter()
+                .filter_map(|c| c.release.as_ref().map(|r| r.timeout_seconds))
+                .max()
+        })
+        .unwrap_or(600);
+    time::Duration::seconds(i64::try_from(seconds).unwrap_or(3600))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MANDUO: &str = r"
+version: 1
+name: manduo
+components:
+  db:
+    kind: worker
+    image: postgres:18-alpine@sha256:0115267ab5a509022df9319c77be365cef335adb71556c75f60f5360ee247e71
+    port: 5432
+    protocol: tcp
+    volumes:
+      - { name: data, path: /var/lib/postgresql, size: 20Gi }
+    secrets:
+      POSTGRES_PASSWORD: db-password
+  api:
+    kind: api
+    image: ghcr.io/acme/manduo
+    start: manduo serve
+    release: { command: manduo migrate }
+    port: 8080
+    health: { path: /healthz }
+    secrets:
+      DATABASE_URL: database-url
+    routes:
+      - host: manduo.example.com
+        prefix: /v1
+        access: { public: true }
+  web:
+    kind: application
+    preset: nextjs
+    routes:
+      - host: manduo.example.com
+        access: { public: true }
+environments:
+  production:
+    components:
+      api: { replicas: 2 }
+";
+
+    fn digest(c: char) -> String {
+        format!("@sha256:{}", c.to_string().repeat(64))
+    }
+
+    #[test]
+    fn images_must_be_pinned_and_known() {
+        let manifest = opngw_core::manifest::parse(MANDUO).unwrap();
+        let problems = images(&manifest, &BTreeMap::new()).unwrap_err();
+        assert_eq!(problems.len(), 2, "{problems:?}");
+        assert!(problems[0].contains("api") && problems[0].contains("pinned"));
+        assert!(problems[1].contains("web") && problems[1].contains("required"));
+        let requested = BTreeMap::from([
+            (
+                "api".to_owned(),
+                format!("ghcr.io/acme/manduo{}", digest('a')),
+            ),
+            (
+                "web".to_owned(),
+                format!("ghcr.io/acme/manduo-web{}", digest('b')),
+            ),
+            ("nope".to_owned(), format!("x{}", digest('c'))),
+        ]);
+        assert!(images(&manifest, &requested).unwrap_err()[0].contains("nope"));
+    }
+
+    #[test]
+    fn manifests_become_workloads() {
+        let manifest = opngw_core::manifest::parse(MANDUO).unwrap();
+        let requested = BTreeMap::from([
+            (
+                "api".to_owned(),
+                format!("ghcr.io/acme/manduo{}", digest('a')),
+            ),
+            (
+                "web".to_owned(),
+                format!("ghcr.io/acme/manduo-web{}", digest('b')),
+            ),
+        ]);
+        let images = images(&manifest, &requested).unwrap();
+        let (tenant, app) = (Uuid::now_v7(), Uuid::now_v7());
+        let missing = workloads(
+            tenant,
+            app,
+            &manifest,
+            "production",
+            &images,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+        )
+        .unwrap_err();
+        assert_eq!(missing.len(), 2, "{missing:?}");
+        let now = crate::clock::now();
+        let secrets = BTreeMap::from([
+            ("db-password".to_owned(), now),
+            ("database-url".to_owned(), now),
+        ]);
+        let (releases, services) = workloads(
+            tenant,
+            app,
+            &manifest,
+            "production",
+            &images,
+            &secrets,
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        assert_eq!(releases.len(), 1);
+        assert_eq!(releases[0].command, ["manduo", "migrate"]);
+        assert_eq!(releases[0].kind, WorkloadKind::Release);
+        let by = |name: &str| services.iter().find(|w| w.component == name).unwrap();
+        let (db, api, web) = (by("db"), by("api"), by("web"));
+        assert!(!db.publish && db.health.is_none());
+        assert_eq!(
+            db.volumes[0].name,
+            format!("{}-production-data", short(app))
+        );
+        assert_eq!(api.replicas, 2);
+        assert_eq!(api.command, ["manduo", "serve"]);
+        assert!(api.publish);
+        assert_eq!(api.health.as_ref().unwrap().path, "/healthz");
+        assert_eq!(web.port, Some(3000));
+        assert!(api.network == web.network && db.network == web.network);
+        assert_ne!(api.secret_revision, "");
+        // A changed secret replaces the containers that use it.
+        let later = BTreeMap::from([
+            ("db-password".to_owned(), now),
+            ("database-url".to_owned(), now + time::Duration::seconds(1)),
+        ]);
+        let (_, changed) = workloads(
+            tenant,
+            app,
+            &manifest,
+            "production",
+            &images,
+            &later,
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        let api2 = changed.iter().find(|w| w.component == "api").unwrap();
+        assert_ne!(api.fingerprint(), api2.fingerprint());
+        assert_eq!(
+            db.fingerprint(),
+            changed
+                .iter()
+                .find(|w| w.component == "db")
+                .unwrap()
+                .fingerprint()
+        );
+        assert!(
+            workloads(
+                tenant,
+                app,
+                &manifest,
+                "staging",
+                &images,
+                &secrets,
+                &BTreeMap::new()
+            )
+            .unwrap_err()[0]
+                .contains("staging")
+        );
+    }
+
+    fn state(w: &Workload, replica: u32, state: &str) -> ContainerState {
+        ContainerState {
+            node_id: Uuid::nil(),
+            workload_id: w.id.clone(),
+            replica,
+            state: state.into(),
+            fingerprint: w.fingerprint(),
+            address: None,
+            exit_code: (state == "failed").then_some(1),
+            message: None,
+            updated_at: crate::clock::now(),
+        }
+    }
+
+    #[test]
+    fn routing_points_at_ready_containers_only() {
+        let manifest = opngw_core::manifest::parse(MANDUO).unwrap();
+        let requested = BTreeMap::from([
+            (
+                "api".to_owned(),
+                format!("ghcr.io/acme/manduo{}", digest('a')),
+            ),
+            (
+                "web".to_owned(),
+                format!("ghcr.io/acme/manduo-web{}", digest('b')),
+            ),
+        ]);
+        let images = images(&manifest, &requested).unwrap();
+        let (tenant, app) = (Uuid::now_v7(), Uuid::now_v7());
+        let now = crate::clock::now();
+        let secrets = BTreeMap::from([
+            ("db-password".to_owned(), now),
+            ("database-url".to_owned(), now),
+        ]);
+        let (releases, services) = workloads(
+            tenant,
+            app,
+            &manifest,
+            "production",
+            &images,
+            &secrets,
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        let deployment = AppDeployment {
+            id: Uuid::now_v7(),
+            tenant_id: tenant,
+            application_id: app,
+            environment: "production".into(),
+            manifest: MANDUO.into(),
+            images,
+            releases,
+            services: services.clone(),
+            node_id: Uuid::nil(),
+            status: DeploymentStatus::Succeeded,
+            message: None,
+            created_by: None,
+            created_at: now,
+            updated_at: now,
+        };
+        let api = services.iter().find(|w| w.component == "api").unwrap();
+        let at = |replica: u32, s: &str, port: u16| ContainerState {
+            address: Some(format!("10.0.0.5:{port}")),
+            ..state(api, replica, s)
+        };
+        let containers = [at(0, "healthy", 32768), at(1, "starting", 32769)];
+        let routing = routing(&deployment, &containers).unwrap();
+        // web has no ready container: left out; db is never routed.
+        assert_eq!(routing.pools.len(), 1);
+        assert_eq!(routing.pools[0].targets, ["10.0.0.5:32768"]);
+        assert_eq!(routing.routes.len(), 1);
+        assert_eq!(routing.routes[0].prefix, "/v1");
+        assert_eq!(routing.routes[0].tenant, Some(tenant.to_string()));
+    }
+
+    #[test]
+    fn variables_fill_component_values() {
+        let manifest = opngw_core::manifest::parse(&format!(
+            "version: 1\nname: s\nvariables:\n  HOST: {{}}\ncomponents:\n  api:\n    kind: worker\n    image: x{}\n    env:\n      URL: \"https://${{HOST}}/v1\"\n      AUD: \"${{OPNGW_IDENTITY_AUDIENCE}}\"\n",
+            digest('a')
+        ))
+        .unwrap();
+        let images = images(&manifest, &BTreeMap::new()).unwrap();
+        let variables = BTreeMap::from([("HOST".to_owned(), "api.example.com".to_owned())]);
+        let app = Uuid::now_v7();
+        let (_, services) = workloads(
+            Uuid::now_v7(),
+            app,
+            &manifest,
+            "production",
+            &images,
+            &BTreeMap::new(),
+            &variables,
+        )
+        .unwrap();
+        assert_eq!(services[0].env["URL"], "https://api.example.com/v1");
+        assert_eq!(services[0].env["AUD"], pool_name(app, "production", "api"));
+        let missing = workloads(
+            Uuid::now_v7(),
+            Uuid::now_v7(),
+            &manifest,
+            "production",
+            &images,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+        )
+        .unwrap_err();
+        assert!(missing[0].contains("HOST"), "{missing:?}");
+    }
+
+    #[test]
+    fn generated_values_have_the_requested_shape() {
+        assert_eq!(generate_value(Generate::Hex, 16).len(), 32);
+        let password = generate_value(Generate::Password, 40);
+        assert_eq!(password.len(), 40);
+        assert!(password.bytes().all(|b| b.is_ascii_alphanumeric()));
+        assert_ne!(password, generate_value(Generate::Password, 40));
+        assert_eq!(generate_value(Generate::Base64, 30).len(), 40);
+    }
+
+    #[test]
+    fn wildcards_cover_one_label() {
+        let hosts = vec!["*.manduo.app".to_owned()];
+        assert!(certificate_covers(&hosts, "acme.manduo.app"));
+        assert!(!certificate_covers(&hosts, "manduo.app"));
+        assert!(!certificate_covers(&hosts, "a.b.manduo.app"));
+        assert!(certificate_covers(&["manduo.app".to_owned()], "manduo.app"));
+    }
+
+    #[test]
+    fn progress_follows_reported_containers() {
+        let release = Workload {
+            id: "r".into(),
+            kind: WorkloadKind::Release,
+            replicas: 1,
+            ..Workload::default()
+        };
+        let web = Workload {
+            id: "w".into(),
+            replicas: 2,
+            health: Some(Health::default()),
+            ..Workload::default()
+        };
+        let releases = std::slice::from_ref(&release);
+        assert_eq!(release_progress(releases, &[]), Progress::Waiting);
+        assert_eq!(
+            release_progress(releases, &[state(&release, 0, "exited")]),
+            Progress::Done
+        );
+        assert!(matches!(
+            release_progress(releases, &[state(&release, 0, "failed")]),
+            Progress::Failed(m) if m.contains("exit code 1")
+        ));
+        let services = std::slice::from_ref(&web);
+        let one = [state(&web, 0, "healthy"), state(&web, 1, "running")];
+        assert_eq!(service_progress(services, &one), Progress::Waiting);
+        let both = [state(&web, 0, "healthy"), state(&web, 1, "healthy")];
+        assert_eq!(service_progress(services, &both), Progress::Done);
+        let old = ContainerState {
+            fingerprint: "old".into(),
+            ..state(&web, 1, "healthy")
+        };
+        assert_eq!(
+            service_progress(services, &[state(&web, 0, "healthy"), old]),
+            Progress::Waiting
+        );
+        assert!(
+            last_problem(services, &[state(&web, 1, "unhealthy")])
+                .unwrap()
+                .contains("replica 1: unhealthy")
+        );
+    }
+}

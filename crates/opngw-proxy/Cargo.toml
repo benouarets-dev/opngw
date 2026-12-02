@@ -1,0 +1,58 @@
+[package]
+name = "opngw-proxy"
+description = "Proxy building blocks: pipeline, load balancing, health checks"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+# GeoIP test databases for tests of dependent crates.
+test-util = []
+
+[dependencies]
+dns-lookup.workspace = true
+maxminddb.workspace = true
+arc-swap.workspace = true
+base64.workspace = true
+bytes.workspace = true
+h3.workspace = true
+h3-quinn.workspace = true
+http.workspace = true
+http-body-util.workspace = true
+hyper.workspace = true
+hyper-rustls.workspace = true
+hyper-util.workspace = true
+opngw-core.workspace = true
+opngw-identity.workspace = true
+opngw-proto.workspace = true
+opngw-waf.workspace = true
+prometheus-client.workspace = true
+quinn.workspace = true
+rcgen.workspace = true
+ring.workspace = true
+rustls.workspace = true
+rustls-pki-types.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-stream.workspace = true
+tokio-rustls.workspace = true
+tonic.workspace = true
+tower.workspace = true
+tracing.workspace = true
+x509-parser.workspace = true
+uuid.workspace = true
+url.workspace = true
+wasmi.workspace = true
+webpki-roots.workspace = true
+
+[dev-dependencies]
+opngw-identity = { workspace = true, features = ["test-util"] }
+wat = "1"

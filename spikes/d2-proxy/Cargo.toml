@@ -1,0 +1,27 @@
+# Spike D2 (ADR-0007): hyper + tower + rustls vs. Pingora.
+# Standalone workspace so that its dependencies never leak into the main workspace.
+[workspace]
+
+[package]
+name = "d2-proxy-spike"
+version = "0.0.0"
+edition = "2024"
+license = "AGPL-3.0-only"
+publish = false
+
+[dependencies]
+anyhow = "1"
+async-trait = "0.1"
+bytes = "1"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["http1", "http2", "server", "client"] }
+hyper-util = { version = "0.1", features = ["tokio", "server-auto", "client-legacy", "http1", "http2"] }
+pingora = { version = "0.9.1", default-features = false, features = ["proxy", "rustls"] }
+rcgen = "0.14"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+tokio = { version = "1", features = ["rt-multi-thread", "net", "macros"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
+
+[profile.release]
+codegen-units = 1
+lto = "thin"

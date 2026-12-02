@@ -1,0 +1,80 @@
+# opngw cluster: one control plane, gateways in two regions, an edge tier in front (ADR-0024).
+#
+#   export OPNGW_SETUP_KEY_EU=$(openssl rand -hex 32) OPNGW_SETUP_KEY_US=$(openssl rand -hex 32) \
+#          OPNGW_SETUP_KEY_EDGE=$(openssl rand -hex 32)
+#   docker compose up -d --scale gateway-eu=2 --scale gateway-us=2 --scale edge=3
+#
+# Nodes join with the setup keys declared in the control plane's configuration; the control plane
+# creates its CAs and its sync certificate itself and shares the root CA through a volume.
+name: opngw-cluster
+
+x-node: &node
+  read_only: true
+  restart: unless-stopped
+  depends_on: [control]
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  volumes:
+    - shared:/shared:ro
+    # One anonymous volume per replica: the node token survives restarts of the container.
+    - /var/lib/opngw
+
+services:
+  control:
+    image: ${OPNGW_REGISTRY:-opngw}/control:${OPNGW_TAG:-dev}
+    read_only: true
+    restart: unless-stopped
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    environment:
+      OPNGW_SETUP_KEY_EU: ${OPNGW_SETUP_KEY_EU:?generate one, e.g. openssl rand -hex 32}
+      OPNGW_SETUP_KEY_US: ${OPNGW_SETUP_KEY_US:?generate one, e.g. openssl rand -hex 32}
+      OPNGW_SETUP_KEY_EDGE: ${OPNGW_SETUP_KEY_EDGE:?generate one, e.g. openssl rand -hex 32}
+    configs:
+      - source: control
+        target: /etc/opngw/control.toml
+    volumes:
+      - control-data:/var/lib/opngw
+      - shared:/shared
+
+  gateway-eu:
+    <<: *node
+    image: ${OPNGW_REGISTRY:-opngw}/gateway:${OPNGW_TAG:-dev}
+    environment:
+      OPNGW_SETUP_KEY: ${OPNGW_SETUP_KEY_EU}
+    configs:
+      - source: gateway
+        target: /etc/opngw/gateway.toml
+
+  gateway-us:
+    <<: *node
+    image: ${OPNGW_REGISTRY:-opngw}/gateway:${OPNGW_TAG:-dev}
+    environment:
+      OPNGW_SETUP_KEY: ${OPNGW_SETUP_KEY_US}
+    configs:
+      - source: gateway
+        target: /etc/opngw/gateway.toml
+
+  edge:
+    <<: *node
+    image: ${OPNGW_REGISTRY:-opngw}/edge:${OPNGW_TAG:-dev}
+    environment:
+      OPNGW_SETUP_KEY: ${OPNGW_SETUP_KEY_EDGE}
+    configs:
+      - source: edge
+        target: /etc/opngw/edge.toml
+    # Each replica gets its own host port; put DNS round robin or a load balancer in front.
+    ports:
+      - "8443"
+
+volumes:
+  control-data:
+  shared:
+
+configs:
+  control:
+    file: ./control.toml
+  gateway:
+    file: ./gateway.toml
+  edge:
+    file: ./edge.toml

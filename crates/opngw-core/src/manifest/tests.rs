@@ -1,0 +1,883 @@
+use super::*;
+
+/// The monorepo example from the manifest guide.
+const SHOP: &str = r#"
+version: 1
+name: shop
+components:
+  web:
+    kind: application
+    preset: nextjs
+    build:
+      context: apps/web
+    depends_on: [api]
+    env:
+      API_URL: http://api
+    routes:
+      - host: shop.example.com
+        access: { public: true }
+  api:
+    kind: api
+    build:
+      context: services/api
+      dockerfile: Dockerfile
+    port: 8080
+    protocol: grpc
+    replicas: 2
+    resources: { cpu: 500m, memory: 512Mi }
+    health: { path: /healthz, interval: 10s, timeout: 2s }
+    volumes:
+      - { name: uploads, path: /data/uploads, size: 10Gi }
+    secrets:
+      DATABASE_URL: shop-database-url
+    routes:
+      - host: shop.example.com
+        prefix: /api
+        access: { api_key: {} }
+        rate_limits:
+          - { key: ip, requests: 100, window_seconds: 60 }
+  nightly:
+    kind: workflow
+    preset: python
+    build:
+      context: workflows
+    workflow:
+      entry: nightly.py
+      schedules: ["0 3 * * *"]
+      events: [orders.created]
+      api: true
+      retries: 2
+      timeout: 30m
+environments:
+  production:
+    components:
+      api: { replicas: 3 }
+  staging:
+    branch: develop
+  preview:
+    pull_requests: true
+    components:
+      web:
+        env: { NEXT_PUBLIC_BANNER: preview }
+"#;
+
+fn problems(yaml: &str) -> Vec<String> {
+    parse(yaml)
+        .expect_err("manifest should be invalid")
+        .iter()
+        .map(ToString::to_string)
+        .collect()
+}
+
+fn component(body: &str) -> String {
+    format!("version: 1\nname: shop\ncomponents:\n  web:\n{body}")
+}
+
+#[test]
+fn parses_a_monorepo() {
+    let manifest = parse(SHOP).unwrap();
+    assert_eq!(manifest.name, "shop");
+    let names: Vec<&str> = manifest
+        .components
+        .iter()
+        .map(|c| c.name.as_str())
+        .collect();
+    assert_eq!(names, ["api", "nightly", "web"]);
+
+    let api = &manifest.components[0];
+    assert_eq!(api.kind, ComponentKind::Api);
+    assert_eq!(api.port, Some(8080));
+    assert_eq!(api.protocol, Protocol::Grpc);
+    assert_eq!(api.replicas, 2);
+    assert_eq!(
+        api.resources,
+        Resources {
+            cpu_millis: Some(500),
+            memory_bytes: Some(512 << 20),
+        }
+    );
+    assert_eq!(api.volumes[0].size_bytes, Some(10 << 30));
+    assert_eq!(api.secrets["DATABASE_URL"], "shop-database-url");
+    assert_eq!(api.routes[0].prefix, "/api");
+    assert!(api.routes[0].access.api_key.is_some());
+    let Source::Build(build) = &api.source else {
+        panic!("api is built")
+    };
+    assert_eq!(build.dockerfile.as_deref(), Some("Dockerfile"));
+
+    let nightly = &manifest.components[1];
+    assert_eq!(nightly.port, None);
+    assert_eq!(nightly.replicas, 0);
+    let workflow = nightly.workflow.as_ref().unwrap();
+    assert_eq!(workflow.timeout_seconds, 1800);
+    assert_eq!(workflow.retries, 2);
+
+    let web = &manifest.components[2];
+    assert_eq!(web.port, Some(3000), "from the Next.js preset");
+    assert_eq!(web.depends_on, ["api"]);
+    assert_eq!(web.routes[0].prefix, "/");
+
+    let environments: Vec<&str> = manifest
+        .environments
+        .iter()
+        .map(|e| e.name.as_str())
+        .collect();
+    assert_eq!(environments, ["preview", "production", "staging"]);
+    assert!(manifest.environments[0].pull_requests);
+    assert_eq!(manifest.environments[1].overrides["api"].replicas, Some(3));
+    assert_eq!(manifest.environments[2].branch.as_deref(), Some("develop"));
+}
+
+#[test]
+fn defaults_to_production_from_the_default_branch() {
+    let manifest = parse(&component(
+        "    kind: api\n    image: ghcr.io/acme/api@sha256:abc\n    port: 80\n",
+    ))
+    .unwrap();
+    assert_eq!(manifest.environments.len(), 1);
+    assert_eq!(manifest.environments[0].name, "production");
+    assert_eq!(manifest.environments[0].branch, None);
+    assert_eq!(
+        manifest.components[0].source,
+        Source::Image("ghcr.io/acme/api@sha256:abc".into())
+    );
+}
+
+#[test]
+fn reports_syntax_errors_with_positions() {
+    assert_eq!(
+        problems(&component("    kind: api\n    prt: 80\n")),
+        [
+            "6:5: unknown field `prt`, expected one of kind, preset, build, image, start, release, port, protocol, replicas, resources, health, volumes, env, secrets, depends_on, routes, workflow"
+        ]
+    );
+    let unknown_kind = problems(&component("    kind: job\n"));
+    assert!(unknown_kind[0].starts_with("5:11: "), "{unknown_kind:?}");
+    let missing = problems("version: 1\nname: shop\n");
+    assert!(missing[0].contains("components"), "{missing:?}");
+}
+
+#[test]
+fn reports_every_problem_in_order() {
+    let yaml = "version: 2\nname: Shop\ncomponents:\n  web:\n    kind: api\n    image: nginx\n    port: 70000\n    replicas: 0\n    resources: { cpu: lots, memory: 1Gb }\n";
+    assert_eq!(
+        problems(yaml),
+        [
+            "1:10: version: unsupported version 2; this opngw reads version 1",
+            "2:7: name: use lower-case letters, digits and '-' (1–63, starting with a letter)",
+            "7:11: components.web.port: must be 1–65535",
+            "8:15: components.web.replicas: must be 1–100",
+            "9:23: components.web.resources.cpu: cores as \"0.5\", \"2\" or \"500m\" (10m–64 cores)",
+            "9:37: components.web.resources.memory: size as \"512Mi\" or \"2Gi\" (16Mi–256Gi)",
+        ]
+    );
+}
+
+#[test]
+fn checks_sources_and_presets() {
+    for (body, expected) in [
+        (
+            "    kind: api\n    port: 80\n",
+            "set build (with a dockerfile), image or preset",
+        ),
+        (
+            "    kind: api\n    image: nginx\n    build: { dockerfile: Dockerfile }\n    port: 80\n",
+            "set either build or image, not both",
+        ),
+        (
+            "    kind: application\n    preset: nextjs\n    image: nginx\n",
+            "a ready image needs no preset",
+        ),
+        (
+            "    kind: api\n    preset: nextjs\n",
+            "preset nextjs builds a application, not a api",
+        ),
+        (
+            "    kind: application\n    preset: astro\n    build: { dockerfile: Dockerfile }\n",
+            "a preset generates the Dockerfile",
+        ),
+        (
+            "    kind: api\n    build: { context: . }\n    port: 80\n",
+            "set dockerfile or a preset",
+        ),
+        (
+            "    kind: api\n    build: { context: ../other, dockerfile: Dockerfile }\n    port: 80\n",
+            "must be a relative path inside the repository",
+        ),
+        (
+            "    kind: api\n    build: { dockerfile: Dockerfile, command: make }\n    port: 80\n",
+            "command replaces a preset's build command",
+        ),
+        (
+            "    kind: api\n    image: nginx\n",
+            "set port (no preset provides one)",
+        ),
+        (
+            "    kind: api\n    image: 'bad image'\n    port: 80\n",
+            "not an image reference",
+        ),
+    ] {
+        let found = problems(&component(body));
+        assert!(
+            found.iter().any(|p| p.contains(expected)),
+            "{body}: {found:?}"
+        );
+    }
+}
+
+#[test]
+fn checks_workflows() {
+    for (body, expected) in [
+        (
+            "    kind: workflow\n    preset: python\n",
+            "need workflow settings",
+        ),
+        (
+            "    kind: workflow\n    preset: python\n    workflow: { entry: main.py }\n",
+            "declare a trigger",
+        ),
+        (
+            "    kind: workflow\n    preset: python\n    port: 80\n    workflow: { entry: main.py, api: true }\n",
+            "workflows have no port",
+        ),
+        (
+            "    kind: workflow\n    preset: python\n    replicas: 2\n    workflow: { entry: main.py, api: true }\n",
+            "workflows run per invocation",
+        ),
+        (
+            "    kind: workflow\n    preset: typescript\n    workflow: { entry: main.ts, schedules: ['61 * * * *'] }\n",
+            "cron expression with five fields",
+        ),
+        (
+            "    kind: workflow\n    preset: typescript\n    workflow: { entry: main.ts, events: [Orders] }\n",
+            "event names use lower-case letters",
+        ),
+        (
+            "    kind: workflow\n    preset: python\n    workflow: { entry: main.py, api: true, retries: 11, timeout: 2d }\n",
+            "must be 0–10",
+        ),
+        (
+            "    kind: workflow\n    preset: python\n    routes: [{ host: a.example.com, access: { public: true } }]\n    workflow: { entry: main.py, api: true }\n",
+            "workflows have no public route",
+        ),
+        (
+            "    kind: api\n    image: nginx\n    port: 80\n    workflow: { entry: main.py, api: true }\n",
+            "only workflow components take workflow settings",
+        ),
+    ] {
+        let found = problems(&component(body));
+        assert!(
+            found.iter().any(|p| p.contains(expected)),
+            "{body}: {found:?}"
+        );
+    }
+}
+
+#[test]
+fn checks_routes_variables_and_volumes() {
+    for (body, expected) in [
+        (
+            "    kind: api\n    image: nginx\n    port: 80\n    routes: [{ host: '*.com', access: { public: true } }]\n",
+            "optionally `*.` + a domain",
+        ),
+        (
+            "    kind: api\n    image: nginx\n    port: 80\n    routes: [{ host: a.example.com, prefix: api, access: { public: true } }]\n",
+            "must start with '/'",
+        ),
+        (
+            "    kind: api\n    image: nginx\n    port: 80\n    routes: [{ host: a.example.com, access: {} }]\n",
+            "routes are denied by default",
+        ),
+        (
+            "    kind: api\n    image: nginx\n    port: 80\n    routes:\n      - { host: a.example.com, access: { public: true } }\n      - { host: A.example.com, access: { public: true } }\n",
+            "a.example.com/ is already routed to web",
+        ),
+        (
+            "    kind: api\n    image: nginx\n    port: 80\n    env: { 1X: a }\n",
+            "variable names use letters",
+        ),
+        (
+            "    kind: api\n    image: nginx\n    port: 80\n    env: { OPNGW_TOKEN: a }\n",
+            "the OPNGW_ prefix is reserved",
+        ),
+        (
+            "    kind: api\n    image: nginx\n    port: 80\n    secrets: { DB: 'postgres://user:pw@db/x' }\n",
+            "never its value",
+        ),
+        (
+            "    kind: api\n    image: nginx\n    port: 80\n    env: { DB: a }\n    secrets: { DB: db }\n",
+            "already set in env",
+        ),
+        (
+            "    kind: api\n    image: nginx\n    port: 80\n    volumes: [{ name: a, path: /data }, { name: b, path: /data }]\n",
+            "mounted twice",
+        ),
+        (
+            "    kind: api\n    image: nginx\n    port: 80\n    volumes: [{ name: a, path: data }]\n",
+            "must be an absolute path",
+        ),
+        (
+            "    kind: api\n    image: nginx\n    port: 80\n    health: { path: /h, interval: 5s, timeout: 5s }\n",
+            "must be shorter than the interval",
+        ),
+    ] {
+        let found = problems(&component(body));
+        assert!(
+            found.iter().any(|p| p.contains(expected)),
+            "{body}: {found:?}"
+        );
+    }
+}
+
+#[test]
+fn checks_dependencies() {
+    let yaml = "version: 1\nname: shop\ncomponents:\n  a:\n    kind: api\n    image: x\n    port: 1\n    depends_on: [b, missing, a]\n  b:\n    kind: api\n    image: x\n    port: 1\n    depends_on: [c]\n  c:\n    kind: api\n    image: x\n    port: 1\n    depends_on: [a]\n";
+    let found = problems(yaml);
+    assert!(
+        found
+            .iter()
+            .any(|p| p.contains("unknown component \"missing\"")),
+        "{found:?}"
+    );
+    assert!(
+        found.iter().any(|p| p.contains("cannot depend on itself")),
+        "{found:?}"
+    );
+    assert!(
+        found
+            .iter()
+            .any(|p| p.contains("dependency cycle: a → b → c → a")),
+        "{found:?}"
+    );
+}
+
+#[test]
+fn checks_environments() {
+    let base =
+        "version: 1\nname: shop\ncomponents:\n  web:\n    kind: api\n    image: x\n    port: 1\n";
+    for (environments, expected) in [
+        ("  a: {}\n  b: {}\n", "a already deploys the default branch"),
+        (
+            "  a: { pull_requests: true }\n  b: { pull_requests: true }\n",
+            "a already takes the pull request previews",
+        ),
+        (
+            "  a: { branch: main, pull_requests: true }\n",
+            "previews follow pull requests",
+        ),
+        (
+            "  a: { branch: main }\n  b: { branch: main }\n",
+            "already deploys another environment",
+        ),
+        ("  a: { branch: 'bad..name' }\n", "not a valid branch name"),
+        (
+            "  a: { components: { api: { replicas: 2 } } }\n",
+            "unknown component \"api\"",
+        ),
+        ("  Prod: {}\n", "environments.Prod: use lower-case letters"),
+    ] {
+        let found = problems(&format!("{base}environments:\n{environments}"));
+        assert!(
+            found.iter().any(|p| p.contains(expected)),
+            "{environments}: {found:?}"
+        );
+    }
+}
+
+#[test]
+fn recognizes_tenant_configuration() {
+    let found = problems("# exported\nformat: 1\nroutes: []\n");
+    assert_eq!(found.len(), 1);
+    assert!(
+        found[0].starts_with("2:1: format: this is a tenant configuration"),
+        "{found:?}"
+    );
+}
+
+#[test]
+fn rejects_oversized_files() {
+    let found = problems(&"#".repeat(MAX_BYTES + 1));
+    assert_eq!(found, ["0:0: the manifest is larger than 256 KiB"]);
+}
+
+#[test]
+fn parses_units() {
+    assert_eq!(parse_cpu("0.5"), Some(500));
+    assert_eq!(parse_cpu("2"), Some(2000));
+    assert_eq!(parse_cpu("250m"), Some(250));
+    assert_eq!(parse_cpu("0.0001"), None);
+    assert_eq!(parse_cpu("5m"), None);
+    assert_eq!(parse_cpu("65"), None);
+    assert_eq!(parse_size("1Ki"), Some(1024));
+    assert_eq!(parse_size("1GB"), None);
+    assert_eq!(parse_size("Gi"), None);
+    assert_eq!(parse_duration("90s"), Some(90));
+    assert_eq!(parse_duration("2h"), Some(7200));
+    assert_eq!(parse_duration("1d"), None);
+    assert!(is_cron("*/15 0-6,22-23 * 1-12 1-5"));
+    assert!(is_cron("0 3 1 * 7"));
+    assert!(!is_cron("0 3 * *"));
+    assert!(!is_cron("0 24 * * *"));
+    assert!(!is_cron("5/2 * * * *"));
+    assert!(!is_cron("*/0 * * * *"));
+}
+
+#[test]
+fn starters_are_valid_manifests() {
+    for kind in [
+        ComponentKind::Api,
+        ComponentKind::Application,
+        ComponentKind::Workflow,
+        ComponentKind::Worker,
+    ] {
+        let presets = [
+            None,
+            Some(Preset::Nextjs),
+            Some(Preset::Static),
+            Some(Preset::Go),
+            Some(Preset::Express),
+            Some(Preset::Python),
+            Some(Preset::Typescript),
+        ];
+        for preset in presets {
+            match starter("shop", kind, preset) {
+                Ok(yaml) => {
+                    let manifest = parse(&yaml).unwrap_or_else(|e| panic!("{yaml}\n{e:?}"));
+                    assert_eq!(manifest.components[0].kind, kind);
+                }
+                Err(message) => {
+                    assert!(preset.is_some_and(|p| !p.fits(kind)), "{message}");
+                }
+            }
+        }
+    }
+    assert!(starter("Shop", ComponentKind::Api, None).is_err());
+}
+
+/// Manduo's shape: one Go image for API, worker and migrations, a Next.js web app and PostgreSQL.
+const MANDUO: &str = r#"
+version: 1
+name: manduo
+components:
+  db:
+    kind: worker
+    image: postgres:18-alpine
+    port: 5432
+    protocol: tcp
+    volumes:
+      - { name: data, path: /var/lib/postgresql, size: 20Gi }
+    secrets:
+      POSTGRES_PASSWORD: manduo-db-password
+  api:
+    kind: api
+    build: { context: api, dockerfile: Dockerfile }
+    start: manduo serve
+    release: { command: manduo migrate, timeout: 15m }
+    port: 8080
+    health: { path: /healthz }
+    depends_on: [db]
+    secrets:
+      MANDUO_DATABASE_URL: manduo-database-url
+    routes:
+      - host: api.manduo.app
+        prefix: /v1
+        access: { oauth: { directory: Manduo, scopes: ["manduo:api"] } }
+  worker:
+    kind: worker
+    build: { context: api, dockerfile: Dockerfile }
+    start: manduo worker
+    depends_on: [db]
+    secrets:
+      MANDUO_DATABASE_URL: manduo-database-url
+  web:
+    kind: application
+    preset: nextjs
+    build: { context: web }
+    depends_on: [api]
+    routes:
+      - host: manduo.app
+        access: { public: true }
+"#;
+
+#[test]
+fn parses_workers_tcp_services_and_release_steps() {
+    let manifest = parse(MANDUO).unwrap();
+    let by = |name: &str| manifest.components.iter().find(|c| c.name == name).unwrap();
+    let db = by("db");
+    assert_eq!(db.kind, ComponentKind::Worker);
+    assert_eq!(
+        (db.port, db.protocol, db.replicas),
+        (Some(5432), Protocol::Tcp, 1)
+    );
+    let api = by("api");
+    assert_eq!(api.start.as_deref(), Some("manduo serve"));
+    assert_eq!(
+        api.release,
+        Some(Release {
+            command: "manduo migrate".into(),
+            timeout_seconds: 900,
+        })
+    );
+    let worker = by("worker");
+    assert_eq!((worker.port, worker.replicas), (None, 1));
+    assert_eq!(worker.routes, []);
+    assert_eq!(by("web").port, Some(3000));
+}
+
+#[test]
+fn checks_workers_and_tcp() {
+    for (body, expected) in [
+        (
+            "    kind: worker\n    image: x\n    routes: [{ host: a.example.com, access: { public: true } }]\n",
+            "only HTTP components of kind api or application have public routes",
+        ),
+        (
+            "    kind: api\n    image: x\n    port: 5432\n    protocol: tcp\n    routes: [{ host: a.example.com, access: { public: true } }]\n",
+            "only HTTP components of kind api or application have public routes",
+        ),
+        (
+            "    kind: worker\n    image: x\n    health: { path: /h }\n",
+            "an HTTP readiness check needs an HTTP port",
+        ),
+        (
+            "    kind: worker\n    image: x\n    port: 5432\n    protocol: tcp\n    health: { path: /h }\n",
+            "an HTTP readiness check needs an HTTP port",
+        ),
+        (
+            "    kind: worker\n    image: x\n    protocol: tcp\n",
+            "a protocol needs a port",
+        ),
+        (
+            "    kind: worker\n    preset: nextjs\n",
+            "preset nextjs builds a application, not a worker",
+        ),
+        (
+            "    kind: workflow\n    preset: python\n    release: { command: migrate }\n    workflow: { entry: main.py, api: true }\n",
+            "workflows have no release step",
+        ),
+        (
+            "    kind: api\n    image: x\n    port: 1\n    release: { command: migrate, timeout: 2h }\n",
+            "components.web.release.timeout",
+        ),
+    ] {
+        let found = problems(&component(body));
+        assert!(
+            found.iter().any(|p| p.contains(expected)),
+            "{body}: {found:?}"
+        );
+    }
+    assert!(
+        parse(&component(
+            "    kind: worker\n    preset: go\n    build: { context: . }\n"
+        ))
+        .is_ok()
+    );
+}
+
+const INPUTS: &str = r#"
+version: 1
+name: suite
+secrets:
+  db-password: { generate: password, description: Database password }
+  session-key: { generate: hex, length: 64 }
+  database-url:
+    value: "postgres://suite:${db-password}@db:5432/suite?sslmode=disable"
+  smtp-password: { description: Password of the SMTP account }
+variables:
+  PUBLIC_URL: { description: Public address, default: "https://suite.example.com" }
+  SMTP_HOST: { description: SMTP server }
+components:
+  api:
+    kind: api
+    image: ghcr.io/acme/api:1
+    port: 8080
+    env:
+      BASE_URL: "${PUBLIC_URL}/api"
+      LITERAL: "$${NOT_A_PLACEHOLDER}"
+    secrets:
+      DATABASE_URL: database-url
+"#;
+
+#[test]
+fn declares_generated_computed_and_asked_inputs() {
+    let manifest = parse(INPUTS).unwrap();
+    assert_eq!(
+        manifest.secrets["db-password"].source,
+        SecretSource::Generate {
+            kind: Generate::Password,
+            length: 32
+        }
+    );
+    assert_eq!(
+        manifest.secrets["session-key"].source,
+        SecretSource::Generate {
+            kind: Generate::Hex,
+            length: 64
+        }
+    );
+    assert!(matches!(
+        &manifest.secrets["database-url"].source,
+        SecretSource::Template(t) if t.contains("${db-password}")
+    ));
+    assert_eq!(
+        manifest.secrets["smtp-password"].source,
+        SecretSource::Input
+    );
+    assert_eq!(
+        manifest.variables["PUBLIC_URL"].default.as_deref(),
+        Some("https://suite.example.com")
+    );
+    assert_eq!(manifest.variables["SMTP_HOST"].default, None);
+    let lookup = |name: &str| (name == "PUBLIC_URL").then(|| "https://x.test".to_owned());
+    assert_eq!(
+        expand("${PUBLIC_URL}/api", &lookup).unwrap(),
+        "https://x.test/api"
+    );
+    assert_eq!(expand("$${PUBLIC_URL}", &lookup).unwrap(), "${PUBLIC_URL}");
+    assert_eq!(expand("price: $5", &lookup).unwrap(), "price: $5");
+    assert!(expand("${OTHER}", &lookup).is_err());
+}
+
+#[test]
+fn checks_inputs() {
+    let broken = INPUTS
+        .replace("length: 64", "length: 8")
+        .replace("${db-password}@", "${db-pass}@")
+        .replace("${PUBLIC_URL}/api", "${PUBLIK_URL}/api")
+        .replace(
+            "smtp-password: { description: Password of the SMTP account }",
+            "smtp-password: { value: \"${loop}\" }\n  loop: { value: \"${smtp-password}\" }",
+        );
+    let found = problems(&broken);
+    for expected in [
+        "secrets.session-key.length: 16–128",
+        "secrets.database-url.value: ${db-pass} is neither a declared secret nor a variable",
+        "components.api.env.BASE_URL: ${PUBLIK_URL} is not declared under variables or resources",
+        "secrets.smtp-password.value: refers to itself through other secrets",
+    ] {
+        assert!(
+            found.iter().any(|p| p.ends_with(expected)),
+            "missing {expected:?} in {found:#?}"
+        );
+    }
+    assert!(
+        problems(&INPUTS.replace("length: 64", "length: 64, value: x"))
+            .iter()
+            .any(|p| p.contains("either generate or value"))
+    );
+}
+
+#[test]
+fn routes_may_use_one_wildcard_level() {
+    let yaml = component(
+        "    kind: application\n    image: nginx\n    port: 80\n    routes:\n      - { host: '*.example.com', access: { public: true } }\n      - { host: example.com, access: { public: true } }\n",
+    );
+    let manifest = parse(&yaml).unwrap();
+    assert_eq!(manifest.components[0].routes[0].host, "*.example.com");
+    for bad in ["'*.*.example.com'", "'a.*.example.com'", "'*.com'"] {
+        let yaml = component(&format!(
+            "    kind: application\n    image: nginx\n    port: 80\n    routes: [{{ host: {bad}, access: {{ public: true }} }}]\n"
+        ));
+        assert!(parse(&yaml).is_err(), "{bad}");
+    }
+}
+
+const BUCKETS: &str = r#"
+version: 1
+name: shop
+resources:
+  files: { kind: bucket }
+secrets:
+  files-url: { value: "s3://${files-access-key-id}:${files-secret-access-key}@${files-bucket}" }
+components:
+  api:
+    kind: worker
+    image: ghcr.io/acme/api:1
+    env:
+      S3_BUCKET: "${files-bucket}"
+      S3_ENDPOINT: "${files-endpoint}"
+      AWS_REGION: "${files-region}"
+      AWS_ACCESS_KEY_ID: "${files-access-key-id}"
+    secrets:
+      AWS_SECRET_ACCESS_KEY: files-secret-access-key
+"#;
+
+#[test]
+fn buckets_provide_variables_and_a_secret() {
+    let manifest = parse(BUCKETS).unwrap();
+    assert_eq!(manifest.resources["files"].kind, ResourceKind::Bucket);
+    assert_eq!(
+        manifest
+            .resource_variables()
+            .into_iter()
+            .collect::<Vec<_>>(),
+        [
+            "files-access-key-id",
+            "files-bucket",
+            "files-endpoint",
+            "files-region"
+        ]
+    );
+    assert_eq!(
+        manifest.resource_secrets().into_iter().collect::<Vec<_>>(),
+        ["files-secret-access-key"]
+    );
+    let sqlite = parse(
+        &BUCKETS
+            .replace(
+                "files: { kind: bucket }",
+                "files: { kind: bucket }\n  db: { kind: sqlite }",
+            )
+            .replace(
+                "AWS_REGION: \"${files-region}\"",
+                "DB_URL: \"${db-url}\"\n      DB_ID: \"${db-database-id}\"",
+            ),
+    )
+    .unwrap();
+    assert_eq!(sqlite.resources["db"].kind, ResourceKind::Sqlite);
+    assert!(sqlite.resource_secrets().contains("db-token"));
+    assert!(!sqlite.resource_variables().contains("db-bucket"));
+    assert!(
+        problems(&BUCKETS.replace("kind: bucket", "kind: mysql"))[0]
+            .contains("opngw runs no MySQL; use provider: external")
+    );
+    let broken = BUCKETS
+        .replace(
+            "files: { kind: bucket }",
+            "files: { kind: bucket }\n  Files: { kind: bucket }",
+        )
+        .replace("${files-region}", "${files-zone}");
+    let found = problems(&broken);
+    for expected in [
+        "resources.Files: use lower-case letters",
+        "${files-zone} is not declared under variables or resources",
+    ] {
+        assert!(
+            found.iter().any(|p| p.contains(expected)),
+            "missing {expected:?} in {found:#?}"
+        );
+    }
+    let clash = BUCKETS.replace(
+        "  files-url:",
+        "  files-bucket: { generate: hex }\n  files-url:",
+    );
+    assert!(
+        problems(&clash)
+            .iter()
+            .any(|p| p.contains("a resource provides a value of this name"))
+    );
+}
+
+#[test]
+fn postgres_resources_run_as_workers_with_two_roles() {
+    let manifest = parse(
+        "version: 1\nname: shop-app\nresources:\n  db: { kind: postgres, version: \"17\" }\ncomponents:\n  api:\n    kind: worker\n    image: ghcr.io/acme/api:1\n    env:\n      DB_HOST: \"${db-host}\"\n    secrets:\n      DATABASE_URL: db-url\n      MIGRATIONS_URL: db-owner-url\n",
+    )
+    .unwrap();
+    let db = manifest.components.iter().find(|c| c.name == "db").unwrap();
+    assert_eq!(db.kind, ComponentKind::Worker);
+    assert_eq!(db.protocol, Protocol::Tcp);
+    assert_eq!(
+        db.source,
+        Source::Image("docker.io/library/postgres:17-alpine".into())
+    );
+    let script = &db.command[2];
+    assert!(script.contains("CREATE ROLE shop_app_owner LOGIN"));
+    assert!(script.contains("CREATE ROLE shop_app_app LOGIN NOBYPASSRLS"));
+    assert!(script.contains("exec docker-entrypoint.sh postgres -c wal_level=replica"));
+    assert!(db.postgres);
+    assert_eq!(db.secrets["POSTGRES_PASSWORD"], "db-superuser-password");
+    assert!(manifest.resource_secrets().contains("db-owner-url"));
+    if let Ok(path) = std::env::var("OPNGW_DUMP_POSTGRES_INIT") {
+        std::fs::write(path, script).unwrap();
+    }
+    for (broken, expected) in [
+        ("version: \"17\"", "version: \"9\""),
+        (
+            "kind: postgres, version: \"17\"",
+            "kind: bucket, version: \"17\"",
+        ),
+    ]
+    .map(|(from, to)| (manifest_text().replace(from, to), to))
+    {
+        assert!(!problems(&broken).is_empty(), "{expected}");
+    }
+    assert!(
+        problems(&manifest_text().replace("  api:", "  db:"))
+            .iter()
+            .any(|p| p.contains("a component has the same name"))
+    );
+}
+
+#[test]
+fn only_opngw_generates_postgres_components() {
+    // A component of the file cannot claim the PostgreSQL privileges (WAL shipping, restores) or
+    // set an exact command.
+    for field in ["    postgres: true\n", "    command: [sh, -c, id]\n"] {
+        let text = manifest_text().replace(
+            "    image: ghcr.io/acme/api:1\n",
+            &format!("    image: ghcr.io/acme/api:1\n{field}"),
+        );
+        assert!(!problems(&text).is_empty(), "{field}");
+    }
+}
+
+fn manifest_text() -> String {
+    "version: 1\nname: shop-app\nresources:\n  db: { kind: postgres, version: \"17\" }\ncomponents:\n  api:\n    kind: worker\n    image: ghcr.io/acme/api:1\n".to_owned()
+}
+
+#[test]
+fn external_resources_ask_for_their_connection_details() {
+    let manifest = parse(&BUCKETS.replace(
+        "files: { kind: bucket }",
+        "files: { kind: bucket, provider: external }\n  db: { kind: postgres, provider: external }\n  legacy: { kind: mysql, provider: external }",
+    ))
+    .unwrap();
+    assert_eq!(
+        manifest.resources["db"].provider,
+        ResourceProvider::External
+    );
+    // The same names as with opngw, so swapping the provider is one line.
+    for name in [
+        "files-bucket",
+        "files-endpoint",
+        "files-region",
+        "files-access-key-id",
+    ] {
+        assert!(manifest.variables[name].default.is_none(), "{name}");
+    }
+    for name in ["files-secret-access-key", "db-url", "legacy-url"] {
+        assert_eq!(manifest.secrets[name].source, SecretSource::Input, "{name}");
+    }
+    assert_eq!(
+        manifest.secrets["db-owner-url"].source,
+        SecretSource::Template("${db-url}".into())
+    );
+    assert!(manifest.resource_variables().contains("db-host"));
+    assert!(manifest.resource_secrets().contains("db-password"));
+    assert!(
+        !manifest
+            .resource_secrets()
+            .contains("db-superuser-password")
+    );
+    assert!(manifest.resource_secrets().contains("legacy-password"));
+    // No instance runs for an external database.
+    assert!(!manifest.components.iter().any(|c| c.name == "db"));
+    for (resource, expected) in [
+        (
+            "files: { kind: sqlite, provider: external }",
+            "SQLite databases are always opngw's",
+        ),
+        (
+            "files: { kind: postgres, provider: external, version: \"17\" }",
+            "an external database has the version it has",
+        ),
+        ("files: { kind: mysql }", "opngw runs no MySQL"),
+    ] {
+        let found = problems(&BUCKETS.replace("files: { kind: bucket }", resource));
+        assert!(
+            found.iter().any(|p| p.contains(expected)),
+            "missing {expected:?} in {found:#?}"
+        );
+    }
+}

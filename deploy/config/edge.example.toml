@@ -1,0 +1,29 @@
+# opngw-edge: terminates TLS and forwards every request to a healthy gateway over node mTLS
+# (ADR-0024). Run several edges behind DNS round robin; they keep no per-request state.
+
+[listener]
+address = "0.0.0.0:443"
+# Default certificate for clients without a matching SNI name; certificates from the control
+# plane (ACME) are selected by SNI.
+tls = { cert = "certs/edge.pem", key = "certs/edge-key.pem" }
+# Plain HTTP for ACME HTTP-01 challenges (DNS points at the edges); everything else is redirected.
+http_address = "0.0.0.0:80"
+# Behind another load balancer, the same options as on gateways apply:
+# trusted_proxies = ["10.0.0.0/16"]
+# proxy_protocol = ["10.0.0.0/16"]
+
+# /readyz answers 200 only while at least one gateway is healthy: use it for DNS health checks.
+[admin]
+address = "127.0.0.1:9091"
+
+[limits]
+max_connections = 20000
+max_connections_per_ip = 256
+request_timeout_ms = 60000
+
+# Gateways, certificates and the trust for node mTLS come from the control plane.
+[sync]
+endpoint = "https://control.internal:8444"
+ca = "certs/control-ca.pem"
+setup_key_file = "/run/secrets/opngw-setup-key"   # or OPNGW_SETUP_KEY; a setup key with role "edge"
+state_dir = "/var/lib/opngw/edge"

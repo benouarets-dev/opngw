@@ -1,0 +1,94 @@
+# opngw on one host: control plane, one gateway, both consoles and the sign-in pages.
+#
+#   export OPNGW_SETUP_KEY=$(openssl rand -hex 32)
+#   docker compose up -d
+#   docker compose logs control | grep setup_token     # one-time token for the first admin
+#
+# Platform console: http://localhost:3001 (setup, nodes, organizations)
+# Tenant console:   http://localhost:3000
+# Gateway:          https://localhost:8443
+#
+# The consoles share the control plane's network namespace and reach its management API on
+# loopback (the API requires TLS on any other address).
+name: opngw
+
+services:
+  control:
+    image: ${OPNGW_REGISTRY:-opngw}/control:${OPNGW_TAG:-dev}
+    read_only: true
+    restart: unless-stopped
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    environment:
+      OPNGW_SETUP_KEY: ${OPNGW_SETUP_KEY:?generate one, e.g. openssl rand -hex 32}
+    configs:
+      - source: control
+        target: /etc/opngw/control.toml
+    volumes:
+      - control-data:/var/lib/opngw
+      - shared:/shared
+    ports:
+      - "3000:3000"
+      - "3001:3001"
+
+  console:
+    image: ${OPNGW_REGISTRY:-opngw}/console:${OPNGW_TAG:-dev}
+    read_only: true
+    restart: unless-stopped
+    network_mode: service:control
+    environment:
+      PORT: "3000"
+      OPNGW_CONTROL_URL: http://127.0.0.1:8080
+      OPNGW_PUBLIC_ORIGIN: http://localhost:3000
+    tmpfs: [/app/.next/cache]
+
+  platform:
+    image: ${OPNGW_REGISTRY:-opngw}/platform:${OPNGW_TAG:-dev}
+    read_only: true
+    restart: unless-stopped
+    network_mode: service:control
+    environment:
+      PORT: "3001"
+      OPNGW_CONTROL_URL: http://127.0.0.1:8081
+      OPNGW_PUBLIC_ORIGIN: http://localhost:3001
+    tmpfs: [/app/.next/cache]
+
+  # Sign-in pages of user directories; people reach them through the gateway only.
+  login:
+    image: ${OPNGW_REGISTRY:-opngw}/login:${OPNGW_TAG:-dev}
+    read_only: true
+    restart: unless-stopped
+    network_mode: service:control
+    environment:
+      PORT: "3002"
+      OPNGW_LOGIN_API_URL: http://127.0.0.1:8082
+    tmpfs: [/app/.next/cache]
+
+  gateway:
+    image: ${OPNGW_REGISTRY:-opngw}/gateway:${OPNGW_TAG:-dev}
+    read_only: true
+    restart: unless-stopped
+    depends_on: [control]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    environment:
+      OPNGW_SETUP_KEY: ${OPNGW_SETUP_KEY}
+    configs:
+      - source: gateway
+        target: /etc/opngw/gateway.toml
+    volumes:
+      - shared:/shared:ro
+      - gateway-data:/var/lib/opngw
+    ports:
+      - "8443:8443"
+
+volumes:
+  control-data:
+  gateway-data:
+  shared:
+
+configs:
+  control:
+    file: ./control.toml
+  gateway:
+    file: ./gateway.toml

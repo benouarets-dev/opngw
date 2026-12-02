@@ -1,0 +1,23 @@
+[package]
+name = "opngw-identity"
+description = "JWS verification for opngw: access tokens in the gateway and the X-Opngw-Identity header in targets"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+base64.workspace = true
+ring.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+# Key and token helpers for tests of dependent crates.
+test-util = []

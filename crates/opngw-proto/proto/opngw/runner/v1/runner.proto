@@ -1,0 +1,137 @@
+// Runner API between opngw-control and runner nodes for hosted applications (M18, ADR-0053).
+syntax = "proto3";
+
+package opngw.runner.v1;
+
+// Authenticated like the sync API ("authorization: Bearer <node token>" over TLS) by a node in the
+// role `runner`. Enrollment, token rotation and the node certificate use the sync API (Join,
+// Rotate, Certify); runners cannot call the other sync methods.
+service Runner {
+  // Streams the signed assignment once a version newer than `known_version` exists, and every
+  // later version. An assignment is complete: workloads it no longer lists are removed.
+  rpc Watch(WatchRequest) returns (stream SignedAssignment);
+  // State of every managed container: after each assignment and periodically. Replaces the
+  // previous report.
+  rpc Report(RunnerReport) returns (RunnerReportResponse);
+  // Secret values of one assigned workload (variable → value), fetched when a container is
+  // created; never part of the signed assignment. The runner keeps them only in memory.
+  rpc Secrets(SecretsRequest) returns (SecretsResponse);
+  // Image builds assigned to this runner (ADR-0058): streams queued builds now and whenever new
+  // ones are queued. A build is handed out once; a runner that restarts gets it again only if it
+  // never reported.
+  rpc Builds(BuildsRequest) returns (stream BuildJob);
+  // Result of a build: the digest of the pushed image or the error, with the end of the log.
+  rpc BuildResult(BuildReport) returns (BuildReportResponse);
+  // Log queries of the control plane: the runner opens the stream and answers each query by its
+  // id with the recent output of a workload's containers (logs stay on the runner).
+  rpc Logs(stream LogAnswer) returns (stream LogQuery);
+  // Where the runner keeps the WAL and base backups of the PostgreSQL instances it runs
+  // (ADR-0069); an empty endpoint: no backups. The secret travels only over this call.
+  rpc BackupTarget(BackupTargetRequest) returns (BackupTargetResponse);
+}
+
+message BackupTargetRequest {}
+
+message BackupTargetResponse {
+  string endpoint = 1;
+  string bucket = 2;
+  string region = 3;
+  string access_key_id = 4;
+  string secret_access_key = 5;
+}
+
+message LogQuery {
+  uint64 id = 1;
+  string workload = 2;
+  // Most lines per container (at most 1000).
+  uint32 tail = 3;
+}
+
+message LogAnswer {
+  uint64 id = 1;
+  repeated LogLine lines = 2;
+  string error = 3;
+}
+
+message LogLine {
+  uint32 replica = 1;
+  // "stdout" or "stderr".
+  string stream = 2;
+  // RFC 3339 time the line was written.
+  string time = 3;
+  string text = 4;
+}
+
+message BuildsRequest {}
+
+message BuildJob {
+  string id = 1;
+  // HTTPS URL of the Git repository.
+  string repository = 2;
+  // Branch, tag or commit.
+  string reference = 3;
+  // Build context inside the repository ("" = root).
+  string context = 4;
+  // Dockerfile relative to the context.
+  string dockerfile = 5;
+  map<string, string> args = 6;
+  // Image to push, e.g. "registry:5000/<tenant>/<app>/<component>:<build>".
+  string image = 7;
+  // Token for a private repository; used as a BuildKit secret only.
+  string git_token = 8;
+}
+
+message BuildReport {
+  string id = 1;
+  // "sha256:…" when the build succeeded.
+  string digest = 2;
+  string error = 3;
+  // End of the build output (at most 64 KiB).
+  string log = 4;
+}
+
+message BuildReportResponse {}
+
+message SecretsRequest {
+  string workload = 1;
+}
+
+message SecretsResponse {
+  map<string, string> values = 1;
+}
+
+message WatchRequest {
+  uint64 known_version = 1;
+  string software_version = 2;
+}
+
+message SignedAssignment {
+  uint64 version = 1;
+  // JSON-encoded opngw_core::workload::Assignment; the signature covers exactly these bytes.
+  bytes assignment = 2;
+  // Ed25519 signature by the control plane (the key the node received when it joined).
+  bytes signature = 3;
+}
+
+message RunnerReport {
+  // Assignment version the runner applied (or failed to apply, see `error`).
+  uint64 version = 1;
+  string error = 2;
+  repeated Container containers = 3;
+}
+
+message Container {
+  string workload = 1;
+  uint32 replica = 2;
+  // "pulling", "starting", "running", "healthy", "unhealthy", "exited" or "failed".
+  string state = 3;
+  // Fingerprint of the workload the container was created from.
+  string fingerprint = 4;
+  // Published "host:port" on the runner's private address; empty if not published.
+  string address = 5;
+  optional int64 exit_code = 6;
+  // Short reason for "failed" or "unhealthy"; never container output.
+  string message = 7;
+}
+
+message RunnerReportResponse {}

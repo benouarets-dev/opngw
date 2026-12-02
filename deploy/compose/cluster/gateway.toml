@@ -1,0 +1,10 @@
+[listener]
+address = "0.0.0.0:8443"
+# Edges and the gateways of the region (shared rate limits) connect here with node mTLS.
+edge_address = "0.0.0.0:8444"
+[admin]
+address = "0.0.0.0:9090"
+[sync]
+endpoint = "https://control:8444"
+ca = "/shared/sync-ca.pem"
+state_dir = "/var/lib/opngw"
