@@ -1071,10 +1071,11 @@ pub fn certificate_covers(hosts: &[String], host: &str) -> bool {
     })
 }
 
-/// Requests a certificate for every host of a live application that none covers: HTTP-01 for a
-/// host, DNS-01 with the tenant's DNS provider for a wildcard (only when the tenant has exactly
-/// one; otherwise the certificate has to be requested by hand). `asked` remembers hosts already
-/// handled, so the store is only read when the set of hosts changes.
+/// Requests a certificate for every host of a live application, and every proven sign-in domain
+/// of its tenant, that none covers: HTTP-01 for a host, DNS-01 with the tenant's DNS provider for
+/// a wildcard (only when the tenant has exactly one; otherwise the certificate has to be requested
+/// by hand). `asked` remembers hosts already handled, so certificates are only read when the set
+/// of hosts changes.
 async fn ensure_certificates(
     state: &AppState,
     asked: &mut BTreeSet<(Uuid, String)>,
@@ -1095,6 +1096,21 @@ async fn ensure_certificates(
             }
             for route in &component.routes {
                 wanted.insert((d.tenant_id, route.host.clone()));
+            }
+        }
+    }
+    // The proven sign-in domains of those tenants: an application's sign-in (`kind: oidc`) reads
+    // the issuer's discovery over HTTPS.
+    let tenants: BTreeSet<Uuid> = wanted.iter().map(|(tenant, _)| *tenant).collect();
+    for tenant in tenants {
+        for realm in state
+            .realms
+            .realms(tenant)
+            .await
+            .map_err(|e| e.to_string())?
+        {
+            if realm.domain_verified_at.is_some() && !crate::realm::is_localhost(&realm.domain) {
+                wanted.insert((tenant, realm.domain));
             }
         }
     }

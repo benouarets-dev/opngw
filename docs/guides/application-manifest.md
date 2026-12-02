@@ -119,7 +119,8 @@ Presets and their default ports: `nextjs` 3000, `astro` 4321, `vinext` 3000, `an
 
 A route host is fully qualified or one wildcard level under a domain (`*.example.com`, e.g. for
 customer portals). opngw requests the certificates of live applications itself: HTTP-01 for a
-host, DNS-01 through the tenant's DNS provider for a wildcard.
+host, DNS-01 through the tenant's DNS provider for a wildcard. The proven domains of the tenant's
+user directories (sign-in pages, issuer of `kind: oidc`) get theirs the same way.
 
 Routes are default-deny like hand-made routes: choose `access: { public: true }` or
 `api_key`, `oauth`, `mtls` or `zero_trust`. WAF, rate limits and the identity header apply as usual.
