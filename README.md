@@ -140,7 +140,11 @@ curl -fsSL https://raw.githubusercontent.com/benouarets-dev/opngw/main/install.s
 ```
 
 The script fetches the repository into `~/opngw` (`OPNGW_DIR`) and runs from there; in a checkout,
-`./install.sh` takes the same options.
+`./install.sh` takes the same options. Later updates keep every setting of the first run:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/benouarets-dev/opngw/main/install.sh | bash -s -- --update
+```
 
 The consoles are then at `app.<domain>` (tenants) and `admin.<domain>` (operators); the installer
 prints the one-time setup token for the first administrator. The images are built from source on

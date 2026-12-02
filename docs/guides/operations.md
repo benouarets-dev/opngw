@@ -204,6 +204,21 @@ Periodically test restores on an isolated host:
 
 ## 7. Upgrades and rollback
 
+### Single-host installation
+
+An installation made with `install.sh` updates with the same script: it fetches the latest opngw,
+keeps every setting, key and certificate of the last run and the pinned PostgreSQL images,
+rebuilds the images and restarts the changed containers.
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/benouarets-dev/opngw/main/install.sh | bash -s -- --update
+# or, in the checkout:
+./install.sh --update
+```
+
+Back up first (Section 6). Flags given together with `--update` (for example a new
+`--acme-email`) replace the stored setting.
+
 ### Standard upgrade order
 
 1. **Verify the release artifacts** (SHA-256 sums, signature, and SBOM) before deploying:
