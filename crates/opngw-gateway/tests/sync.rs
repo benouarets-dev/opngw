@@ -4473,7 +4473,8 @@ async fn applications_build_from_their_repository() {
         .unwrap()
         .unwrap()
         .unwrap();
-    assert_eq!(job.repository, "https://github.com/acme/shop");
+    // As a Git source for BuildKit (without `.git` it would fetch the web page).
+    assert_eq!(job.repository, "https://github.com/acme/shop.git");
     assert_eq!(job.reference, "main");
     assert_eq!(job.context, "services/api");
     assert_eq!(job.dockerfile, "Dockerfile");

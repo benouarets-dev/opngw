@@ -521,6 +521,17 @@ fn plan(
     (images, unbuilt, problems)
 }
 
+/// A repository address as a Git source for `BuildKit`: an `https` address without `.git` would
+/// be fetched as a web page (GitHub's HTML) and read as the Dockerfile.
+fn git_url(repository: &str) -> String {
+    let url = repository.trim().trim_end_matches('/');
+    if url.starts_with("https://") && !url.to_ascii_lowercase().ends_with(".git") {
+        format!("{url}.git")
+    } else {
+        url.to_owned()
+    }
+}
+
 /// What to build for a component from the application's repository.
 ///
 /// # Errors
@@ -550,7 +561,7 @@ pub fn build_spec(
         parts.join("/")
     };
     Ok(crate::store::BuildSpec {
-        repository: source.repository.clone(),
+        repository: git_url(&source.repository),
         reference: source.branch.clone(),
         context: join(&source.path, &build.context),
         dockerfile: dockerfile.clone(),
@@ -770,6 +781,81 @@ fn release_progress(releases: &[Workload], containers: &[ContainerState]) -> Pro
 }
 
 /// Services: done when every replica of the new version runs (and passes its readiness check).
+/// The release step: first what it needs (started and ready), then the release workloads.
+async fn releasing(
+    state: &AppState,
+    d: &AppDeployment,
+    elapsed: time::Duration,
+) -> Result<(), String> {
+    let containers = containers(state, d).await?;
+    let running = previous(state, d).await?;
+    let needed = release_dependencies(d, &running);
+    if !needed.is_empty() {
+        let started = containers
+            .iter()
+            .any(|c| d.releases.iter().any(|r| r.id == c.workload_id));
+        if !started {
+            if service_progress(&needed, &containers) == Progress::Done {
+                let mut workloads = running;
+                workloads.extend(needed);
+                workloads.extend(d.releases.iter().cloned());
+                assign(state, d, &workloads).await?;
+            } else if elapsed > release_timeout(d) + PULL_ALLOWANCE {
+                let detail = last_problem(&needed, &containers)
+                    .map_or_else(String::new, |p| format!(": {p}"));
+                fail(
+                    state,
+                    d,
+                    &format!("what the release step needs did not become ready{detail}"),
+                )
+                .await?;
+            }
+            return Ok(());
+        }
+    }
+    match release_progress(&d.releases, &containers) {
+        Progress::Done => {
+            if advance(state, d, DeploymentStatus::RollingOut).await? {
+                assign(state, d, &d.services).await?;
+            }
+        }
+        Progress::Failed(message) => fail(state, d, &message).await?,
+        Progress::Waiting => {
+            let limit = release_timeout(d) + PULL_ALLOWANCE;
+            if elapsed > limit {
+                fail(state, d, "the release step did not finish in time").await?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// New services the release step needs: what the released components depend on (transitively)
+/// and opngw's PostgreSQL instances (migrations need them), unless the previous version runs them
+/// already; e.g. the database on the first deployment.
+fn release_dependencies(d: &AppDeployment, running: &[Workload]) -> Vec<Workload> {
+    let Ok(manifest) = opngw_core::manifest::parse(&d.manifest) else {
+        return Vec::new();
+    };
+    let mut wanted = BTreeSet::new();
+    let mut open: Vec<String> = d.releases.iter().map(|w| w.component.clone()).collect();
+    while let Some(name) = open.pop() {
+        if let Some(component) = manifest.components.iter().find(|c| c.name == name) {
+            for dependency in &component.depends_on {
+                if wanted.insert(dependency.clone()) {
+                    open.push(dependency.clone());
+                }
+            }
+        }
+    }
+    d.services
+        .iter()
+        .filter(|w| w.postgres_backup || wanted.contains(&w.component))
+        .filter(|w| !running.iter().any(|r| r.component == w.component))
+        .cloned()
+        .collect()
+}
+
 fn service_progress(services: &[Workload], containers: &[ContainerState]) -> Progress {
     for w in services {
         let fingerprint = w.fingerprint();
@@ -780,7 +866,8 @@ fn service_progress(services: &[Workload], containers: &[ContainerState]) -> Pro
                     && c.fingerprint == fingerprint
                     && match c.state.as_str() {
                         "healthy" => true,
-                        "running" => w.health.is_none(),
+                        // PostgreSQL reports healthy once it answers on TCP (the runner asks it).
+                        "running" => w.health.is_none() && !w.postgres_backup,
                         _ => false,
                     }
             });
@@ -1150,27 +1237,16 @@ async fn step(state: &AppState, d: &AppDeployment) -> Result<(), String> {
                 }
             } else if advance(state, d, DeploymentStatus::Releasing).await? {
                 let mut workloads = previous(state, d).await?;
-                workloads.extend(d.releases.iter().cloned());
+                let needed = release_dependencies(d, &workloads);
+                workloads.extend(needed.iter().cloned());
+                // The release step starts once what it depends on is ready (next steps).
+                if needed.is_empty() {
+                    workloads.extend(d.releases.iter().cloned());
+                }
                 assign(state, d, &workloads).await?;
             }
         }
-        DeploymentStatus::Releasing => {
-            let containers = containers(state, d).await?;
-            match release_progress(&d.releases, &containers) {
-                Progress::Done => {
-                    if advance(state, d, DeploymentStatus::RollingOut).await? {
-                        assign(state, d, &d.services).await?;
-                    }
-                }
-                Progress::Failed(message) => fail(state, d, &message).await?,
-                Progress::Waiting => {
-                    let limit = release_timeout(d) + PULL_ALLOWANCE;
-                    if elapsed > limit {
-                        fail(state, d, "the release step did not finish in time").await?;
-                    }
-                }
-            }
-        }
+        DeploymentStatus::Releasing => releasing(state, d, elapsed).await?,
         DeploymentStatus::RollingOut => {
             let containers = containers(state, d).await?;
             match service_progress(&d.services, &containers) {
@@ -1602,6 +1678,92 @@ environments:
         assert!(password.bytes().all(|b| b.is_ascii_alphanumeric()));
         assert_ne!(password, generate_value(Generate::Password, 40));
         assert_eq!(generate_value(Generate::Base64, 30).len(), 40);
+    }
+
+    #[test]
+    fn release_steps_wait_for_what_they_depend_on() {
+        let manifest = opngw_core::manifest::parse(MANDUO).unwrap();
+        let requested = BTreeMap::from([
+            (
+                "api".to_owned(),
+                format!("ghcr.io/acme/manduo{}", digest('a')),
+            ),
+            (
+                "web".to_owned(),
+                format!("ghcr.io/acme/manduo-web{}", digest('b')),
+            ),
+        ]);
+        let images = images(&manifest, &requested).unwrap();
+        let now = crate::clock::now();
+        let secrets = BTreeMap::from([
+            ("db-password".to_owned(), now),
+            ("database-url".to_owned(), now),
+        ]);
+        let (tenant, app) = (Uuid::now_v7(), Uuid::now_v7());
+        let (releases, services) = workloads(
+            tenant,
+            app,
+            &manifest,
+            "production",
+            &images,
+            &secrets,
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        let text = MANDUO.replace(
+            "    release: { command: manduo migrate }",
+            "    release: { command: manduo migrate }\n    depends_on: [db]",
+        );
+        let deployment = AppDeployment {
+            id: Uuid::now_v7(),
+            tenant_id: tenant,
+            application_id: app,
+            environment: "production".into(),
+            manifest: text,
+            images: BTreeMap::new(),
+            releases,
+            services: services.clone(),
+            node_id: Uuid::now_v7(),
+            status: DeploymentStatus::Pending,
+            message: None,
+            created_by: None,
+            created_at: now,
+            updated_at: now,
+        };
+        // First deployment: the database starts before the migrations.
+        let needed = release_dependencies(&deployment, &[]);
+        assert_eq!(
+            needed
+                .iter()
+                .map(|w| w.component.as_str())
+                .collect::<Vec<_>>(),
+            ["db"]
+        );
+        // Later deployments: the running database is used.
+        assert_eq!(
+            release_dependencies(&deployment, &services),
+            Vec::<Workload>::new()
+        );
+    }
+
+    #[test]
+    fn repositories_become_git_sources() {
+        assert_eq!(
+            git_url("https://github.com/acme/shop"),
+            "https://github.com/acme/shop.git"
+        );
+        assert_eq!(
+            git_url("https://github.com/acme/shop/"),
+            "https://github.com/acme/shop.git"
+        );
+        assert_eq!(
+            git_url("https://github.com/acme/shop.git"),
+            "https://github.com/acme/shop.git"
+        );
+        assert_eq!(
+            git_url("git@github.com:acme/shop.git"),
+            "git@github.com:acme/shop.git"
+        );
     }
 
     #[test]

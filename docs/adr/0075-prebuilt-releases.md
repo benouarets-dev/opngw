@@ -29,3 +29,14 @@
   publishing machine; the packages on ghcr.io must be public once (package settings).
 - The version in `Cargo.toml` names a release: raise it before publishing; `main` between
   releases installs the latest published release, not `main`.
+
+## Addendum 2026-12-02: builds in GitHub Actions
+
+Releases are built by `.github/workflows/release.yml` when a tag `v<version>` is pushed (public
+repositories run standard GitHub-hosted runners, amd64 and arm64, at no cost): native builds in
+`rust:1.100-bookworm` (glibc of the runtime image) on `ubuntu-24.04` and `ubuntu-24.04-arm`, the
+web apps once, the same copy-only Dockerfiles, images with the repository annotation, and the
+release archives. Quality gates stay local: `scripts/check.sh` before the tag. The workflow pushes
+with the repository's `GITHUB_TOKEN`; packages linked to another repository (agent, consoles,
+sign-in pages) need opngw as a writer in their Actions access settings. `scripts/publish.sh`
+remains the local fallback.

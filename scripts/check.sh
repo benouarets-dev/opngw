@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # All quality and security gates of opngw (PLAN §13).
-# There is deliberately no CI – run this script locally before every push.
+# The gates run locally before every push and release tag; GitHub Actions only builds releases
+# (.github/workflows/release.yml, ADR-0075).
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"

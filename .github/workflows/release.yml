@@ -1,0 +1,270 @@
+# Release of opngw (ADR-0075): a tag v<version> builds the Linux binaries (amd64, arm64), the
+# multi-arch images of every component and the GitHub release. Quality gates stay local
+# (scripts/check.sh before tagging); this workflow only builds and publishes.
+#
+# Control, gateway, edge and the CLI come from the tagged commit; the agent and the web apps from
+# the refs docker-compose.yml builds (OPNGW_*_REF). Images: ghcr.io/benouarets-dev/opngw/<name>.
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing tag to build again (e.g. v0.1.4)
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.event.inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+env:
+  REGISTRY: ghcr.io/benouarets-dev/opngw
+  TAG: ${{ github.event.inputs.tag || github.ref_name }}
+
+jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.refs.outputs.version }}
+      agent: ${{ steps.refs.outputs.agent }}
+      console: ${{ steps.refs.outputs.console }}
+      platform: ${{ steps.refs.outputs.platform }}
+      login: ${{ steps.refs.outputs.login }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG }}
+      - id: refs
+        name: Version and component refs
+        run: |
+          version="$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)"
+          [ "v$version" = "$TAG" ] || { echo "tag $TAG does not match Cargo.toml version $version" >&2; exit 1; }
+          ref() { sed -n "s/.*OPNGW_$1_REF:-\(v[0-9][^}]*\)}.*/\1/p" docker-compose.yml | head -n 1; }
+          {
+            echo "version=$version"
+            echo "agent=$(ref AGENT)"
+            echo "console=$(ref CONSOLE)"
+            echo "platform=$(ref PLATFORM)"
+            echo "login=$(ref LOGIN)"
+          } >>"$GITHUB_OUTPUT"
+
+  binaries:
+    needs: plan
+    strategy:
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    # Debian 12: the binaries link against the glibc of the runtime image (distroless/cc-debian12).
+    container: rust:1.100-bookworm
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG }}
+          path: opngw
+      - uses: actions/checkout@v4
+        with:
+          repository: benouarets-dev/opngw-agent
+          ref: ${{ needs.plan.outputs.agent }}
+          path: agent
+      - name: protoc (containerd-client generates its bindings with it)
+        run: apt-get update -qq && apt-get install -y -qq --no-install-recommends protobuf-compiler
+      - uses: actions/cache@v4
+        with:
+          path: |
+            /usr/local/cargo/registry
+            /usr/local/cargo/git
+            opngw/target
+            agent/target
+          key: cargo-${{ matrix.arch }}-${{ hashFiles('opngw/Cargo.lock', 'agent/Cargo.lock') }}
+          restore-keys: cargo-${{ matrix.arch }}-
+      - name: Build
+        run: |
+          (cd opngw && cargo build --release --locked -p opngw-control -p opngw-gateway -p opngw-edge -p opngw-cli)
+          (cd agent && cargo build --release --locked -p opngw-agent)
+          mkdir -p out
+          cp opngw/target/release/opngw-control opngw/target/release/opngw-gateway \
+            opngw/target/release/opngw-edge opngw/target/release/opngw agent/target/release/opngw-agent out/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bin-${{ matrix.arch }}
+          path: out/
+          retention-days: 7
+
+  web:
+    needs: plan
+    runs-on: ubuntu-24.04
+    strategy:
+      matrix:
+        app: [console, platform, login]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: benouarets-dev/opngw-${{ matrix.app }}
+          ref: ${{ needs.plan.outputs[matrix.app] }}
+          path: src
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Build (Next.js standalone, plain JavaScript for every platform)
+        working-directory: src
+        env:
+          NEXT_OUTPUT: standalone
+          NEXT_TELEMETRY_DISABLED: "1"
+        run: |
+          npm install -g pnpm@11.17.0
+          pnpm install --frozen-lockfile
+          pnpm build
+          out=../out
+          mkdir -p "$out/.next"
+          cp -R .next/standalone/. "$out/"
+          cp -R .next/static "$out/.next/static"
+          if [ -d public ]; then cp -R public "$out/public"; fi
+          # Image optimization (sharp) is traced although no next/image is used; its native build
+          # is for this runner only.
+          find "$out/node_modules" -maxdepth 3 \( -name 'sharp' -o -name '@img' -o -name 'sharp@*' \
+            -o -name '@img+*' \) -prune -exec rm -rf {} +
+          if find "$out" -name '*.node' | grep -q .; then
+            echo "native modules in the standalone build:" >&2
+            find "$out" -name '*.node' >&2
+            exit 1
+          fi
+      - name: Pack (keeps symlinks of node_modules)
+        run: tar -C out -cf web-${{ matrix.app }}.tar .
+      - uses: actions/upload-artifact@v4
+        with:
+          name: web-${{ matrix.app }}
+          path: web-${{ matrix.app }}.tar
+          retention-days: 7
+
+  images:
+    needs: [plan, binaries, web]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: control, kind: rust, source: opngw }
+          - { name: gateway, kind: rust, source: opngw }
+          - { name: edge, kind: rust, source: opngw }
+          - { name: agent, kind: rust, source: opngw-agent }
+          - { name: console, kind: web, source: opngw-console }
+          - { name: platform, kind: web, source: opngw-platform }
+          - { name: login, kind: web, source: opngw-login }
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG }}
+      - uses: actions/download-artifact@v4
+        if: matrix.kind == 'rust'
+        with:
+          pattern: bin-*
+          path: stage/bin
+      - name: Stage the binaries
+        if: matrix.kind == 'rust'
+        run: |
+          for arch in amd64 arm64; do
+            mv "stage/bin/bin-$arch" "stage/bin/$arch"
+            chmod 755 "stage/bin/$arch"/*
+          done
+          for dir in var/lib/opngw shared var/lib/opngw-agent var/lib/opngw-storage var/lib/opngw-database; do
+            mkdir -p "stage/rootfs/$dir"
+          done
+      - uses: actions/download-artifact@v4
+        if: matrix.kind == 'web'
+        with:
+          name: web-${{ matrix.name }}
+      - name: Unpack the web app
+        if: matrix.kind == 'web'
+        run: mkdir -p stage && tar -C stage -xf web-${{ matrix.name }}.tar
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      # Only COPY steps: both platforms build without emulation. The annotation on the index links
+      # the package to its repository.
+      - uses: docker/build-push-action@v6
+        with:
+          context: stage
+          file: ${{ matrix.kind == 'rust' && 'deploy/docker/release.Dockerfile' || 'deploy/docker/web-release.Dockerfile' }}
+          target: ${{ matrix.kind == 'rust' && matrix.name || '' }}
+          build-args: SOURCE_REPOSITORY=${{ matrix.source }}
+          platforms: linux/amd64,linux/arm64
+          push: true
+          provenance: mode=max
+          sbom: true
+          tags: |
+            ${{ env.REGISTRY }}/${{ matrix.name }}:${{ needs.plan.outputs.version }}
+            ${{ env.REGISTRY }}/${{ matrix.name }}:latest
+          labels: |
+            org.opencontainers.image.source=https://github.com/benouarets-dev/${{ matrix.source }}
+            org.opencontainers.image.licenses=AGPL-3.0-only
+            org.opencontainers.image.version=${{ needs.plan.outputs.version }}
+          annotations: |
+            index,manifest:org.opencontainers.image.source=https://github.com/benouarets-dev/${{ matrix.source }}
+            index,manifest:org.opencontainers.image.licenses=AGPL-3.0-only
+
+  release:
+    needs: [plan, binaries, images]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG }}
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: bin-*
+          path: bin
+      - name: Archives and sums
+        env:
+          VERSION: ${{ needs.plan.outputs.version }}
+        run: |
+          mkdir -p dist
+          for arch in amd64 arm64; do
+            name="opngw-$VERSION-linux-$arch"
+            mkdir -p "pkg/$name/bin" "pkg/$name/systemd" "pkg/$name/examples"
+            cp "bin/bin-$arch"/* "pkg/$name/bin/"
+            chmod 755 "pkg/$name/bin"/*
+            cp deploy/systemd/* "pkg/$name/systemd/"
+            cp deploy/config/*.example.toml "pkg/$name/examples/"
+            cp LICENSE README.md "pkg/$name/"
+            tar -C pkg -czf "dist/$name.tar.gz" "$name"
+          done
+          (cd dist && sha256sum ./*.tar.gz | sed 's# \./# #' >"SHA256SUMS-$VERSION")
+      - name: GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.plan.outputs.version }}
+          REFS: >-
+            Built from opngw ${{ env.TAG }}, opngw-agent ${{ needs.plan.outputs.agent }},
+            opngw-console ${{ needs.plan.outputs.console }}, opngw-platform
+            ${{ needs.plan.outputs.platform }}, opngw-login ${{ needs.plan.outputs.login }}.
+        run: |
+          notes="Images: \`$REGISTRY/{control,gateway,edge,agent,console,platform,login}:$VERSION\` (linux/amd64, linux/arm64).
+          $REFS
+
+          Install or update on a server:
+          \`\`\`
+          curl -fsSL https://raw.githubusercontent.com/benouarets-dev/opngw/main/install.sh | bash -s -- --domain example.com --acme-email ops@example.com
+          curl -fsSL https://raw.githubusercontent.com/benouarets-dev/opngw/main/install.sh | bash -s -- --update
+          \`\`\`"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --clobber
+          else
+            gh release create "$TAG" --title "opngw $VERSION" --notes "$notes" dist/*
+          fi

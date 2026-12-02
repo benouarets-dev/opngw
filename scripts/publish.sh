@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
-# Publishes an opngw release (ADR-0075): Linux binaries for amd64 and arm64, multi-arch images of
-# every component and a GitHub release with the binaries and their SHA-256 sums.
+# Publishes an opngw release from this machine (ADR-0075): Linux binaries for amd64 and arm64,
+# multi-arch images of every component and a GitHub release with the binaries and their SHA-256
+# sums. Normally a pushed tag v<version> does this in GitHub Actions (.github/workflows/release.yml);
+# this script is the fallback.
 #
 #   scripts/publish.sh            # version from Cargo.toml; tags v<version> if it is not tagged
 #   OPNGW_PUBLISH_DRY_RUN=1 scripts/publish.sh   # build everything, push nothing
@@ -13,7 +15,7 @@
 # docker-compose.yml builds (OPNGW_*_REF).
 #
 # Needs: zig, cargo-zigbuild, the targets x86_64/aarch64-unknown-linux-gnu, protoc, pnpm, git,
-# docker buildx, and gh signed in with the write:packages scope. There is deliberately no CI.
+# docker buildx, and gh signed in with the write:packages scope.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
