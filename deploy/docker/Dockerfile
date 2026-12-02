@@ -31,6 +31,8 @@ FROM scratch AS artifacts
 COPY --from=build /out/ /
 
 FROM ${RUNTIME_IMAGE} AS control
+LABEL org.opencontainers.image.source="https://github.com/benouarets-dev/opngw" \
+      org.opencontainers.image.licenses="AGPL-3.0-only"
 COPY --from=build /out/opngw-control /usr/local/bin/opngw-control
 # State and the directory shared with nodes (sync CA), owned by the non-root user.
 COPY --from=build --chown=65532:65532 /dirs/ /
@@ -41,6 +43,8 @@ ENTRYPOINT ["/usr/local/bin/opngw-control"]
 CMD ["--config", "/etc/opngw/control.toml"]
 
 FROM ${RUNTIME_IMAGE} AS gateway
+LABEL org.opencontainers.image.source="https://github.com/benouarets-dev/opngw" \
+      org.opencontainers.image.licenses="AGPL-3.0-only"
 COPY --from=build /out/opngw-gateway /usr/local/bin/opngw-gateway
 # State and the directory shared with nodes (sync CA), owned by the non-root user.
 COPY --from=build --chown=65532:65532 /dirs/ /
@@ -51,6 +55,8 @@ ENTRYPOINT ["/usr/local/bin/opngw-gateway"]
 CMD ["--config", "/etc/opngw/gateway.toml"]
 
 FROM ${RUNTIME_IMAGE} AS edge
+LABEL org.opencontainers.image.source="https://github.com/benouarets-dev/opngw" \
+      org.opencontainers.image.licenses="AGPL-3.0-only"
 COPY --from=build /out/opngw-edge /usr/local/bin/opngw-edge
 # State and the directory shared with nodes (sync CA), owned by the non-root user.
 COPY --from=build --chown=65532:65532 /dirs/ /

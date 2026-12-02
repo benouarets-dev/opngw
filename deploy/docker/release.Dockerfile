@@ -17,6 +17,8 @@ COPY --chown=65532:65532 rootfs/ /
 
 FROM base AS control
 ARG TARGETARCH
+LABEL org.opencontainers.image.source="https://github.com/benouarets-dev/opngw" \
+      org.opencontainers.image.licenses="AGPL-3.0-only"
 COPY bin/${TARGETARCH}/opngw-control /usr/local/bin/opngw-control
 USER nonroot
 WORKDIR /var/lib/opngw
@@ -26,6 +28,8 @@ CMD ["--config", "/etc/opngw/control.toml"]
 
 FROM base AS gateway
 ARG TARGETARCH
+LABEL org.opencontainers.image.source="https://github.com/benouarets-dev/opngw" \
+      org.opencontainers.image.licenses="AGPL-3.0-only"
 COPY bin/${TARGETARCH}/opngw-gateway /usr/local/bin/opngw-gateway
 USER nonroot
 WORKDIR /var/lib/opngw
@@ -35,6 +39,8 @@ CMD ["--config", "/etc/opngw/gateway.toml"]
 
 FROM base AS edge
 ARG TARGETARCH
+LABEL org.opencontainers.image.source="https://github.com/benouarets-dev/opngw" \
+      org.opencontainers.image.licenses="AGPL-3.0-only"
 COPY bin/${TARGETARCH}/opngw-edge /usr/local/bin/opngw-edge
 USER nonroot
 WORKDIR /var/lib/opngw
@@ -45,6 +51,8 @@ CMD ["--config", "/etc/opngw/edge.toml"]
 # Runner, storage and database node: the runner needs the Docker Engine socket of the host.
 FROM base AS agent
 ARG TARGETARCH
+LABEL org.opencontainers.image.source="https://github.com/benouarets-dev/opngw-agent" \
+      org.opencontainers.image.licenses="AGPL-3.0-only"
 COPY bin/${TARGETARCH}/opngw-agent /usr/local/bin/opngw-agent
 COPY --from=buildkit /usr/bin/buildctl /usr/local/bin/buildctl
 USER nonroot

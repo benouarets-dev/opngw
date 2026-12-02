@@ -7,6 +7,10 @@
 ARG RUNTIME_IMAGE=gcr.io/distroless/nodejs22-debian12:nonroot
 
 FROM ${RUNTIME_IMAGE}
+# The app's repository (opngw-console, opngw-platform or opngw-login), set by scripts/publish.sh.
+ARG SOURCE_REPOSITORY=opngw-console
+LABEL org.opencontainers.image.source="https://github.com/benouarets-dev/${SOURCE_REPOSITORY}" \
+      org.opencontainers.image.licenses="AGPL-3.0-only"
 WORKDIR /app
 COPY . ./
 USER nonroot

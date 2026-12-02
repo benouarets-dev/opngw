@@ -4,6 +4,7 @@
 #
 #   scripts/publish.sh            # version from Cargo.toml; tags v<version> if it is not tagged
 #   OPNGW_PUBLISH_DRY_RUN=1 scripts/publish.sh   # build everything, push nothing
+#   OPNGW_PUBLISH_IMAGES_ONLY=1 scripts/publish.sh   # push the images of the release built last
 #
 # The binaries are cross-compiled on this machine (cargo zigbuild, glibc 2.36 like the runtime
 # image) and the web apps built once (plain JavaScript), so the images only copy files and build
@@ -22,6 +23,7 @@ export PATH="/opt/homebrew/opt/rustup/bin:$HOME/.cargo/bin:$PATH"
 REGISTRY="${OPNGW_PUBLISH_REGISTRY:-ghcr.io/benouarets-dev/opngw}"
 GITHUB="https://github.com/benouarets-dev"
 DRY_RUN="${OPNGW_PUBLISH_DRY_RUN:-0}"
+IMAGES_ONLY="${OPNGW_PUBLISH_IMAGES_ONLY:-0}"
 ARCHES=(amd64 arm64)
 GLIBC=2.36
 
@@ -37,7 +39,7 @@ if [[ "$DRY_RUN" != 1 ]]; then
     echo "gh needs the write:packages scope: gh auth refresh -h github.com -s write:packages" >&2
     exit 1
   }
-  if gh release view "$tag" -R benouarets-dev/opngw >/dev/null 2>&1; then
+  if [[ "$IMAGES_ONLY" != 1 ]] && gh release view "$tag" -R benouarets-dev/opngw >/dev/null 2>&1; then
     echo "release $tag exists; raise the version in Cargo.toml" >&2
     exit 1
   fi
@@ -49,6 +51,9 @@ REF_login="$(ref LOGIN)"
 ref_of() { local var="REF_$1"; echo "${!var}"; }
 
 WORK="$ROOT/target/publish/$version"
+if [[ "$IMAGES_ONLY" == 1 ]]; then
+  [[ -d "$WORK/stage/bin" ]] || { echo "no release built in $WORK" >&2; exit 1; }
+else
 rm -rf "$WORK"
 mkdir -p "$WORK/src" "$WORK/stage/rootfs" "$WORK/dist"
 step "opngw ${version}: sources (agent ${REF_agent}, console ${REF_console}, platform ${REF_platform}, login ${REF_login})"
@@ -112,16 +117,21 @@ for arch in "${ARCHES[@]}"; do
   tar -C "$WORK/pkg" -czf "$WORK/dist/$name.tar.gz" "$name"
 done
 (cd "$WORK/dist" && shasum -a 256 ./*.tar.gz | sed 's# \./# #' >"SHA256SUMS-$version")
+fi
 
 step "Images ${REGISTRY}/<component>:${version}"
 docker buildx inspect opngw-release >/dev/null 2>&1 \
   || docker buildx create --name opngw-release --driver docker-container >/dev/null
 push=(--push)
 [[ "$DRY_RUN" == 1 ]] && push=()
-image() { # name dockerfile context [args…]
+image() { # name dockerfile context repository [args…]
   local name=$1 file=$2 context=$3 source=$4
   shift 4
+  # GitHub links a multi-arch package to its repository by the annotation on the index; the label
+  # is set in the Dockerfiles as well.
   docker buildx build --builder opngw-release --platform linux/amd64,linux/arm64 -f "$file" "$@" \
+    --annotation "index,manifest:org.opencontainers.image.source=$GITHUB/$source" \
+    --annotation "index,manifest:org.opencontainers.image.licenses=AGPL-3.0-only" \
     --label "org.opencontainers.image.source=$GITHUB/$source" \
     --label "org.opencontainers.image.licenses=AGPL-3.0-only" \
     --label "org.opencontainers.image.version=$version" \
@@ -136,9 +146,14 @@ for component in control gateway edge agent; do
   image "$component" deploy/docker/release.Dockerfile "$WORK/stage" "$source" --target "$component"
 done
 for app in console platform login; do
-  image "$app" deploy/docker/web-release.Dockerfile "$WORK/stage/web/$app" "opngw-$app"
+  image "$app" deploy/docker/web-release.Dockerfile "$WORK/stage/web/$app" "opngw-$app" \
+    --build-arg "SOURCE_REPOSITORY=opngw-$app"
 done
 
+if [[ "$IMAGES_ONLY" == 1 ]]; then
+  step "Pushed the images of opngw $version"
+  exit 0
+fi
 if [[ "$DRY_RUN" == 1 ]]; then
   step "Dry run: nothing pushed; archives in $WORK/dist"
   exit 0
