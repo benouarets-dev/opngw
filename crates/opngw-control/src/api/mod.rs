@@ -8,7 +8,7 @@ mod github;
 mod hosting;
 pub(crate) use config::republish;
 mod cache;
-mod config;
+pub(crate) mod config;
 mod databases;
 mod declarative;
 mod discovery;

@@ -123,6 +123,9 @@ host, DNS-01 through the tenant's DNS provider for a wildcard.
 
 Routes are default-deny like hand-made routes: choose `access: { public: true }` or
 `api_key`, `oauth`, `mtls` or `zero_trust`. WAF, rate limits and the identity header apply as usual.
+`oauth` and `zero_trust` name the tenant's user directory by name (or id). A route whose
+directory the tenant does not have stays offline (the control log names it); the other
+applications and tenants are not affected.
 
 ## 3. Environments
 

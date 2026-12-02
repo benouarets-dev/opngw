@@ -141,7 +141,7 @@ async fn tick(state: &AppState, config: &AcmeConfig, client: &dns::Client) {
 async fn republish(state: &AppState) -> AcmeResult<u64> {
     crate::api::republish(state, None)
         .await
-        .map_err(|_| "cannot publish the configuration".to_owned())
+        .map_err(|e| format!("cannot publish the configuration: {}", e.message()))
 }
 
 async fn account(state: &AppState, config: &AcmeConfig) -> AcmeResult<Account> {

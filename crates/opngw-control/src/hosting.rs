@@ -904,8 +904,14 @@ fn last_problem(workloads: &[Workload], containers: &[ContainerState]) -> Option
 /// Pools and routes of a live deployment: one pool per routed component with the published
 /// addresses of its ready containers (of any version, so the gateway keeps reaching old
 /// containers while new ones take over), and the manifest's routes in the normal route model.
-/// Components without a ready container are left out.
-fn routing(d: &AppDeployment, containers: &[ContainerState]) -> Option<TenantRouting> {
+/// Components without a ready container are left out. Access rules name a user directory by
+/// name (or id); the snapshot knows it by id, so a route whose directory the tenant does not have
+/// is left out instead of failing the configuration of every tenant.
+fn routing(
+    d: &AppDeployment,
+    containers: &[ContainerState],
+    directories: &[crate::gateway::Directory],
+) -> Option<TenantRouting> {
     let manifest = opngw_core::manifest::parse(&d.manifest).ok()?;
     let mut routing = TenantRouting::default();
     for component in &manifest.components {
@@ -946,11 +952,22 @@ fn routing(d: &AppDeployment, containers: &[ContainerState]) -> Option<TenantRou
             },
         });
         for route in &component.routes {
+            let mut access = route.access.clone();
+            if let Err(name) = directory_ids(&mut access, directories) {
+                tracing::error!(
+                    application = %d.application_id,
+                    host = %route.host,
+                    prefix = %route.prefix,
+                    directory = name,
+                    "route left out: the tenant has no such user directory"
+                );
+                continue;
+            }
             let config = serde_json::json!({
                 "host": route.host,
                 "prefix": route.prefix,
                 "pool": pool,
-                "access": route.access,
+                "access": access,
                 "rate_limits": route.rate_limits,
                 "tenant": d.tenant_id.to_string(),
             });
@@ -961,6 +978,29 @@ fn routing(d: &AppDeployment, containers: &[ContainerState]) -> Option<TenantRou
         }
     }
     Some(routing)
+}
+
+/// Replaces the directory names in `access` with the ids the snapshot uses; `Err` names the
+/// directory the tenant does not have.
+fn directory_ids(
+    access: &mut opngw_core::auth::RouteAccess,
+    directories: &[crate::gateway::Directory],
+) -> Result<(), String> {
+    let names = access
+        .oauth
+        .as_mut()
+        .map(|o| &mut o.directory)
+        .into_iter()
+        .chain(access.zero_trust.as_mut().map(|z| &mut z.directory));
+    for name in names {
+        let found = directories
+            .iter()
+            .find(|d| d.id.to_string() == *name)
+            .or_else(|| directories.iter().find(|d| d.name == *name))
+            .ok_or_else(|| name.clone())?;
+        *name = found.id.to_string();
+    }
+    Ok(())
 }
 
 /// Rebuilds the routing of all live deployments and publishes a new snapshot when it changed
@@ -978,7 +1018,12 @@ async fn sync_routing(state: &AppState, published: &mut Option<String>) -> Resul
             .application_containers(d.application_id)
             .await
             .map_err(|e| e.to_string())?;
-        if let Some(routing) = routing(&d, &containers).filter(|r| !r.routes.is_empty()) {
+        let directories = crate::api::config::issuers(state, d.tenant_id)
+            .await
+            .map_err(|e| format!("{e:?}"))?;
+        if let Some(routing) =
+            routing(&d, &containers, &directories).filter(|r| !r.routes.is_empty())
+        {
             let text = serde_json::to_string(&routing).map_err(|e| e.to_string())?;
             rows.push((d.application_id, d.environment.clone(), d.tenant_id, text));
         }
@@ -1000,7 +1045,7 @@ async fn sync_routing(state: &AppState, published: &mut Option<String>) -> Resul
         if published.is_some() || !rows.is_empty() {
             let version = crate::api::republish(state, None)
                 .await
-                .map_err(|e| format!("{e:?}"))?;
+                .map_err(|e| format!("cannot publish the configuration: {}", e.message()))?;
             tracing::info!(
                 version,
                 applications = rows.len(),
@@ -1626,13 +1671,45 @@ environments:
             ..state(api, replica, s)
         };
         let containers = [at(0, "healthy", 32768), at(1, "starting", 32769)];
-        let routing = routing(&deployment, &containers).unwrap();
+        let routing = routing(&deployment, &containers, &[]).unwrap();
         // web has no ready container: left out; db is never routed.
         assert_eq!(routing.pools.len(), 1);
         assert_eq!(routing.pools[0].targets, ["10.0.0.5:32768"]);
         assert_eq!(routing.routes.len(), 1);
         assert_eq!(routing.routes[0].prefix, "/v1");
         assert_eq!(routing.routes[0].tenant, Some(tenant.to_string()));
+    }
+
+    #[test]
+    fn route_directories_become_ids() {
+        let now = crate::clock::now();
+        let directory = |name: &str| crate::gateway::Directory {
+            id: Uuid::now_v7(),
+            tenant_id: Uuid::nil(),
+            name: name.into(),
+            issuer: "https://id.example.com".into(),
+            jwks_uri: "https://id.example.com/oauth2/jwks".into(),
+            audiences: vec![],
+            algorithms: vec!["ES256".into()],
+            introspection: None,
+            updated_at: now,
+        };
+        let directories = [directory("Staff"), directory("Manduo")];
+        let mut access: opngw_core::auth::RouteAccess = serde_json::from_value(
+            serde_json::json!({ "oauth": { "directory": "Manduo", "scopes": ["a:b"] } }),
+        )
+        .unwrap();
+        directory_ids(&mut access, &directories).unwrap();
+        let id = directories[1].id.to_string();
+        assert_eq!(access.oauth.as_ref().unwrap().directory, id);
+        // Already an id: stays.
+        directory_ids(&mut access, &directories).unwrap();
+        assert_eq!(access.oauth.as_ref().unwrap().directory, id);
+        access.oauth.as_mut().unwrap().directory = "Unknown".into();
+        assert_eq!(
+            directory_ids(&mut access, &directories).unwrap_err(),
+            "Unknown"
+        );
     }
 
     #[test]

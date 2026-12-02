@@ -1423,10 +1423,33 @@ fn add_realms(
 }
 
 /// Adds the routing of hosted applications. A host and prefix the tenant configuration (or an
-/// earlier application) already routes stays theirs; the application's routing is left out
-/// instead of failing the whole snapshot.
+/// earlier application) already routes stays theirs, and so do the domains of sign-in pages; an
+/// application whose routing conflicts or names an unknown directory is left out instead of
+/// failing the whole snapshot (and with it every tenant and certificate).
 fn add_applications(snapshot: &mut RoutingSnapshot, input: &SnapshotInput) {
+    let directories: Vec<DirectoryConfig> = snapshot
+        .directories
+        .iter()
+        .cloned()
+        .chain(input.realms.iter().map(RealmRouting::directory))
+        .collect();
     for app in &input.applications {
+        if let Err(err) = validate_access(&app.routes, &[], &directories) {
+            tracing::warn!(error = %err, "application routing left out");
+            continue;
+        }
+        if let Some(route) = app.routes.iter().find(|r| {
+            input
+                .realms
+                .iter()
+                .any(|realm| r.host.as_deref() == Some(realm.domain.as_str()))
+        }) {
+            tracing::warn!(
+                host = route.host.as_deref().unwrap_or_default(),
+                "application route on the domain of sign-in pages; left out"
+            );
+            continue;
+        }
         let taken = app.routes.iter().find(|r| {
             snapshot
                 .routes
@@ -1686,6 +1709,23 @@ mod application_routing_tests {
             .find(|r| r.host.as_deref() == Some("taken.example.com"))
             .unwrap();
         assert_eq!(taken.pool, "tenant-pool");
+    }
+
+    #[test]
+    fn an_application_with_an_unknown_directory_leaves_the_others_alone() {
+        let mut broken = routing("app-a", "a.example.com");
+        broken.routes[0].access = serde_json::from_value(serde_json::json!({
+            "oauth": { "directory": "Manduo", "scopes": ["manduo:api"] }
+        }))
+        .unwrap();
+        let input = SnapshotInput {
+            tenants: vec![routing("tenant-pool", "tenant.example.com")],
+            applications: vec![broken, routing("app-b", "b.example.com")],
+            ..SnapshotInput::default()
+        };
+        let snapshot = merge(1, &input, &LoginUpstream::default()).unwrap();
+        let pools: Vec<&str> = snapshot.pools.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(pools, ["tenant-pool", "app-b"]);
     }
 
     #[test]

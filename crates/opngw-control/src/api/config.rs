@@ -393,7 +393,7 @@ pub(super) async fn check_version(state: &AppState, route: &Route) -> ApiResult<
 }
 
 /// Everything whose tokens routes of the tenant can accept: token issuers and user directories.
-pub(super) async fn issuers(state: &AppState, tenant: Uuid) -> ApiResult<Vec<Directory>> {
+pub(crate) async fn issuers(state: &AppState, tenant: Uuid) -> ApiResult<Vec<Directory>> {
     let mut all = state.config.directories(tenant).await?;
     all.extend(
         state
