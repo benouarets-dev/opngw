@@ -150,7 +150,7 @@ services:
   runner:
     image: ${OPNGW_REGISTRY:-opngw}/agent:${OPNGW_TAG:-local}
     build:
-      context: https://github.com/benouarets-dev/opngw-agent.git#${OPNGW_AGENT_REF:-v0.1.1}
+      context: https://github.com/benouarets-dev/opngw-agent.git#${OPNGW_AGENT_REF:-v0.1.2}
     read_only: true
     restart: unless-stopped
     depends_on: [control, registry, buildkit]
@@ -179,7 +179,7 @@ services:
   storage:
     image: ${OPNGW_REGISTRY:-opngw}/agent:${OPNGW_TAG:-local}
     build:
-      context: https://github.com/benouarets-dev/opngw-agent.git#${OPNGW_AGENT_REF:-v0.1.1}
+      context: https://github.com/benouarets-dev/opngw-agent.git#${OPNGW_AGENT_REF:-v0.1.2}
     command: ["storage"]
     read_only: true
     restart: unless-stopped
@@ -204,7 +204,7 @@ services:
   database:
     image: ${OPNGW_REGISTRY:-opngw}/agent:${OPNGW_TAG:-local}
     build:
-      context: https://github.com/benouarets-dev/opngw-agent.git#${OPNGW_AGENT_REF:-v0.1.1}
+      context: https://github.com/benouarets-dev/opngw-agent.git#${OPNGW_AGENT_REF:-v0.1.2}
     command: ["database"]
     read_only: true
     restart: unless-stopped

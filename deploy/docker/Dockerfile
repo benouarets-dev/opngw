@@ -16,8 +16,10 @@ ARG CARGO_BUILD_JOBS=0
 ENV CARGO_PROFILE_RELEASE_LTO=${CARGO_PROFILE_RELEASE_LTO} \
     CARGO_PROFILE_RELEASE_CODEGEN_UNITS=${CARGO_PROFILE_RELEASE_CODEGEN_UNITS}
 COPY . .
-RUN --mount=type=cache,target=/usr/local/cargo/registry \
-    --mount=type=cache,target=/src/target \
+# Compose builds several images at once: one build at a time per cache (the Cargo registry is
+# shared; each image has a target directory of its own).
+RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
+    --mount=type=cache,target=/src/target,id=opngw-target,sharing=locked \
     # Cargo reads CARGO_BUILD_JOBS (an ARG is in the environment here) and refuses 0: 0 means all cores.
     if [ "$CARGO_BUILD_JOBS" = "0" ]; then unset CARGO_BUILD_JOBS; fi; \
     cargo build --release --locked -p opngw-control -p opngw-gateway -p opngw-edge \
