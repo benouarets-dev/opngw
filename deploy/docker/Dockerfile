@@ -18,8 +18,9 @@ ENV CARGO_PROFILE_RELEASE_LTO=${CARGO_PROFILE_RELEASE_LTO} \
 COPY . .
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/src/target \
-    jobs=""; if [ "$CARGO_BUILD_JOBS" != "0" ]; then jobs="--jobs $CARGO_BUILD_JOBS"; fi; \
-    cargo build --release --locked $jobs -p opngw-control -p opngw-gateway -p opngw-edge \
+    # Cargo reads CARGO_BUILD_JOBS (an ARG is in the environment here) and refuses 0: 0 means all cores.
+    if [ "$CARGO_BUILD_JOBS" = "0" ]; then unset CARGO_BUILD_JOBS; fi; \
+    cargo build --release --locked -p opngw-control -p opngw-gateway -p opngw-edge \
     && mkdir -p /out /dirs/var/lib/opngw /dirs/shared \
     && cp target/release/opngw-control target/release/opngw-gateway target/release/opngw-edge /out/
 
