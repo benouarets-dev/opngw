@@ -1481,3 +1481,29 @@ fn openapi_documents_read_as_json() {
     assert_eq!(document_json("{\"a\": 1}").unwrap()["a"], 1);
     assert!(document_json(&"x".repeat(MAX_OPENAPI_BYTES + 1)).is_err());
 }
+
+#[test]
+fn previews_take_the_settings_of_the_pull_request_environment() {
+    let manifest = parse(SHOP).unwrap();
+    assert_eq!(preview_environment("preview", 12), "preview-pr-12");
+    assert_eq!(preview_of("preview-pr-12"), Some(("preview", 12)));
+    assert_eq!(preview_of("preview-pr-"), None);
+    assert_eq!(preview_of("preview-pr-1x"), None);
+    assert_eq!(preview_of("production"), None);
+    let env = manifest.environment("preview-pr-12").unwrap();
+    assert_eq!(env.name, "preview");
+    assert!(env.overrides.contains_key("web"));
+    // Only the environment with pull_requests takes previews.
+    assert!(manifest.environment("staging-pr-3").is_none());
+    assert_eq!(manifest.environment("staging").unwrap().name, "staging");
+    assert_eq!(manifest.previews().unwrap().name, "preview");
+    assert_eq!(
+        preview_host("shop.example.com", 12).as_deref(),
+        Some("pr-12-shop.example.com")
+    );
+    assert_eq!(preview_host("*.example.com", 12), None);
+    assert_eq!(
+        preview_host(&format!("{}.example.com", "a".repeat(60)), 12),
+        None
+    );
+}

@@ -909,13 +909,26 @@ async fn organization_images(
     })
 }
 
-#[allow(clippy::too_many_lines)]
 async fn start(
     state: &AppStateRef,
     deployer: &Deployer<'_>,
     app: &Application,
     manifest_text: &str,
     input: DeployInput,
+) -> ApiResult<AppDeployment> {
+    start_at(state, deployer, app, manifest_text, input, None).await
+}
+
+/// Validates and stores a deployment built from `reference` of the repository (default: the
+/// source's branch), e.g. a pull request's head for its preview (ADR-0100).
+#[allow(clippy::too_many_lines)]
+pub(super) async fn start_at(
+    state: &AppStateRef,
+    deployer: &Deployer<'_>,
+    app: &Application,
+    manifest_text: &str,
+    input: DeployInput,
+    reference: Option<&str>,
 ) -> ApiResult<AppDeployment> {
     let invalid = |problems: Vec<String>| {
         ApiError::new(
@@ -931,7 +944,7 @@ async fn start(
     let images = organization_images(state, app.tenant_id, images)
         .await?
         .map_err(invalid)?;
-    let documents = super::environments::openapi_documents(state, app, &manifest, None)
+    let documents = super::environments::openapi_documents(state, app, &manifest, reference)
         .await?
         .map_err(invalid)?;
     let tenant = app.tenant_id;
@@ -964,7 +977,7 @@ async fn start(
     let builds = if unbuilt.is_empty() {
         Vec::new()
     } else {
-        builds(state, app, &manifest, &unbuilt, (id, node_id))
+        builds(state, app, &manifest, &unbuilt, (id, node_id), reference)
             .await
             .map_err(invalid)?
     };
@@ -1043,6 +1056,7 @@ async fn builds(
     manifest: &opngw_core::manifest::Manifest,
     unbuilt: &[String],
     (deployment, node): (Uuid, Uuid),
+    reference: Option<&str>,
 ) -> Result<Vec<crate::store::AppBuild>, Vec<String>> {
     let required = || {
         unbuilt
@@ -1053,11 +1067,14 @@ async fn builds(
     let Some(registries) = &state.hosting_config else {
         return Err(required());
     };
-    let Ok(Some(source)) = state.hosting.app_source(app.id).await else {
+    let Ok(Some(mut source)) = state.hosting.app_source(app.id).await else {
         let mut problems = required();
         problems.push("or connect a repository to build them".into());
         return Err(problems);
     };
+    if let Some(reference) = reference {
+        reference.clone_into(&mut source.branch);
+    }
     let tenant = app.tenant_id.simple().to_string();
     let tag = deployment.simple().to_string();
     let now = crate::clock::now();

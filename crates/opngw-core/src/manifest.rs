@@ -1036,6 +1036,58 @@ pub fn parse(text: &str) -> Result<Manifest, Vec<Diagnostic>> {
     }
 }
 
+/// The environment of the preview of pull request `number` (ADR-0100): `<base>-pr-<number>`.
+#[must_use]
+pub fn preview_environment(base: &str, number: u64) -> String {
+    format!("{base}-pr-{number}")
+}
+
+/// The base environment and pull request number of a preview environment's name.
+#[must_use]
+pub fn preview_of(environment: &str) -> Option<(&str, u64)> {
+    let (base, number) = environment.rsplit_once("-pr-")?;
+    if base.is_empty() || number.is_empty() || !number.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    Some((base, number.parse().ok()?))
+}
+
+/// The host of a route in the preview of pull request `number` (ADR-0100): `pr-<n>-` before the
+/// first label (`shop.example.com` → `pr-12-shop.example.com`), so the same wildcard record and
+/// certificate pattern cover every preview. Wildcard hosts have no preview host.
+#[must_use]
+pub fn preview_host(host: &str, number: u64) -> Option<String> {
+    if host.starts_with("*.") {
+        return None;
+    }
+    let candidate = format!("pr-{number}-{host}");
+    let first = candidate.split('.').next()?;
+    (first.len() <= 63).then_some(candidate)
+}
+
+impl Manifest {
+    /// An environment by name; a preview environment (`<base>-pr-<n>`) takes the settings of the
+    /// environment that has `pull_requests: true`.
+    #[must_use]
+    pub fn environment(&self, name: &str) -> Option<&Environment> {
+        self.environments
+            .iter()
+            .find(|e| e.name == name)
+            .or_else(|| {
+                let (base, _) = preview_of(name)?;
+                self.environments
+                    .iter()
+                    .find(|e| e.name == base && e.pull_requests)
+            })
+    }
+
+    /// The environment that takes pull request previews.
+    #[must_use]
+    pub fn previews(&self) -> Option<&Environment> {
+        self.environments.iter().find(|e| e.pull_requests)
+    }
+}
+
 /// Largest OpenAPI document of a component (the gateway's limit).
 pub const MAX_OPENAPI_BYTES: usize = 2 * 1024 * 1024;
 

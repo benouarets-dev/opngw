@@ -246,6 +246,10 @@ pub const EXCLUDED: &[(&str, &str)] = &[
     ),
     ("application_postgres_restores", "set by the import itself"),
     (
+        "application_previews",
+        "pull request previews, deployed again by the next pull request event",
+    ),
+    (
         "postgres_instances",
         "standalone databases run on this installation's runners; not moved yet (ADR-0081)",
     ),

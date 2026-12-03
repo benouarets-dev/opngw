@@ -204,8 +204,8 @@ pub async fn manifest(
         "setup_on_update": true,
         "request_oauth_on_install": true,
         "public": true,
-        "default_permissions": { "contents": "read", "metadata": "read" },
-        "default_events": ["push"],
+        "default_permissions": { "contents": "read", "metadata": "read", "pull_requests": "read" },
+        "default_events": ["push", "pull_request"],
     });
     let web = state
         .hosting_config
@@ -780,6 +780,15 @@ pub async fn webhook(
                     .take(64)
                     .collect::<String>();
                 super::hosting::deploy_push(&state, repository, branch, &delivery).await?;
+            }
+        }
+        "pull_request" => {
+            if let Some(pr) = super::environments::PullRequest::from_event(&event) {
+                let delivery = header("x-github-delivery")
+                    .chars()
+                    .take(64)
+                    .collect::<String>();
+                super::environments::pull_request(&state, &pr, &delivery).await?;
             }
         }
         "installation" if event["action"] == "deleted" => {

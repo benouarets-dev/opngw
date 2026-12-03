@@ -26,7 +26,7 @@
 | [M15 – Infrastructure providers & internal DNS](#m15--infrastructure-providers--internal-dns) | 🟡 in progress (4/14) |
 | [M16 – Kubernetes](#m16--kubernetes) | ⚪ not started (0/5) |
 | [M17 – User directory](#m17--user-directory) | 🟢 done (20/20) |
-| [M18 – Application hosting](#m18--application-hosting) | 🟡 in progress (8/24) |
+| [M18 – Application hosting](#m18--application-hosting) | 🟡 in progress (10/24) |
 | [M19 – Data services](#m19--data-services) | 🟡 in progress (6/12) |
 | [M20 – Enterprise SSO for applications](#m20--enterprise-sso-for-applications) | ⚪ not started (0/7) |
 | [M21 – Usage & billing](#m21--usage--billing) | ⚪ not started (0/7) |
@@ -466,14 +466,14 @@ after M9, ahead of M10–M16 (first application: Manduo).
 Run applications on opngw, similar to Coolify or Dokploy (PLAN §6.9); builds on M15 (agent, internal
 DNS) and, for Kubernetes, M16.
 
-- [ ] "Connect GitHub": GitHub App per installation, repository selection, signed push/PR webhooks,
+- [x] "Connect GitHub": GitHub App per installation, repository selection, signed push/PR webhooks,
   short-lived clone tokens (GitLab, Gitea/Forgejo and plain Git later)
   - [x] GitHub App from the manifest flow, installations bound per tenant after OAuth proof,
     repository picker, installation tokens for manifests and builds, signed push webhooks with
     automatic deployment (ADR-0059)
   - [x] Connections per organization (all its tenants) and per person (their tenants), repository
     picker grouped by source, app created under a GitHub organization (ADR-0084)
-  - [ ] Pull-request webhooks for preview environments
+  - [x] Pull-request webhooks for preview environments (ADR-0100)
 - [x] `opngw.yaml` schema (versioned, validated with positions): services, build or image, ports,
   replicas, resources, health checks, volumes, environment, secret references; one file can
   declare several independently built components from one repository, with explicit build
@@ -574,11 +574,12 @@ DNS) and, for Kubernetes, M16.
   - [x] Generated secrets, computed templates and asked inputs/variables in `opngw.yaml`
     (ADR-0055), built-in `${OPNGW_IDENTITY_AUDIENCE}`
   (ADR-0054, `opngw app secret set`)
-- [ ] Environments: production from the default branch, previews per pull request with own hostnames
+- [x] Environments: production from the default branch, previews per pull request with own hostnames
   - [x] Environments by branch; a push to the default branch deploys production
     (`api::hosting::deploy_push`, ADR-0054)
-  - [ ] Previews per pull request with own hostnames (manifest `pull_requests: true` exists;
-    no `pull_request` webhook handling yet)
+  - [x] Previews per pull request with own hostnames: `<env>-pr-<n>` on `pr-<n>-<host>`, deployed
+    from the head on pull request events, removed on close; no forks; not yet for apps with
+    buckets, SQLite or sign-in resources (ADR-0100)
 - [x] Rolling updates gated by health checks, rollback by image digest, deploy history in the audit log
   (release step, drain, `opngw app deploy --wait`, [guide](https://developers.opngw.com/developers/applications/deployments))
 - [ ] Build and runtime logs and metrics streamed to the console
@@ -586,7 +587,7 @@ DNS) and, for Kubernetes, M16.
   - [x] Deployments with status and containers, deploy with image digests, rollback, secrets
   - [x] Repository connection (import, token), builds with status and log tail
   - [x] Runtime logs on request (from the runner, not stored)
-  - [ ] Environments view
+  - [x] Environments view (environments and open previews with URLs and deployments, replicas)
   - [x] Hosting-first console in the spirit of Coolify, Dokploy and Cloudflare Workers:
     applications first (cards with status, domains, last deployment), application tabs
     (overview, deployments, logs, variables & secrets, domains, settings); APIs and routes move

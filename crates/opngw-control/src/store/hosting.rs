@@ -126,6 +126,53 @@ pub struct BuildSpec {
     pub image: String,
 }
 
+/// The preview of one open pull request (ADR-0100).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppPreview {
+    pub application_id: Uuid,
+    pub number: u64,
+    /// `<base>-pr-<number>`.
+    pub environment: String,
+    /// Head branch of the pull request.
+    pub branch: String,
+    /// Head commit at the last update.
+    pub sha: String,
+    pub title: String,
+    /// The pull request on GitHub.
+    pub url: String,
+    pub created_at: OffsetDateTime,
+    pub updated_at: OffsetDateTime,
+}
+
+#[derive(FromRow)]
+struct PreviewRow {
+    application_id: String,
+    number: i64,
+    environment: String,
+    branch: String,
+    sha: String,
+    title: String,
+    url: String,
+    created_at: String,
+    updated_at: String,
+}
+
+impl PreviewRow {
+    fn into_preview(self) -> StoreResult<AppPreview> {
+        Ok(AppPreview {
+            application_id: uuid(&self.application_id)?,
+            number: u64::try_from(self.number).unwrap_or(0),
+            environment: self.environment,
+            branch: self.branch,
+            sha: self.sha,
+            title: self.title,
+            url: self.url,
+            created_at: ts(&self.created_at)?,
+            updated_at: ts(&self.updated_at)?,
+        })
+    }
+}
+
 /// One image build of one component for one deployment.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AppBuild {
@@ -315,6 +362,18 @@ pub trait HostingStore: Send + Sync + std::fmt::Debug {
     ) -> StoreResult<()>;
     /// Replaces the services of a deployment (a replica change of the live version).
     async fn set_deployment_services(&self, id: Uuid, services: &[Workload]) -> StoreResult<bool>;
+    /// Open pull request previews of an application (ADR-0100), newest number first.
+    async fn app_previews(&self, application: Uuid) -> StoreResult<Vec<AppPreview>>;
+    /// Records a preview or its new head.
+    async fn upsert_app_preview(&self, preview: &AppPreview, audit: AuditEntry) -> StoreResult<()>;
+    /// Removes an environment: its deployments are superseded; its secrets, variables, replica
+    /// overrides and preview record are deleted. Returns the runners its deployments ran on.
+    async fn retire_environment(
+        &self,
+        application: Uuid,
+        environment: &str,
+        audit: AuditEntry,
+    ) -> StoreResult<Vec<Uuid>>;
 }
 
 #[derive(FromRow)]
@@ -1120,5 +1179,82 @@ impl HostingStore for SqliteStore {
         .execute(&self.pool)
         .await?;
         Ok(result.rows_affected() > 0)
+    }
+
+    async fn app_previews(&self, application: Uuid) -> StoreResult<Vec<AppPreview>> {
+        let rows: Vec<PreviewRow> = sqlx::query_as(
+            "SELECT application_id, number, environment, branch, sha, title, url, created_at, \
+             updated_at FROM application_previews WHERE application_id = ? ORDER BY number DESC",
+        )
+        .bind(application.to_string())
+        .fetch_all(&self.pool)
+        .await?;
+        rows.into_iter().map(PreviewRow::into_preview).collect()
+    }
+
+    async fn upsert_app_preview(&self, p: &AppPreview, audit: AuditEntry) -> StoreResult<()> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        sqlx::query(
+            "INSERT INTO application_previews (application_id, number, environment, branch, sha, \
+             title, url, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) \
+             ON CONFLICT (application_id, number) DO UPDATE SET branch = excluded.branch, \
+             sha = excluded.sha, title = excluded.title, url = excluded.url, \
+             updated_at = excluded.updated_at",
+        )
+        .bind(p.application_id.to_string())
+        .bind(i64::try_from(p.number).unwrap_or(i64::MAX))
+        .bind(&p.environment)
+        .bind(&p.branch)
+        .bind(&p.sha)
+        .bind(&p.title)
+        .bind(&p.url)
+        .bind(clock::format(p.created_at))
+        .bind(clock::format(p.updated_at))
+        .execute(&mut *tx)
+        .await?;
+        append_audit(&mut tx, audit).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn retire_environment(
+        &self,
+        application: Uuid,
+        environment: &str,
+        audit: AuditEntry,
+    ) -> StoreResult<Vec<Uuid>> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let nodes: Vec<String> = sqlx::query_scalar(
+            "SELECT DISTINCT node_id FROM application_deployments \
+             WHERE application_id = ? AND environment = ?",
+        )
+        .bind(application.to_string())
+        .bind(environment)
+        .fetch_all(&mut *tx)
+        .await?;
+        sqlx::query(
+            "UPDATE application_deployments SET status = 'superseded', updated_at = ? \
+             WHERE application_id = ? AND environment = ? AND status != 'superseded'",
+        )
+        .bind(clock::format(clock::now()))
+        .bind(application.to_string())
+        .bind(environment)
+        .execute(&mut *tx)
+        .await?;
+        for statement in [
+            "DELETE FROM application_secrets WHERE application_id = ? AND environment = ?",
+            "DELETE FROM application_variables WHERE application_id = ? AND environment = ?",
+            "DELETE FROM application_replicas WHERE application_id = ? AND environment = ?",
+            "DELETE FROM application_previews WHERE application_id = ? AND environment = ?",
+        ] {
+            sqlx::query(statement)
+                .bind(application.to_string())
+                .bind(environment)
+                .execute(&mut *tx)
+                .await?;
+        }
+        append_audit(&mut tx, audit).await?;
+        tx.commit().await?;
+        nodes.iter().map(|n| uuid(n)).collect()
     }
 }

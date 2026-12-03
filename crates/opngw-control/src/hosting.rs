@@ -597,7 +597,7 @@ pub fn workloads(
     secrets: &BTreeMap<String, OffsetDateTime>,
     variables: &BTreeMap<String, String>,
 ) -> Result<(Vec<Workload>, Vec<Workload>), Vec<String>> {
-    let Some(env) = manifest.environments.iter().find(|e| e.name == environment) else {
+    let Some(env) = manifest.environment(environment) else {
         return Err(vec![format!(
             "no environment {environment:?} in the manifest"
         )]);
@@ -1001,6 +1001,7 @@ fn routing(
 ) -> Option<TenantRouting> {
     let manifest = opngw_core::manifest::parse(&d.manifest).ok()?;
     let mut routing = TenantRouting::default();
+    let preview = opngw_core::manifest::preview_of(&d.environment).map(|(_, number)| number);
     for component in &manifest.components {
         if component.routes.is_empty() || component.protocol == Protocol::Tcp {
             continue;
@@ -1051,6 +1052,14 @@ fn routing(
             wake: sleeps.is_some(),
         });
         for route in &component.routes {
+            // A preview serves its routes on hosts of its own (ADR-0100).
+            let host = match preview {
+                Some(number) => match opngw_core::manifest::preview_host(&route.host, number) {
+                    Some(host) => host,
+                    None => continue,
+                },
+                None => route.host.clone(),
+            };
             let mut access = route.access.clone();
             if let Err(name) = directory_ids(&mut access, directories) {
                 tracing::error!(
@@ -1063,7 +1072,7 @@ fn routing(
                 continue;
             }
             let config = serde_json::json!({
-                "host": route.host,
+                "host": host,
                 "prefix": route.prefix,
                 "pool": pool,
                 "access": access,
@@ -1291,8 +1300,15 @@ async fn application_hosts(state: &AppState) -> Result<BTreeSet<(Uuid, String)>,
             if component.protocol == Protocol::Tcp {
                 continue;
             }
+            let preview = opngw_core::manifest::preview_of(&d.environment).map(|(_, n)| n);
             for route in &component.routes {
-                wanted.insert((d.tenant_id, route.host.clone()));
+                let host = match preview {
+                    Some(number) => opngw_core::manifest::preview_host(&route.host, number),
+                    None => Some(route.host.clone()),
+                };
+                if let Some(host) = host {
+                    wanted.insert((d.tenant_id, host));
+                }
             }
         }
     }
@@ -2078,6 +2094,69 @@ environments:
         );
         // The whole routing still passes the gateway's checks.
         opngw_core::config::validate_routing(&routing.pools, &mut routing.routes).unwrap();
+    }
+
+    #[test]
+    fn previews_route_their_own_hosts() {
+        let text = format!("{MANDUO}  preview:\n    pull_requests: true\n");
+        let manifest = opngw_core::manifest::parse(&text).unwrap();
+        let requested = BTreeMap::from([
+            (
+                "api".to_owned(),
+                format!("ghcr.io/acme/manduo{}", digest('a')),
+            ),
+            (
+                "web".to_owned(),
+                format!("ghcr.io/acme/manduo-web{}", digest('b')),
+            ),
+        ]);
+        let images = images(&manifest, &requested).unwrap();
+        let (tenant, app) = (Uuid::now_v7(), Uuid::now_v7());
+        let now = crate::clock::now();
+        let secrets = BTreeMap::from([
+            ("db-password".to_owned(), now),
+            ("database-url".to_owned(), now),
+        ]);
+        let environment = opngw_core::manifest::preview_environment("preview", 7);
+        let (releases, services) = workloads(
+            tenant,
+            app,
+            &manifest,
+            &environment,
+            &images,
+            &secrets,
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        assert!(services.iter().all(|w| w.environment == environment));
+        let api = services.iter().find(|w| w.component == "api").unwrap();
+        // The preview environment has no override: one replica, not production's two.
+        assert_eq!(api.replicas, 1);
+        let containers = [ContainerState {
+            address: Some("10.0.0.5:32768".into()),
+            ..state(api, 0, "healthy")
+        }];
+        let deployment = AppDeployment {
+            id: Uuid::now_v7(),
+            tenant_id: tenant,
+            application_id: app,
+            environment,
+            manifest: text,
+            images,
+            releases,
+            services: services.clone(),
+            node_id: Uuid::nil(),
+            status: DeploymentStatus::Succeeded,
+            message: None,
+            created_by: None,
+            created_at: now,
+            updated_at: now,
+        };
+        let routing = routing(&deployment, &containers, &[], None).unwrap();
+        assert_eq!(
+            routing.routes[0].host.as_deref(),
+            Some("pr-7-manduo.example.com")
+        );
     }
 
     #[test]

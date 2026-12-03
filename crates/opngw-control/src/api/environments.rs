@@ -1,5 +1,6 @@
-//! Environments of hosted applications (M18): replicas changed without a commit and the
-//! OpenAPI documents of `api` components (ADR-0082).
+//! Environments of hosted applications (M18): the environments view, pull request previews
+//! (ADR-0100), replicas changed without a commit and the OpenAPI documents of `api` components
+//! (ADR-0082).
 
 use std::collections::BTreeMap;
 
@@ -7,15 +8,16 @@ use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::routing::get;
 use axum::{Json, Router};
-use opngw_core::manifest::{ComponentKind, Manifest};
+use opngw_core::manifest::{ComponentKind, Manifest, ResourceKind, SecretSource};
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 use uuid::Uuid;
 
 use super::config::{audit, tenant_scope};
 use super::{ApiError, ApiResult, AppStateRef, Authed};
+use crate::audit::AuditEntry;
 use crate::domain::Permission;
-use crate::store::{AppSource, Application};
+use crate::store::{AppPreview, AppSource, Application};
 
 pub(super) fn routes() -> Router<AppStateRef> {
     Router::new()
@@ -26,6 +28,14 @@ pub(super) fn routes() -> Router<AppStateRef> {
         .route(
             "/tenants/{tenant}/applications/{id}/environments/{environment}/openapi/{component}",
             get(openapi),
+        )
+        .route(
+            "/tenants/{tenant}/applications/{id}/environments",
+            get(environments),
+        )
+        .route(
+            "/tenants/{tenant}/applications/{id}/previews/{number}",
+            axum::routing::delete(delete_preview),
         )
 }
 
@@ -398,4 +408,503 @@ async fn apply_live(
         state.runner_hub.notify();
     }
     Ok(())
+}
+
+/// A pull request event from GitHub, as far as previews need it.
+#[derive(Debug)]
+pub(super) struct PullRequest<'a> {
+    pub action: &'a str,
+    pub number: u64,
+    /// HTML URL of the base repository.
+    pub repository: &'a str,
+    pub base: &'a str,
+    pub head: &'a str,
+    pub sha: &'a str,
+    pub title: &'a str,
+    pub url: &'a str,
+    /// The head lives in another repository (a fork): never deployed, its code would get the
+    /// environment's secrets.
+    pub fork: bool,
+}
+
+impl<'a> PullRequest<'a> {
+    pub(super) fn from_event(event: &'a serde_json::Value) -> Option<Self> {
+        let pr = &event["pull_request"];
+        let base_repo = pr["base"]["repo"]["full_name"].as_str()?;
+        Some(Self {
+            action: event["action"].as_str()?,
+            number: event["number"].as_u64().or_else(|| pr["number"].as_u64())?,
+            repository: event["repository"]["html_url"].as_str()?,
+            base: pr["base"]["ref"].as_str()?,
+            head: pr["head"]["ref"].as_str()?,
+            sha: pr["head"]["sha"].as_str().unwrap_or_default(),
+            title: pr["title"].as_str().unwrap_or_default(),
+            url: pr["html_url"].as_str().unwrap_or_default(),
+            fork: pr["head"]["repo"]["full_name"].as_str() != Some(base_repo),
+        })
+    }
+}
+
+/// Resources a preview cannot have yet: they would be created per pull request and outlive it
+/// (database branching is M31).
+fn preview_blocker(manifest: &Manifest) -> Option<String> {
+    manifest.resources.iter().find_map(|(name, spec)| {
+        let own = spec.provider == opngw_core::manifest::ResourceProvider::Opngw;
+        let blocked = matches!(
+            spec.kind,
+            ResourceKind::Bucket | ResourceKind::Sqlite | ResourceKind::Oidc
+        );
+        (own && blocked).then(|| {
+            format!(
+                "resource {name} ({}) is not available in previews yet",
+                format!("{:?}", spec.kind).to_lowercase()
+            )
+        })
+    })
+}
+
+/// Handles a pull request event: opened, reopened and synchronized pull requests deploy their
+/// preview, closed ones remove it (ADR-0100). Applications follow when their source has
+/// automatic deployment for the repository and the pull request's base branch, and their
+/// manifest has an environment with `pull_requests: true`.
+pub(super) async fn pull_request(
+    state: &AppStateRef,
+    pr: &PullRequest<'_>,
+    delivery: &str,
+) -> ApiResult<()> {
+    for (tenant, source) in state
+        .hosting
+        .auto_deploy_sources(pr.repository, pr.base)
+        .await?
+    {
+        let Some(app) = state
+            .applications
+            .application(tenant, source.application_id)
+            .await?
+        else {
+            continue;
+        };
+        let result = match pr.action {
+            "opened" | "reopened" | "synchronize" if !pr.fork => {
+                deploy_preview(state, &app, &source, pr, delivery).await
+            }
+            "closed" => {
+                let entry = delivery_audit(
+                    app.tenant_id,
+                    "application.preview.remove",
+                    app.id,
+                    delivery,
+                );
+                remove_preview(state, &app, pr.number, entry)
+                    .await
+                    .map(|_| ())
+            }
+            _ => Ok(()),
+        };
+        if let Err(err) = result {
+            tracing::warn!(application = %app.id, pull_request = pr.number, error = ?err, "preview not updated");
+        }
+    }
+    Ok(())
+}
+
+/// The audit entry of a change made by a GitHub delivery.
+fn delivery_audit(tenant: Uuid, action: &'static str, app: Uuid, delivery: &str) -> AuditEntry {
+    AuditEntry::new(None, action, format!("application:{app}"))
+        .tenant(tenant)
+        .before(serde_json::json!({ "github_delivery": delivery }))
+}
+
+/// Gives a preview the asked secrets and variables of its base environment that it does not
+/// have yet; generated secrets, templates and resources are its own.
+async fn copy_inputs(
+    state: &AppStateRef,
+    app: &Application,
+    manifest: &Manifest,
+    (base, preview): (&str, &str),
+    delivery: &str,
+) -> ApiResult<()> {
+    let wanted: std::collections::BTreeSet<String> = crate::hosting::referenced(manifest)
+        .into_iter()
+        .chain(
+            manifest
+                .secrets
+                .iter()
+                .filter(|(_, s)| s.source == SecretSource::Input)
+                .map(|(n, _)| n.clone()),
+        )
+        .collect();
+    let secrets = state.hosting.app_secrets(app.id).await?;
+    let has = |env: &str, name: &str| {
+        secrets
+            .iter()
+            .any(|s| s.environment == env && s.name == name)
+    };
+    let copy: Vec<&String> = wanted
+        .iter()
+        .filter(|n| has(base, n) && !has(preview, n))
+        .collect();
+    if !copy.is_empty() {
+        let vault = state
+            .vault
+            .as_ref()
+            .ok_or_else(|| ApiError::unavailable("the vault is not configured"))?;
+        for name in copy {
+            let value = crate::hosting::open_stored(state, vault, app.id, base, name)
+                .await
+                .map_err(|e| ApiError::internal(&format!("{e:?}")))?;
+            let entry = delivery_audit(app.tenant_id, "application.secret.set", app.id, delivery);
+            crate::hosting::store_secret(state, vault, (app.id, preview, name), &value, entry)
+                .await
+                .map_err(|e| ApiError::internal(&format!("{e:?}")))?;
+        }
+    }
+    let variables = state.hosting.app_variables(app.id).await?;
+    for (env, name, value) in &variables {
+        if env != base || variables.iter().any(|(e, n, _)| e == preview && n == name) {
+            continue;
+        }
+        let entry = delivery_audit(app.tenant_id, "application.variable.set", app.id, delivery);
+        state
+            .hosting
+            .set_app_variable(app.id, preview, name, value, entry)
+            .await?;
+    }
+    Ok(())
+}
+
+async fn deploy_preview(
+    state: &AppStateRef,
+    app: &Application,
+    source: &AppSource,
+    pr: &PullRequest<'_>,
+    delivery: &str,
+) -> ApiResult<()> {
+    let path = source.path.trim_matches('/');
+    let file = if path.is_empty() {
+        "opngw.yaml".to_owned()
+    } else {
+        format!("{path}/opngw.yaml")
+    };
+    let text = repository_file(state, source, pr.head, &file)
+        .await?
+        .ok_or_else(|| {
+            ApiError::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "no_manifest",
+                format!("{file} not found on {}", pr.head),
+            )
+        })?;
+    let manifest = opngw_core::manifest::parse(&text).map_err(|problems| {
+        let lines: Vec<String> = problems.iter().map(ToString::to_string).collect();
+        ApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid_manifest",
+            lines.join("\n"),
+        )
+    })?;
+    let Some(base) = manifest.previews() else {
+        return Ok(());
+    };
+    if let Some(problem) = preview_blocker(&manifest) {
+        return Err(ApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "preview_unsupported",
+            problem,
+        ));
+    }
+    let environment = opngw_core::manifest::preview_environment(&base.name, pr.number);
+    copy_inputs(state, app, &manifest, (&base.name, &environment), delivery).await?;
+    let now = crate::clock::now();
+    let created_at = state
+        .hosting
+        .app_previews(app.id)
+        .await?
+        .into_iter()
+        .find(|p| p.number == pr.number)
+        .map_or(now, |p| p.created_at);
+    let preview = AppPreview {
+        application_id: app.id,
+        number: pr.number,
+        environment: environment.clone(),
+        branch: pr.head.to_owned(),
+        sha: pr.sha.chars().take(64).collect(),
+        title: pr.title.chars().take(200).collect(),
+        url: pr.url.chars().take(400).collect(),
+        created_at,
+        updated_at: now,
+    };
+    let entry = delivery_audit(app.tenant_id, "application.preview.set", app.id, delivery)
+        .after(serde_json::json!({ "number": pr.number, "branch": pr.head, "sha": pr.sha }));
+    state.hosting.upsert_app_preview(&preview, entry).await?;
+    let deployer = super::hosting::Deployer::Push { delivery };
+    let input = super::hosting::DeployInput {
+        environment,
+        images: BTreeMap::new(),
+    };
+    let d = super::hosting::start_at(state, &deployer, app, &text, input, Some(pr.head)).await?;
+    tracing::info!(application = %app.id, deployment = %d.id, pull_request = pr.number, "preview deployed");
+    Ok(())
+}
+
+/// Removes the preview of a pull request: its containers stop, its routes, secrets and
+/// variables go (ADR-0100).
+async fn remove_preview(
+    state: &AppStateRef,
+    app: &Application,
+    number: u64,
+    entry: AuditEntry,
+) -> ApiResult<bool> {
+    let Some(preview) = state
+        .hosting
+        .app_previews(app.id)
+        .await?
+        .into_iter()
+        .find(|p| p.number == number)
+    else {
+        return Ok(false);
+    };
+    let entry =
+        entry.after(serde_json::json!({ "number": number, "environment": preview.environment }));
+    let nodes = state
+        .hosting
+        .retire_environment(app.id, &preview.environment, entry)
+        .await?;
+    for node in nodes {
+        state
+            .runners
+            .assign(node, app.tenant_id, app.id, &preview.environment, &[])
+            .await?;
+    }
+    state.runner_hub.notify();
+    Ok(true)
+}
+
+/// The pull request of a preview.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct PullRequestView {
+    pub number: u64,
+    pub title: String,
+    pub url: String,
+    pub sha: String,
+}
+
+/// The newest deployment of an environment.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct EnvironmentDeployment {
+    pub id: Uuid,
+    /// `building`, `pending`, `releasing`, `rolling_out`, `succeeded`, `failed` or `superseded`.
+    pub status: &'static str,
+    pub message: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+/// One environment of an application.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct EnvironmentView {
+    pub name: String,
+    /// `production` (the default branch), `branch`, `previews` (takes pull requests) or
+    /// `preview` (one pull request).
+    pub kind: &'static str,
+    /// Branch that deploys here (for a preview: the pull request's head).
+    pub branch: Option<String>,
+    pub pull_request: Option<PullRequestView>,
+    /// Public addresses of its routes (`https://host/prefix`).
+    pub urls: Vec<String>,
+    /// The newest deployment.
+    pub deployment: Option<EnvironmentDeployment>,
+    /// The deployment that serves traffic.
+    pub live: Option<Uuid>,
+}
+
+/// Public addresses of the manifest's routes in `environment`.
+fn urls(manifest: &Manifest, environment: &str) -> Vec<String> {
+    let preview = opngw_core::manifest::preview_of(environment).map(|(_, n)| n);
+    let mut urls: Vec<String> = manifest
+        .components
+        .iter()
+        .flat_map(|c| &c.routes)
+        .filter_map(|r| {
+            let host = match preview {
+                Some(n) => opngw_core::manifest::preview_host(&r.host, n)?,
+                None if r.host.starts_with("*.") => return None,
+                None => r.host.clone(),
+            };
+            let prefix = if r.prefix == "/" {
+                ""
+            } else {
+                r.prefix.as_str()
+            };
+            Some(format!("https://{host}{prefix}"))
+        })
+        .collect();
+    urls.sort();
+    urls.dedup();
+    urls
+}
+
+/// The application's environments: those of the manifest and one per open pull request, with
+/// their addresses and newest deployment.
+#[utoipa::path(get, path = "/api/v1/tenants/{tenant}/applications/{id}/environments",
+    tag = "applications", params(("tenant" = Uuid, Path), ("id" = Uuid, Path)),
+    responses((status = 200, body = [EnvironmentView])))]
+pub async fn environments(
+    State(state): State<AppStateRef>,
+    authed: Authed,
+    Path((tenant, id)): Path<(Uuid, Uuid)>,
+) -> ApiResult<Json<Vec<EnvironmentView>>> {
+    tenant_scope(&state, &authed, tenant).await?;
+    let app = application(&state, tenant, id).await?;
+    let manifest = parsed(&app)?;
+    let default_branch = state.hosting.app_source(id).await?.map(|s| s.branch);
+    let (deployments, _) = state.hosting.app_deployments(id, 0, 500).await?;
+    let newest = |env: &str| deployments.iter().find(|d| d.environment == env);
+    let live = |env: &str| {
+        deployments
+            .iter()
+            .find(|d| d.environment == env && d.status == crate::store::DeploymentStatus::Succeeded)
+            .map(|d| d.id)
+    };
+    let deployment = |env: &str| {
+        newest(env).map(|d| EnvironmentDeployment {
+            id: d.id,
+            status: d.status.as_str(),
+            message: d.message.clone(),
+            created_at: crate::clock::format(d.created_at),
+            updated_at: crate::clock::format(d.updated_at),
+        })
+    };
+    let mut views: Vec<EnvironmentView> = manifest
+        .environments
+        .iter()
+        .map(|e| EnvironmentView {
+            name: e.name.clone(),
+            kind: match (&e.branch, e.pull_requests) {
+                (_, true) => "previews",
+                (Some(_), false) => "branch",
+                (None, false) => "production",
+            },
+            branch: e
+                .branch
+                .clone()
+                .or_else(|| (!e.pull_requests).then(|| default_branch.clone()).flatten()),
+            pull_request: None,
+            urls: if e.pull_requests {
+                Vec::new()
+            } else {
+                urls(&manifest, &e.name)
+            },
+            deployment: deployment(&e.name),
+            live: live(&e.name),
+        })
+        .collect();
+    for p in state.hosting.app_previews(id).await? {
+        // A preview runs its pull request's manifest.
+        let own =
+            newest(&p.environment).and_then(|d| opngw_core::manifest::parse(&d.manifest).ok());
+        views.push(EnvironmentView {
+            urls: urls(own.as_ref().unwrap_or(&manifest), &p.environment),
+            deployment: deployment(&p.environment),
+            live: live(&p.environment),
+            name: p.environment,
+            kind: "preview",
+            branch: Some(p.branch),
+            pull_request: Some(PullRequestView {
+                number: p.number,
+                title: p.title,
+                url: p.url,
+                sha: p.sha,
+            }),
+        });
+    }
+    Ok(Json(views))
+}
+
+/// Removes the preview of a pull request by hand (it also goes when the pull request closes).
+#[utoipa::path(delete, path = "/api/v1/tenants/{tenant}/applications/{id}/previews/{number}",
+    tag = "applications",
+    params(("tenant" = Uuid, Path), ("id" = Uuid, Path), ("number" = u64, Path)),
+    responses((status = 204)))]
+pub async fn delete_preview(
+    State(state): State<AppStateRef>,
+    authed: Authed,
+    Path((tenant, id, number)): Path<(Uuid, Uuid, u64)>,
+) -> ApiResult<StatusCode> {
+    let (org, scope) = tenant_scope(&state, &authed, tenant).await?;
+    authed.require(Permission::ConfigDeploy, scope)?;
+    let app = application(&state, tenant, id).await?;
+    let entry = audit(
+        &authed,
+        org,
+        tenant,
+        "application.preview.remove",
+        format!("application:{id}"),
+    );
+    if remove_preview(&state, &app, number, entry).await? {
+        Ok(StatusCode::NO_CONTENT)
+    } else {
+        Err(ApiError::not_found())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pull_request_events_name_head_base_and_forks() {
+        let event = serde_json::json!({
+            "action": "synchronize",
+            "number": 42,
+            "repository": { "html_url": "https://github.com/acme/shop" },
+            "pull_request": {
+                "title": "New checkout",
+                "html_url": "https://github.com/acme/shop/pull/42",
+                "base": { "ref": "main", "repo": { "full_name": "acme/shop" } },
+                "head": { "ref": "checkout", "sha": "abc123", "repo": { "full_name": "acme/shop" } },
+            },
+        });
+        let pr = PullRequest::from_event(&event).unwrap();
+        assert_eq!(
+            (pr.number, pr.base, pr.head, pr.sha),
+            (42, "main", "checkout", "abc123")
+        );
+        assert!(!pr.fork);
+        let mut fork = event.clone();
+        fork["pull_request"]["head"]["repo"]["full_name"] = "mallory/shop".into();
+        assert!(PullRequest::from_event(&fork).unwrap().fork);
+        assert!(PullRequest::from_event(&serde_json::json!({ "action": "opened" })).is_none());
+    }
+
+    #[test]
+    fn previews_refuse_resources_that_would_outlive_them() {
+        let base = "version: 1\nname: shop\ncomponents:\n  web:\n    kind: application\n    image: nginx@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n    port: 80\n";
+        let plain = opngw_core::manifest::parse(base).unwrap();
+        assert!(preview_blocker(&plain).is_none());
+        let bucket = opngw_core::manifest::parse(&format!(
+            "{base}resources:\n  files: {{ kind: bucket }}\n"
+        ))
+        .unwrap();
+        assert!(preview_blocker(&bucket).unwrap().contains("files"));
+    }
+
+    #[test]
+    fn preview_urls_use_their_own_hosts() {
+        let manifest = opngw_core::manifest::parse(
+            "version: 1\nname: shop\ncomponents:\n  web:\n    kind: application\n    image: nginx@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n    port: 80\n    routes:\n      - { host: shop.example.com, access: { public: true } }\n      - { host: shop.example.com, prefix: /api, access: { public: true } }\n      - { host: '*.shop.example.com', access: { public: true } }\n",
+        )
+        .unwrap();
+        assert_eq!(
+            urls(&manifest, "production"),
+            ["https://shop.example.com", "https://shop.example.com/api"]
+        );
+        assert_eq!(
+            urls(&manifest, "preview-pr-3"),
+            [
+                "https://pr-3-shop.example.com",
+                "https://pr-3-shop.example.com/api"
+            ]
+        );
+    }
 }

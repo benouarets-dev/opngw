@@ -77,7 +77,8 @@ pub use acme_server::{AcmeServerStore, EabKey, Identifier, ServerAccount, Server
 pub use config::{ConfigStore, SnapshotBuilder};
 pub use github::{GitHubApp, GitHubInstallation, GitHubStore, InstallationOwner};
 pub use hosting::{
-    AppBuild, AppDeployment, AppSecret, AppSource, BuildSpec, DeploymentStatus, HostingStore,
+    AppBuild, AppDeployment, AppPreview, AppSecret, AppSource, BuildSpec, DeploymentStatus,
+    HostingStore,
 };
 pub use infrastructure::InfrastructureStore;
 pub use pki::{PkiStore, StoredCa, StoredCert};
