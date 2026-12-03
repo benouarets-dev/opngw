@@ -72,6 +72,58 @@ pub struct ControlConfig {
     /// Image registries of the organizations (ADR-0077): an authenticating proxy in front of the
     /// internal registry; without it there is none.
     pub registry: Option<RegistryConfig>,
+    /// Push notifications to the mobile app (ADR-0078).
+    #[serde(default)]
+    pub push: PushConfig,
+}
+
+/// Push notifications to the mobile app through the Expo push service (ADR-0078).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct PushConfig {
+    /// Whether notifications are sent at all.
+    pub enabled: bool,
+    /// The push service's send endpoint.
+    pub endpoint: Url,
+    /// File with an access token of the push service (Expo "enhanced security"), if required.
+    pub access_token_file: Option<PathBuf>,
+    /// Environment variable with that access token.
+    pub access_token_env: Option<String>,
+}
+
+impl Default for PushConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            #[allow(clippy::expect_used)] // a constant URL
+            endpoint: Url::parse("https://exp.host/--/api/v2/push/send").expect("valid URL"),
+            access_token_file: None,
+            access_token_env: None,
+        }
+    }
+}
+
+impl PushConfig {
+    /// The access token of the push service, if one is configured.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if both or an unreadable source are set.
+    pub fn access_token(&self) -> Result<Option<String>, String> {
+        let token = match (&self.access_token_file, &self.access_token_env) {
+            (None, None) => return Ok(None),
+            (Some(path), None) => std::fs::read_to_string(path)
+                .map_err(|e| format!("push.access_token_file {}: {e}", path.display()))?,
+            (None, Some(var)) => std::env::var(var)
+                .map_err(|_| format!("push.access_token_env: ${var} is not set"))?,
+            (Some(_), Some(_)) => {
+                return Err(
+                    "push: set at most one of access_token_file and access_token_env".into(),
+                );
+            }
+        };
+        Ok(Some(token.trim().to_owned()))
+    }
 }
 
 /// The public registry listener and the internal registry behind it (ADR-0077).
@@ -561,6 +613,12 @@ impl ControlConfig {
         }
         if let Some(registry) = &self.registry {
             check_registry(registry, self)?;
+        }
+        if !matches!(self.push.endpoint.scheme(), "https" | "http") {
+            return invalid("push.endpoint must be an http(s) URL");
+        }
+        if self.push.access_token_file.is_some() && self.push.access_token_env.is_some() {
+            return invalid("push: set at most one of access_token_file and access_token_env");
         }
         for key in &self.setup_keys {
             if key.max_uses < 1 || key.valid_days < 1 {

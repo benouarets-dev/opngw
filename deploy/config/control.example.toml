@@ -96,3 +96,10 @@ master_key = "data/pki-master.key"
 # upstream_ca = "certs/registry-ca.crt"
 # upstream_password_env = "OPNGW_REGISTRY_PASSWORD"   # or upstream_password_file
 # token_seconds = 300
+
+# Push notifications to the mobile app (ADR-0078) through the Expo push service. Enabled by
+# default; the app registers devices after its sign-in.
+# [push]
+# enabled = true
+# endpoint = "https://exp.host/--/api/v2/push/send"
+# access_token_env = "OPNGW_PUSH_TOKEN"   # or access_token_file, if the service requires one

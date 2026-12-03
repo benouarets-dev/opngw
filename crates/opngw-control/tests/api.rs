@@ -27,6 +27,7 @@ use url::Url;
 use uuid::Uuid;
 use webauthn_rs::WebauthnBuilder;
 
+mod apps;
 mod realms;
 mod registry;
 mod skills;
@@ -159,6 +160,17 @@ async fn harness_registry(
     let vault = Arc::new(opngw_pki::vault::Vault::from_key(&[9; 32]).unwrap());
     let dns = Arc::new(opngw_control::domains::StaticDns::default());
     let mails = Arc::new(opngw_control::mail::Recorder::default());
+    // Notifications are tested against a fake push service (tests/apps).
+    let apps = Arc::new(
+        opngw_control::apps::Apps::new(
+            store.clone(),
+            &opngw_control::config::PushConfig {
+                enabled: false,
+                ..Default::default()
+            },
+        )
+        .unwrap(),
+    );
     let state = |surface: Surface| {
         Arc::new(AppState {
             config: store.clone(),
@@ -230,6 +242,7 @@ async fn harness_registry(
             sessions: SessionConfig::default(),
             registry: registry.clone(),
             registry_store: store.clone(),
+            apps: apps.clone(),
         })
     };
     Harness {

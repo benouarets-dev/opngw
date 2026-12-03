@@ -50,6 +50,9 @@ pub enum StartError {
     /// Declared setup keys, CA setup or the sync API certificate failed.
     #[error("bootstrap: {0}")]
     Bootstrap(String),
+    /// The push section cannot be used (access token).
+    #[error("push: {0}")]
+    Push(String),
     /// The registry section cannot be used (password, CA file).
     #[error("registry: {0}")]
     Registry(String),
@@ -151,6 +154,8 @@ pub async fn state(config: &ControlConfig) -> Result<States, StartError> {
         .map(crate::registry::Registry::new)
         .transpose()
         .map_err(StartError::Registry)?;
+    let apps =
+        Arc::new(crate::apps::Apps::new(store.clone(), &config.push).map_err(StartError::Push)?);
     let make = |surface: Surface, origin: String, webauthn, setup_token| {
         Arc::new(AppState {
             config: store.clone(),
@@ -206,6 +211,7 @@ pub async fn state(config: &ControlConfig) -> Result<States, StartError> {
             sessions: config.sessions.clone(),
             registry: registry.clone(),
             registry_store: store.clone(),
+            apps: Arc::clone(&apps),
         })
     };
     Ok(States {
@@ -310,6 +316,7 @@ fn spawn_jobs(
         )),
         tokio::spawn(crate::export::run(Arc::clone(state), stop_rx.clone())),
         tokio::spawn(crate::hosting::run(Arc::clone(state), stop_rx.clone())),
+        tokio::spawn(crate::apps::run(Arc::clone(state), stop_rx.clone())),
         tokio::spawn(api::login::run_purge(
             Arc::clone(&state.realms),
             stop_rx.clone(),

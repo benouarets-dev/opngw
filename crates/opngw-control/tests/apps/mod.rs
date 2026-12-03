@@ -1,0 +1,309 @@
+//! Sign-in and notifications of the mobile app (ADR-0078): the console approves a sign-in, the app
+//! redeems the code with its PKCE verifier and uses the app session as a bearer token.
+
+use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use ring::digest::{SHA256, digest};
+
+use super::*;
+
+const VERIFIER: &str = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
+
+fn challenge(verifier: &str) -> String {
+    URL_SAFE_NO_PAD.encode(digest(&SHA256, verifier.as_bytes()))
+}
+
+/// `POST /api/v1/app/token` as the app sends it: no cookie, no `Origin`.
+async fn redeem(h: &Harness, code: &str, verifier: &str) -> (StatusCode, Value) {
+    let request = Request::post("/api/v1/app/token")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            json!({ "code": code, "code_verifier": verifier }).to_string(),
+        ))
+        .unwrap();
+    let response = h.tenant_app.clone().oneshot(request).await.unwrap();
+    let status = response.status();
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    (
+        status,
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+    )
+}
+
+async fn approve(h: &Harness, session: &str) -> String {
+    let (status, body) = call(
+        &h.tenant_app,
+        "POST",
+        "/api/v1/me/app-logins/authorize",
+        Some(session),
+        Some(json!({ "code_challenge": challenge(VERIFIER), "name": "Anna's iPhone" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    body["code"].as_str().unwrap().to_owned()
+}
+
+async fn admin(h: &Harness) -> Uuid {
+    h.store
+        .user_by_email("admin@example.com")
+        .await
+        .unwrap()
+        .unwrap()
+        .id
+}
+
+#[tokio::test]
+async fn the_app_signs_in_with_a_code_and_its_verifier() {
+    let h = harness(true).await;
+    let session = tenant_session(&h.store, admin(&h).await).await;
+
+    // A wrong verifier uses the code up.
+    let code = approve(&h, &session).await;
+    let (status, body) = redeem(&h, &code, "wrong-verifier").await;
+    assert_eq!(
+        (status, body["error"].as_str()),
+        (StatusCode::BAD_REQUEST, Some("invalid_grant"))
+    );
+    let (status, _) = redeem(&h, &code, VERIFIER).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    let code = approve(&h, &session).await;
+    let (status, body) = redeem(&h, &code, VERIFIER).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let token = body["token"].as_str().unwrap().to_owned();
+    assert!(token.starts_with("opngw_app_"));
+    // A code works once.
+    let (status, _) = redeem(&h, &code, VERIFIER).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // The app acts as the person, also with the explicit api-version the app sends.
+    let (status, me) = bearer(
+        &h.tenant_app,
+        "GET",
+        "/api/v1/me?api-version=1",
+        &token,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{me}");
+    assert_eq!(me["user"]["email"], "admin@example.com");
+    let path = format!("/api/v1/tenants/{}/applications", h.tenant);
+    let (status, _) = bearer(&h.tenant_app, "GET", &path, &token, None).await;
+    assert_eq!(status, StatusCode::OK);
+
+    // The account's credentials stay with browser sessions.
+    for (method, path) in [
+        ("GET", "/api/v1/me/tokens"),
+        ("GET", "/api/v1/me/passkeys"),
+        ("GET", "/api/v1/account/sessions"),
+        ("DELETE", "/api/v1/me"),
+    ] {
+        let (status, body) = bearer(&h.tenant_app, method, path, &token, None).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{method} {path}: {body}");
+    }
+    let (status, _) = bearer(
+        &h.tenant_app,
+        "POST",
+        "/api/v1/me/app-logins/authorize",
+        &token,
+        Some(json!({ "code_challenge": challenge(VERIFIER), "name": "x" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    // App sessions belong to the tenant surface.
+    let (status, _) = bearer(&h.app, "GET", "/api/v1/me", &token, None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    // The console lists the sign-in.
+    let (status, logins) = call(
+        &h.tenant_app,
+        "GET",
+        "/api/v1/me/app-logins",
+        Some(&session),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(logins[0]["label"], "Anna's iPhone");
+    assert_eq!(logins[0]["push"], false);
+
+    // Signing out in the app ends the session.
+    let (status, _) = bearer(&h.tenant_app, "DELETE", "/api/v1/app/session", &token, None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, _) = bearer(&h.tenant_app, "GET", "/api/v1/me", &token, None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn the_console_ends_an_app_session() {
+    let h = harness(true).await;
+    let session = tenant_session(&h.store, admin(&h).await).await;
+    let code = approve(&h, &session).await;
+    let (_, body) = redeem(&h, &code, VERIFIER).await;
+    let token = body["token"].as_str().unwrap().to_owned();
+    let id = body["id"].as_str().unwrap().to_owned();
+    let (status, _) = call(
+        &h.tenant_app,
+        "DELETE",
+        &format!("/api/v1/me/app-logins/{id}"),
+        Some(&session),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, _) = bearer(&h.tenant_app, "GET", "/api/v1/me", &token, None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+}
+
+/// A stand-in for the Expo push service: records messages, forgets one device.
+async fn push_service(seen: Arc<Mutex<Vec<Value>>>) -> String {
+    let app = Router::new().route(
+        "/send",
+        axum::routing::post(move |axum::Json(body): axum::Json<Value>| {
+            let seen = Arc::clone(&seen);
+            async move {
+                let tickets: Vec<Value> = body
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|m| {
+                        seen.lock().unwrap().push(m.clone());
+                        if m["to"] == "ExponentPushToken[gone]" {
+                            json!({ "status": "error", "message": "gone",
+                                    "details": { "error": "DeviceNotRegistered" } })
+                        } else {
+                            json!({ "status": "ok", "id": "x" })
+                        }
+                    })
+                    .collect();
+                axum::Json(json!({ "data": tickets }))
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    format!("http://{address}/send")
+}
+
+#[tokio::test]
+async fn notifications_reach_the_devices_that_asked_for_them() {
+    let h = harness(true).await;
+    let session = tenant_session(&h.store, admin(&h).await).await;
+    let mut tokens = Vec::new();
+    for _ in 0..3 {
+        let code = approve(&h, &session).await;
+        let (_, body) = redeem(&h, &code, VERIFIER).await;
+        tokens.push(body["token"].as_str().unwrap().to_owned());
+    }
+    // Only the app session itself sets its push token.
+    let (status, _) = call(
+        &h.tenant_app,
+        "PUT",
+        "/api/v1/app/push",
+        Some(&session),
+        Some(json!({ "token": "ExponentPushToken[a]", "events": ["deployment_failed"] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _) = bearer(
+        &h.tenant_app,
+        "PUT",
+        "/api/v1/app/push",
+        &tokens[0],
+        Some(json!({ "token": "ExponentPushToken[a]", "events": ["unknown"] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    for (token, device, events) in [
+        (
+            &tokens[0],
+            "ExponentPushToken[a]",
+            json!(["deployment_failed"]),
+        ),
+        (
+            &tokens[1],
+            "ExponentPushToken[gone]",
+            json!(["deployment_failed", "security_event"]),
+        ),
+        (
+            &tokens[2],
+            "ExponentPushToken[c]",
+            json!(["security_event"]),
+        ),
+    ] {
+        let (status, body) = bearer(
+            &h.tenant_app,
+            "PUT",
+            "/api/v1/app/push",
+            token,
+            Some(json!({ "token": device, "events": events })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    }
+
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let endpoint = push_service(Arc::clone(&seen)).await;
+    let push = opngw_control::apps::Push::new(
+        &opngw_control::config::PushConfig {
+            endpoint: Url::parse(&endpoint).unwrap(),
+            ..Default::default()
+        },
+        h.store.clone(),
+    )
+    .unwrap();
+    let message = opngw_control::apps::Message {
+        title: "api: deployment failed".into(),
+        body: "The deployment to production failed.".into(),
+        data: std::collections::BTreeMap::from([("tenant", h.tenant.to_string())]),
+    };
+    push.send(h.tenant, "deployment_failed", &message)
+        .await
+        .unwrap();
+    let mut to: Vec<String> = seen
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|m| m["to"].as_str().unwrap().to_owned())
+        .collect();
+    to.sort();
+    assert_eq!(to, ["ExponentPushToken[a]", "ExponentPushToken[gone]"]);
+    assert_eq!(
+        seen.lock().unwrap()[0]["data"]["tenant"],
+        h.tenant.to_string()
+    );
+
+    // The device the service no longer knows is forgotten.
+    let (_, logins) = call(
+        &h.tenant_app,
+        "GET",
+        "/api/v1/me/app-logins",
+        Some(&session),
+        None,
+    )
+    .await;
+    let with_push = logins
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|l| l["push"] == true)
+        .count();
+    assert_eq!(with_push, 2);
+
+    // Turning notifications off in the app.
+    let (status, _) = bearer(
+        &h.tenant_app,
+        "DELETE",
+        "/api/v1/app/push",
+        &tokens[0],
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    seen.lock().unwrap().clear();
+    push.send(h.tenant, "deployment_failed", &message)
+        .await
+        .unwrap();
+    assert!(seen.lock().unwrap().is_empty());
+}

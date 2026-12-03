@@ -1,0 +1,448 @@
+//! Sign-in of the mobile app (ADR-0078): the console approves a sign-in for a signed-in person and
+//! hands the app a one-time code, which the app redeems with its PKCE verifier for an app session
+//! (`opngw_app_…`, a bearer token). App sessions act as their owner on the tenant surface, except
+//! for the account's credentials, which stay with browser sessions.
+
+use axum::Json;
+use axum::Router;
+use axum::extract::{Path, State};
+use axum::http::{Method, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{delete, get, post, put};
+use serde::{Deserialize, Serialize};
+use time::Duration;
+use utoipa::ToSchema;
+use uuid::Uuid;
+
+use super::{ApiError, ApiResult, AppStateRef, Authed};
+use crate::apps::{EVENTS, RedeemError};
+use crate::audit::AuditEntry;
+use crate::auth::{Token, hash_token};
+use crate::clock;
+use crate::domain::{Actor, Surface};
+use crate::store::AppLogin;
+
+/// Prefix of app session tokens (lets secret scanners recognize them).
+pub(crate) const PREFIX: &str = "opngw_app_";
+/// An app session ends this long after its last use.
+const IDLE: Duration = Duration::days(90);
+
+/// An approved sign-in for the app.
+#[derive(Debug, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AuthorizeInput {
+    /// `base64url(SHA-256(code_verifier))` (PKCE S256).
+    pub code_challenge: String,
+    /// Device name shown in the session list, e.g. `Anna's iPhone`.
+    pub name: String,
+}
+
+/// The one-time code for the app.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct AuthorizeAnswer {
+    /// Redeem within `expires_in` seconds at `POST /api/v1/app/token`.
+    pub code: String,
+    /// Seconds.
+    pub expires_in: i64,
+}
+
+/// Redemption of a code.
+#[derive(Debug, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct TokenInput {
+    /// The code from the redirect.
+    pub code: String,
+    /// The PKCE verifier.
+    pub code_verifier: String,
+}
+
+/// A new app session; the token is returned once.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct TokenAnswer {
+    /// `opngw_app_…`, sent as `Authorization: Bearer …`.
+    pub token: String,
+    /// Id of the session.
+    pub id: Uuid,
+    /// Expiry (RFC 3339); every use moves it forward.
+    pub expires_at: String,
+}
+
+/// An app session in the account's list.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct AppLoginView {
+    /// Id.
+    pub id: Uuid,
+    /// Device name.
+    pub label: String,
+    /// Creation time (RFC 3339).
+    pub created_at: String,
+    /// Last request (RFC 3339).
+    pub last_used_at: Option<String>,
+    /// Expiry (RFC 3339).
+    pub expires_at: String,
+    /// Whether the device receives notifications.
+    pub push: bool,
+    /// The session making this request.
+    pub current: bool,
+}
+
+/// Notifications of the calling app session.
+#[derive(Debug, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PushInput {
+    /// Expo push token, `ExponentPushToken[…]`.
+    pub token: String,
+    /// `deployment_failed`, `certificate_expiring`, `security_event`.
+    pub events: Vec<String>,
+}
+
+/// Errors of the token endpoint in the shape of RFC 6749 §5.2.
+fn grant_error(code: &'static str, message: &str) -> ApiError {
+    ApiError::new(StatusCode::BAD_REQUEST, code, message)
+}
+
+/// Routes that need a session or an app session (merged into the tenant API).
+pub(super) fn routes() -> Router<AppStateRef> {
+    Router::new()
+        .route("/me/app-logins/authorize", post(authorize))
+        .route("/me/app-logins", get(list))
+        .route("/me/app-logins/{id}", delete(revoke))
+        .route("/app/session", delete(sign_out))
+        .route("/app/push", put(set_push).delete(clear_push))
+}
+
+/// The token endpoint: no credential and no `Origin` (the app is not a browser).
+pub(super) fn public_routes() -> Router<AppStateRef> {
+    Router::new().route("/app/token", post(token))
+}
+
+/// Paths that stay with browser sessions (with everything below them).
+const SESSION_ONLY: [&str; 10] = [
+    "/me/tokens",
+    "/me/passkeys",
+    "/me/recovery-codes",
+    "/me/app-logins",
+    "/me/registry-logins",
+    "/me/export",
+    "/account",
+    "/auth",
+    "/registry/device",
+    "/token",
+];
+
+/// Paths an app session may not use: the account's credentials and sessions, the approval of
+/// other sign-ins, and the tenants' identity providers.
+fn reachable(method: &Method, path: &str) -> bool {
+    let path = path
+        .strip_prefix("/api/v1")
+        .or_else(|| path.strip_prefix("/api"))
+        .unwrap_or(path);
+    if SESSION_ONLY.iter().any(|prefix| {
+        path.strip_prefix(prefix)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+    }) {
+        return false;
+    }
+    if path == "/me" && method == Method::DELETE {
+        return false;
+    }
+    // Identity providers of tenants (SSO, SCIM tokens) stay with browser sessions.
+    path.strip_prefix("/tenants/")
+        .and_then(|rest| rest.split('/').nth(1))
+        .is_none_or(|segment| segment != "idp")
+}
+
+/// Resolves an app session to its owner.
+pub(super) async fn authenticate(
+    state: &AppStateRef,
+    method: &Method,
+    path: &str,
+    secret: &str,
+) -> ApiResult<Authed> {
+    if state.surface != Surface::Tenant {
+        return Err(ApiError::unauthorized());
+    }
+    let token_hash = hash_token(secret);
+    let login = state
+        .apps
+        .store
+        .app_login(&token_hash)
+        .await?
+        .ok_or_else(ApiError::unauthorized)?;
+    let now = clock::now();
+    if login.expires_at <= now {
+        return Err(ApiError::unauthorized());
+    }
+    if !reachable(method, path) {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "app_scope",
+            "the app cannot change the account's credentials; use the console",
+        ));
+    }
+    if login
+        .last_used_at
+        .is_none_or(|at| now - at > Duration::minutes(1))
+    {
+        state
+            .apps
+            .store
+            .touch_app_login(login.id, now, now + IDLE)
+            .await?;
+    }
+    let (user, orgs, tenants) = state
+        .store
+        .user_with_memberships(login.user_id)
+        .await?
+        .ok_or_else(ApiError::unauthorized)?;
+    Ok(Authed {
+        actor: Actor {
+            platform: false,
+            user,
+            orgs,
+            tenants,
+            grant: None,
+        },
+        token_hash,
+        app_login: Some(login.id),
+    })
+}
+
+/// Approves a sign-in of the app for the signed-in person (a browser session only) and returns
+/// the one-time code the console hands to the app.
+#[utoipa::path(post, path = "/api/v1/me/app-logins/authorize", tag = "account",
+    request_body = AuthorizeInput,
+    responses((status = 200, body = AuthorizeAnswer), (status = 400, body = super::ErrorBody)))]
+pub async fn authorize(
+    State(state): State<AppStateRef>,
+    authed: Authed,
+    Json(input): Json<AuthorizeInput>,
+) -> ApiResult<Json<AuthorizeAnswer>> {
+    if authed.actor.grant.is_some() || authed.app_login.is_some() {
+        return Err(ApiError::forbidden());
+    }
+    // 32 bytes of SHA-256 are 43 base64url characters.
+    let challenge = input.code_challenge.trim();
+    if challenge.len() != 43
+        || !challenge
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return Err(ApiError::bad_request(
+            "code_challenge must be base64url(SHA-256(code_verifier))",
+        ));
+    }
+    let name: String = input.name.trim().chars().take(100).collect();
+    let name = if name.is_empty() {
+        "opngw app".to_owned()
+    } else {
+        name
+    };
+    let code = state
+        .apps
+        .codes
+        .issue(authed.actor.user.id, challenge.to_owned(), name)
+        .ok_or_else(|| ApiError::unavailable("too many sign-ins in progress; try again later"))?;
+    Ok(Json(AuthorizeAnswer {
+        code,
+        expires_in: 120,
+    }))
+}
+
+/// Redeems a one-time code with the PKCE verifier for an app session.
+#[utoipa::path(post, path = "/api/v1/app/token", tag = "account", request_body = TokenInput,
+    responses((status = 200, body = TokenAnswer), (status = 400, body = super::ErrorBody)))]
+pub async fn token(
+    State(state): State<AppStateRef>,
+    Json(input): Json<TokenInput>,
+) -> ApiResult<Response> {
+    let approved = state
+        .apps
+        .codes
+        .redeem(&input.code, &input.code_verifier)
+        .map_err(|e| match e {
+            RedeemError::UnknownCode => {
+                grant_error("invalid_grant", "the code is unknown, used or expired")
+            }
+            RedeemError::WrongVerifier => {
+                grant_error("invalid_grant", "the code verifier does not match")
+            }
+        })?;
+    let secret = format!("{PREFIX}{}", Token::generate().secret);
+    let now = clock::now();
+    let login = AppLogin {
+        id: Uuid::now_v7(),
+        token_hash: hash_token(&secret),
+        user_id: approved.user,
+        label: approved.label,
+        created_at: now,
+        last_used_at: None,
+        expires_at: now + IDLE,
+        push_token: None,
+        push_events: Vec::new(),
+    };
+    let entry = AuditEntry::new(
+        Some(approved.user),
+        "app.login",
+        format!("app-login:{}", login.id),
+    )
+    .after(serde_json::json!({ "label": login.label }));
+    state.apps.store.create_app_login(&login, entry).await?;
+    Ok(Json(TokenAnswer {
+        token: secret,
+        id: login.id,
+        expires_at: clock::format(login.expires_at),
+    })
+    .into_response())
+}
+
+/// The own app sessions (unexpired), newest first.
+#[utoipa::path(get, path = "/api/v1/me/app-logins", tag = "account",
+    responses((status = 200, body = Vec<AppLoginView>)))]
+pub async fn list(
+    State(state): State<AppStateRef>,
+    authed: Authed,
+) -> ApiResult<Json<Vec<AppLoginView>>> {
+    let now = clock::now();
+    let logins = state
+        .apps
+        .store
+        .app_logins(authed.actor.user.id)
+        .await?
+        .into_iter()
+        .filter(|l| l.expires_at > now)
+        .map(|l| AppLoginView {
+            current: authed.app_login == Some(l.id),
+            id: l.id,
+            label: l.label,
+            created_at: clock::format(l.created_at),
+            last_used_at: l.last_used_at.map(clock::format),
+            expires_at: clock::format(l.expires_at),
+            push: l.push_token.is_some() && !l.push_events.is_empty(),
+        })
+        .collect();
+    Ok(Json(logins))
+}
+
+async fn end(state: &AppStateRef, user: Uuid, id: Uuid) -> ApiResult<StatusCode> {
+    let entry = AuditEntry::new(Some(user), "app.logout", format!("app-login:{id}"));
+    state.apps.store.delete_app_login(user, id, entry).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Ends one of the own app sessions; the app then needs to sign in again.
+#[utoipa::path(delete, path = "/api/v1/me/app-logins/{id}", tag = "account",
+    params(("id" = Uuid, Path)), responses((status = 204), (status = 404, body = super::ErrorBody)))]
+pub async fn revoke(
+    State(state): State<AppStateRef>,
+    authed: Authed,
+    Path(id): Path<Uuid>,
+) -> ApiResult<StatusCode> {
+    end(&state, authed.actor.user.id, id).await
+}
+
+fn app_login(authed: &Authed) -> ApiResult<Uuid> {
+    authed.app_login.ok_or_else(|| {
+        ApiError::new(
+            StatusCode::FORBIDDEN,
+            "app_only",
+            "only the app's own session can do this",
+        )
+    })
+}
+
+/// Ends the calling app session (signing out in the app).
+#[utoipa::path(delete, path = "/api/v1/app/session", tag = "account",
+    responses((status = 204), (status = 403, body = super::ErrorBody)))]
+pub async fn sign_out(State(state): State<AppStateRef>, authed: Authed) -> ApiResult<StatusCode> {
+    let id = app_login(&authed)?;
+    end(&state, authed.actor.user.id, id).await
+}
+
+/// Turns notifications of the calling app session on for the given events.
+#[utoipa::path(put, path = "/api/v1/app/push", tag = "account", request_body = PushInput,
+    responses((status = 204), (status = 400, body = super::ErrorBody)))]
+pub async fn set_push(
+    State(state): State<AppStateRef>,
+    authed: Authed,
+    Json(input): Json<PushInput>,
+) -> ApiResult<StatusCode> {
+    let id = app_login(&authed)?;
+    let token = input.token.trim();
+    let valid = ["ExponentPushToken[", "ExpoPushToken["]
+        .iter()
+        .any(|p| token.starts_with(p))
+        && token.ends_with(']')
+        && token.len() <= 200;
+    if !valid {
+        return Err(ApiError::bad_request(
+            "token must be an Expo push token (ExponentPushToken[…])",
+        ));
+    }
+    let mut events = Vec::new();
+    for event in input.events {
+        if !EVENTS.contains(&event.as_str()) {
+            return Err(ApiError::bad_request(format!(
+                "unknown event {event:?}; known: {}",
+                EVENTS.join(", ")
+            )));
+        }
+        if !events.contains(&event) {
+            events.push(event);
+        }
+    }
+    state
+        .apps
+        .store
+        .set_app_push(id, Some(token), &events)
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Turns notifications of the calling app session off.
+#[utoipa::path(delete, path = "/api/v1/app/push", tag = "account",
+    responses((status = 204), (status = 403, body = super::ErrorBody)))]
+pub async fn clear_push(State(state): State<AppStateRef>, authed: Authed) -> ApiResult<StatusCode> {
+    let id = app_login(&authed)?;
+    state.apps.store.set_app_push(id, None, &[]).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn credentials_stay_with_browser_sessions() {
+        let get = Method::GET;
+        for path in [
+            "/api/v1/me/tokens",
+            "/api/v1/me/tokens/1",
+            "/api/v1/me/passkeys/start",
+            "/api/v1/me/recovery-codes",
+            "/api/v1/me/app-logins/authorize",
+            "/api/v1/me/app-logins",
+            "/api/v1/account/sessions",
+            "/api/v1/auth/logout",
+            "/api/v1/token",
+            "/api/v1/registry/device/ABCD/approve",
+            "/api/v1/tenants/t1/idp",
+            "/api/v1/tenants/t1/idp/scim/tokens",
+            "/api/me/export",
+        ] {
+            assert!(!reachable(&get, path), "{path}");
+        }
+        assert!(!reachable(&Method::DELETE, "/api/v1/me"));
+        for path in [
+            "/api/v1/me",
+            "/api/v1/organizations",
+            "/api/v1/tenants/t1/applications",
+            "/api/v1/tenants/t1/live",
+            "/api/v1/app/push",
+            "/api/v1/app/session",
+            "/api/v1/tokens-like",
+        ] {
+            assert!(reachable(&get, path), "{path}");
+        }
+    }
+}

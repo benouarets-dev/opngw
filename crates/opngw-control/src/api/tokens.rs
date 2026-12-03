@@ -188,6 +188,7 @@ pub(super) async fn authenticate(
     Ok(Authed {
         actor,
         token_hash: token.token_hash,
+        app_login: None,
     })
 }
 

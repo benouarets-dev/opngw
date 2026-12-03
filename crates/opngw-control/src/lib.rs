@@ -3,6 +3,7 @@
 pub mod acme;
 pub mod acme_server;
 pub mod api;
+pub mod apps;
 pub mod audit;
 pub mod auth;
 pub mod bootstrap;

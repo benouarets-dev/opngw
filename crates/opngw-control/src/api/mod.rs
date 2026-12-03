@@ -4,6 +4,7 @@
 mod account;
 mod acme;
 mod applications;
+mod apps;
 mod github;
 mod hosting;
 pub(crate) use config::republish;
@@ -165,6 +166,8 @@ pub struct AppState {
     pub registry: Option<Arc<crate::registry::Registry>>,
     /// Logins at the registry.
     pub registry_store: Arc<dyn crate::store::RegistryStore>,
+    /// Sign-ins and push notifications of the mobile app (ADR-0078), shared by both surfaces.
+    pub apps: Arc<crate::apps::Apps>,
 }
 
 pub(crate) type AppStateRef = Arc<AppState>;
@@ -291,6 +294,8 @@ pub struct Authed {
     pub actor: Actor,
     /// Hash of the session token.
     pub token_hash: Vec<u8>,
+    /// The app session making the request (ADR-0078); `None` for browser sessions and tokens.
+    pub app_login: Option<uuid::Uuid>,
 }
 
 impl Authed {
@@ -314,7 +319,11 @@ impl FromRequestParts<AppStateRef> for Authed {
             .and_then(|v| v.to_str().ok())
             .and_then(|v| v.strip_prefix("Bearer "))
         {
-            return tokens::authenticate(state, parts.uri.path(), bearer.trim()).await;
+            let bearer = bearer.trim();
+            if bearer.starts_with(apps::PREFIX) {
+                return apps::authenticate(state, &parts.method, parts.uri.path(), bearer).await;
+            }
+            return tokens::authenticate(state, parts.uri.path(), bearer).await;
         }
         let secret = parts
             .headers
@@ -356,6 +365,7 @@ impl FromRequestParts<AppStateRef> for Authed {
                 grant: None,
             },
             token_hash,
+            app_login: None,
         })
     }
 }
@@ -522,6 +532,8 @@ async fn require_api_version(request: Request, next: Next) -> Response {
         registry::info, registry::repositories, registry::tags, registry::delete_manifest,
         registry::device, registry::approve, registry::deny, registry::logins,
         registry::revoke_login,
+        apps::authorize, apps::token, apps::list, apps::revoke, apps::sign_out, apps::set_push,
+        apps::clear_push,
     ),
     components(schemas(ErrorBody)),
     tags((name = "account", description = "Setup, sign-in and own account"),
@@ -1103,7 +1115,8 @@ pub fn router(state: AppStateRef) -> Router {
         // Tenant members see their organizations; creating them is a platform task.
         api = api
             .route("/organizations", get(organizations::list))
-            .merge(registry::routes());
+            .merge(registry::routes())
+            .merge(apps::routes());
     }
     let mut router = Router::new()
         // New canonical management API: resources have stable paths and version is a query value,
@@ -1129,6 +1142,8 @@ pub fn router(state: AppStateRef) -> Router {
         router = router.merge(github::webhook_router());
         // Optional unauthenticated self-hosted developer portal pages.
         router = router.merge(portal::public_router());
+        // The app redeems its sign-in code without a credential and without an `Origin`.
+        router = router.merge(Router::new().nest("/api/v1", apps::public_routes()));
     }
     router
         .layer(DefaultBodyLimit::max(64 * 1024))

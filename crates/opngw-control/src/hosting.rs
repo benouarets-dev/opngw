@@ -1249,8 +1249,34 @@ async fn fail(state: &AppState, d: &AppDeployment, message: &str) -> Result<(), 
     {
         assign(state, d, &restore).await?;
         tracing::warn!(deployment = %d.id, message, "deployment failed");
+        notify_failed(state, d).await;
     }
     Ok(())
+}
+
+/// Tells the people of the tenant in the app (ADR-0078); the reason stays in the console.
+async fn notify_failed(state: &AppState, d: &AppDeployment) {
+    let name = match state
+        .applications
+        .application(d.tenant_id, d.application_id)
+        .await
+    {
+        Ok(Some(app)) => app.name,
+        _ => "An application".to_owned(),
+    };
+    state.apps.push.notify(
+        d.tenant_id,
+        "deployment_failed",
+        crate::apps::Message {
+            title: format!("{name}: deployment failed"),
+            body: format!("The deployment to {} failed.", d.environment),
+            data: std::collections::BTreeMap::from([
+                ("tenant", d.tenant_id.to_string()),
+                ("application", d.application_id.to_string()),
+                ("deployment", d.id.to_string()),
+            ]),
+        },
+    );
 }
 
 async fn advance(

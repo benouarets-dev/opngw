@@ -242,6 +242,16 @@ async fn control_inner(
         sessions: SessionConfig::default(),
         registry: None,
         registry_store: store.clone(),
+        apps: Arc::new(
+            opngw_control::apps::Apps::new(
+                store.clone(),
+                &opngw_control::config::PushConfig {
+                    enabled: false,
+                    ..Default::default()
+                },
+            )
+            .unwrap(),
+        ),
     });
 
     // Sync API with a self-signed certificate; the gateway trusts exactly this certificate.

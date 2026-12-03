@@ -5,6 +5,7 @@
 mod acme;
 mod acme_server;
 mod applications;
+mod apps;
 mod config;
 mod databases;
 mod domains;
@@ -30,6 +31,7 @@ mod sso;
 mod storage;
 
 pub use applications::{Application, ApplicationStore};
+pub use apps::{AppLogin, AppLoginStore, MAX_APP_LOGINS, PushTarget};
 pub use databases::{AppDatabase, DatabaseState, DatabaseStore, DatabaseToken, HostedDatabase};
 pub use domains::JitMember;
 pub use privacy::CredentialErasure;
