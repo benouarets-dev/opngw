@@ -30,7 +30,7 @@ const IDLE: Duration = Duration::days(90);
 /// An approved sign-in for the app.
 #[derive(Debug, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
-pub struct AuthorizeInput {
+pub struct AppAuthorizeInput {
     /// `base64url(SHA-256(code_verifier))` (PKCE S256).
     pub code_challenge: String,
     /// Device name shown in the session list, e.g. `Anna's iPhone`.
@@ -39,7 +39,7 @@ pub struct AuthorizeInput {
 
 /// The one-time code for the app.
 #[derive(Debug, Serialize, ToSchema)]
-pub struct AuthorizeAnswer {
+pub struct AppAuthorizeAnswer {
     /// Redeem within `expires_in` seconds at `POST /api/v1/app/token`.
     pub code: String,
     /// Seconds.
@@ -49,7 +49,7 @@ pub struct AuthorizeAnswer {
 /// Redemption of a code.
 #[derive(Debug, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
-pub struct TokenInput {
+pub struct AppTokenInput {
     /// The code from the redirect.
     pub code: String,
     /// The PKCE verifier.
@@ -58,7 +58,7 @@ pub struct TokenInput {
 
 /// A new app session; the token is returned once.
 #[derive(Debug, Serialize, ToSchema)]
-pub struct TokenAnswer {
+pub struct AppTokenAnswer {
     /// `opngw_app_…`, sent as `Authorization: Bearer …`.
     pub token: String,
     /// Id of the session.
@@ -89,7 +89,7 @@ pub struct AppLoginView {
 /// Notifications of the calling app session.
 #[derive(Debug, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
-pub struct PushInput {
+pub struct AppPushInput {
     /// Expo push token, `ExponentPushToken[…]`.
     pub token: String,
     /// `deployment_failed`, `certificate_expiring`, `security_event`.
@@ -211,13 +211,13 @@ pub(super) async fn authenticate(
 /// Approves a sign-in of the app for the signed-in person (a browser session only) and returns
 /// the one-time code the console hands to the app.
 #[utoipa::path(post, path = "/api/v1/me/app-logins/authorize", tag = "account",
-    request_body = AuthorizeInput,
-    responses((status = 200, body = AuthorizeAnswer), (status = 400, body = super::ErrorBody)))]
+    request_body = AppAuthorizeInput,
+    responses((status = 200, body = AppAuthorizeAnswer), (status = 400, body = super::ErrorBody)))]
 pub async fn authorize(
     State(state): State<AppStateRef>,
     authed: Authed,
-    Json(input): Json<AuthorizeInput>,
-) -> ApiResult<Json<AuthorizeAnswer>> {
+    Json(input): Json<AppAuthorizeInput>,
+) -> ApiResult<Json<AppAuthorizeAnswer>> {
     if authed.actor.grant.is_some() || authed.app_login.is_some() {
         return Err(ApiError::forbidden());
     }
@@ -243,18 +243,18 @@ pub async fn authorize(
         .codes
         .issue(authed.actor.user.id, challenge.to_owned(), name)
         .ok_or_else(|| ApiError::unavailable("too many sign-ins in progress; try again later"))?;
-    Ok(Json(AuthorizeAnswer {
+    Ok(Json(AppAuthorizeAnswer {
         code,
         expires_in: 120,
     }))
 }
 
 /// Redeems a one-time code with the PKCE verifier for an app session.
-#[utoipa::path(post, path = "/api/v1/app/token", tag = "account", request_body = TokenInput,
-    responses((status = 200, body = TokenAnswer), (status = 400, body = super::ErrorBody)))]
+#[utoipa::path(post, path = "/api/v1/app/token", tag = "account", request_body = AppTokenInput,
+    responses((status = 200, body = AppTokenAnswer), (status = 400, body = super::ErrorBody)))]
 pub async fn token(
     State(state): State<AppStateRef>,
-    Json(input): Json<TokenInput>,
+    Json(input): Json<AppTokenInput>,
 ) -> ApiResult<Response> {
     let approved = state
         .apps
@@ -288,7 +288,7 @@ pub async fn token(
     )
     .after(serde_json::json!({ "label": login.label }));
     state.apps.store.create_app_login(&login, entry).await?;
-    Ok(Json(TokenAnswer {
+    Ok(Json(AppTokenAnswer {
         token: secret,
         id: login.id,
         expires_at: clock::format(login.expires_at),
@@ -360,12 +360,12 @@ pub async fn sign_out(State(state): State<AppStateRef>, authed: Authed) -> ApiRe
 }
 
 /// Turns notifications of the calling app session on for the given events.
-#[utoipa::path(put, path = "/api/v1/app/push", tag = "account", request_body = PushInput,
+#[utoipa::path(put, path = "/api/v1/app/push", tag = "account", request_body = AppPushInput,
     responses((status = 204), (status = 400, body = super::ErrorBody)))]
 pub async fn set_push(
     State(state): State<AppStateRef>,
     authed: Authed,
-    Json(input): Json<PushInput>,
+    Json(input): Json<AppPushInput>,
 ) -> ApiResult<StatusCode> {
     let id = app_login(&authed)?;
     let token = input.token.trim();
