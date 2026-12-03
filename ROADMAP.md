@@ -31,6 +31,15 @@
 | [M20 – Enterprise SSO for applications](#m20--enterprise-sso-for-applications) | ⚪ not started |
 | [M21 – Usage & billing](#m21--usage--billing) | ⚪ not started |
 | [M22 – Managed DNS & outbound mail](#m22--managed-dns--outbound-mail) | ⚪ not started |
+| [M23 – Bindings & runtime](#m23--bindings--runtime) | 🟡 in progress (0/9) |
+| [M24 – KV & Queues](#m24--kv--queues) | ⚪ not started |
+| [M25 – Durable Objects & Workflows](#m25--durable-objects--workflows) | ⚪ not started |
+| [M26 – Email routing](#m26--email-routing) | ⚪ not started |
+| [M27 – Realtime & TURN](#m27--realtime--turn) | ⚪ not started |
+| [M28 – Browser Run](#m28--browser-run) | ⚪ not started |
+| [M29 – Global network](#m29--global-network) | ⚪ not started |
+| [M30 – More platform products](#m30--more-platform-products) | ⚪ not started |
+| [M31 – Database platform (Supabase-style)](#m31--database-platform-supabase-style) | ⚪ not started |
 | [Later](#later) | ⚪ not started |
 
 Legend: ⚪ not started · 🟡 in progress · 🟢 done
@@ -687,6 +696,105 @@ This milestone adds a mail submission service; the existing SMTP client alone is
   records from the internal `smtp.opngw` service record.
 - [ ] **Outcome:** an application can send authenticated mail through opngw using an SDK/API or
   private SMTP submission while an existing Exchange or other mail setup continues unchanged.
+
+## M23 – Bindings & runtime
+
+The developer platform after Cloudflare Workers ([PLATFORM.md](PLATFORM.md)): data services only
+through bindings, a common SDK and more load per node.
+
+- [ ] Bindings (ADR-0083): one bindings proxy per runner, native protocols and an RPC endpoint per
+  environment, mTLS to the data services, PostgreSQL pooling, standalone PostgreSQL by reference,
+  no public data endpoints
+- [ ] Isolation of PostgreSQL instances (own network, limits, hardening) and SQLite databases
+- [ ] Database editor for SQLite and PostgreSQL in the console (read-only by default, audited)
+- [ ] `@opngw/sdk` for TypeScript and Go (`env.<binding>`), then Python, Rust, .NET and Java
+- [ ] Strata, the opngw ORM (`@opngw/strata`): schema as code for SQLite and PostgreSQL, typed
+  queries, generated SQL migrations in the release step, tenant context for RLS, Go code generation
+- [ ] Scale to zero for containers: idle stop, the gateway holds requests during a cold start
+- [ ] SQLite as the default database of new applications
+- [ ] Isolate runtime: workerd on runners for JS/TS/Wasm components, Workers-compatible `fetch`
+  handler with bindings in `env`
+- [ ] Workflows and cron on demand instead of permanently running containers
+- [ ] **Outcome:** an application written for Workers runs on opngw with few changes, and a node
+  carries many more idle and small applications
+
+## M24 – KV & Queues
+
+- [ ] KV namespaces (`kind: kv`): writes on the region's database node, cached reads on runners
+  and edges, changes over the sync stream, TTLs, list by prefix, console browser
+- [ ] Queues (`kind: queue`): durable, at-least-once, batches, retries with backoff, dead-letter
+  queues, consumers as components or on-demand isolates, console with depth and failures
+- [ ] **Outcome:** configuration, sessions and background jobs without running an extra service
+
+## M25 – Durable Objects & Workflows
+
+- [ ] Durable Objects (`kind: durable_object`): one instance per id with SQLite storage,
+  placement on a runner, routing by object id, WebSockets with hibernation, alarms
+- [ ] Workflows with durable steps (`step.do`, `step.sleep`, `waitForEvent`), retries, a run
+  history in the console
+- [ ] **Outcome:** stateful and long-running logic (chat rooms, collaboration, checkouts) without
+  an extra database or job system
+
+## M26 – Email routing
+
+Builds on M22 (sending).
+
+- [ ] Inbound mail on edge nodes for verified domains: MX records, rules per address, forwarding
+  to verified destinations
+- [ ] An `email()` handler in applications (parse, reply, forward, reject), spam and size limits
+- [ ] **Outcome:** an application receives and processes mail for its domain without its own MTA
+
+## M27 – Realtime & TURN
+
+- [ ] TURN/STUN on edge nodes (UDP, TCP, TLS on 443) with short-lived credentials per
+  application and usage metering
+- [ ] WebRTC SFU on media nodes: sessions, tracks, simulcast, recording into buckets
+- [ ] Meetings like RealtimeKit: rooms, participants, roles, web and mobile UI kits, tokens through
+  the `realtime` binding
+- [ ] **Outcome:** video, voice and data channels in an application without a third-party provider
+
+## M28 – Browser Run
+
+- [ ] A pool of headless Chromium on runners, a container per session, scale to zero
+- [ ] The `browser` binding: CDP WebSocket for Puppeteer and Playwright, REST quick actions
+  (screenshot, PDF, content, scrape), limits per tenant
+- [ ] **Outcome:** rendering, PDFs and automation from an application without its own browser
+  fleet
+
+## M29 – Global network
+
+- [ ] Anycast for edge PoPs (BGP through BIRD or the provider's anycast, DNS geo fallback)
+- [ ] A backbone between PoPs, gateways and runners (mTLS mesh, WireGuard where useful) with
+  latency-based routing
+- [ ] Tunnels: `opngw-agent tunnel` connects origins and runners behind NAT outbound to the
+  nearest PoP
+- [ ] TCP/UDP proxying through the PoPs (like Spectrum) with DDoS protection
+- [ ] Placement near users or data (like Smart Placement), on top of data regions (ADR-0042)
+- [ ] A new PoP is a VM with `install.sh --role edge` and a setup key; the control plane adds it
+  to anycast, DNS and steering
+- [ ] **Outcome:** a network of PoPs that grows by adding nodes, like Cloudflare's
+
+## M30 – More platform products
+
+- [ ] Images (resizing, formats, caching), Stream (upload, transcoding, HLS)
+- [ ] Workers AI-like inference on GPU nodes, Vectorize-like vector indexes
+- [ ] Analytics Engine-like event storage, Turnstile-like challenges, Pub/Sub
+
+## M31 – Database platform (Supabase-style)
+
+- [ ] Database branching: a branch per preview environment (SQLite copy; PostgreSQL from base
+  backup + WAL or schema dump, optional seed), migrations on the branch, merge to the parent,
+  expiry with the environment; manual branches in the console
+- [ ] Table editor, schema and relation view, RLS policy editor on top of the database editor
+- [ ] Generated REST API per database (PostgREST-like, RLS and directory identity), GraphQL later
+- [ ] Realtime: Postgres changes (logical replication) and SQLite changes over WebSockets with RLS
+  checks, broadcast and presence
+- [ ] Bucket policies by user and path, signed URLs
+- [ ] Database webhooks into components or Queues, cron in the database
+- [ ] Extensions allow-list (pgvector, PostGIS, …) through the manifest
+- [ ] Read replicas in other regions
+- [ ] Advisors (security and performance) and query logs
+- [ ] **Outcome:** the database experience of Supabase on opngw's own infrastructure
 
 ## Later
 
