@@ -1,6 +1,7 @@
 //! The database editor (ADR-0083): browse and query a tenant's databases from the console.
 //! SQLite databases are queried through the database node's query API with the control plane's
-//! own token per database; their single schema is `main`.
+//! own token per database; their single schema is `main`. PostgreSQL statements run on the
+//! instance's runner (runner call `Queries`), as the application or the owner role.
 
 use std::time::Duration;
 
@@ -54,6 +55,26 @@ pub(super) fn routes() -> Router<AppStateRef> {
         .route(
             "/tenants/{tenant}/databases/{id}/editor/query",
             post(sqlite_query),
+        )
+        .route(
+            "/tenants/{tenant}/postgres/{instance}/editor/schemas",
+            get(pg_schemas),
+        )
+        .route(
+            "/tenants/{tenant}/postgres/{instance}/editor/tables",
+            get(pg_tables),
+        )
+        .route(
+            "/tenants/{tenant}/postgres/{instance}/editor/tables/{schema}/{table}",
+            get(pg_table),
+        )
+        .route(
+            "/tenants/{tenant}/postgres/{instance}/editor/tables/{schema}/{table}/rows",
+            get(pg_rows),
+        )
+        .route(
+            "/tenants/{tenant}/postgres/{instance}/editor/query",
+            post(pg_query),
         )
 }
 
@@ -685,9 +706,494 @@ async fn sqlite_statement(
     })
 }
 
+// ---- PostgreSQL ----
+
+/// Time a PostgreSQL statement may run (`statement_timeout`).
+const STATEMENT_TIMEOUT_MS: u32 = 10_000;
+
+/// A PostgreSQL instance of the tenant with the runner that runs it.
+struct PgTarget {
+    org: Uuid,
+    scope: crate::domain::Scope,
+    instance: crate::postgres::Instance,
+    node: Uuid,
+}
+
+async fn pg_target(
+    state: &AppStateRef,
+    authed: &Authed,
+    tenant: Uuid,
+    id: &str,
+) -> EditorResult<PgTarget> {
+    let (org, scope) = tenant_scope(state, authed, tenant).await?;
+    authed.require(Permission::ConfigRead, scope)?;
+    let instance = crate::postgres::tenant_instances(state, tenant)
+        .await?
+        .into_iter()
+        .find(|i| i.workload_id == id)
+        .ok_or_else(ApiError::not_found)?;
+    let containers = match instance.application() {
+        Some((application, ..)) => state.runners.application_containers(application).await?,
+        None => state.runners.standalone_containers(tenant).await?,
+    };
+    let node = containers
+        .into_iter()
+        .find(|c| {
+            c.workload_id == instance.workload_id
+                && c.replica == 0
+                && matches!(c.state.as_str(), "running" | "healthy")
+        })
+        .map(|c| c.node_id)
+        .ok_or_else(|| {
+            EditorError::Api(ApiError::new(
+                StatusCode::CONFLICT,
+                "not_running",
+                "the database is not running",
+            ))
+        })?;
+    Ok(PgTarget {
+        org,
+        scope,
+        instance,
+        node,
+    })
+}
+
+/// The name of a PostgreSQL type of the catalog's built-in types.
+fn pg_type(oid: u32) -> Option<&'static str> {
+    Some(match oid {
+        16 => "bool",
+        17 => "bytea",
+        18 => "char",
+        19 => "name",
+        20 => "int8",
+        21 => "int2",
+        23 => "int4",
+        25 => "text",
+        26 => "oid",
+        114 => "json",
+        142 => "xml",
+        650 => "cidr",
+        700 => "float4",
+        701 => "float8",
+        829 => "macaddr",
+        869 => "inet",
+        1000 => "_bool",
+        1005 => "_int2",
+        1007 => "_int4",
+        1009 => "_text",
+        1015 => "_varchar",
+        1016 => "_int8",
+        1042 => "bpchar",
+        1043 => "varchar",
+        1082 => "date",
+        1083 => "time",
+        1114 => "timestamp",
+        1184 => "timestamptz",
+        1186 => "interval",
+        1266 => "timetz",
+        1700 => "numeric",
+        2950 => "uuid",
+        3802 => "jsonb",
+        _ => return None,
+    })
+}
+
+/// A value in PostgreSQL's text format as the editor shows it.
+fn pg_value(oid: u32, value: &opngw_proto::runner::QueryValue) -> Value {
+    if value.null {
+        return Value::Null;
+    }
+    let text = &value.text;
+    match oid {
+        16 => Value::Bool(text == "t"),
+        21 | 23 => text
+            .parse::<i32>()
+            .map_or_else(|_| Value::String(text.clone()), Value::from),
+        700 | 701 => text
+            .parse::<f64>()
+            .ok()
+            .filter(|f| f.is_finite())
+            .map_or_else(|| Value::String(text.clone()), Value::from),
+        114 | 3802 => serde_json::from_str(text).unwrap_or_else(|_| Value::String(text.clone())),
+        _ => Value::String(text.clone()),
+    }
+}
+
+/// `'text'` as an SQL literal.
+fn literal(text: &str) -> String {
+    format!("'{}'", text.replace('\'', "''"))
+}
+
+/// Runs one statement on the instance as `role` (`app` or `owner`).
+async fn pg_run(
+    state: &AppStateRef,
+    target: &PgTarget,
+    sql: &str,
+    write: bool,
+    owner: bool,
+) -> EditorResult<QueryResult> {
+    let (owner_user, user) = target.instance.roles();
+    let query = opngw_proto::runner::Query {
+        workload: target.instance.workload_id.clone(),
+        user: if owner { owner_user } else { user },
+        database: target.instance.database.clone(),
+        sql: sql.to_owned(),
+        write,
+        max_rows: u32::try_from(MAX_ROWS).unwrap_or(1000),
+        timeout_ms: STATEMENT_TIMEOUT_MS,
+        ..Default::default()
+    };
+    let answer = state
+        .runner_hub
+        .query(target.node, query, TIMEOUT)
+        .await
+        .map_err(unavailable)?;
+    if !answer.error.is_empty() {
+        return Err(if answer.error.contains("not running") {
+            EditorError::Api(ApiError::new(
+                StatusCode::CONFLICT,
+                "not_running",
+                answer.error,
+            ))
+        } else if answer.error.contains("in time") {
+            EditorError::Api(ApiError::new(
+                StatusCode::GATEWAY_TIMEOUT,
+                "timeout",
+                answer.error,
+            ))
+        } else {
+            unavailable(answer.error)
+        });
+    }
+    if !answer.sqlstate.is_empty() {
+        return Err(EditorError::Sql {
+            message: answer.message,
+            sqlstate: Some(answer.sqlstate),
+            position: (answer.position > 0).then_some(answer.position),
+        });
+    }
+    let oids: Vec<u32> = answer.columns.iter().map(|c| c.type_oid).collect();
+    let rows: Vec<Vec<Value>> = answer
+        .rows
+        .iter()
+        .map(|row| {
+            row.values
+                .iter()
+                .zip(&oids)
+                .map(|(value, oid)| pg_value(*oid, value))
+                .collect()
+        })
+        .collect();
+    let (rows, cut) = limit_rows(rows);
+    let mut words = answer.command.split_whitespace();
+    let command = words.next().unwrap_or_default().to_owned();
+    let changes = if matches!(
+        command.as_str(),
+        "INSERT" | "UPDATE" | "DELETE" | "MERGE" | "COPY"
+    ) {
+        words.last().and_then(|n| n.parse().ok()).unwrap_or(0)
+    } else {
+        0
+    };
+    Ok(QueryResult {
+        columns: answer
+            .columns
+            .iter()
+            .map(|c| ResultColumn {
+                name: c.name.clone(),
+                kind: Some(
+                    pg_type(c.type_oid)
+                        .map_or_else(|| format!("oid:{}", c.type_oid), str::to_owned),
+                ),
+            })
+            .collect(),
+        row_count: rows.len(),
+        rows,
+        truncated: answer.truncated || cut,
+        command,
+        changes,
+        duration_ms: answer.duration_ms,
+    })
+}
+
+fn texts(result: &QueryResult) -> Vec<Vec<Option<String>>> {
+    result
+        .rows
+        .iter()
+        .map(|row| {
+            row.iter()
+                .map(|v| match v {
+                    Value::Null => None,
+                    Value::String(s) => Some(s.clone()),
+                    other => Some(other.to_string()),
+                })
+                .collect()
+        })
+        .collect()
+}
+
+fn relkind(kind: &str) -> &'static str {
+    match kind {
+        "v" => "view",
+        "m" => "materialized_view",
+        "f" => "foreign_table",
+        "p" => "partitioned_table",
+        _ => "table",
+    }
+}
+
+/// The schemas of a PostgreSQL instance (system schemas left out).
+#[utoipa::path(get, path = "/api/v1/tenants/{tenant}/postgres/{instance}/editor/schemas",
+    tag = "databases", params(("tenant" = Uuid, Path), ("instance" = String, Path)),
+    responses((status = 200, body = Schemas)))]
+pub async fn pg_schemas(
+    State(state): State<AppStateRef>,
+    authed: Authed,
+    Path((tenant, id)): Path<(Uuid, String)>,
+) -> EditorResult<Json<Schemas>> {
+    let target = pg_target(&state, &authed, tenant, &id).await?;
+    let result = pg_run(
+        &state,
+        &target,
+        "SELECT nspname FROM pg_namespace WHERE nspname NOT IN \
+         ('pg_catalog', 'information_schema', 'pg_toast') AND nspname NOT LIKE 'pg\\_%' \
+         ORDER BY nspname",
+        false,
+        false,
+    )
+    .await?;
+    Ok(Json(Schemas {
+        schemas: texts(&result)
+            .into_iter()
+            .filter_map(|r| r.into_iter().next().flatten())
+            .collect(),
+    }))
+}
+
+/// Tables, views and materialized, foreign and partitioned tables of a PostgreSQL schema
+/// (`public` without `schema`).
+#[utoipa::path(get, path = "/api/v1/tenants/{tenant}/postgres/{instance}/editor/tables",
+    tag = "databases", params(("tenant" = Uuid, Path), ("instance" = String, Path), SchemaQuery),
+    responses((status = 200, body = Tables)))]
+pub async fn pg_tables(
+    State(state): State<AppStateRef>,
+    authed: Authed,
+    Path((tenant, id)): Path<(Uuid, String)>,
+    Query(query): Query<SchemaQuery>,
+) -> EditorResult<Json<Tables>> {
+    let target = pg_target(&state, &authed, tenant, &id).await?;
+    let schema = query.schema.unwrap_or_else(|| "public".to_owned());
+    let result = pg_run(
+        &state,
+        &target,
+        &format!(
+            "SELECT n.nspname, c.relname, c.relkind::text FROM pg_class c \
+             JOIN pg_namespace n ON n.oid = c.relnamespace \
+             WHERE n.nspname = {} AND c.relkind IN ('r', 'v', 'm', 'f', 'p') ORDER BY c.relname",
+            literal(&schema)
+        ),
+        false,
+        false,
+    )
+    .await?;
+    Ok(Json(Tables {
+        tables: texts(&result)
+            .into_iter()
+            .map(|r| TableEntry {
+                schema: r.first().cloned().flatten().unwrap_or_default(),
+                name: r.get(1).cloned().flatten().unwrap_or_default(),
+                kind: relkind(&r.get(2).cloned().flatten().unwrap_or_default()).to_owned(),
+            })
+            .collect(),
+    }))
+}
+
+async fn pg_describe(
+    state: &AppStateRef,
+    target: &PgTarget,
+    schema: &str,
+    table: &str,
+) -> EditorResult<Option<Table>> {
+    let result = pg_run(
+        state,
+        target,
+        &format!(
+            "SELECT c.relkind::text, a.attname, format_type(a.atttypid, a.atttypmod), \
+             NOT a.attnotnull, pg_get_expr(d.adbin, d.adrelid), \
+             COALESCE(a.attnum = ANY (i.indkey), false) \
+             FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
+             LEFT JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum > 0 \
+             AND NOT a.attisdropped \
+             LEFT JOIN pg_attrdef d ON d.adrelid = c.oid AND d.adnum = a.attnum \
+             LEFT JOIN pg_index i ON i.indrelid = c.oid AND i.indisprimary \
+             WHERE n.nspname = {} AND c.relname = {} \
+             AND c.relkind IN ('r', 'v', 'm', 'f', 'p') ORDER BY a.attnum",
+            literal(schema),
+            literal(table)
+        ),
+        false,
+        false,
+    )
+    .await?;
+    let rows = texts(&result);
+    let Some(first) = rows.first() else {
+        return Ok(None);
+    };
+    let kind = relkind(&first.first().cloned().flatten().unwrap_or_default()).to_owned();
+    Ok(Some(Table {
+        schema: schema.to_owned(),
+        name: table.to_owned(),
+        kind,
+        columns: rows
+            .iter()
+            .filter(|r| r.get(1).is_some_and(Option::is_some))
+            .map(|r| TableColumn {
+                name: r.get(1).cloned().flatten().unwrap_or_default(),
+                kind: r.get(2).cloned().flatten(),
+                nullable: r.get(3).cloned().flatten().as_deref() == Some("true"),
+                default: r.get(4).cloned().flatten(),
+                primary_key: r.get(5).cloned().flatten().as_deref() == Some("true"),
+            })
+            .collect(),
+    }))
+}
+
+/// A PostgreSQL table with its columns.
+#[utoipa::path(get,
+    path = "/api/v1/tenants/{tenant}/postgres/{instance}/editor/tables/{schema}/{table}",
+    tag = "databases",
+    params(("tenant" = Uuid, Path), ("instance" = String, Path), ("schema" = String, Path), ("table" = String, Path)),
+    responses((status = 200, body = Table)))]
+pub async fn pg_table(
+    State(state): State<AppStateRef>,
+    authed: Authed,
+    Path((tenant, id, schema, table)): Path<(Uuid, String, String, String)>,
+) -> EditorResult<Json<Table>> {
+    let target = pg_target(&state, &authed, tenant, &id).await?;
+    pg_describe(&state, &target, &schema, &table)
+        .await?
+        .map(Json)
+        .ok_or_else(|| ApiError::not_found().into())
+}
+
+/// A page of a PostgreSQL table's rows, ordered by its primary key when it has one.
+#[utoipa::path(get,
+    path = "/api/v1/tenants/{tenant}/postgres/{instance}/editor/tables/{schema}/{table}/rows",
+    tag = "databases",
+    params(("tenant" = Uuid, Path), ("instance" = String, Path), ("schema" = String, Path), ("table" = String, Path), RowsQuery),
+    responses((status = 200, body = QueryResult)))]
+pub async fn pg_rows(
+    State(state): State<AppStateRef>,
+    authed: Authed,
+    Path((tenant, id, schema, table)): Path<(Uuid, String, String, String)>,
+    Query(query): Query<RowsQuery>,
+) -> EditorResult<Json<QueryResult>> {
+    let target = pg_target(&state, &authed, tenant, &id).await?;
+    let per_page = query.per_page.unwrap_or(50);
+    if !(1..=200).contains(&per_page) {
+        return Err(invalid("per_page is 1 to 200"));
+    }
+    let page = query.page.unwrap_or(1).max(1);
+    let described = pg_describe(&state, &target, &schema, &table)
+        .await?
+        .ok_or_else(ApiError::not_found)?;
+    let keys: Vec<String> = described
+        .columns
+        .iter()
+        .filter(|c| c.primary_key)
+        .map(|c| quoted(&c.name))
+        .collect();
+    let order = if keys.is_empty() {
+        String::new()
+    } else {
+        format!(" ORDER BY {}", keys.join(", "))
+    };
+    let offset = u64::from(page - 1) * u64::from(per_page);
+    let result = pg_run(
+        &state,
+        &target,
+        &format!(
+            "SELECT * FROM {}.{}{order} LIMIT {per_page} OFFSET {offset}",
+            quoted(&schema),
+            quoted(&table)
+        ),
+        false,
+        false,
+    )
+    .await?;
+    Ok(Json(result))
+}
+
+/// Runs one statement on a PostgreSQL instance: in `BEGIN READ ONLY` and rolled back unless
+/// `write`; as the application role unless `role: owner` (never the superuser).
+#[utoipa::path(post, path = "/api/v1/tenants/{tenant}/postgres/{instance}/editor/query",
+    tag = "databases", request_body = QueryInput,
+    params(("tenant" = Uuid, Path), ("instance" = String, Path)),
+    responses((status = 200, body = QueryResult),
+        (status = 400, description = "invalid or sql_error (with sqlstate and position)"),
+        (status = 409, description = "not_running")))]
+pub async fn pg_query(
+    State(state): State<AppStateRef>,
+    authed: Authed,
+    Path((tenant, id)): Path<(Uuid, String)>,
+    Json(input): Json<QueryInput>,
+) -> EditorResult<Json<QueryResult>> {
+    let target = pg_target(&state, &authed, tenant, &id).await?;
+    check(&authed, target.scope, &input)?;
+    let owner = match input.role.as_deref() {
+        None | Some("app") => false,
+        Some("owner") => true,
+        Some(_) => return Err(invalid("role is app or owner")),
+    };
+    let outcome = pg_run(&state, &target, &input.sql, input.write, owner).await;
+    let entry = audit(
+        &authed,
+        target.org,
+        tenant,
+        "postgres.query",
+        format!("postgres:{id}"),
+    )
+    .after(json!({
+        "statement": input.sql.chars().take(AUDITED).collect::<String>(),
+        "write": input.write,
+        "role": if owner { "owner" } else { "app" },
+        "ok": outcome.is_ok(),
+    }));
+    state.store.record_audit(entry).await?;
+    outcome.map(Json)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn postgres_values_keep_their_precision() {
+        let value = |null: bool, text: &str| opngw_proto::runner::QueryValue {
+            null,
+            text: text.to_owned(),
+        };
+        assert_eq!(pg_value(16, &value(false, "t")), json!(true));
+        assert_eq!(pg_value(23, &value(false, "42")), json!(42));
+        assert_eq!(
+            pg_value(20, &value(false, "9007199254740993")),
+            json!("9007199254740993")
+        );
+        assert_eq!(pg_value(1700, &value(false, "1.10")), json!("1.10"));
+        assert_eq!(pg_value(701, &value(false, "NaN")), json!("NaN"));
+        assert_eq!(pg_value(701, &value(false, "1.5")), json!(1.5));
+        assert_eq!(
+            pg_value(3802, &value(false, r#"{"a": [1]}"#)),
+            json!({ "a": [1] })
+        );
+        assert_eq!(pg_value(17, &value(false, r"\x00ff")), json!(r"\x00ff"));
+        assert_eq!(pg_value(25, &value(true, "")), Value::Null);
+        assert_eq!(pg_type(1184), Some("timestamptz"));
+        assert_eq!(pg_type(99_999), None);
+        assert_eq!(literal("it's"), "'it''s'");
+        assert_eq!(relkind("m"), "materialized_view");
+    }
 
     #[test]
     fn commands_and_values() {

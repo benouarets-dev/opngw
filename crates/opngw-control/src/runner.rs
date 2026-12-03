@@ -11,8 +11,8 @@ use opngw_proto::runner::{
     BackupTargetRequest, BackupTargetResponse, Binding, BindingEnvironment, BindingSet,
     BindingsRequest, BuildJob, BuildReport, BuildReportResponse, BuildsRequest, LogAnswer, LogLine,
     LogQuery, PostgresJob, PostgresJobReport, PostgresJobReportResponse, PostgresJobsRequest,
-    RunnerReport, RunnerReportResponse, SecretsRequest, SecretsResponse, SignedAssignment,
-    WatchRequest,
+    QueriesRequest, Query, QueryAnswer, QueryAnswerResponse, RunnerReport, RunnerReportResponse,
+    SecretsRequest, SecretsResponse, SignedAssignment, WatchRequest,
 };
 use tokio::sync::{mpsc, watch};
 use tokio_stream::wrappers::ReceiverStream;
@@ -45,6 +45,7 @@ const STATES: [&str; 7] = [
 pub struct RunnerHub {
     changed: watch::Sender<u64>,
     logs: LogRouter,
+    queries: QueryRouter,
 }
 
 impl Default for RunnerHub {
@@ -52,6 +53,55 @@ impl Default for RunnerHub {
         Self {
             changed: watch::channel(0).0,
             logs: LogRouter::default(),
+            queries: QueryRouter::default(),
+        }
+    }
+}
+
+/// Open query streams of runners and the editor's statements waiting for an answer
+/// (ADR-0083).
+#[derive(Debug, Default)]
+struct QueryRouter {
+    next: std::sync::atomic::AtomicU64,
+    runners: std::sync::Mutex<std::collections::HashMap<Uuid, (u64, mpsc::Sender<Query>)>>,
+    /// Statement id → the runner asked and where its answer goes.
+    waiting: std::sync::Mutex<
+        std::collections::HashMap<String, (Uuid, tokio::sync::oneshot::Sender<QueryAnswer>)>,
+    >,
+}
+
+impl QueryRouter {
+    fn register(&self, node: Uuid, sender: mpsc::Sender<Query>) -> u64 {
+        let generation = self.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        self.runners
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(node, (generation, sender));
+        generation
+    }
+
+    fn unregister(&self, node: Uuid, generation: u64) {
+        let mut runners = self
+            .runners
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if runners.get(&node).is_some_and(|(g, _)| *g == generation) {
+            runners.remove(&node);
+        }
+    }
+
+    /// Passes on an answer of `node`; answers to statements sent to another runner are ignored.
+    fn answer(&self, node: Uuid, answer: QueryAnswer) {
+        let mut waiting = self
+            .waiting
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if waiting
+            .get(&answer.id)
+            .is_some_and(|(asked, _)| *asked == node)
+            && let Some((_, sender)) = waiting.remove(&answer.id)
+        {
+            let _ = sender.send(answer);
         }
     }
 }
@@ -170,6 +220,53 @@ impl RunnerHub {
 }
 
 impl RunnerHub {
+    /// Runs one statement of the database editor on a runner and waits up to `limit` for its
+    /// answer (ADR-0083).
+    ///
+    /// # Errors
+    ///
+    /// The runner is not connected (or too old to take statements) or does not answer in time.
+    pub async fn query(
+        &self,
+        node: Uuid,
+        mut query: Query,
+        limit: Duration,
+    ) -> Result<QueryAnswer, String> {
+        let sender = self
+            .queries
+            .runners
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&node)
+            .map(|(_, sender)| sender.clone())
+            .ok_or("the runner takes no statements (agent before 0.1.5, or not connected)")?;
+        query.id = Uuid::new_v4().to_string();
+        let id = query.id.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.queries
+            .waiting
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(id.clone(), (node, tx));
+        let result = async {
+            sender
+                .send(query)
+                .await
+                .map_err(|_| "the runner is not connected".to_owned())?;
+            tokio::time::timeout(limit, rx)
+                .await
+                .map_err(|_| "the runner did not answer in time".to_owned())?
+                .map_err(|_| "the runner closed the stream".to_owned())
+        }
+        .await;
+        self.queries
+            .waiting
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&id);
+        result
+    }
+
     /// Tells every connected runner to check its assignment.
     pub fn notify(&self) {
         self.changed.send_modify(|n| *n = n.wrapping_add(1));
@@ -719,6 +816,40 @@ impl Runner for RunnerService {
     type LogsStream = ReceiverStream<Result<LogQuery, Status>>;
     type PostgresJobsStream = ReceiverStream<Result<PostgresJob, Status>>;
     type BindingsStream = ReceiverStream<Result<BindingSet, Status>>;
+    type QueriesStream = ReceiverStream<Result<Query, Status>>;
+
+    async fn queries(
+        &self,
+        request: Request<QueriesRequest>,
+    ) -> Result<Response<Self::QueriesStream>, Status> {
+        let node = self.authenticate(&request).await?;
+        let (tx, mut rx) = mpsc::channel::<Query>(16);
+        let (out_tx, out_rx) = mpsc::channel::<Result<Query, Status>>(16);
+        let generation = self.hub.queries.register(node.id, tx);
+        let hub = Arc::clone(&self.hub);
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    query = rx.recv() => match query {
+                        Some(query) => if out_tx.send(Ok(query)).await.is_err() { break },
+                        None => break,
+                    },
+                    () = out_tx.closed() => break,
+                }
+            }
+            hub.queries.unregister(node.id, generation);
+        });
+        Ok(Response::new(ReceiverStream::new(out_rx)))
+    }
+
+    async fn query_result(
+        &self,
+        request: Request<QueryAnswer>,
+    ) -> Result<Response<QueryAnswerResponse>, Status> {
+        let node = self.authenticate(&request).await?;
+        self.hub.queries.answer(node.id, request.into_inner());
+        Ok(Response::new(QueryAnswerResponse {}))
+    }
 
     async fn bindings(
         &self,
@@ -1145,6 +1276,59 @@ impl RunnerService {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn statements_reach_the_runner_and_only_its_answer_counts() {
+        let hub = Arc::new(RunnerHub::default());
+        let (node, other) = (Uuid::new_v4(), Uuid::new_v4());
+        assert!(
+            hub.query(node, Query::default(), Duration::from_millis(50))
+                .await
+                .unwrap_err()
+                .contains("0.1.5")
+        );
+        let (tx, mut rx) = mpsc::channel(4);
+        let generation = hub.queries.register(node, tx);
+        let runner = Arc::clone(&hub);
+        tokio::spawn(async move {
+            let query = rx.recv().await.unwrap();
+            // Another runner cannot answer for it.
+            runner.queries.answer(
+                other,
+                QueryAnswer {
+                    id: query.id.clone(),
+                    command: "FORGED".into(),
+                    ..QueryAnswer::default()
+                },
+            );
+            runner.queries.answer(
+                node,
+                QueryAnswer {
+                    id: query.id,
+                    command: format!("SELECT {}", query.sql.len()),
+                    ..QueryAnswer::default()
+                },
+            );
+        });
+        let answer = hub
+            .query(
+                node,
+                Query {
+                    sql: "SELECT 1".into(),
+                    ..Query::default()
+                },
+                Duration::from_secs(5),
+            )
+            .await
+            .unwrap();
+        assert_eq!(answer.command, "SELECT 8");
+        hub.queries.unregister(node, generation);
+        assert!(
+            hub.query(node, Query::default(), Duration::from_millis(50))
+                .await
+                .is_err()
+        );
+    }
 
     #[test]
     fn reports_are_checked() {

@@ -38,7 +38,63 @@ service Runner {
   // streams the complete set now, whenever it changes and when identities are renewed. Keys and
   // passwords travel only over this call.
   rpc Bindings(BindingsRequest) returns (stream BindingSet);
+  // Statements of the database editor for the PostgreSQL instances on this runner (ADR-0083):
+  // the runner keeps the stream open and answers each with QueryResult.
+  rpc Queries(QueriesRequest) returns (stream Query);
+  // The answer to a statement of Queries.
+  rpc QueryResult(QueryAnswer) returns (QueryAnswerResponse);
 }
+
+message QueriesRequest {}
+
+// One statement, run in the instance's container in a transaction of its own.
+message Query {
+  string id = 1;
+  // The instance's workload.
+  string workload = 2;
+  string user = 3;
+  string database = 4;
+  string sql = 5;
+  // COMMIT instead of ROLLBACK, BEGIN instead of BEGIN READ ONLY.
+  bool write = 6;
+  uint32 max_rows = 7;
+  // statement_timeout.
+  uint32 timeout_ms = 8;
+}
+
+message QueryColumn {
+  string name = 1;
+  uint32 type_oid = 2;
+}
+
+message QueryValue {
+  bool null = 1;
+  // The value in PostgreSQL's text format.
+  string text = 2;
+}
+
+message QueryRow {
+  repeated QueryValue values = 1;
+}
+
+message QueryAnswer {
+  string id = 1;
+  repeated QueryColumn columns = 2;
+  repeated QueryRow rows = 3;
+  // More rows than max_rows.
+  bool truncated = 4;
+  // The command tag, e.g. "SELECT 3" or "UPDATE 2".
+  string command = 5;
+  // The runner could not run it (not its instance, not running, no answer).
+  string error = 6;
+  // The statement failed: SQLSTATE, message and position (1-based, 0 when unknown).
+  string sqlstate = 7;
+  string message = 8;
+  uint32 position = 9;
+  double duration_ms = 10;
+}
+
+message QueryAnswerResponse {}
 
 message BindingsRequest {}
 
