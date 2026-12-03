@@ -915,6 +915,7 @@ fn add_platform_routes(
             circuit_breaker: None,
             slow_start_ms: None,
             protocol: opngw_core::config::UpstreamProtocol::Http1,
+            wake: false,
         });
         let config = serde_json::json!({
             "host": route.host,
@@ -1223,6 +1224,7 @@ impl TenantRouting {
                     circuit_breaker: p.circuit_breaker,
                     slow_start_ms: p.slow_start_ms,
                     protocol: p.protocol,
+                    wake: false,
                 })
                 .collect(),
             routes: routes
@@ -1417,6 +1419,7 @@ fn add_realms(
         circuit_breaker: None,
         slow_start_ms: None,
         protocol: opngw_core::config::UpstreamProtocol::Http1,
+        wake: false,
     });
     snapshot
         .routes

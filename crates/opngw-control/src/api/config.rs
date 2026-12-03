@@ -269,6 +269,7 @@ pub(super) fn pool_from_input(id: Uuid, tenant: Uuid, input: PoolInput) -> ApiRe
         circuit_breaker: input.circuit_breaker,
         slow_start_ms: input.slow_start_ms,
         protocol: input.protocol,
+        wake: false,
     };
     validate_routing(&[check], &mut []).map_err(|e| ApiError::bad_request(e.to_string()))?;
     Ok(Pool {

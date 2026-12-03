@@ -58,12 +58,24 @@ struct RouteLabels {
 }
 
 #[derive(Debug, Clone, Hash, PartialEq, Eq, EncodeLabelSet)]
+struct ColdStartLabels {
+    pool: String,
+    outcome: String,
+}
+
+#[derive(Debug, Clone, Hash, PartialEq, Eq, EncodeLabelSet)]
+struct PoolLabels {
+    pool: String,
+}
+
+#[derive(Debug, Clone, Hash, PartialEq, Eq, EncodeLabelSet)]
 struct TargetLabels {
     pool: String,
     target: String,
 }
 
 type HistogramFamily = Family<RouteLabels, Histogram, fn() -> Histogram>;
+type PoolHistogramFamily = Family<PoolLabels, Histogram, fn() -> Histogram>;
 
 /// All gateway metrics.
 #[derive(Debug)]
@@ -89,6 +101,8 @@ pub struct Metrics {
     tls_failures: Counter,
     rejected_connections: Counter,
     rejected_connections_per_ip: Counter,
+    cold_starts: Family<ColdStartLabels, Counter>,
+    cold_start_wait: PoolHistogramFamily,
 }
 
 fn duration_histogram() -> Histogram {
@@ -176,6 +190,25 @@ fn register_protection_metrics(registry: &mut Registry) -> ProtectionMetrics {
     }
 }
 
+/// Requests held for sleeping components (ADR-0085).
+fn register_cold_start_metrics(
+    registry: &mut Registry,
+) -> (Family<ColdStartLabels, Counter>, PoolHistogramFamily) {
+    let cold_starts = Family::<ColdStartLabels, Counter>::default();
+    registry.register(
+        "cold_start_requests",
+        "Requests held for a sleeping component by pool and outcome (ready, timeout, full)",
+        cold_starts.clone(),
+    );
+    let cold_start_wait = PoolHistogramFamily::new_with_constructor(duration_histogram);
+    registry.register(
+        "cold_start_wait_seconds",
+        "How long requests waited for a sleeping component by pool",
+        cold_start_wait.clone(),
+    );
+    (cold_starts, cold_start_wait)
+}
+
 impl Default for Metrics {
     fn default() -> Self {
         let mut registry = Registry::with_prefix("opngw");
@@ -252,6 +285,7 @@ impl Default for Metrics {
             "Connections rejected because the client reached max_connections_per_ip",
             rejected_connections_per_ip.clone(),
         );
+        let (cold_starts, cold_start_wait) = register_cold_start_metrics(&mut registry);
         Self {
             registry,
             requests,
@@ -274,6 +308,8 @@ impl Default for Metrics {
             tls_failures,
             rejected_connections,
             rejected_connections_per_ip,
+            cold_starts,
+            cold_start_wait,
         }
     }
 }
@@ -321,6 +357,21 @@ impl Metrics {
                 route: route.to_owned(),
             })
             .inc();
+    }
+
+    /// Records a request held for a sleeping component (ADR-0085).
+    pub fn cold_start(&self, pool: &str, outcome: &str, waited: Duration) {
+        self.cold_starts
+            .get_or_create(&ColdStartLabels {
+                pool: pool.to_owned(),
+                outcome: outcome.to_owned(),
+            })
+            .inc();
+        self.cold_start_wait
+            .get_or_create(&PoolLabels {
+                pool: pool.to_owned(),
+            })
+            .observe(waited.as_secs_f64());
     }
 
     /// Counts an opened (`+1`) or closed (`-1`) WebSocket connection.

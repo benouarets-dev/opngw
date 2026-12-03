@@ -173,8 +173,8 @@ probe and report only every 10 s, so their cold starts take 10–20 s longer.
 
 - Gateway (Prometheus): `opngw_cold_start_requests_total{pool,outcome}` with `ready`, `timeout`,
   `full`, and `opngw_cold_start_wait_seconds{pool}` (how long held requests waited).
-- Control plane: `cold_starts` and `last_cold_start_ms` per environment, and the state with its
-  last activity in the environment's API (`scale` in the environment status) for the console.
+- Control plane: `cold_starts` and `last_cold_start_ms` per environment, with the state and the
+  last activity, in `GET /api/v1/tenants/{tenant}/applications/{id}/scale` (for the console).
 - The control plane logs every transition (`environment asleep`, `environment woken`, `cold start
   finished in … ms`).
 

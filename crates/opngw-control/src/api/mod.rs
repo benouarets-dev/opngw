@@ -517,7 +517,7 @@ async fn require_api_version(request: Request, next: Next) -> Response {
         hosting::inputs,
         hosting::set_variable, hosting::delete_variable,
         hosting::source, hosting::set_source, hosting::delete_source, hosting::import,
-        hosting::logs, hosting::managed_routes, hosting::set_sign_in, github::app, github::manifest, github::conversion, github::delete_app,
+        hosting::logs, hosting::scale, hosting::managed_routes, hosting::set_sign_in, github::app, github::manifest, github::conversion, github::delete_app,
         github::connection, github::repositories, github::organization,
         github::bind_organization, github::unbind_organization, github::personal,
         github::bind_personal, github::unbind_personal,

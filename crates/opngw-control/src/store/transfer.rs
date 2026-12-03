@@ -228,6 +228,10 @@ pub const EXCLUDED: &[(&str, &str)] = &[
         "runtime state, recreated by deployments",
     ),
     (
+        "environment_scale",
+        "runtime state, recreated from the live deployments",
+    ),
+    (
         "application_deployments",
         "images live in this installation's registry",
     ),

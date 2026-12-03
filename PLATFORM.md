@@ -183,10 +183,11 @@ code shares a process. opngw adopts the parts that save the most memory and CPU 
   small number of server connections per instance, so replicas don't multiply Postgres backends,
   which is where Postgres spends its memory.
 - **Scale to zero.**
-  - A container without traffic stops after an idle period. The gateway holds the next request
-    while the runner starts it again (cold start of 1–3 s for containers).
+  - An environment turns it on (`scale_to_zero: { idle: 15m }`, ADR-0085). Its containers
+    without traffic stop after the idle period; the gateway holds the next request while the
+    runner starts them again (cold start of 1–3 s for containers).
   - Previews and rarely used applications then cost no memory.
-  - Opt out per component (`min_replicas: 1`) for latency-critical services.
+  - Opt out per component (`scale_to_zero: false`) for latency-critical services.
 - **An isolate runtime for JavaScript, TypeScript and WebAssembly.**
   - Components of a new kind run in **workerd**, Cloudflare's open-source runtime (Apache-2.0):
     many applications in one process, a few MB each, cold starts in milliseconds.
@@ -293,7 +294,7 @@ Only the rows marked **new** are milestone M31.
 3. `@opngw/sdk`: TypeScript, then Go, against the RPC contract; the Strata ORM on top of it
    (TypeScript SDK and Strata done, in the repositories `opngw-sdk` and `opngw-strata`).
 4. Scale to zero for containers: an idle stop, and a gateway that holds the request until the
-   container is up.
+   container is up (done, ADR-0085: opt-in per environment).
 5. SQLite as the default database in the starter manifests and the creation wizard.
 6. Isolate runtime: workerd on runners, a component kind for JS/TS/Wasm, and bindings in `env`.
 7. Workflows and cron on demand; service bindings between applications.

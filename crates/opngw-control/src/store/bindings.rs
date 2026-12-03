@@ -133,8 +133,10 @@ impl BindingStore for SqliteStore {
         let rows: Vec<RunnerRow> = sqlx::query_as(
             "SELECT b.tenant_id, b.application_id, b.environment, b.name, b.kind, b.target, \
                  b.address FROM environment_bindings b WHERE EXISTS (SELECT 1 FROM \
-                 runner_workloads w WHERE w.node_id = ? AND w.application_id = b.application_id \
+                 runner_workloads w WHERE w.node_id = ?1 AND w.application_id = b.application_id \
                  AND w.environment = b.environment) \
+                 OR EXISTS (SELECT 1 FROM environment_scale s WHERE s.node_id = ?1 \
+                 AND s.application_id = b.application_id AND s.environment = b.environment) \
                  ORDER BY b.application_id, b.environment, b.name",
         )
         .bind(node.to_string())

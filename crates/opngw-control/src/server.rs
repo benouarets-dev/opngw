@@ -360,6 +360,7 @@ fn sync_service(state: &Arc<AppState>) -> SyncService {
         Arc::clone(&state.signer),
     )
     .with_login(state.login.upstream.clone())
+    .with_scale(Arc::clone(state))
     .with_pki_opt(state.vault.clone().map(|vault| crate::sync::NodePki {
         store: Arc::clone(&state.pki),
         vault,

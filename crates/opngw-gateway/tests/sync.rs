@@ -300,6 +300,7 @@ async fn control_inner(
     );
     let service = SyncService::new(store.clone(), hub, signer)
         .with_login(state.login.upstream.clone())
+        .with_scale(Arc::clone(&state))
         .with_pki(sync::NodePki {
             store: store.clone(),
             vault: Arc::clone(&vault),
@@ -3731,6 +3732,36 @@ impl FakeRunner {
         opngw_core::workload::Assignment::from_json(&message.assignment)
             .unwrap()
             .workloads
+    }
+
+    /// Reports every workload's replicas in one state, published at `address`.
+    async fn report_at(
+        &mut self,
+        workloads: &[opngw_core::workload::Workload],
+        state: &str,
+        address: &str,
+    ) {
+        let containers = workloads
+            .iter()
+            .map(|w| opngw_proto::runner::Container {
+                workload: w.id.clone(),
+                replica: 0,
+                state: state.into(),
+                fingerprint: w.fingerprint(),
+                address: address.into(),
+                exit_code: None,
+                message: String::new(),
+            })
+            .collect();
+        let report = opngw_proto::runner::RunnerReport {
+            version: 0,
+            error: String::new(),
+            containers,
+        };
+        self.client
+            .report(bearer(report, &self.token))
+            .await
+            .unwrap();
     }
 
     /// Reports every workload's replicas in one state.
@@ -10060,4 +10091,173 @@ async fn load_handles_concurrent_burst_and_upstream_failover() {
         assert!(Instant::now() < deadline, "leaked connections: {metrics}");
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
+}
+
+/// ADR-0085: an environment with scale to zero stops its routed component after its idle period;
+/// the gateway holds the next request, wakes it through the control plane and serves it once the
+/// runner reports the container ready.
+#[tokio::test]
+async fn idle_environments_sleep_and_wake_on_the_next_request() {
+    let dir = temp_dir("scale-to-zero");
+    let target = upstream("awake").await;
+    let control = control(&dir).await;
+    let (app, session) = (&control.app, control.session.as_str());
+    let (_stop, stop_rx) = watch::channel(false);
+    tokio::spawn(opngw_control::hosting::run(
+        Arc::clone(&control.state),
+        stop_rx,
+    ));
+    let (status, node) = call(
+        app,
+        session,
+        "POST",
+        "/api/v1/nodes",
+        Some(json!({ "name": "gw-s2z", "role": "gateway" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{node}");
+    let gw = gateway(
+        &dir,
+        &control,
+        node["signing_key"].as_str().unwrap(),
+        node["token"].as_str().unwrap(),
+    )
+    .await;
+    let mut runner = FakeRunner::join(&dir, &control).await;
+
+    let base = format!("/api/tenants/{}/applications", control.tenant);
+    let manifest = format!(
+        "version: 1\nname: shop\ncomponents:\n  web:\n    kind: application\n    image: ghcr.io/acme/web@sha256:{}\n    port: 8080\n    routes:\n      - {{ host: shop.example.com, access: {{ public: true }} }}\nenvironments:\n  production:\n    scale_to_zero: {{ idle: 1m }}\n",
+        "c".repeat(64)
+    );
+    let (status, created) = call(
+        app,
+        session,
+        "POST",
+        &format!("{base}?api-version=1"),
+        Some(json!({ "manifest": manifest })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let id = created["id"].as_str().unwrap().to_owned();
+    let application: Uuid = id.parse().unwrap();
+    let (status, first) = call(
+        app,
+        session,
+        "POST",
+        &format!("{base}/{id}/deployments?api-version=1"),
+        Some(json!({ "environment": "production" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{first}");
+    let services = runner.next().await;
+    assert_eq!(services.len(), 1);
+    runner
+        .report_at(&services, "running", &target.to_string())
+        .await;
+    deployment_status(
+        &control,
+        &format!(
+            "{base}/{id}/deployments/{}?api-version=1",
+            first["id"].as_str().unwrap()
+        ),
+        "succeeded",
+    )
+    .await;
+    let shop = [("host", "shop.example.com")];
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let (status, body) = get_with(&gw, "/", &shop).await;
+        if status == StatusCode::OK {
+            assert_eq!(body, "awake /");
+            break;
+        }
+        assert!(Instant::now() < deadline, "not routed: {status} {body}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    // The idle period ends (moved back in time instead of waiting a minute): the pool empties,
+    // then the runner loses the workload.
+    let runners = &control.state.runners;
+    let scaled = runners.scaled_environments().await.unwrap();
+    assert_eq!(scaled.len(), 1);
+    assert_eq!(scaled[0].config.participants, ["web"]);
+    assert_eq!(scaled[0].config.idle_seconds, 60);
+    let past = clock::now() - time::Duration::minutes(5);
+    assert!(
+        runners
+            .transition_scale(
+                application,
+                "production",
+                opngw_control::store::ScaleState::Running,
+                opngw_control::store::ScaleState::Stopping,
+                past,
+            )
+            .await
+            .unwrap()
+    );
+    let asleep = runner.next().await;
+    assert!(asleep.is_empty(), "{asleep:?}");
+    runner.report(&[], "running").await;
+    let scaled = runners.scaled_environments().await.unwrap();
+    assert_eq!(scaled[0].state, opngw_control::store::ScaleState::Idle);
+    // The gateway keeps the route with an empty pool it may hold requests for.
+    let pool = opngw_control::hosting::pool_name(application, "production", "web");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while gw
+        .routing
+        .pool(&pool)
+        .is_none_or(|p| !p.wake() || !p.targets().is_empty())
+    {
+        assert!(Instant::now() < deadline, "pool not emptied");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    // A request now waits while the environment starts.
+    let wake = async {
+        let woken = runner.next().await;
+        assert_eq!(woken.len(), 1, "the participant is assigned again");
+        runner
+            .report_at(&woken, "running", &target.to_string())
+            .await;
+        Instant::now()
+    };
+    let ((status, body), reported) = tokio::time::timeout(Duration::from_secs(30), async {
+        tokio::join!(get_with(&gw, "/held", &shop), wake)
+    })
+    .await
+    .expect("held request answered");
+    assert_eq!((status, body.as_str()), (StatusCode::OK, "awake /held"));
+    assert!(reported.elapsed() < Duration::from_secs(10));
+    let metrics = admin_get(gw.admin, "/metrics").await.1;
+    assert!(
+        metrics.contains(&format!(
+            "opngw_cold_start_requests_total{{pool=\"{pool}\",outcome=\"ready\"}} 1"
+        )),
+        "{metrics}"
+    );
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let scaled = runners.scaled_environments().await.unwrap();
+        if scaled[0].state == opngw_control::store::ScaleState::Running {
+            assert_eq!(scaled[0].cold_starts, 1);
+            assert!(scaled[0].last_cold_start_ms.is_some());
+            break;
+        }
+        assert!(Instant::now() < deadline, "{:?}", scaled[0].state);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let (status, listed) = call(
+        app,
+        session,
+        "GET",
+        &format!("{base}/{id}/scale?api-version=1"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{listed}");
+    assert_eq!(listed[0]["environment"], "production");
+    assert_eq!(listed[0]["state"], "running");
+    assert_eq!(listed[0]["components"], json!(["web"]));
+    assert_eq!(listed[0]["cold_starts"], 1);
 }

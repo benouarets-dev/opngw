@@ -31,7 +31,7 @@
 | [M20 – Enterprise SSO for applications](#m20--enterprise-sso-for-applications) | ⚪ not started |
 | [M21 – Usage & billing](#m21--usage--billing) | ⚪ not started |
 | [M22 – Managed DNS & Email Sending](#m22--managed-dns--email-sending) | ⚪ not started |
-| [M23 – Bindings & runtime](#m23--bindings--runtime) | 🟡 in progress (5/11) |
+| [M23 – Bindings & runtime](#m23--bindings--runtime) | 🟡 in progress (6/11) |
 | [M24 – KV & Queues](#m24--kv--queues) | ⚪ not started |
 | [M25 – Durable Objects & Workflows](#m25--durable-objects--workflows) | ⚪ not started |
 | [M26 – Email Routing](#m26--email-routing) | ⚪ not started |
@@ -738,7 +738,8 @@ through bindings, a common SDK and more load per node.
   queries, generated SQL migrations for the release step (`strata generate`/`strata migrate`),
   tenant context for RLS; in its own repository `opngw-strata` with its own npm release
 - [ ] Strata: Go code generation from the schema
-- [ ] Scale to zero for containers: idle stop, the gateway holds requests during a cold start
+- [x] Scale to zero for containers: idle stop, the gateway holds requests during a cold start
+  (ADR-0085)
 - [ ] SQLite as the default database of new applications
 - [ ] Isolate runtime: workerd on runners for JS/TS/Wasm components, Workers-compatible `fetch`
   handler with bindings in `env`

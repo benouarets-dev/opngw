@@ -29,6 +29,7 @@ pub mod regional;
 pub mod registry;
 pub mod retention;
 pub mod runner;
+pub mod scale;
 pub mod scim;
 pub mod secrets;
 pub mod server;

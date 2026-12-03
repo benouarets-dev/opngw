@@ -769,6 +769,13 @@ pub async fn run(
         Arc::clone(&routing),
         stop.clone(),
     ));
+    if !routing.is_edge() {
+        tokio::spawn(run_wakes(
+            config.clone(),
+            Arc::clone(&routing),
+            stop.clone(),
+        ));
+    }
     let state_dir: PathBuf = config.state_dir.clone();
     let mut active = restore(&state_dir, &verifier, &routing).await;
     let mut client_cert = restore_cert(&state_dir, &routing, Purpose::Upstream);
@@ -795,6 +802,86 @@ pub async fn run(
             _ = stop.changed() => return,
         }
         backoff = (backoff * 2).min(MAX_BACKOFF);
+    }
+}
+
+/// How often the activity of wake pools goes to the control plane (ADR-0085).
+const ACTIVITY_REPORT: Duration = Duration::from_secs(30);
+
+/// Sends wake requests and the activity of wake pools (ADR-0085) on a connection of its own, so
+/// a held request never waits behind a configuration download; reconnects with backoff.
+async fn run_wakes(
+    config: SyncClientConfig,
+    routing: Arc<Routing>,
+    mut stop: watch::Receiver<bool>,
+) {
+    let Some(mut requests) = routing.wakes().take_requests() else {
+        return;
+    };
+    let mut backoff = Duration::from_secs(1);
+    loop {
+        let result = tokio::select! {
+            r = serve_wakes(&config, &routing, &mut requests) => r,
+            _ = stop.changed() => return,
+        };
+        match result {
+            Ok(()) => return,
+            Err(err) => tracing::debug!(error = %err, retry_in = ?backoff, "wake connection lost"),
+        }
+        tokio::select! {
+            () = tokio::time::sleep(backoff) => {}
+            _ = stop.changed() => return,
+        }
+        backoff = (backoff * 2).min(MAX_BACKOFF);
+    }
+}
+
+async fn serve_wakes(
+    config: &SyncClientConfig,
+    routing: &Routing,
+    requests: &mut tokio::sync::mpsc::Receiver<String>,
+) -> Result<(), SyncError> {
+    let mut session = Session::connect(config).await?;
+    let mut report = tokio::time::interval(ACTIVITY_REPORT);
+    report.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tokio::select! {
+            pool = requests.recv() => {
+                let Some(pool) = pool else { return Ok(()) };
+                let request = session.request(opngw_proto::sync::WakeRequest { pool: pool.clone() });
+                match session.client.wake(request).await {
+                    Ok(response) => tracing::info!(
+                        pool,
+                        state = response.into_inner().state,
+                        "cold start requested"
+                    ),
+                    Err(status) if status.code() == tonic::Code::NotFound => {
+                        tracing::warn!(pool, "the control plane knows no sleeping component with this pool");
+                    }
+                    Err(status) => return Err(SyncError::Transport(chain(&status))),
+                }
+            }
+            _ = report.tick() => {
+                let activity = routing.wakes().take_activity();
+                if activity.is_empty() {
+                    continue;
+                }
+                let request = session.request(opngw_proto::sync::ActivityReport {
+                    pools: activity
+                        .iter()
+                        .map(|a| opngw_proto::sync::PoolActivity {
+                            pool: a.pool.clone(),
+                            last_request_ms: a.last_request_ms,
+                            in_flight: a.in_flight,
+                        })
+                        .collect(),
+                });
+                if let Err(status) = session.client.activity(request).await {
+                    routing.wakes().restore(&activity);
+                    return Err(SyncError::Transport(chain(&status)));
+                }
+            }
+        }
     }
 }
 

@@ -40,7 +40,35 @@ service Sync {
   // old one stays valid until the new one is used) and whether the node should renew its
   // certificates now.
   rpc Rotate(RotateRequest) returns (RotateResponse);
+  // Scale to zero (ADR-0085): asks the control plane to start the environment of a pool whose
+  // requests this gateway holds. NOT_FOUND if no sleeping component has the pool.
+  rpc Wake(WakeRequest) returns (WakeResponse);
+  // Scale to zero: the newest request per pool of sleeping components since the last report
+  // (every 30 s); a pool with requests in flight counts as active now.
+  rpc Activity(ActivityReport) returns (ActivityResponse);
 }
+
+message WakeRequest {
+  string pool = 1;
+}
+
+message WakeResponse {
+  // State of the environment after the request: "starting" or "running".
+  string state = 1;
+}
+
+message PoolActivity {
+  string pool = 1;
+  // Unix milliseconds of the newest request.
+  int64 last_request_ms = 2;
+  uint32 in_flight = 3;
+}
+
+message ActivityReport {
+  repeated PoolActivity pools = 1;
+}
+
+message ActivityResponse {}
 
 message JoinRequest {
   // Suggested node name (e.g. the host name); the control plane makes it unique.

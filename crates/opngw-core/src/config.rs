@@ -490,6 +490,10 @@ pub struct PoolConfig {
     /// ALPN with it).
     #[serde(default, skip_serializing_if = "UpstreamProtocol::is_default")]
     pub protocol: UpstreamProtocol,
+    /// The pool of a component that sleeps (ADR-0085): it may have no targets, and the gateway
+    /// holds its requests and asks the control plane to start it while it has none.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub wake: bool,
 }
 
 /// HTTP version the gateway speaks with the targets of a pool.
@@ -1140,7 +1144,7 @@ fn validate_pools(pools: &[PoolConfig]) -> Result<HashSet<&str>, ConfigError> {
         if pool.name.is_empty() || !names.insert(pool.name.as_str()) {
             return invalid(format!("pool {:?}: name is empty or not unique", pool.name));
         }
-        if pool.targets.is_empty() {
+        if pool.targets.is_empty() && !pool.wake {
             return invalid(format!(
                 "pool {:?}: at least one target is required",
                 pool.name

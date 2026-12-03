@@ -59,6 +59,7 @@ fn build_pool(config: &PoolConfig) -> Pool {
         .with_breaker(config.circuit_breaker)
         .with_slow_start(config.slow_start_ms)
         .with_http2(config.protocol == UpstreamProtocol::Http2)
+        .with_wake(config.wake)
 }
 
 /// Compiles the OpenAPI documents of a snapshot; documents that do not compile (the control plane
@@ -121,6 +122,8 @@ pub struct Routing {
     pool_index: ArcSwap<HashMap<String, Arc<Pool>>>,
     /// Standalone PostgreSQL databases by host (ADR-0081).
     bindings: Arc<crate::bindings::Routes>,
+    /// Pools of sleeping components: activity, held requests, wake requests (ADR-0085).
+    wakes: Arc<crate::wake::Wakes>,
     /// Edge node: only certificates and node trust apply, no routes or target pools.
     edge: bool,
 }
@@ -160,6 +163,7 @@ impl Routing {
             dns_zones: ArcSwap::from_pointee(crate::dns::DnsZones::default()),
             bindings: Arc::default(),
             pool_index: ArcSwap::from_pointee(HashMap::new()),
+            wakes: Arc::default(),
             edge: false,
         }
     }
@@ -253,6 +257,18 @@ impl Routing {
             .filter_map(|t| parse_host_ip(t.address()))
             .collect();
         Some(ips)
+    }
+
+    /// The active pool `name`, if the snapshot has it.
+    #[must_use]
+    pub fn pool(&self, name: &str) -> Option<Arc<Pool>> {
+        self.pool_index.load().get(name).cloned()
+    }
+
+    /// Pools of sleeping components (ADR-0085).
+    #[must_use]
+    pub fn wakes(&self) -> &Arc<crate::wake::Wakes> {
+        &self.wakes
     }
 
     /// Whether this node is an edge load balancer (rather than a gateway).
@@ -501,6 +517,7 @@ impl Routing {
         self.version.store(version, Ordering::Relaxed);
         self.metrics.set_config_version(version);
         self.ready.store(true, Ordering::Relaxed);
+        self.wakes.applied();
         Ok(())
     }
 
@@ -624,6 +641,7 @@ mod tests {
             circuit_breaker: None,
             slow_start_ms: None,
             protocol: opngw_core::config::UpstreamProtocol::Http1,
+            wake: false,
         }
     }
 

@@ -141,9 +141,6 @@ branch. Each environment deploys either a `branch`, the default branch (one envi
 `scale_to_zero` lets an environment stop its containers while nobody calls it (ADR-0085). It is
 off unless an environment turns it on:
 
-> Status: the manifest accepts and checks `scale_to_zero`; stopping and waking are being built
-> (ROADMAP M23).
-
 ```yaml
 environments:
   preview:
@@ -165,6 +162,11 @@ environments:
   logs are gone, as after a deployment. Deploying always starts every component.
 - An environment with `scale_to_zero` needs at least one routed component that sleeps;
   `scale_to_zero: true` isn't allowed on workflows.
+- The state of each environment (`running`, `stopping`, `idle`, `starting`), its last request and
+  its cold starts: `GET /api/v1/tenants/{tenant}/applications/{id}/scale`. Gateways count held
+  requests in `opngw_cold_start_requests_total` and `opngw_cold_start_wait_seconds`.
+- Runners from agent 0.1.5 start a woken container within a fraction of a second of its
+  readiness check passing; older runners take 10–20 s longer.
 
 ## 4. Generated secrets and asked settings
 

@@ -47,6 +47,7 @@ pub mod upstream;
 pub mod usage;
 pub mod versions;
 pub mod waiting_room;
+pub mod wake;
 pub mod wasm;
 pub mod zero_trust;
 

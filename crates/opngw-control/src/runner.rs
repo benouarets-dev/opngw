@@ -46,6 +46,8 @@ pub struct RunnerHub {
     changed: watch::Sender<u64>,
     logs: LogRouter,
     queries: QueryRouter,
+    /// Wakes the hosting loop (a runner reported, an environment woke; ADR-0085).
+    kick: tokio::sync::Notify,
 }
 
 impl Default for RunnerHub {
@@ -54,6 +56,7 @@ impl Default for RunnerHub {
             changed: watch::channel(0).0,
             logs: LogRouter::default(),
             queries: QueryRouter::default(),
+            kick: tokio::sync::Notify::new(),
         }
     }
 }
@@ -270,6 +273,16 @@ impl RunnerHub {
     /// Tells every connected runner to check its assignment.
     pub fn notify(&self) {
         self.changed.send_modify(|n| *n = n.wrapping_add(1));
+    }
+
+    /// Runs the hosting loop's next pass now instead of after its tick.
+    pub fn kick(&self) {
+        self.kick.notify_one();
+    }
+
+    /// Waits for [`Self::kick`].
+    pub async fn kicked(&self) {
+        self.kick.notified().await;
     }
 }
 
@@ -1158,6 +1171,8 @@ impl Runner for RunnerService {
                 tracing::error!(error = %err, "cannot store the runner report");
                 Status::internal("internal error")
             })?;
+        // Ready containers reach the gateways without waiting for the next pass (ADR-0085).
+        self.hub.kick();
         Ok(Response::new(RunnerReportResponse {}))
     }
 

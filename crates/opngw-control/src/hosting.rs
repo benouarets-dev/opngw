@@ -980,6 +980,7 @@ fn routing(
     d: &AppDeployment,
     containers: &[ContainerState],
     directories: &[crate::gateway::Directory],
+    scale: Option<&crate::store::EnvironmentScale>,
 ) -> Option<TenantRouting> {
     let manifest = opngw_core::manifest::parse(&d.manifest).ok()?;
     let mut routing = TenantRouting::default();
@@ -1002,7 +1003,18 @@ fn routing(
             .collect();
         targets.sort();
         targets.dedup();
-        if targets.is_empty() {
+        // A sleeping component keeps its pool (empty while it sleeps), so the gateway holds its
+        // requests and wakes it (ADR-0085).
+        let sleeps = scale.filter(|s| s.config.participants.contains(&component.name));
+        if sleeps.is_some_and(|s| {
+            matches!(
+                s.state,
+                crate::store::ScaleState::Stopping | crate::store::ScaleState::Idle
+            )
+        }) {
+            targets.clear();
+        }
+        if targets.is_empty() && sleeps.is_none() {
             continue;
         }
         let pool = pool_name(d.application_id, &d.environment, &component.name);
@@ -1019,6 +1031,7 @@ fn routing(
                 Protocol::Http2 | Protocol::Grpc => UpstreamProtocol::Http2,
                 Protocol::Http | Protocol::Tcp => UpstreamProtocol::Http1,
             },
+            wake: sleeps.is_some(),
         });
         for route in &component.routes {
             let mut access = route.access.clone();
@@ -1076,6 +1089,11 @@ fn directory_ids(
 /// (also when an application was deleted with its routing).
 async fn sync_routing(state: &AppState, published: &mut Option<String>) -> Result<(), String> {
     let mut rows = Vec::new();
+    let scaled = state
+        .runners
+        .scaled_environments()
+        .await
+        .map_err(|e| e.to_string())?;
     for d in state
         .hosting
         .live_app_deployments()
@@ -1090,8 +1108,11 @@ async fn sync_routing(state: &AppState, published: &mut Option<String>) -> Resul
         let directories = crate::api::config::issuers(state, d.tenant_id)
             .await
             .map_err(|e| format!("{e:?}"))?;
+        let scale = scaled.iter().find(|s| {
+            s.config.application == d.application_id && s.config.environment == d.environment
+        });
         if let Some(routing) =
-            routing(&d, &containers, &directories).filter(|r| !r.routes.is_empty())
+            routing(&d, &containers, &directories, scale).filter(|r| !r.routes.is_empty())
         {
             let text = serde_json::to_string(&routing).map_err(|e| e.to_string())?;
             rows.push((d.application_id, d.environment.clone(), d.tenant_id, text));
@@ -1269,6 +1290,9 @@ pub async fn run(state: Arc<AppState>, mut stop: watch::Receiver<bool>) {
     let mut published = None;
     let mut certificates = BTreeSet::new();
     loop {
+        if let Err(error) = crate::scale::tick(&state).await {
+            tracing::error!(error, "scale to zero pass failed");
+        }
         if let Err(error) = sync_routing(&state, &mut published).await {
             tracing::error!(error, "cannot update the application routing");
         }
@@ -1288,6 +1312,7 @@ pub async fn run(state: Arc<AppState>, mut stop: watch::Receiver<bool>) {
         crate::postgres::maintain(&state).await;
         tokio::select! {
             () = tokio::time::sleep(TICK) => {}
+            () = state.runner_hub.kicked() => {}
             _ = stop.changed() => return,
         }
     }
@@ -1796,7 +1821,7 @@ environments:
             ..state(api, replica, s)
         };
         let containers = [at(0, "healthy", 32768), at(1, "starting", 32769)];
-        let routing = routing(&deployment, &containers, &[]).unwrap();
+        let routing = routing(&deployment, &containers, &[], None).unwrap();
         // web has no ready container: left out; db is never routed.
         assert_eq!(routing.pools.len(), 1);
         assert_eq!(routing.pools[0].targets, ["10.0.0.5:32768"]);

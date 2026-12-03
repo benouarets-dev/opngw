@@ -519,6 +519,8 @@ pub struct SyncService {
     runner: Option<crate::runner::RunnerService>,
     storage: Option<crate::storage::StorageService>,
     databases: Option<crate::databases::DatabaseService>,
+    /// Hosted applications, for wake requests and activity of sleeping components (ADR-0085).
+    scale: Option<Arc<crate::api::AppState>>,
 }
 
 /// What the sync API needs to issue node client certificates.
@@ -602,7 +604,15 @@ impl SyncService {
             runner: None,
             storage: None,
             databases: None,
+            scale: None,
         }
+    }
+
+    /// Answers wake requests and activity reports of gateways (ADR-0085).
+    #[must_use]
+    pub fn with_scale(mut self, state: Arc<crate::api::AppState>) -> Self {
+        self.scale = Some(state);
+        self
     }
 
     /// Serves the database API (ADR-0065) on the same listener.
@@ -1252,6 +1262,71 @@ impl Sync for SyncService {
         }))
     }
 
+    async fn wake(
+        &self,
+        request: Request<opngw_proto::sync::WakeRequest>,
+    ) -> Result<Response<opngw_proto::sync::WakeResponse>, Status> {
+        let (node, _) = self.authenticate_data_plane(&request).await?;
+        let Some(state) = &self.scale else {
+            return Err(Status::unimplemented("no application hosting"));
+        };
+        let pool = request.into_inner().pool;
+        if pool.len() > 200 {
+            return Err(Status::invalid_argument("pool name too long"));
+        }
+        match crate::scale::wake(state, &pool).await {
+            Ok(crate::scale::Wake::Started(scale)) => {
+                tracing::debug!(node = %node.name, pool, state = scale.as_str(), "wake requested");
+                Ok(Response::new(opngw_proto::sync::WakeResponse {
+                    state: scale.as_str().to_owned(),
+                }))
+            }
+            Ok(crate::scale::Wake::Unknown) => Err(Status::not_found("no sleeping component")),
+            Err(error) => {
+                tracing::error!(error, pool, "cannot wake an environment");
+                Err(Status::internal("internal error"))
+            }
+        }
+    }
+
+    async fn activity(
+        &self,
+        request: Request<opngw_proto::sync::ActivityReport>,
+    ) -> Result<Response<opngw_proto::sync::ActivityResponse>, Status> {
+        let (_, _) = self.authenticate_data_plane(&request).await?;
+        let Some(state) = &self.scale else {
+            return Err(Status::unimplemented("no application hosting"));
+        };
+        let report = request.into_inner();
+        if report.pools.len() > MAX_EVENTS {
+            return Err(Status::invalid_argument("too many pools in one report"));
+        }
+        let now = crate::clock::now();
+        let pools: Vec<(String, time::OffsetDateTime)> = report
+            .pools
+            .into_iter()
+            .filter(|p| p.pool.len() <= 200)
+            .map(|p| {
+                let at = if p.in_flight > 0 {
+                    now
+                } else {
+                    time::OffsetDateTime::from_unix_timestamp_nanos(
+                        i128::from(p.last_request_ms) * 1_000_000,
+                    )
+                    .map_or(now, |at| at.min(now))
+                };
+                (p.pool, at)
+            })
+            .collect();
+        crate::scale::activity(state, &pools)
+            .await
+            .map_err(|error| {
+                tracing::error!(error, "cannot record gateway activity");
+                Status::internal("internal error")
+            })?;
+        Ok(Response::new(opngw_proto::sync::ActivityResponse {}))
+    }
+
     async fn report(
         &self,
         request: Request<ReportRequest>,
@@ -1376,6 +1451,7 @@ mod tests {
                 circuit_breaker: None,
                 slow_start_ms: None,
                 protocol: opngw_core::config::UpstreamProtocol::Http1,
+                wake: false,
             }],
             routes: prefixes
                 .iter()

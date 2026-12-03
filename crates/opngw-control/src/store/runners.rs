@@ -28,7 +28,7 @@ pub struct ContainerState {
 }
 
 #[async_trait]
-pub trait RunnerStore: Send + Sync + std::fmt::Debug {
+pub trait RunnerStore: super::ScaleStore + Send + Sync + std::fmt::Debug {
     /// The version and the workloads assigned to a runner, by id.
     async fn assignment(&self, node: Uuid) -> StoreResult<(u64, Vec<Workload>)>;
     /// Replaces the workloads of one application environment on a runner and increases the

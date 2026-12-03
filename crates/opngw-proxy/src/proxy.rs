@@ -147,6 +147,9 @@ enum Reject {
     ZeroTrustLogin,
     /// Zero Trust IAP policy rejected the authenticated identity (403 with machine reason).
     ZeroTrustDenied(&'static str),
+    /// The route's component sleeps and did not start in time, or too many requests wait for it
+    /// (ADR-0085).
+    ColdStart(crate::wake::HoldError),
 }
 
 /// State of the tightest rate limit of a request (for `RateLimit` headers and `Retry-After`).
@@ -190,7 +193,7 @@ impl Reject {
             Self::Misdirected => StatusCode::MISDIRECTED_REQUEST,
             Self::NotFound => StatusCode::NOT_FOUND,
             Self::PayloadTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
-            Self::NoHealthyTarget => StatusCode::SERVICE_UNAVAILABLE,
+            Self::NoHealthyTarget | Self::ColdStart(_) => StatusCode::SERVICE_UNAVAILABLE,
             Self::BadGateway => StatusCode::BAD_GATEWAY,
             Self::GatewayTimeout => StatusCode::GATEWAY_TIMEOUT,
             Self::TooManyRequests(_) => StatusCode::TOO_MANY_REQUESTS,
@@ -219,6 +222,7 @@ impl Reject {
             Self::Gone => "version_retired",
             Self::Misdirected => "wrong_region",
             Self::ZeroTrustDenied(reason) => reason,
+            Self::ColdStart(error) => error.code(),
         }
     }
 
@@ -254,6 +258,12 @@ impl Reject {
             response
                 .headers_mut()
                 .insert(header::RETRY_AFTER, HeaderValue::from(throttle.reset));
+        }
+        if let Self::ColdStart(_) = self {
+            response.headers_mut().insert(
+                header::RETRY_AFTER,
+                HeaderValue::from(crate::wake::RETRY_AFTER_SECONDS),
+            );
         }
         response
     }
@@ -1985,12 +1995,37 @@ impl Gateway {
     ) -> Result<Response<Body>, Reject> {
         let (opened, closed) = (Arc::clone(&self.metrics), Arc::clone(&self.metrics));
         let (id, id2) = (Arc::clone(&route.id), Arc::clone(&route.id));
+        // An open WebSocket keeps a sleeping component's environment awake (ADR-0085).
+        let wake = route.pool.wake().then(|| {
+            (
+                Arc::clone(self.routing.wakes()),
+                route.pool.name().to_owned(),
+            )
+        });
+        let active: Arc<std::sync::Mutex<Option<crate::wake::InFlight>>> = Arc::default();
+        let active2 = Arc::clone(&active);
         // Only a handshake the gateway forwarded may switch protocols.
         let switched = upgrade
             .finish(
                 &mut response,
-                move || opened.websocket(&id, 1),
-                move || closed.websocket(&id2, -1),
+                move || {
+                    opened.websocket(&id, 1);
+                    if let Some((wakes, pool)) = wake {
+                        *active
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                            Some(wakes.enter(&pool));
+                    }
+                },
+                move || {
+                    closed.websocket(&id2, -1);
+                    drop(
+                        active2
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .take(),
+                    );
+                },
             )
             .ok_or(Reject::BadGateway)?;
         let (mut parts, body) = response.into_parts();
@@ -2110,6 +2145,24 @@ impl Gateway {
         }
     }
 
+    /// Waits until the sleeping component of `pool` has started (ADR-0085).
+    async fn hold(&self, pool: &Arc<crate::pool::Pool>) -> Result<Arc<crate::pool::Pool>, Reject> {
+        let started = Instant::now();
+        let name = pool.name();
+        let result = self
+            .routing
+            .wakes()
+            .hold(name, crate::wake::HOLD, || self.routing.pool(name))
+            .await;
+        let outcome = match &result {
+            Ok(_) => "ready",
+            Err(crate::wake::HoldError::Timeout) => "timeout",
+            Err(crate::wake::HoldError::Full) => "full",
+        };
+        self.metrics.cold_start(name, outcome, started.elapsed());
+        result.map_err(Reject::ColdStart)
+    }
+
     /// Sends the request to the route's targets: within the route timeout, with the route's
     /// retries (each preferring another target) and feeding the pool's circuit breaker.
     async fn dispatch(
@@ -2125,6 +2178,13 @@ impl Gateway {
             body,
             replayable,
         } = outgoing;
+        // A sleeping component: hold the request while it starts (ADR-0085).
+        let pool = if route.pool.wake() && route.pool.targets().is_empty() {
+            self.hold(&route.pool).await?
+        } else {
+            Arc::clone(&route.pool)
+        };
+        let _active = pool.wake().then(|| self.routing.wakes().enter(pool.name()));
         let deadline = Instant::now()
             + route
                 .timeout
@@ -2143,7 +2203,7 @@ impl Gateway {
                 }
                 tokio::time::sleep(backoff).await;
             }
-            let Some(target) = route.pool.pick_except(&tried).map(Arc::clone) else {
+            let Some(target) = pool.pick_except(&tried).map(Arc::clone) else {
                 break;
             };
             if attempt > 0 {
@@ -2152,7 +2212,7 @@ impl Gateway {
             trace.target = Some(target.address().to_owned());
             let mut attempt_parts = parts.clone();
             attempt_parts.uri = Uri::builder()
-                .scheme(if route.pool.tls() { "https" } else { "http" })
+                .scheme(if pool.tls() { "https" } else { "http" })
                 .authority(target.address())
                 .path_and_query(path_and_query.as_str())
                 .build()
@@ -2166,10 +2226,8 @@ impl Gateway {
                 .and_then(|r| r.per_try_timeout_ms)
                 .map_or(remaining, |ms| Duration::from_millis(ms).min(remaining));
             // WebSocket handshakes use HTTP/1.1 even with HTTP/2 pools.
-            let http2 = route.pool.http2() && request.version() == Version::HTTP_2;
-            let (ok, retry, result) = match self
-                .send((route.pool.tls(), http2), request, timeout)
-                .await?
+            let http2 = pool.http2() && request.version() == Version::HTTP_2;
+            let (ok, retry, result) = match self.send((pool.tls(), http2), request, timeout).await?
             {
                 Ok(Ok(response)) => {
                     let status = response.status().as_u16();
@@ -2191,7 +2249,7 @@ impl Gateway {
                     Err(Reject::GatewayTimeout),
                 ),
             };
-            self.record_outcome(&route.pool, &target, ok);
+            self.record_outcome(&pool, &target, ok);
             tried.push(target);
             outcome = result;
             if !retry {

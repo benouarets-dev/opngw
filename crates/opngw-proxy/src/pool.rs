@@ -178,6 +178,7 @@ pub struct Pool {
     breaker: Option<CircuitBreakerConfig>,
     slow_start_ms: Option<u64>,
     http2: bool,
+    wake: bool,
 }
 
 impl Pool {
@@ -204,7 +205,22 @@ impl Pool {
             breaker: None,
             slow_start_ms: None,
             http2: false,
+            wake: false,
         }
+    }
+
+    /// Marks the pool as one of a component that sleeps (ADR-0085): it may be empty, and the
+    /// gateway holds its requests while it is.
+    #[must_use]
+    pub const fn with_wake(mut self, wake: bool) -> Self {
+        self.wake = wake;
+        self
+    }
+
+    /// Whether the pool belongs to a component that sleeps.
+    #[must_use]
+    pub const fn wake(&self) -> bool {
+        self.wake
     }
 
     /// Enables slow start for targets returning to rotation.

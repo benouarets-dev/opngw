@@ -37,6 +37,7 @@ pub(super) fn routes() -> Router<AppStateRef> {
         )
         .route("/tenants/{tenant}/applications/import", post(import))
         .route("/tenants/{tenant}/applications/{id}/logs", get(logs))
+        .route("/tenants/{tenant}/applications/{id}/scale", get(scale))
         .route("/tenants/{tenant}/managed-routes", get(managed_routes))
         .route(
             "/tenants/{tenant}/applications/{id}/variables/{environment}/{name}",
@@ -1421,6 +1422,53 @@ pub async fn delete_variable(
         .delete_app_variable(id, &environment, &name, entry)
         .await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// Scale to zero of one environment (ADR-0085).
+#[derive(Debug, Serialize, ToSchema)]
+pub struct ScaleView {
+    pub environment: String,
+    /// `running`, `stopping`, `idle` (asleep) or `starting`.
+    pub state: crate::store::ScaleState,
+    /// Components that sleep.
+    pub components: Vec<String>,
+    pub idle_seconds: u64,
+    /// Newest request a gateway reported.
+    pub last_activity_at: Option<String>,
+    /// Last state change.
+    pub changed_at: String,
+    pub cold_starts: u64,
+    /// Time from the wake request until every sleeping component was ready, last cold start.
+    pub last_cold_start_ms: Option<u64>,
+}
+
+/// Environments of an application that scale to zero, with their state.
+#[utoipa::path(get, path = "/api/v1/tenants/{tenant}/applications/{id}/scale",
+    tag = "applications", params(("tenant" = Uuid, Path), ("id" = Uuid, Path)),
+    responses((status = 200, body = [ScaleView])))]
+pub async fn scale(
+    State(state): State<AppStateRef>,
+    authed: Authed,
+    Path((tenant, id)): Path<(Uuid, Uuid)>,
+) -> ApiResult<Json<Vec<ScaleView>>> {
+    tenant_scope(&state, &authed, tenant).await?;
+    application(&state, tenant, id).await?;
+    let rows = state.runners.scaled_environments().await?;
+    Ok(Json(
+        rows.into_iter()
+            .filter(|r| r.config.application == id)
+            .map(|r| ScaleView {
+                environment: r.config.environment,
+                state: r.state,
+                components: r.config.participants,
+                idle_seconds: r.config.idle_seconds,
+                last_activity_at: r.last_activity_at.map(crate::clock::format),
+                changed_at: crate::clock::format(r.changed_at),
+                cold_starts: r.cold_starts,
+                last_cold_start_ms: r.last_cold_start_ms,
+            })
+            .collect(),
+    ))
 }
 
 /// The repository an application is built from.
