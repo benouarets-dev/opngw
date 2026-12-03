@@ -31,7 +31,7 @@
 | [M20 – Enterprise SSO for applications](#m20--enterprise-sso-for-applications) | ⚪ not started |
 | [M21 – Usage & billing](#m21--usage--billing) | ⚪ not started |
 | [M22 – Managed DNS & Email Sending](#m22--managed-dns--email-sending) | ⚪ not started |
-| [M23 – Bindings & runtime](#m23--bindings--runtime) | 🟡 in progress (0/9) |
+| [M23 – Bindings & runtime](#m23--bindings--runtime) | 🟡 in progress (5/11) |
 | [M24 – KV & Queues](#m24--kv--queues) | ⚪ not started |
 | [M25 – Durable Objects & Workflows](#m25--durable-objects--workflows) | ⚪ not started |
 | [M26 – Email Routing](#m26--email-routing) | ⚪ not started |
@@ -724,14 +724,19 @@ This milestone adds a mail submission service; the existing SMTP client alone is
 The developer platform after Cloudflare Workers ([PLATFORM.md](PLATFORM.md)): data services only
 through bindings, a common SDK and more load per node.
 
-- [ ] Bindings (ADR-0083): one bindings proxy per runner, native protocols and an RPC endpoint per
+- [x] Bindings (ADR-0083): one bindings proxy per runner, native protocols and an RPC endpoint per
   environment, mTLS to the data services, PostgreSQL pooling, standalone PostgreSQL by reference,
-  no public data endpoints
-- [ ] Isolation of PostgreSQL instances (own network, limits, hardening) and SQLite databases
-- [ ] Database editor for SQLite and PostgreSQL in the console (read-only by default, audited)
-- [ ] `@opngw/sdk` for TypeScript and Go (`env.<binding>`), then Python, Rust, .NET and Java
-- [ ] Strata, the opngw ORM (`@opngw/strata`): schema as code for SQLite and PostgreSQL, typed
-  queries, generated SQL migrations in the release step, tenant context for RLS, Go code generation
+  no public data endpoints (the proxy on real environment networks of a full install still needs a
+  Docker check, see HANDOFF)
+- [x] Isolation of PostgreSQL instances (own network, limits, hardening) and SQLite databases
+- [x] Database editor for SQLite and PostgreSQL in the console (read-only by default, audited)
+- [x] `@opngw/sdk` for TypeScript (`env.<binding>`), in its own repository `opngw-sdk` with its
+  own npm release
+- [ ] `@opngw/sdk` for Go, then Python, Rust, .NET and Java
+- [x] Strata, the opngw ORM (`@opngw/strata`): schema as code for SQLite and PostgreSQL, typed
+  queries, generated SQL migrations for the release step (`strata generate`/`strata migrate`),
+  tenant context for RLS; in its own repository `opngw-strata` with its own npm release
+- [ ] Strata: Go code generation from the schema
 - [ ] Scale to zero for containers: idle stop, the gateway holds requests during a cold start
 - [ ] SQLite as the default database of new applications
 - [ ] Isolate runtime: workerd on runners for JS/TS/Wasm components, Workers-compatible `fetch`

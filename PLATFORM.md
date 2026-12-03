@@ -100,6 +100,8 @@ const pool = new pg.Pool({ connectionString: env.db.connectionString })         
   then Python, Rust, .NET and Java, organized like the existing `manduo-sdk` repository. Framework
   helpers stay thin: one `env` per process, with request-scoped access for Next.js route handlers.
 - **Versioned contract.** The SDKs follow the RPC contract written down in ADR-0083.
+- **Own repository and release.** The SDKs live in `opngw-sdk` (`@opngw/sdk` on npm, released on
+  its own tags), not in this repository.
 
 ### 3.3 Strata, the opngw ORM
 
@@ -132,6 +134,8 @@ Drizzle plays for D1, built for opngw's bindings.
 - **Tenancy built in.** `db.withTenant(id, tx => …)` sets the tenant context per transaction
   (`SET LOCAL` for RLS policies on PostgreSQL, a scoped filter on SQLite), the pattern Manduo uses
   with explicit grants and RLS.
+- **Own repository and release.** Strata lives in `opngw-strata` (`@opngw/strata` on npm,
+  released on its own tags), next to `opngw-sdk`.
 - **Other languages.** The schema is the source of truth. A generator emits typed models and
   queries for Go first (Manduo's API), then the other SDK languages, using the same migrations.
 
@@ -286,7 +290,8 @@ Only the rows marked **new** are milestone M31.
    - removing the public PostgreSQL listener;
    - isolation hardening of PostgreSQL instances and SQLite databases.
 2. Database editor: the API, then the console page.
-3. `@opngw/sdk`: TypeScript, then Go, against the RPC contract; the Strata ORM on top of it.
+3. `@opngw/sdk`: TypeScript, then Go, against the RPC contract; the Strata ORM on top of it
+   (TypeScript SDK and Strata done, in the repositories `opngw-sdk` and `opngw-strata`).
 4. Scale to zero for containers: an idle stop, and a gateway that holds the request until the
    container is up.
 5. SQLite as the default database in the starter manifests and the creation wizard.
