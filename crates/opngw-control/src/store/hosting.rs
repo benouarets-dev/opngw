@@ -284,8 +284,9 @@ pub trait HostingStore: Send + Sync + std::fmt::Debug {
         &self,
         rows: &[(Uuid, String, Uuid, String)],
     ) -> StoreResult<()>;
-    /// Moves a deployment on; only while it is still active (a superseded one stays so).
-    /// Returns whether it changed.
+    /// Moves a deployment on; only while it is still active (a superseded one stays so). A
+    /// deployment that succeeds supersedes the environment's previous live one. Returns whether
+    /// it changed.
     async fn set_app_deployment_status(
         &self,
         id: Uuid,
@@ -968,16 +969,34 @@ impl HostingStore for SqliteStore {
         status: DeploymentStatus,
         message: Option<&str>,
     ) -> StoreResult<bool> {
+        let now = clock::format(clock::now());
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let result = sqlx::query(
             "UPDATE application_deployments SET status = ?, message = ?, updated_at = ? \
              WHERE id = ? AND status IN ('building', 'pending', 'releasing', 'rolling_out')",
         )
         .bind(status.as_str())
         .bind(message)
-        .bind(clock::format(clock::now()))
+        .bind(&now)
         .bind(id.to_string())
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?;
-        Ok(result.rows_affected() > 0)
+        let changed = result.rows_affected() > 0;
+        // One live deployment per environment: the one before it has been replaced now.
+        if changed && status == DeploymentStatus::Succeeded {
+            sqlx::query(
+                "UPDATE application_deployments SET status = 'superseded', updated_at = ? \
+                 WHERE status = 'succeeded' AND id != ? \
+                 AND (application_id, environment) = \
+                 (SELECT application_id, environment FROM application_deployments WHERE id = ?)",
+            )
+            .bind(&now)
+            .bind(id.to_string())
+            .bind(id.to_string())
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(changed)
     }
 }

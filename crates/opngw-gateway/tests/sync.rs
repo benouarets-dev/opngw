@@ -4377,6 +4377,18 @@ async fn applications_deploy_through_release_and_rollout() {
     let (_, page) = call(app, session, "GET", &deployments, None).await;
     assert_eq!(page["total"], 3);
     assert_eq!(page["deployments"][0]["id"], again["id"]);
+
+    // Once it is live, the first deployment is no longer: one live deployment per environment.
+    let release = runner.next().await;
+    runner.report(&release, "exited").await;
+    let services = runner.next().await;
+    runner.report(&services, "healthy").await;
+    let again_path = format!(
+        "{base}/{id}/deployments/{}?api-version=1",
+        again["id"].as_str().unwrap()
+    );
+    deployment_status(&control, &again_path, "succeeded").await;
+    deployment_status(&control, &first_path, "superseded").await;
 }
 
 /// A fake GitHub contents API: one private repository `acme/shop` readable with `ghs_test`.
