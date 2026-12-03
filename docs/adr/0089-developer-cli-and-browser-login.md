@@ -136,15 +136,31 @@
   SHA-256 files and `checksums.txt`, and updates the Homebrew formula in
   benouarets-dev/homebrew-tap. The formula links `docker-credential-opngw` to `opngw`, so
   `registry setup` finds the helper on `PATH`.
-- Install: `brew install benouarets-dev/tap/opngw`, or `curl -fsSL https://opngw.com/install | sh`
-  (the repository's `install.sh`: verifies the SHA-256, installs to `/usr/local/bin` or
-  `~/.local/bin`, links the helper). The server release (`release.yml` here) no longer contains
+- Install: `curl -fsSL https://<console>/cli/install | sh` (the repository's `install.sh`:
+  verifies the SHA-256, installs to `/usr/local/bin` or `~/.local/bin`, links the helper). The server release (`release.yml` here) no longer contains
   the tool.
 - Tests: the tool's unit tests and the check that every `opngw` command in the agent skills
   parses live in opngw-cli. opngw-control's end-to-end tests (`config apply|export`,
   `audit verify`, `login|whoami|switch|logout`, `registry login|logout`, the skills'
   configuration examples) run the built binary (`OPNGW_CLI`); `scripts/check.sh` builds it from a
   checkout of opngw-cli next to this one, so an API change that breaks the tool still fails here.
+
+## Amendment: the installer at `<console>/cli/install`
+
+- Every installation serves the tool's `install.sh` without a credential: the control plane at
+  `GET /api/v1/cli/install` (tenant surface; next to the device flow, under the prefix the console
+  already proxies), the tenant console at `/cli/install` (a route handler that fetches it
+  server-side; public in `proxy.ts`). It answers `text/x-shellscript; charset=utf-8`,
+  `Cache-Control: no-cache`.
+- The script is vendored as `crates/opngw-control/assets/cli-install.sh` (`include_str!`). Its one
+  line `DEFAULT_SERVER=''` is replaced with the shell-quoted `public_origin`. The installer stores
+  that console in `config.json` (0600) when there is none yet, so `opngw login` needs no
+  `--server`; an existing configuration is never touched. Without a filled-in server it behaves as
+  before.
+- A test compares the vendored copy with `install.sh` of an opngw-cli checkout next to this one
+  (or `OPNGW_CLI_DIR`) and fails on drift; it skips without a checkout.
+- `curl -fsSL https://opngw.com/cli/install | sh` works when opngw.com runs an opngw console, or
+  redirects `/cli/install` to one.
 
 ## Consequences
 

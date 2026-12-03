@@ -118,7 +118,7 @@ access and optional DNS. The mapping of every capability to a milestone is in
 | `opngw-gateway` | Data plane: routing, auth, protection features |
 | `opngw-control` | Control plane: management API and the central sync API that keeps all load balancers and gateways up to date in real time |
 | `opngw-pki` | Certificate authority and ACME |
-| `opngw` CLI | Command-line tool: `brew install benouarets-dev/tap/opngw` or `curl -fsSL https://opngw.com/install \| sh` ([opngw-cli](https://github.com/benouarets-dev/opngw-cli)) |
+| `opngw` CLI | Command-line tool: `curl -fsSL https://<console>/cli/install \| sh` ([opngw-cli](https://github.com/benouarets-dev/opngw-cli)) |
 | `opngw-storage`, `opngw-database` | Object storage and SQLite engines ([opngw-storage](https://github.com/benouarets-dev/opngw-storage), [opngw-database](https://github.com/benouarets-dev/opngw-database)) |
 | `opngw-agent` | Node agent: runner for hosted applications, storage and database nodes ([opngw-agent](https://github.com/benouarets-dev/opngw-agent)) |
 | Consoles and sign-in pages | Next.js apps ([opngw-console](https://github.com/benouarets-dev/opngw-console), [opngw-platform](https://github.com/benouarets-dev/opngw-platform), [opngw-login](https://github.com/benouarets-dev/opngw-login)) |

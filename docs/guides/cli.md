@@ -10,13 +10,16 @@ ADR-0089).
 The tool is released on its own from [benouarets-dev/opngw-cli](https://github.com/benouarets-dev/opngw-cli):
 
 ```sh
-brew install benouarets-dev/tap/opngw          # macOS, Linux
-curl -fsSL https://opngw.com/install | sh      # macOS, Linux: checks the SHA-256
+curl -fsSL https://<console>/cli/install | sh   # macOS, Linux: checks the SHA-256
 ```
 
-The install script puts `opngw` into `/usr/local/bin` if that is writable, else `~/.local/bin`
-(`OPNGW_INSTALL_DIR` chooses another directory, `OPNGW_VERSION` a release). Both ways also link
-`docker-credential-opngw` to it. Archives for macOS, Linux (static) and Windows are on the
+Every installation serves the install script at `/cli/install` of its tenant console, with that
+console filled in: when you have no `config.json` yet, the script stores the console there, so
+the next step is just `opngw login`. The generic copy
+(`curl -fsSL https://raw.githubusercontent.com/benouarets-dev/opngw-cli/main/install.sh | sh`)
+names no console. The script puts `opngw` into `/usr/local/bin` if that is writable, else
+`~/.local/bin` (`OPNGW_INSTALL_DIR` chooses another directory, `OPNGW_VERSION` a release,
+`OPNGW_SERVER` another console), and links `docker-credential-opngw` to it. Archives for macOS, Linux (static) and Windows are on the
 [releases page](https://github.com/benouarets-dev/opngw-cli/releases); the opngw-cli README shows
 the PowerShell way for Windows. From source:
 `cargo install --locked --git https://github.com/benouarets-dev/opngw-cli`.
@@ -24,6 +27,7 @@ the PowerShell way for Windows. From source:
 ## Sign in
 
 ```sh
+opngw login                                   # the console the install script stored
 opngw login --server https://console.example.com
 ```
 

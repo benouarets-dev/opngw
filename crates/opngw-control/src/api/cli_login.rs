@@ -4,11 +4,14 @@
 //! token is sent as `Authorization: Bearer` and acts as the person on the tenant surface, like an
 //! app session (ADR-0078): everything but the account's credentials and the approval of other
 //! sign-ins. The same approval page serves the registry's device logins (ADR-0077).
+//!
+//! `GET /api/v1/cli/install` serves the tool's install script with this console filled in; the
+//! console answers it at `/cli/install` (`curl -fsSL https://<console>/cli/install | sh`).
 
 use axum::Json;
 use axum::Router;
 use axum::extract::{Path, State};
-use axum::http::{Method, StatusCode};
+use axum::http::{HeaderValue, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use serde::Serialize;
@@ -68,6 +71,46 @@ pub(super) fn public_routes() -> Router<AppStateRef> {
         .route("/cli/device", post(start))
         .route("/cli/token", post(token))
         .route("/cli/revoke", post(revoke))
+        .route("/cli/install", get(install))
+}
+
+/// `install.sh` of benouarets-dev/opngw-cli, vendored: keep it identical (a test compares both
+/// when the checkout sits next to this one).
+const INSTALL_SCRIPT: &str = include_str!("../../assets/cli-install.sh");
+/// The line of the script that names the console to remember; replaced with this console.
+const SERVER_LINE: &str = "\nDEFAULT_SERVER=''\n";
+
+/// A POSIX shell single-quoted word: `'` becomes `'\''`, everything else stays literal.
+fn shell_quote(text: &str) -> String {
+    format!("'{}'", text.replace('\'', r"'\''"))
+}
+
+/// The install script with `server` as its default console.
+fn install_script(server: &str) -> String {
+    INSTALL_SCRIPT.replacen(
+        SERVER_LINE,
+        &format!("\nDEFAULT_SERVER={}\n", shell_quote(server)),
+        1,
+    )
+}
+
+/// The install script of the command line tool with this console as its default server:
+/// `curl -fsSL https://<console>/cli/install | sh` installs `opngw` and remembers the console, so
+/// `opngw login` needs no `--server`. No credential.
+#[utoipa::path(get, path = "/api/v1/cli/install", tag = "account",
+    responses((status = 200, description = "POSIX sh installer", content_type = "text/x-shellscript")))]
+pub async fn install(State(state): State<AppStateRef>) -> Response {
+    if state.surface != Surface::Tenant {
+        return ApiError::not_found().into_response();
+    }
+    let mut response = install_script(&state.tenant_origin).into_response();
+    let headers = response.headers_mut();
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/x-shellscript; charset=utf-8"),
+    );
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    response
 }
 
 /// Resolves a login token of the command line tool to its owner. Only logins approved for the
@@ -301,5 +344,56 @@ pub(super) fn decide(
         Ok(StatusCode::NO_CONTENT)
     } else {
         Err(ApiError::not_found())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_install_script_names_the_console_quoted() {
+        assert_eq!(INSTALL_SCRIPT.matches(SERVER_LINE).count(), 1);
+        let script = install_script("https://console.example.com");
+        assert!(script.contains("\nDEFAULT_SERVER='https://console.example.com'\n"));
+        assert!(!script.contains(SERVER_LINE));
+        // Whatever the origin holds, sh reads it back as one literal word and runs nothing.
+        for odd in [
+            "https://x'$(touch /tmp/p)`id`\\",
+            "https://a.example';echo pwned;'",
+            "https://a.example\nrm -rf ~\n'",
+            "it's \"quoted\" ${HOME} $$ !",
+        ] {
+            let quoted = shell_quote(odd);
+            let out = std::process::Command::new("sh")
+                .args(["-c", &format!("v={quoted}; printf '%s' \"$v\"")])
+                .output()
+                .unwrap();
+            assert!(out.status.success());
+            assert_eq!(String::from_utf8(out.stdout).unwrap(), odd);
+            let script = install_script(odd);
+            assert!(script.contains(&format!("\nDEFAULT_SERVER={quoted}\n")));
+        }
+        assert_eq!(shell_quote("a'b"), r"'a'\''b'");
+        assert_eq!(shell_quote(""), "''");
+    }
+
+    /// The vendored script equals `install.sh` of an opngw-cli checkout next to this repository
+    /// (or `OPNGW_CLI_DIR`); without one there is nothing to compare.
+    #[test]
+    fn the_install_script_matches_opngw_cli() {
+        let dir = std::env::var_os("OPNGW_CLI_DIR").map_or_else(
+            || std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../opngw-cli"),
+            std::path::PathBuf::from,
+        );
+        let Ok(upstream) = std::fs::read_to_string(dir.join("install.sh")) else {
+            eprintln!("skipped: no opngw-cli checkout at {}", dir.display());
+            return;
+        };
+        assert!(
+            upstream == INSTALL_SCRIPT,
+            "crates/opngw-control/assets/cli-install.sh differs from {}: copy it over",
+            dir.join("install.sh").display()
+        );
     }
 }

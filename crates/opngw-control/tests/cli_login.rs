@@ -182,6 +182,38 @@ async fn actions(h: &Harness) -> Vec<String> {
         .collect()
 }
 
+/// `GET /api/v1/cli/install`: the tool's install script with this console filled in, without a
+/// credential, on the tenant surface only.
+#[tokio::test]
+async fn the_install_script_names_this_console() {
+    let h = harness("install").await;
+    let get = |app: Router| async move {
+        app.oneshot(
+            Request::builder()
+                .uri("/api/v1/cli/install")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap()
+    };
+    let response = get(api::router(Arc::clone(&h.tenant))).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response.headers()[header::CONTENT_TYPE],
+        "text/x-shellscript; charset=utf-8"
+    );
+    assert_eq!(response.headers()[header::CACHE_CONTROL], "no-cache");
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    let script = String::from_utf8(body.to_vec()).unwrap();
+    assert!(script.starts_with("#!/bin/sh\n"));
+    assert!(script.contains(&format!("\nDEFAULT_SERVER='{ORIGIN}'\n")));
+    assert!(!script.contains("\nDEFAULT_SERVER=''\n"));
+
+    let response = get(api::router(Arc::clone(&h.platform))).await;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+}
+
 #[tokio::test]
 async fn device_logins_reach_the_api_as_the_person() {
     let h = harness("api").await;
