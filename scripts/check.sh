@@ -42,6 +42,20 @@ if [ "${OPNGW_SKIP_SKILLS:-0}" != 1 ]; then
   export OPNGW_SKILLS_DIR="$SKILLS"
 fi
 
+# The command line tool lives in benouarets-dev/opngw-cli; opngw-control's end-to-end tests drive
+# its binary (OPNGW_CLI) against a real listener and skip without it, so build it from a checkout
+# next to this one.
+if [ -z "${OPNGW_CLI:-}" ] && [ "${OPNGW_SKIP_CLI:-0}" != 1 ]; then
+  CLI_DIR="${OPNGW_CLI_DIR:-$ROOT/../opngw-cli}"
+  [ -f "$CLI_DIR/Cargo.toml" ] || {
+    echo "missing: opngw-cli next to this checkout (git clone https://github.com/benouarets-dev/opngw-cli ../opngw-cli), OPNGW_CLI=<binary> or OPNGW_SKIP_CLI=1" >&2
+    exit 1
+  }
+  step "opngw CLI for the end-to-end tests ($CLI_DIR)"
+  cargo build -q --locked --manifest-path "$CLI_DIR/Cargo.toml" --target-dir "$ROOT/target/opngw-cli"
+  export OPNGW_CLI="$ROOT/target/opngw-cli/debug/opngw"
+fi
+
 step "Rust: tests"
 cargo test --workspace --locked
 

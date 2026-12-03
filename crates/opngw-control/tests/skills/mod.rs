@@ -1,6 +1,8 @@
 //! Keeps the agent skills (the `opngw-skills` repository, ADR-0044) in step with the code: examples are applied to a
-//! control plane, commands are parsed, endpoints looked up, and references compared with the types
-//! they describe. A failure means the skill has to be updated together with the code.
+//! control plane, endpoints looked up, and references compared with the types they describe. A
+//! failure means the skill has to be updated together with the code. The `opngw` commands the
+//! skills show are parsed by the command line tool's own repository (benouarets-dev/opngw-cli,
+//! `tests/skills.rs`), which holds the command tree.
 //!
 //! `OPNGW_UPDATE_SKILLS=1 cargo test -p opngw-control --test api skills` rewrites the generated
 //! reference. The skills are read from `OPNGW_SKILLS_DIR`, else from a checkout of `opngw-skills`
@@ -130,9 +132,13 @@ fn skills_are_well_formed() {
             .and_then(|t| t.split_once("\n---\n"))
             .unwrap_or_else(|| panic!("{name}: no frontmatter"));
         // Installers read real YAML: an unquoted ": " makes the skill unreadable.
-        let front = opngw_cli::node::from_yaml(front).unwrap_or_else(|e| panic!("{name}: {e}"));
-        let text_of = |node: Option<&opngw_cli::Node>| match node {
-            Some(opngw_cli::Node::Str(text)) => text.clone(),
+        let front: serde_json::Value = serde_saphyr::from_str_with_options(
+            front,
+            serde_saphyr::options! { strict_booleans: true },
+        )
+        .unwrap_or_else(|e| panic!("{name}: {e}"));
+        let text_of = |node: Option<&serde_json::Value>| match node {
+            Some(serde_json::Value::String(text)) => text.clone(),
             other => panic!("{name}: {other:?}"),
         };
         assert_eq!(&text_of(front.get("name")), name);
@@ -249,6 +255,11 @@ async fn skills_configuration_examples_apply() {
         assert_eq!(status, StatusCode::CREATED, "{endpoint}: {created}");
     }
 
+    // The configuration examples go through the command line tool, as people apply them.
+    let Some(bin) = super::cli::binary() else {
+        return;
+    };
+    let bin = bin.as_path();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     tokio::spawn(axum::serve(listener, h.tenant_app.clone()).into_future());
@@ -267,19 +278,21 @@ async fn skills_configuration_examples_apply() {
     let file = file.to_str().unwrap();
     for (path, example) in examples {
         std::fs::write(file, &example).unwrap();
-        let applied = opngw(&url, &token, &["config", "apply", "-f", file, "--deploy"]).await;
+        let applied = opngw(
+            bin,
+            &url,
+            &token,
+            &["config", "apply", "-f", file, "--deploy"],
+        )
+        .await;
         // Examples name everything they use, so each one stands for itself.
-        assert!(
-            applied.is_ok(),
-            "{path}: {}\n{example}",
-            applied.unwrap_err()
-        );
+        assert!(applied.ok, "{path}: {}\n{example}", applied.stderr);
         std::fs::write(
             file,
             "format: 1\npools: []\napis: []\nroutes: []\nrules: []\nlists: []\n",
         )
         .unwrap();
-        opngw(&url, &token, &["config", "apply", "-f", file])
+        opngw(bin, &url, &token, &["config", "apply", "-f", file])
             .await
             .unwrap();
     }
@@ -308,32 +321,6 @@ fn skills_node_configurations_load() {
         }
     }
     assert!(checked >= 3, "{checked}");
-}
-
-#[test]
-fn skills_commands_parse() {
-    if !present() {
-        return;
-    }
-    let mut checked = 0;
-    for (path, text) in documents() {
-        let lines = [blocks(&text, "sh"), blocks(&text, "text")]
-            .concat()
-            .join("\n");
-        for line in lines.lines() {
-            let Some(at) = line
-                .find("opngw config ")
-                .or_else(|| line.find("opngw audit "))
-            else {
-                continue;
-            };
-            let command = line[at..].split("  ").next().unwrap().replace('"', "");
-            let parsed = opngw_cli::command().try_get_matches_from(command.split_whitespace());
-            assert!(parsed.is_ok(), "{path}: {command}: {}", parsed.unwrap_err());
-            checked += 1;
-        }
-    }
-    assert!(checked >= 6, "{checked}");
 }
 
 /// Files copied into applications carry their permissive license (ADR-0044).

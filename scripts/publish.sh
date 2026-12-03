@@ -85,8 +85,8 @@ for arch in "${ARCHES[@]}"; do
   # Build directories outside the (fresh) sources, so a second run compiles only what changed.
   (cd "$WORK/src/opngw" && CARGO_TARGET_DIR="$ROOT/target/publish/cargo-opngw" \
     cargo zigbuild -q --release --locked --target "$target.$GLIBC" \
-    -p opngw-control -p opngw-gateway -p opngw-edge -p opngw-cli)
-  for name in opngw-control opngw-gateway opngw-edge opngw; do
+    -p opngw-control -p opngw-gateway -p opngw-edge)
+  for name in opngw-control opngw-gateway opngw-edge; do
     cp "$ROOT/target/publish/cargo-opngw/$target/release/$name" "$bin/"
   done
   (cd "$WORK/src/agent" && CARGO_TARGET_DIR="$ROOT/target/publish/cargo-agent" \

@@ -2449,28 +2449,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7e036b411754132fd6b74e94b74e9a13c5cf606fa93d1885c35860d3060820b1"
 
 [[package]]
-name = "opngw-cli"
-version = "0.1.12"
-dependencies = [
- "clap",
- "http",
- "http-body-util",
- "hyper",
- "hyper-rustls",
- "hyper-util",
- "opngw-core",
- "rustls",
- "rustls-pki-types",
- "serde",
- "serde-saphyr",
- "serde_json",
- "thiserror 2.0.21",
- "tokio",
- "url",
- "webpki-roots",
-]
-
-[[package]]
 name = "opngw-control"
 version = "0.1.12"
 dependencies = [
@@ -2488,7 +2466,6 @@ dependencies = [
  "hyper-util",
  "instant-acme",
  "lettre",
- "opngw-cli",
  "opngw-core",
  "opngw-database",
  "opngw-identity",
@@ -2503,6 +2480,7 @@ dependencies = [
  "rustls",
  "rustls-pki-types",
  "serde",
+ "serde-saphyr",
  "serde_json",
  "sqlx",
  "thiserror 2.0.21",

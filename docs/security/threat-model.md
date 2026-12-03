@@ -9,7 +9,7 @@ This threat model covers every component shipped in opngw 1.0:
 - **Data plane:** `opngw-edge` (optional L7 edge tier) and `opngw-gateway` (routing, WAF, rate limiting, quotas, bot/spam protection, authentication, signed identity header, regional logs, gossip).
 - **Control plane:** `opngw-control` (tenant management API, platform management API, login API, gRPC sync API, PKI/CA, ACME client and internal ACME server, SCIM 2.0 server, audit log, log export, live metrics).
 - **Web surfaces:** `console/` (tenant console), `platform/` (operator console), `login/` (hosted sign-in pages for user directories).
-- **CLI & tooling:** `opngw-cli` (`opngw config`, `opngw audit`), container images, packages, release artifacts.
+- **CLI & tooling:** `opngw-cli` (`opngw config`, `opngw audit`; repository benouarets-dev/opngw-cli, Homebrew tap and install script), container images, packages, release artifacts.
 
 Items deferred to post-1.0 milestones (PostgreSQL/HA control plane in M6, infrastructure providers in M15, application hosting in M18, data services in M19) are out of scope and noted under residual risks where relevant.
 

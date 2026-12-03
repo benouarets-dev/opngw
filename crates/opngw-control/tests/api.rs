@@ -28,6 +28,7 @@ use uuid::Uuid;
 use webauthn_rs::WebauthnBuilder;
 
 mod apps;
+mod cli;
 mod editor;
 mod postgres;
 mod realms;
@@ -2954,17 +2955,19 @@ async fn management_tokens_are_limited_to_their_tenant_and_scopes() {
     assert_eq!(status, StatusCode::UNAUTHORIZED);
 }
 
-/// Runs the command line tool against `url`; returns its output.
-async fn opngw(url: &str, token: &str, args: &[&str]) -> Result<String, opngw_cli::Error> {
-    let mut out = Vec::new();
-    let mut command = vec!["opngw", "--url", url, "--token", token];
+/// Runs the command line tool (`OPNGW_CLI`) against `url`.
+async fn opngw(bin: &std::path::Path, url: &str, token: &str, args: &[&str]) -> cli::Output {
+    let mut command = vec!["--url", url, "--token", token];
     command.extend_from_slice(args);
-    opngw_cli::run(command, &mut out).await?;
-    Ok(String::from_utf8(out).unwrap())
+    cli::run(bin, &command).await
 }
 
 #[tokio::test]
 async fn command_line_tool_applies_and_exports_the_configuration() {
+    let Some(bin) = cli::binary() else {
+        return;
+    };
+    let bin = bin.as_path();
     let h = harness(true).await;
     let admin = h
         .store
@@ -3021,9 +3024,14 @@ routes:
     .unwrap();
     let file = file.to_str().unwrap();
 
-    let out = opngw(&url, &token, &["config", "apply", "-f", file, "--dry-run"])
-        .await
-        .unwrap();
+    let out = opngw(
+        bin,
+        &url,
+        &token,
+        &["config", "apply", "-f", file, "--dry-run"],
+    )
+    .await
+    .unwrap();
     assert!(out.contains("Dry run"), "{out}");
     let (_, routes) = call(
         &h.tenant_app,
@@ -3035,9 +3043,14 @@ routes:
     .await;
     assert_eq!(routes, json!([]));
 
-    let out = opngw(&url, &token, &["config", "apply", "-f", file, "--deploy"])
-        .await
-        .unwrap();
+    let out = opngw(
+        bin,
+        &url,
+        &token,
+        &["config", "apply", "-f", file, "--deploy"],
+    )
+    .await
+    .unwrap();
     assert!(
         out.contains("Applied") && out.contains("Deployed revision #1"),
         "{out}"
@@ -3046,37 +3059,39 @@ routes:
     // The export reads like the file (format first, names first) and applies without changes.
     let exported = dir.join("exported.yaml");
     let path = exported.to_str().unwrap();
-    opngw(&url, &token, &["config", "export", "-o", path])
+    opngw(bin, &url, &token, &["config", "export", "-o", path])
         .await
         .unwrap();
     let yaml = std::fs::read_to_string(&exported).unwrap();
     assert!(yaml.starts_with("format: 1\npools:\n"), "{yaml}");
     assert!(yaml.contains("- name: shop"), "{yaml}");
     assert!(yaml.contains("title: Shop"), "{yaml}");
-    let out = opngw(&url, &token, &["config", "apply", "-f", path, "--deploy"])
-        .await
-        .unwrap();
+    let out = opngw(
+        bin,
+        &url,
+        &token,
+        &["config", "apply", "-f", path, "--deploy"],
+    )
+    .await
+    .unwrap();
     assert!(out.contains("already matches"), "{out}");
     assert!(out.contains("revision #1 is current"), "{out}");
 
     // Errors of the server reach the user with their place in the file.
     std::fs::write(&exported, yaml.replace("pool: shop", "pool: missing")).unwrap();
-    let err = opngw(&url, &token, &["config", "apply", "-f", path])
+    let err = opngw(bin, &url, &token, &["config", "apply", "-f", path])
         .await
         .unwrap_err();
-    assert!(err.to_string().contains("routes[0]: unknown pool"), "{err}");
-    let err = opngw(&url, "opngw_pat_wrong", &["config", "export"])
+    assert!(err.contains("routes[0]: unknown pool"), "{err}");
+    let err = opngw(bin, &url, "opngw_pat_wrong", &["config", "export"])
         .await
         .unwrap_err();
-    assert!(
-        matches!(err, opngw_cli::Error::Api(StatusCode::UNAUTHORIZED, _)),
-        "{err}"
-    );
+    assert!(err.contains("(HTTP 401)"), "{err}");
 
     // The tenant's audit records (the apply and the deployment) export and verify offline.
     let audit = dir.join("audit.jsonl");
     let audit_path = audit.to_str().unwrap();
-    opngw(&url, &token, &["audit", "export", "-o", audit_path])
+    opngw(bin, &url, &token, &["audit", "export", "-o", audit_path])
         .await
         .unwrap();
     assert!(
@@ -3084,21 +3099,14 @@ routes:
             .unwrap()
             .contains("config.apply")
     );
-    let out = opngw_cli::run(
-        ["opngw", "audit", "verify", "-f", audit_path],
-        &mut Vec::new(),
-    )
-    .await;
-    assert!(out.is_ok(), "{out:?}");
+    let out = cli::run(bin, &["audit", "verify", "-f", audit_path]).await;
+    assert!(out.ok, "{out:?}");
     let text = std::fs::read_to_string(&audit).unwrap();
     std::fs::write(&audit, text.replacen("config.apply", "config.other", 1)).unwrap();
-    let err = opngw_cli::run(
-        ["opngw", "audit", "verify", "-f", audit_path],
-        &mut Vec::new(),
-    )
-    .await
-    .unwrap_err();
-    assert!(matches!(err, opngw_cli::Error::Invalid(_)), "{err}");
+    let err = cli::run(bin, &["audit", "verify", "-f", audit_path])
+        .await
+        .unwrap_err();
+    assert!(err.contains(audit_path), "{err}");
     std::fs::remove_dir_all(&dir).unwrap();
 }
 

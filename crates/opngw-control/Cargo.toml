@@ -57,7 +57,7 @@ webpki-roots.workspace = true
 [dev-dependencies]
 opngw-storage.workspace = true
 rcgen.workspace = true
-opngw-cli = { path = "../opngw-cli" }
+serde-saphyr.workspace = true
 opngw-identity = { path = "../opngw-identity", features = ["test-util"] }
 opngw-pki = { path = "../opngw-pki" }
 

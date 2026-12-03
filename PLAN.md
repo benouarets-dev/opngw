@@ -75,7 +75,7 @@ operations**. All network components are written in **Rust**.
 | `console` / `platform` | Next.js | Tenant console (public) and platform console (private network only, e.g. Netbird) – two separately deployable apps (ADR-0017). |
 | `opngw-agent` | Rust | Agent on remote containerd hosts: connects outbound to the control plane and runs node containers with a restricted operation set (§6.6, M15); on deployment nodes also the containers of hosted applications (§6.9, M18). |
 | `opngw-pki` | Rust | Own CA: root, intermediates, issuance, revocation (CRL/OCSP), ACME client and internal ACME server. |
-| `opngw-cli` | Rust | CLI for operations and automation (`opngw node join`, `opngw config apply`, …). |
+| `opngw-cli` | Rust | CLI for operations and automation (`opngw node join`, `opngw config apply`, …); own repository [opngw-cli](https://github.com/benouarets-dev/opngw-cli) since ADR-0089 step 3. |
 | `console` | Next.js | Management UI, talks exclusively to the control API. |
 
 ### 3.2 Overview
@@ -1309,7 +1309,7 @@ opngw/
 │   ├── opngw-identity/    # JWS verification, reference verifier for targets
 │   ├── opngw-pki/         # CA, ACME client/server
 │   ├── opngw-waf/         # SQLi/WAF engine
-│   └── opngw-cli/         # binary: CLI
+│   └── (opngw-cli)        # binary: CLI, own repository benouarets-dev/opngw-cli
 ├── console/               # Next.js tenant console (public)
 ├── platform/              # Next.js platform console (private network, ADR-0017)
 ├── fuzz/                  # cargo-fuzz targets (parsers), run by scripts/check.sh

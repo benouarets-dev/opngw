@@ -994,23 +994,11 @@ async fn deployments_refuse_other_organizations_images() {
     );
 }
 
-/// Output of the command line tool that the test reads while it runs.
-#[derive(Clone, Default)]
-struct Shared(Arc<Mutex<Vec<u8>>>);
-
-impl std::io::Write for Shared {
-    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().unwrap().extend_from_slice(data);
-        Ok(data.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
 #[tokio::test]
 async fn command_line_login_keeps_a_revocable_identity_token() {
+    let Some(bin) = super::cli::binary() else {
+        return;
+    };
     let (h, _upstream) = registry_harness().await;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
@@ -1026,11 +1014,9 @@ async fn command_line_login_keeps_a_revocable_identity_token() {
     let url = format!("http://{address}");
     let dir = docker.to_str().unwrap().to_owned();
 
-    let output = Shared::default();
-    let mut writer = output.clone();
-    let login = opngw_cli::run(
-        [
-            "opngw",
+    let login = super::cli::spawn(
+        &bin,
+        &[
             "registry",
             "login",
             url.as_str(),
@@ -1038,11 +1024,10 @@ async fn command_line_login_keeps_a_revocable_identity_token() {
             "--docker-config",
             dir.as_str(),
         ],
-        &mut writer,
     );
     let approve = async {
         let code = loop {
-            let text = String::from_utf8(output.0.lock().unwrap().clone()).unwrap();
+            let text = login.text();
             if let Some(code) = text
                 .split("confirm the code ")
                 .nth(1)
@@ -1062,9 +1047,8 @@ async fn command_line_login_keeps_a_revocable_identity_token() {
         .await;
         assert_eq!(status, StatusCode::NO_CONTENT);
     };
-    let (result, ()) = tokio::join!(login, approve);
-    result.unwrap();
-    let text = String::from_utf8(output.0.lock().unwrap().clone()).unwrap();
+    approve.await;
+    let text = login.finish().await.unwrap();
     assert!(text.contains(&format!("Logged in to {address}")), "{text}");
     let config: Value =
         serde_json::from_str(&std::fs::read_to_string(docker.join("config.json")).unwrap())
@@ -1076,17 +1060,15 @@ async fn command_line_login_keeps_a_revocable_identity_token() {
         .to_owned();
     access_token(&token_get(&h, &refresh, &[]).await);
 
-    let mut out = Vec::new();
-    opngw_cli::run(
-        [
-            "opngw",
+    super::cli::run(
+        &bin,
+        &[
             "registry",
             "logout",
             url.as_str(),
             "--docker-config",
             dir.as_str(),
         ],
-        &mut out,
     )
     .await
     .unwrap();

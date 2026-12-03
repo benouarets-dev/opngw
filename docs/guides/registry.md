@@ -39,7 +39,8 @@ for pipelines (see [In a pipeline](#in-a-pipeline)).
 
 ### Once per machine: `opngw registry setup`
 
-Install the `opngw` command line tool ([guide](cli.md)), then:
+Install the `opngw` command line tool (`brew install benouarets-dev/tap/opngw` or
+`curl -fsSL https://opngw.com/install | sh`; [guide](cli.md)), then:
 
 ```sh
 opngw registry setup registry.example.com

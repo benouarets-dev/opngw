@@ -6,8 +6,7 @@
 // Test helpers abort on setup errors; end-to-end scenarios read best as one sequence.
 #![allow(clippy::unwrap_used, clippy::too_many_lines)]
 
-use std::io::Write;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use axum::Router;
 use axum::body::Body;
@@ -24,6 +23,9 @@ use opngw_control::store::{Bootstrap, Session, StoredPasskey};
 use serde_json::{Value, json};
 use tower::ServiceExt;
 use uuid::Uuid;
+
+#[path = "cli/mod.rs"]
+mod cli;
 
 const ORIGIN: &str = "http://localhost:3000";
 
@@ -351,36 +353,17 @@ async fn device_logins_reach_the_api_as_the_person() {
     std::fs::remove_dir_all(&h.dir).unwrap();
 }
 
-/// Output the command line tool writes while the test reads it.
-#[derive(Clone, Default)]
-struct Shared(Arc<Mutex<Vec<u8>>>);
-
-impl Write for Shared {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().unwrap().extend_from_slice(buf);
-        Ok(buf.len())
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-impl Shared {
-    fn text(&self) -> String {
-        String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
-    }
-}
-
-async fn opngw(args: &[&str]) -> Result<String, opngw_cli::Error> {
-    let mut out = Vec::new();
-    let mut all = vec!["opngw"];
-    all.extend_from_slice(args);
-    opngw_cli::run(all, &mut out).await?;
-    Ok(String::from_utf8(out).unwrap())
+/// Runs the command line tool (`OPNGW_CLI`).
+async fn opngw(bin: &std::path::Path, args: &[&str]) -> cli::Output {
+    cli::run(bin, args).await
 }
 
 #[tokio::test]
 async fn the_command_line_tool_logs_in_switches_and_logs_out() {
+    let Some(bin) = cli::binary() else {
+        return;
+    };
+    let bin = bin.as_path();
     let h = harness("e2e").await;
     let app = api::router(Arc::clone(&h.tenant));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -392,36 +375,28 @@ async fn the_command_line_tool_logs_in_switches_and_logs_out() {
     let base = ["--config-dir", config_dir.as_str()];
 
     // Not logged in yet.
-    let error = opngw(&[base[0], base[1], "whoami"]).await.unwrap_err();
-    assert!(error.to_string().contains("opngw login"), "{error}");
+    let error = opngw(bin, &[base[0], base[1], "whoami"]).await.unwrap_err();
+    assert!(error.contains("opngw login"), "{error}");
 
     // `opngw login` prints a code; the person approves it in the console.
-    let output = Shared::default();
-    let login = {
-        let mut out = output.clone();
-        let server = server.clone();
-        let config_dir = config_dir.clone();
-        async move {
-            opngw_cli::run(
-                [
-                    "opngw",
-                    "--config-dir",
-                    &config_dir,
-                    "login",
-                    "--server",
-                    &server,
-                    "--no-browser",
-                ],
-                &mut out,
-            )
-            .await
-        }
-    };
+    let login = cli::spawn(
+        bin,
+        &[
+            "--config-dir",
+            &config_dir,
+            "login",
+            "--server",
+            &server,
+            "--no-browser",
+        ],
+    );
     let approve = async {
         let code = loop {
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-            let text = output.text();
-            if let Some(rest) = text.split("confirm the code ").nth(1) {
+            let text = login.text();
+            if let Some(rest) = text.split("confirm the code ").nth(1)
+                && rest.len() >= 9
+            {
                 break rest[..9].to_owned();
             }
         };
@@ -447,9 +422,8 @@ async fn the_command_line_tool_logs_in_switches_and_logs_out() {
         .await;
         assert_eq!(status, StatusCode::NO_CONTENT);
     };
-    let (result, ()) = tokio::join!(login, approve);
-    result.unwrap();
-    let text = output.text();
+    approve.await;
+    let text = login.finish().await.unwrap();
     assert!(
         text.contains(&format!("Logged in to {server} as anna@example.com")),
         "{text}"
@@ -471,12 +445,12 @@ async fn the_command_line_tool_logs_in_switches_and_logs_out() {
         assert_eq!(mode & 0o777, 0o600);
     }
 
-    let text = opngw(&[base[0], base[1], "whoami"]).await.unwrap();
+    let text = opngw(bin, &[base[0], base[1], "whoami"]).await.unwrap();
     assert!(text.contains("Anna <anna@example.com>"), "{text}");
     assert!(text.contains("Tenant: Default (default)"), "{text}");
 
     // Existing commands work with the login.
-    let text = opngw(&[base[0], base[1], "config", "export"])
+    let text = opngw(bin, &[base[0], base[1], "config", "export"])
         .await
         .unwrap();
     assert!(text.contains("format"), "{text}");
@@ -495,16 +469,19 @@ async fn the_command_line_tool_logs_in_switches_and_logs_out() {
         .create_tenant(&staging, AuditEntry::new(None, "tenant.create", "test"))
         .await
         .unwrap();
-    let text = opngw(&[base[0], base[1], "switch", "--tenant", "acme/staging"])
-        .await
-        .unwrap();
+    let text = opngw(
+        bin,
+        &[base[0], base[1], "switch", "--tenant", "acme/staging"],
+    )
+    .await
+    .unwrap();
     assert!(text.contains("Tenant: acme/staging"), "{text}");
-    let text = opngw(&[base[0], base[1], "whoami"]).await.unwrap();
+    let text = opngw(bin, &[base[0], base[1], "whoami"]).await.unwrap();
     assert!(text.contains("Tenant: Staging (staging)"), "{text}");
-    let error = opngw(&[base[0], base[1], "switch", "--tenant", "nope"])
+    let error = opngw(bin, &[base[0], base[1], "switch", "--tenant", "nope"])
         .await
         .unwrap_err();
-    assert!(error.to_string().contains("no tenant"), "{error}");
+    assert!(error.contains("no tenant"), "{error}");
 
     // A management token (pipelines) wins over the login; the stored server is used.
     let (status, created) = call(
@@ -522,14 +499,14 @@ async fn the_command_line_tool_logs_in_switches_and_logs_out() {
     .await;
     assert_eq!(status, StatusCode::CREATED, "{created}");
     let secret = created["secret"].as_str().unwrap();
-    let text = opngw(&[base[0], base[1], "--token", secret, "whoami"])
+    let text = opngw(bin, &[base[0], base[1], "--token", secret, "whoami"])
         .await
         .unwrap();
     assert!(text.contains("Management token \"ci\""), "{text}");
     assert!(text.contains(&h.tenant_id.to_string()), "{text}");
 
     // `opngw logout` ends the login at the server.
-    let text = opngw(&[base[0], base[1], "logout"]).await.unwrap();
+    let text = opngw(bin, &[base[0], base[1], "logout"]).await.unwrap();
     assert!(text.contains("Logged out"), "{text}");
     let (status, _) = call(&app, "GET", "/api/v1/me", Auth::Bearer(&token), None, false).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);

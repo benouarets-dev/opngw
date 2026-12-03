@@ -2,7 +2,8 @@
 # multi-arch images of every component and the GitHub release. Quality gates stay local
 # (scripts/check.sh before tagging); this workflow only builds and publishes.
 #
-# Control, gateway, edge, the CLI and the updater come from the tagged commit; the agent and the web
+# Control, gateway, edge and the updater come from the tagged commit (the `opngw` command line tool
+# is released on its own from benouarets-dev/opngw-cli); the agent and the web
 # apps from the refs docker-compose.yml builds (OPNGW_*_REF). Images: ghcr.io/benouarets-dev/opngw/<name>.
 #
 # Channels (ADR-0079): a tag vX.Y.Z is a final release (images also tagged `latest`); a tag with a
@@ -103,11 +104,11 @@ jobs:
           restore-keys: cargo-${{ matrix.arch }}-
       - name: Build
         run: |
-          (cd opngw && cargo build --release --locked -p opngw-control -p opngw-gateway -p opngw-edge -p opngw-cli)
+          (cd opngw && cargo build --release --locked -p opngw-control -p opngw-gateway -p opngw-edge)
           (cd agent && cargo build --release --locked -p opngw-agent)
           mkdir -p out
           cp opngw/target/release/opngw-control opngw/target/release/opngw-gateway \
-            opngw/target/release/opngw-edge opngw/target/release/opngw agent/target/release/opngw-agent out/
+            opngw/target/release/opngw-edge agent/target/release/opngw-agent out/
       - uses: actions/upload-artifact@v4
         with:
           name: bin-${{ matrix.arch }}

@@ -84,8 +84,7 @@
     found", so pipelines never wait for a browser.
   - `store` keeps only identity tokens and refuses passwords. `erase` forgets and revokes.
     `list` lists the hosts.
-  - The link is not a second build target, so the release archives stay as they are
-    (`release.yml` copies `bin/opngw`). `registry setup` creates it as a symlink (a copy on
+  - The link is not a second build target. `registry setup` creates it as a symlink (a copy on
     Windows): kept if one on `PATH` already is this binary, else next to `opngw` if that
     directory is writable, else in `~/.local/bin`, with a hint when that directory is not on
     `PATH`.
@@ -125,6 +124,27 @@
     (value, else default) to `.env.local` and lists the secrets as comments.
 - `--json` prints data (`link`, `deploy`, `logs`, `env ls`). Errors name the next step
   (`opngw login`, `opngw link`, `opngw deploy`).
+
+## Step 3: own repository and releases
+
+- The tool moved to its own repository, **benouarets-dev/opngw-cli** (AGPL-3.0-only), so it is
+  released on its own, independent of the server's version. It depends on `opngw-core` of this
+  repository by a git tag (manifest validation, audit verification), like opngw-agent, and has
+  its own version (`opngw --version`, user agent `opngw-cli/<version>`).
+- Its tag `v<version>` builds `opngw` for macOS (arm64, x86_64), Linux (arm64, x86_64; static,
+  musl) and Windows (x86_64) as `opngw-<version>-<target>.tar.gz` (`.zip` for Windows) with
+  SHA-256 files and `checksums.txt`, and updates the Homebrew formula in
+  benouarets-dev/homebrew-tap. The formula links `docker-credential-opngw` to `opngw`, so
+  `registry setup` finds the helper on `PATH`.
+- Install: `brew install benouarets-dev/tap/opngw`, or `curl -fsSL https://opngw.com/install | sh`
+  (the repository's `install.sh`: verifies the SHA-256, installs to `/usr/local/bin` or
+  `~/.local/bin`, links the helper). The server release (`release.yml` here) no longer contains
+  the tool.
+- Tests: the tool's unit tests and the check that every `opngw` command in the agent skills
+  parses live in opngw-cli. opngw-control's end-to-end tests (`config apply|export`,
+  `audit verify`, `login|whoami|switch|logout`, `registry login|logout`, the skills'
+  configuration examples) run the built binary (`OPNGW_CLI`); `scripts/check.sh` builds it from a
+  checkout of opngw-cli next to this one, so an API change that breaks the tool still fails here.
 
 ## Consequences
 

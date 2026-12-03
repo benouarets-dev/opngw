@@ -65,7 +65,10 @@ outside applications (ADR-0082). Applications have their own deployments, histor
 
 ## 5. GitOps and CLI
 
-Sign in to the `opngw` command line tool through the browser ([cli.md](cli.md)); pipelines use a
+Install the `opngw` command line tool (`brew install benouarets-dev/tap/opngw` or
+`curl -fsSL https://opngw.com/install | sh`, from
+[opngw-cli](https://github.com/benouarets-dev/opngw-cli)) and sign in through the browser
+([cli.md](cli.md)); pipelines use a
 scoped management token instead (`Settings → Security → API tokens`, `OPNGW_URL` and
 `OPNGW_TOKEN`):
 

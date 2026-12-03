@@ -7,8 +7,19 @@ ADR-0089).
 
 ## Install
 
-Download the release archive for your platform from the GitHub releases of opngw and put
-`bin/opngw` on your `PATH`, or build it with `cargo install --path crates/opngw-cli`.
+The tool is released on its own from [benouarets-dev/opngw-cli](https://github.com/benouarets-dev/opngw-cli):
+
+```sh
+brew install benouarets-dev/tap/opngw          # macOS, Linux
+curl -fsSL https://opngw.com/install | sh      # macOS, Linux: checks the SHA-256
+```
+
+The install script puts `opngw` into `/usr/local/bin` if that is writable, else `~/.local/bin`
+(`OPNGW_INSTALL_DIR` chooses another directory, `OPNGW_VERSION` a release). Both ways also link
+`docker-credential-opngw` to it. Archives for macOS, Linux (static) and Windows are on the
+[releases page](https://github.com/benouarets-dev/opngw-cli/releases); the opngw-cli README shows
+the PowerShell way for Windows. From source:
+`cargo install --locked --git https://github.com/benouarets-dev/opngw-cli`.
 
 ## Sign in
 
