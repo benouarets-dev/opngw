@@ -189,8 +189,9 @@ code shares a process. opngw adopts the parts that save the most memory and CPU 
   - Previews and rarely used applications then cost no memory.
   - Opt out per component (`scale_to_zero: false`) for latency-critical services.
 - **An isolate runtime for JavaScript, TypeScript and WebAssembly.**
-  - Components of a new kind run in **workerd**, Cloudflare's open-source runtime (Apache-2.0):
-    many applications in one process, a few MB each, cold starts in milliseconds.
+  - Components of a new kind (`kind: isolate`, ADR-0086) run in **workerd**, Cloudflare's
+    open-source runtime (Apache-2.0): many isolates in one process per tenant and runner, about
+    2 MiB each, cold starts in milliseconds.
   - Code written for Workers (`export default { fetch(request, env) }`, bindings in `env`) runs
     with little or no change.
   - Other languages (Go such as Manduo's API, Python, Rust, …) stay containers.
@@ -220,7 +221,7 @@ network carries it the same way. Milestones are in [ROADMAP.md](ROADMAP.md) (M23
 
 | Cloudflare | opngw building block | Binding / access | Builds on | Milestone |
 |---|---|---|---|---|
-| Workers | Components as containers, and isolates in workerd | Routes; service bindings | ADR-0052–0054, isolate runtime | M23 |
+| Workers | Components as containers, and isolates in workerd | Routes; service bindings | ADR-0052–0054, ADR-0086 | M23 |
 | D1 | SQLite databases | `kind: sqlite`, `env.cache.prepare()` | ADR-0064–0067 | done, M23 (editor, bindings) |
 | R2 | Buckets | `kind: bucket`, `env.files.get/put()` | ADR-0060–0063 | done, M23 (bindings) |
 | Hyperdrive | Pooling in the bindings proxy, managed and external PostgreSQL | `kind: postgres`, `env.db.connectionString` | ADR-0068–0070, 0073, 0083 | M23 |
@@ -296,7 +297,8 @@ Only the rows marked **new** are milestone M31.
 4. Scale to zero for containers: an idle stop, and a gateway that holds the request until the
    container is up (done, ADR-0085: opt-in per environment).
 5. SQLite as the default database in the starter manifests and the creation wizard.
-6. Isolate runtime: workerd on runners, a component kind for JS/TS/Wasm, and bindings in `env`.
+6. Isolate runtime (ADR-0086): workerd on runners, a component kind for JS/TS/Wasm, and bindings
+   in `env`.
 7. Workflows and cron on demand; service bindings between applications.
 8. KV and Queues (M24), Durable Objects and Workflows (M25).
 9. Email routing (M26, after M22's sending), Realtime with TURN and the SFU (M27), Browser Run (M28).
