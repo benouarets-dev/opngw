@@ -15,6 +15,7 @@ mod declarative;
 mod discovery;
 mod dns;
 mod domains;
+mod editor;
 mod exports;
 mod firewall;
 mod import;
@@ -518,6 +519,8 @@ async fn require_api_version(request: Request, next: Next) -> Response {
         databases::databases, databases::database, databases::create_database,
         databases::delete_database, databases::tokens, databases::create_token,
         databases::delete_token, databases::restore, transfer::export, transfer::import,
+        editor::sqlite_schemas, editor::sqlite_tables, editor::sqlite_table, editor::sqlite_rows,
+        editor::sqlite_query,
         postgres::list, postgres::read, postgres::jobs, postgres::job, postgres::export,
         postgres::download, postgres::import, postgres::create,
         postgres::remove, postgres::connection, postgres::restore,
@@ -1119,6 +1122,7 @@ pub fn router(state: AppStateRef) -> Router {
         .merge(postgres::routes())
         .merge(storage::routes())
         .merge(databases::routes())
+        .merge(editor::routes())
         .merge(transfer::routes())
         .merge(github::tenant_routes());
     let platform = state.surface == Surface::Platform;

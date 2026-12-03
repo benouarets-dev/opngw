@@ -104,20 +104,28 @@ Like workerd's binding layer, one process serves every environment of a host.
 
 ### PostgreSQL pooling (Hyperdrive-like)
 
-- For standalone databases the proxy terminates the client's PostgreSQL session (the client
-  authenticates with the role's password, which the proxy receives with the binding set) and
-  keeps a small pool of server connections per database and role on each host (**budget: 10 per
-  host and role**; clients wait up to 10 s for a free connection, then get `53300`).
+- For standalone databases the proxy terminates the client's PostgreSQL session: it checks the
+  role's password with SCRAM-SHA-256 (the proxy receives the passwords with the binding set) and
+  answers with the server's parameters and a cancel key of its own. It keeps a pool of server
+  connections per environment, binding and role on each host (**budget: 10**; clients wait up to
+  10 s for a free connection, then get `53300` and the session ends). Server connections use the
+  binding's mutual-TLS path and authenticate as the role (SCRAM-SHA-256 or cleartext, as the
+  server asks); idle ones are closed after five minutes.
 - **Transaction pooling:** a server connection belongs to a client from the first message of a
-  transaction until `ReadyForQuery` reports idle again, for the simple and the extended protocol
-  (unnamed statements and portals). Session state does not survive between transactions: `SET`
-  without `LOCAL`, `LISTEN`, advisory locks held across transactions, temporary tables and
-  `WITH HOLD` cursors are not supported in pooled sessions.
+  transaction until `ReadyForQuery` reports idle again with no `Query` or `Sync` outstanding, for
+  the simple and the extended protocol (unnamed statements and portals). Session state does not
+  survive between transactions: `SET` without `LOCAL`, `LISTEN`, advisory locks held across
+  transactions, temporary tables and `WITH HOLD` cursors are not supported in pooled sessions,
+  and startup options other than user and database (`options`, `application_name`, …) are not
+  passed on.
 - **Session fallback:** a client that prepares a **named** statement (pgx's default statement
   cache, `node-postgres` with `name:`) keeps its server connection for the rest of its session,
-  so named statements always work; such clients do not share connections. pgx users get pooling
-  with `default_query_exec_mode=exec` or `cache_describe`.
-- Cancel requests are passed to the server connection the client currently holds.
+  which then closes it (its state is not handed to anyone else); such clients do not share
+  connections. pgx users get pooling with `default_query_exec_mode=exec` or `cache_describe`.
+- Cancel requests with the proxy's key are passed to the server connection the client currently
+  holds.
+- Messages are passed on as they arrive (the proxy reads only their first bytes), so large rows
+  and `COPY` data are never held in memory.
 - An application's own instance (ADR-0068) is not pooled: it lives in the environment's network
   and its components connect directly.
 

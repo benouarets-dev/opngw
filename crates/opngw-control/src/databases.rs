@@ -60,6 +60,16 @@ pub struct DatabaseService {
     store: Arc<dyn DatabaseStore>,
     hub: Arc<DatabaseHub>,
     backup: Option<BackupTarget>,
+    /// Where the editor's tokens derive from (ADR-0083): every database also accepts the control
+    /// plane's own token.
+    editor: Option<Editor>,
+}
+
+/// The store of the installation's seed and the vault that opens it.
+#[derive(Debug, Clone)]
+pub struct Editor {
+    pub storage: Arc<dyn crate::store::StorageStore>,
+    pub vault: Arc<opngw_pki::vault::Vault>,
 }
 
 impl DatabaseService {
@@ -75,7 +85,15 @@ impl DatabaseService {
             store,
             hub,
             backup: None,
+            editor: None,
         }
+    }
+
+    /// Lets the database editor query every database (ADR-0083).
+    #[must_use]
+    pub fn with_editor(mut self, editor: Option<Editor>) -> Self {
+        self.editor = editor;
+        self
     }
 
     /// Hands database nodes the backup bucket (ADR-0067).
@@ -113,6 +131,7 @@ impl DatabaseService {
 async fn state(
     store: &dyn DatabaseStore,
     target: Option<&BackupTarget>,
+    editor: Option<&Editor>,
 ) -> Result<DatabaseState, Status> {
     let backup = match target {
         Some(target) => {
@@ -136,10 +155,22 @@ async fn state(
         }
         None => None,
     };
-    let state = store.database_state().await.map_err(|err| {
+    let mut state = store.database_state().await.map_err(|err| {
         tracing::error!(error = %err, "cannot read the database state");
         Status::internal("internal error")
     })?;
+    if let Some(editor) = editor {
+        for (database, hashes) in &mut state.databases {
+            let token =
+                crate::storage::editor_token(editor.storage.as_ref(), &editor.vault, database.id)
+                    .await
+                    .map_err(|error| {
+                        tracing::error!(error, "cannot derive the editor's token");
+                        Status::internal("internal error")
+                    })?;
+            hashes.push(crate::auth::hash_token(&token));
+        }
+    }
     Ok(DatabaseState {
         version: state.version,
         backup,
@@ -178,6 +209,7 @@ impl Database for DatabaseService {
         let nodes = Arc::clone(&self.nodes);
         let store = Arc::clone(&self.store);
         let backup = self.backup.clone();
+        let editor = self.editor.clone();
         let mut changed = self.hub.changed.subscribe();
         let (tx, rx) = mpsc::channel(2);
         tokio::spawn(async move {
@@ -195,7 +227,7 @@ impl Database for DatabaseService {
                 }
                 match store.database_version().await {
                     Ok(version) if sent.is_none_or(|sent| version > sent) => {
-                        match state(store.as_ref(), backup.as_ref()).await {
+                        match state(store.as_ref(), backup.as_ref(), editor.as_ref()).await {
                             Ok(state) => {
                                 sent = Some(state.version);
                                 if tx.send(Ok(state)).await.is_err() {

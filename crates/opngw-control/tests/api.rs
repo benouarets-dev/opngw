@@ -28,6 +28,7 @@ use uuid::Uuid;
 use webauthn_rs::WebauthnBuilder;
 
 mod apps;
+mod editor;
 mod postgres;
 mod realms;
 mod registry;
@@ -125,12 +126,30 @@ async fn harness_registry(
     backup_endpoint: Option<String>,
     registry: Option<opngw_control::config::RegistryConfig>,
 ) -> Harness {
-    harness_inner(setup_done, github, backup_endpoint, registry, None).await
+    harness_inner(setup_done, github, backup_endpoint, registry, None, None).await
+}
+
+/// Harness with bindings (ADR-0083): the database node's query API at `database`.
+async fn harness_bindings(database: String) -> Harness {
+    let bindings = opngw_control::config::BindingsConfig {
+        address: "gateway:7443".into(),
+        storage: "storage:9000".into(),
+        database,
+    };
+    harness_inner(true, None, None, None, None, Some(bindings)).await
 }
 
 /// Harness with in-dashboard updates (ADR-0079): `[updates]` and the running version.
 async fn harness_updates(config: opngw_control::config::UpdatesConfig, current: &str) -> Harness {
-    harness_inner(true, None, None, None, Some((config, current.to_owned()))).await
+    harness_inner(
+        true,
+        None,
+        None,
+        None,
+        Some((config, current.to_owned())),
+        None,
+    )
+    .await
 }
 
 async fn harness_inner(
@@ -139,6 +158,7 @@ async fn harness_inner(
     backup_endpoint: Option<String>,
     registry: Option<opngw_control::config::RegistryConfig>,
     updates: Option<(opngw_control::config::UpdatesConfig, String)>,
+    bindings: Option<opngw_control::config::BindingsConfig>,
 ) -> Harness {
     let registry = registry.map(|c| opngw_control::registry::Registry::new(&c).unwrap());
     let store = Arc::new(SqliteStore::open("sqlite::memory:").await.unwrap());
@@ -204,30 +224,33 @@ async fn harness_inner(
             applications: store.clone(),
             hosting: store.clone(),
             github: store.clone(),
-            hosting_config: (github.is_some() || backup_endpoint.is_some() || registry.is_some())
-                .then(|| {
-                    let url = github.unwrap_or("http://127.0.0.1:9");
-                    opngw_control::config::HostingConfig {
-                        build_registry: "registry:5000".into(),
-                        pull_registry: "localhost:5000".into(),
-                        storage_endpoint: None,
-                        database_endpoint: None,
-                        backup_endpoint: backup_endpoint.clone(),
-                        storage_quota_bytes: None,
-                        postgres_images: std::collections::BTreeMap::from([(
-                            "18".to_owned(),
-                            format!(
-                                "docker.io/library/postgres:18-alpine@sha256:{}",
-                                "e".repeat(64)
-                            ),
-                        )]),
-                        postgres_domain: None,
-                        postgres_port: 5432,
-                        bindings: None,
-                        github_api: url.into(),
-                        github_web: url.into(),
-                    }
-                }),
+            hosting_config: (github.is_some()
+                || backup_endpoint.is_some()
+                || registry.is_some()
+                || bindings.is_some())
+            .then(|| {
+                let url = github.unwrap_or("http://127.0.0.1:9");
+                opngw_control::config::HostingConfig {
+                    build_registry: "registry:5000".into(),
+                    pull_registry: "localhost:5000".into(),
+                    storage_endpoint: None,
+                    database_endpoint: None,
+                    backup_endpoint: backup_endpoint.clone(),
+                    storage_quota_bytes: None,
+                    postgres_images: std::collections::BTreeMap::from([(
+                        "18".to_owned(),
+                        format!(
+                            "docker.io/library/postgres:18-alpine@sha256:{}",
+                            "e".repeat(64)
+                        ),
+                    )]),
+                    postgres_domain: None,
+                    postgres_port: 5432,
+                    bindings: bindings.clone(),
+                    github_api: url.into(),
+                    github_web: url.into(),
+                }
+            }),
             runners: store.clone(),
             runner_hub: Arc::default(),
             storage: store.clone(),

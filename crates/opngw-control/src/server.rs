@@ -411,7 +411,11 @@ fn sync_service(state: &Arc<AppState>) -> SyncService {
             Arc::clone(&state.databases),
             Arc::clone(&state.database_hub),
         )
-        .with_backup(backup_target(state)),
+        .with_backup(backup_target(state))
+        .with_editor(state.vault.clone().map(|vault| crate::databases::Editor {
+            storage: Arc::clone(&state.storage),
+            vault,
+        })),
     )
 }
 

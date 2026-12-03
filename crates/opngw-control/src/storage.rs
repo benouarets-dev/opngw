@@ -164,6 +164,40 @@ pub async fn backup_credentials(
     vault: &Vault,
     bucket: BackupBucket,
 ) -> Result<BackupCredentials, String> {
+    let key = seed_key(store, vault).await?;
+    let derive = |label: &str| {
+        let label = format!("{}{label}", bucket.label());
+        ring::hmac::sign(&key, label.as_bytes()).as_ref().to_vec()
+    };
+    let secret: String = URL_SAFE_NO_PAD
+        .encode(derive("secret"))
+        .chars()
+        .take(40)
+        .collect();
+    Ok(BackupCredentials {
+        data_key: derive("data-key"),
+        secret,
+    })
+}
+
+/// The control plane's token for a SQLite database's query API, used by the database editor
+/// (ADR-0083); the database nodes receive only its SHA-256.
+///
+/// # Errors
+///
+/// The store, the random number generator or the vault failed.
+pub async fn editor_token(
+    store: &dyn StorageStore,
+    vault: &Vault,
+    database: uuid::Uuid,
+) -> Result<String, String> {
+    let key = seed_key(store, vault).await?;
+    Ok(URL_SAFE_NO_PAD
+        .encode(ring::hmac::sign(&key, format!("database-editor:{database}").as_bytes()).as_ref()))
+}
+
+/// The installation's secrets derive from one sealed random seed, created on first use.
+async fn seed_key(store: &dyn StorageStore, vault: &Vault) -> Result<ring::hmac::Key, String> {
     const CONTEXT: &str = "storage-backup";
     let stored = store.backup_seed().await.map_err(|e| e.to_string())?;
     let sealed = if let Some(sealed) = stored {
@@ -184,20 +218,7 @@ pub async fn backup_credentials(
             .ok_or("the backup seed was not stored")?
     };
     let seed = vault.open(CONTEXT, &sealed).map_err(|e| e.to_string())?;
-    let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, &seed);
-    let derive = |label: &str| {
-        let label = format!("{}{label}", bucket.label());
-        ring::hmac::sign(&key, label.as_bytes()).as_ref().to_vec()
-    };
-    let secret: String = URL_SAFE_NO_PAD
-        .encode(derive("secret"))
-        .chars()
-        .take(40)
-        .collect();
-    Ok(BackupCredentials {
-        data_key: derive("data-key"),
-        secret,
-    })
+    Ok(ring::hmac::Key::new(ring::hmac::HMAC_SHA256, &seed))
 }
 
 /// Wakes the connected storage nodes when buckets or keys change.
