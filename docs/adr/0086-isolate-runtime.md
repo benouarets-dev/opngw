@@ -204,6 +204,12 @@ Measured on the development Docker host (Docker 29, x86_64, 2 CPUs, 2 GiB), work
 | **per additional isolate** | **≈ 1.9 MiB** | ≈ 4.4 ms |
 | `node:22-alpine`, minimal HTTP server | 28.4 MiB (+ 8.2 MiB shim, + 3.5 MiB per `docker-proxy`) | seconds |
 
+- With the runner on the same host (opngw-agent's Docker test): a tenant's first generation —
+  bundle copied out of its image, network, container, config, first answer — is ready after
+  1.5–1.7 s; the next generation (one variable changed, bundles on disk) serves after 1.0–1.2 s;
+  a stalled process is replaced after 10.0–10.5 s; a broken version of one isolate (workerd
+  exits) fails only that isolate while the tenant's others keep serving from the running
+  generation.
 - An idle isolate costs about 2 MiB against about 40 MiB for the smallest Node.js container
   with its shim and port proxy: **about 20 times** as many small JavaScript applications per
   node, and the first isolate of a tenant costs about as much as one container.
