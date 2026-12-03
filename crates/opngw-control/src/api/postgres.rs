@@ -28,7 +28,7 @@ pub(super) fn routes() -> Router<AppStateRef> {
         .route("/tenants/{tenant}/postgres", get(list).post(create))
         .route(
             "/tenants/{tenant}/postgres/{instance}",
-            get(read).patch(update).delete(remove),
+            get(read).delete(remove),
         )
         .route(
             "/tenants/{tenant}/postgres/{instance}/connection",
@@ -70,16 +70,13 @@ pub struct PostgresBackupsView {
     pub oldest_restorable_at: Option<String>,
 }
 
-/// How clients reach a standalone database (ADR-0081).
+/// An environment that binds a standalone database (ADR-0083).
 #[derive(Debug, Serialize, ToSchema)]
-pub struct PostgresEndpointView {
-    /// Public host on the gateways' PostgreSQL listener; null without `[hosting]
-    /// postgres_domain` (not reachable from outside then).
-    pub host: Option<String>,
-    pub port: u16,
-    /// Client networks allowed; empty: any.
-    pub allow: Vec<String>,
-    pub created_at: String,
+pub struct PostgresBindingView {
+    pub application: PostgresApplicationRef,
+    pub environment: String,
+    /// The resource name in the application's manifest (the database's name there).
+    pub resource: String,
 }
 
 /// A managed PostgreSQL instance.
@@ -97,8 +94,10 @@ pub struct PostgresInstanceView {
     pub application: Option<PostgresApplicationRef>,
     /// The application environment (null for standalone databases).
     pub environment: Option<String>,
-    /// Standalone databases only.
-    pub endpoint: Option<PostgresEndpointView>,
+    /// Environments that bind a standalone database (ADR-0083); empty for application instances.
+    pub bindings: Vec<PostgresBindingView>,
+    /// When a standalone database was created (null for application instances).
+    pub created_at: Option<String>,
     /// Major version.
     pub version: String,
     pub database: String,
@@ -202,10 +201,6 @@ async fn views(
         .into_iter()
         .map(|j| ((j.workload_id.clone(), j.kind.clone()), j))
         .collect();
-    let port = state
-        .hosting_config
-        .as_ref()
-        .map_or(5432, |h| h.postgres_port);
     // Container states of replica 0 by workload, per application or standalone database.
     let mut containers: BTreeMap<Option<Uuid>, BTreeMap<String, String>> = BTreeMap::new();
     let mut out = Vec::new();
@@ -234,12 +229,10 @@ async fn views(
         let backups =
             crate::postgres::instance_backups(bucket.as_ref(), &instance.workload_id).await;
         let (owner_user, user) = instance.roles();
-        let endpoint = instance.standalone().map(|s| PostgresEndpointView {
-            host: s.host.clone(),
-            port,
-            allow: s.allow.clone(),
-            created_at: crate::clock::format(s.created_at),
-        });
+        let bindings = bound(state, &instance).await?;
+        let created_at = instance
+            .standalone()
+            .map(|s| crate::clock::format(s.created_at));
         out.push(PostgresInstanceView {
             kind: if application.is_some() {
                 "application"
@@ -253,7 +246,8 @@ async fn views(
                     name: name.to_owned(),
                 }),
             environment: instance.application().map(|(.., e)| e.to_owned()),
-            endpoint,
+            bindings,
+            created_at,
             deployed,
             state: containers
                 .get(&application)
@@ -282,6 +276,27 @@ async fn views(
         });
     }
     Ok(out)
+}
+
+/// The environments that bind a standalone database (ADR-0083).
+async fn bound(state: &AppStateRef, instance: &Instance) -> ApiResult<Vec<PostgresBindingView>> {
+    let Some(standalone) = instance.standalone() else {
+        return Ok(Vec::new());
+    };
+    Ok(state
+        .databases
+        .instance_bindings(standalone.id)
+        .await?
+        .into_iter()
+        .map(|b| PostgresBindingView {
+            application: PostgresApplicationRef {
+                id: b.application,
+                name: b.application_name,
+            },
+            environment: b.environment,
+            resource: b.resource,
+        })
+        .collect())
 }
 
 /// Sort and search key: application name (empty for standalone databases), environment,
@@ -855,16 +870,9 @@ pub struct PostgresCreateInput {
     /// `default` or `bypass-rls` (the owner bypasses row-level security).
     #[serde(default)]
     pub owner: Option<String>,
-    /// Client networks (CIDR) allowed through the gateway; empty or missing: any.
+    /// Ignored: standalone databases have no public endpoint anymore (ADR-0083).
     #[serde(default)]
-    pub allow: Vec<String>,
-}
-
-/// Changes of a standalone database.
-#[derive(Debug, Deserialize, ToSchema)]
-#[serde(deny_unknown_fields)]
-pub struct PostgresUpdateInput {
-    /// Client networks (CIDR) allowed through the gateway; empty: any.
+    #[allow(dead_code)]
     pub allow: Vec<String>,
 }
 
@@ -885,12 +893,11 @@ pub struct PostgresRestoreInput {
     pub at: String,
 }
 
-/// How to connect to a standalone database, with its passwords.
+/// The database and roles of a standalone database, with their passwords. Applications reach it
+/// through a binding (`{ kind: postgres, database: <name> }`), people through the database
+/// editor; it has no public host (ADR-0083).
 #[derive(Serialize, ToSchema)]
 pub struct PostgresConnectionView {
-    /// Null without a public host.
-    pub host: Option<String>,
-    pub port: u16,
     pub database: String,
     /// Owner role (migrations, schema changes).
     pub owner_user: String,
@@ -898,36 +905,18 @@ pub struct PostgresConnectionView {
     /// Application role (row-level security applies to it).
     pub user: String,
     pub password: String,
-    /// `postgres://…?sslmode=verify-full` URLs; null without a public host.
-    pub owner_url: Option<String>,
-    pub url: Option<String>,
 }
 
 impl std::fmt::Debug for PostgresConnectionView {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("PostgresConnectionView")
-            .field("host", &self.host)
+            .field("database", &self.database)
             .finish_non_exhaustive()
     }
 }
 
 fn invalid(message: impl Into<String>) -> ApiError {
     ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, "invalid", message)
-}
-
-fn networks(allow: &[String]) -> ApiResult<Vec<String>> {
-    if allow.len() > 64 {
-        return Err(invalid("at most 64 networks"));
-    }
-    allow
-        .iter()
-        .map(|n| {
-            n.trim()
-                .parse::<opngw_core::net::Network>()
-                .map(|n| n.to_string())
-                .map_err(|_| invalid(format!("{n:?} is not a network (CIDR)")))
-        })
-        .collect()
 }
 
 /// An approved runner with the fewest workloads.
@@ -968,34 +957,6 @@ async fn standalone(
     })
 }
 
-/// The public host of a new standalone database; none without `[hosting] postgres_domain`.
-async fn public_host(
-    state: &AppStateRef,
-    (org, tenant): (Uuid, Uuid),
-    name: &str,
-) -> ApiResult<Option<String>> {
-    let Some(domain) = state
-        .hosting_config
-        .as_ref()
-        .and_then(|h| h.postgres_domain.as_ref())
-    else {
-        return Ok(None);
-    };
-    let t = state
-        .store
-        .tenant(tenant)
-        .await?
-        .ok_or_else(ApiError::not_found)?;
-    let o = state
-        .store
-        .organization(org)
-        .await?
-        .ok_or_else(ApiError::not_found)?;
-    Ok(Some(crate::postgres::standalone_host(
-        name, &t.slug, &o.slug, domain,
-    )))
-}
-
 /// The checked options of a new standalone database.
 fn options(
     input: PostgresCreateInput,
@@ -1004,7 +965,6 @@ fn options(
     String,
     opngw_core::manifest::Grants,
     opngw_core::manifest::Owner,
-    Vec<String>,
 )> {
     use opngw_core::manifest::{Grants, Owner, POSTGRES_DEFAULT, POSTGRES_VERSIONS};
 
@@ -1029,14 +989,13 @@ fn options(
         Some("bypass-rls") => Owner::BypassRls,
         Some(_) => return Err(invalid("owner is default or bypass-rls")),
     };
-    let allow = networks(&input.allow)?;
-    Ok((name, version, grants, owner, allow))
+    Ok((name, version, grants, owner))
 }
 
 /// Creates a standalone PostgreSQL database: it is placed on the runner with the fewest
-/// workloads right away and reachable through the gateways' PostgreSQL listener once it runs
-/// (`endpoint.host`, TLS only). Backups, point-in-time restore, export and import work as for
-/// application databases.
+/// workloads right away. Applications reach it through a binding (ADR-0083); it has no public
+/// address. Backups, point-in-time restore, export and import work as for application
+/// databases.
 #[utoipa::path(post, path = "/api/v1/tenants/{tenant}/postgres", tag = "databases",
     request_body = PostgresCreateInput, params(("tenant" = Uuid, Path)),
     responses((status = 201, body = PostgresInstanceView)))]
@@ -1050,7 +1009,7 @@ pub async fn create(
 
     let (org, scope) = tenant_scope(&state, &authed, tenant).await?;
     authed.require(Permission::ConfigWrite, scope)?;
-    let (name, version, grants, owner, allow) = options(input)?;
+    let (name, version, grants, owner) = options(input)?;
     let hosting = state.hosting_config.as_ref().ok_or_else(|| {
         ApiError::new(
             StatusCode::CONFLICT,
@@ -1072,7 +1031,6 @@ pub async fn create(
             "the vault is not configured",
         )
     })?;
-    let host = public_host(&state, (org, tenant), &name).await?;
     let node = least_loaded_runner(&state).await?;
     let id = Uuid::new_v4();
     let spec =
@@ -1096,8 +1054,8 @@ pub async fn create(
             "default"
         }
         .to_owned(),
-        allow,
-        host,
+        allow: Vec::new(),
+        host: None,
         workload_id: spec.id.clone(),
         node_id: node,
         spec,
@@ -1117,8 +1075,6 @@ pub async fn create(
         "version": created.version,
         "grants": created.grants,
         "owner": created.owner,
-        "allow": created.allow,
-        "host": created.host,
         "node": node,
     }));
     state
@@ -1145,49 +1101,9 @@ pub async fn create(
     Ok((StatusCode::CREATED, Json(view)))
 }
 
-/// Changes the networks allowed to reach a standalone database.
-#[utoipa::path(patch, path = "/api/v1/tenants/{tenant}/postgres/{instance}", tag = "databases",
-    request_body = PostgresUpdateInput,
-    params(("tenant" = Uuid, Path), ("instance" = String, Path)),
-    responses((status = 200, body = PostgresInstanceView)))]
-pub async fn update(
-    State(state): State<AppStateRef>,
-    authed: Authed,
-    Path((tenant, id)): Path<(Uuid, String)>,
-    Json(input): Json<PostgresUpdateInput>,
-) -> ApiResult<Json<PostgresInstanceView>> {
-    let (org, scope) = tenant_scope(&state, &authed, tenant).await?;
-    authed.require(Permission::ConfigWrite, scope)?;
-    let mut found = standalone(&state, tenant, &id).await?;
-    let before = found.allow.clone();
-    found.allow = networks(&input.allow)?;
-    let entry = audit(
-        &authed,
-        org,
-        tenant,
-        "postgres.update",
-        format!("postgres:{id}"),
-    )
-    .before(serde_json::json!({ "allow": before }))
-    .after(serde_json::json!({ "allow": found.allow }));
-    state
-        .databases
-        .update_postgres_instance(&found, entry)
-        .await?;
-    state.runner_hub.notify();
-    let view = views(
-        &state,
-        tenant,
-        vec![crate::postgres::standalone_instance(&found)],
-    )
-    .await?
-    .pop()
-    .ok_or_else(ApiError::not_found)?;
-    Ok(Json(view))
-}
-
 /// Removes a standalone database: its runner stops it. The body confirms with its name. Backups
-/// stay for their seven days; the data volume stays on the runner.
+/// stay for their seven days; the data volume stays on the runner. A database that an
+/// environment binds cannot be removed (`409 in_use`).
 #[utoipa::path(delete, path = "/api/v1/tenants/{tenant}/postgres/{instance}", tag = "databases",
     request_body = PostgresDeleteInput,
     params(("tenant" = Uuid, Path), ("instance" = String, Path)),
@@ -1208,6 +1124,17 @@ pub async fn remove(
             "confirm with the database's name",
         ));
     }
+    let bound = state.databases.instance_bindings(found.id).await?;
+    if let Some(first) = bound.first() {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "in_use",
+            format!(
+                "{} ({}) binds this database as {}; remove the binding from its manifest first",
+                first.application_name, first.environment, first.resource
+            ),
+        ));
+    }
     let entry = audit(
         &authed,
         org,
@@ -1215,7 +1142,7 @@ pub async fn remove(
         "postgres.delete",
         format!("postgres:{id}"),
     )
-    .before(serde_json::json!({ "name": found.name, "host": found.host }));
+    .before(serde_json::json!({ "name": found.name }));
     state
         .databases
         .delete_postgres_instance(tenant, found.id, entry)
@@ -1224,8 +1151,7 @@ pub async fn remove(
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// The host, roles and passwords of a standalone database, with `sslmode=verify-full` URLs.
-/// Audited; needs `config:deploy`.
+/// The database, roles and passwords of a standalone database. Audited; needs `config:deploy`.
 #[utoipa::path(post, path = "/api/v1/tenants/{tenant}/postgres/{instance}/connection",
     tag = "databases", params(("tenant" = Uuid, Path), ("instance" = String, Path)),
     responses((status = 200, body = PostgresConnectionView)))]
@@ -1246,19 +1172,10 @@ pub async fn connection(
     })?;
     let passwords =
         crate::postgres::open_passwords(vault, &found).map_err(|e| ApiError::internal(&e))?;
-    let port = state
-        .hosting_config
-        .as_ref()
-        .map_or(5432, |h| h.postgres_port);
     let (database, owner_user, user) = opngw_core::manifest::postgres_names(&found.name);
     let password = |v: &str| passwords.get(v).cloned().unwrap_or_default();
     let (owner_password, app_password) =
         (password("PG_OWNER_PASSWORD"), password("PG_APP_PASSWORD"));
-    let url = |role: &str, secret: &str| {
-        found.host.as_ref().map(|host| {
-            format!("postgres://{role}:{secret}@{host}:{port}/{database}?sslmode=verify-full")
-        })
-    };
     let entry = audit(
         &authed,
         org,
@@ -1268,10 +1185,6 @@ pub async fn connection(
     );
     state.store.record_audit(entry).await?;
     Ok(Json(PostgresConnectionView {
-        owner_url: url(&owner_user, &owner_password),
-        url: url(&user, &app_password),
-        host: found.host.clone(),
-        port,
         database,
         owner_user,
         owner_password,

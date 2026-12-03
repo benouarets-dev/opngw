@@ -1,0 +1,252 @@
+use super::*;
+
+use opngw_core::snapshot::NodeTrust;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+const ENVIRONMENT: &str = "0190aaaa-bbbb-7ccc-8ddd-eeeeeeeeeeee/production";
+
+struct Pki {
+    ca: rcgen::Issuer<'static, rcgen::KeyPair>,
+    ca_pem: String,
+}
+
+impl Pki {
+    fn new() -> Self {
+        let key = rcgen::KeyPair::generate().unwrap_or_else(|e| panic!("{e}"));
+        let mut params =
+            rcgen::CertificateParams::new(Vec::<String>::new()).unwrap_or_else(|e| panic!("{e}"));
+        params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        params
+            .distinguished_name
+            .push(rcgen::DnType::CommonName, "opngw infrastructure");
+        let cert = params.self_signed(&key).unwrap_or_else(|e| panic!("{e}"));
+        Self {
+            ca_pem: cert.pem(),
+            ca: rcgen::Issuer::new(params, key),
+        }
+    }
+
+    /// A leaf with one URI SAN.
+    fn leaf(&self, uri: &str) -> (CertificateDer<'static>, PrivateKeyDer<'static>) {
+        let key = rcgen::KeyPair::generate().unwrap_or_else(|e| panic!("{e}"));
+        let mut params =
+            rcgen::CertificateParams::new(Vec::<String>::new()).unwrap_or_else(|e| panic!("{e}"));
+        params.subject_alt_names = vec![rcgen::SanType::URI(
+            uri.try_into().unwrap_or_else(|e| panic!("{e:?}")),
+        )];
+        let cert = params
+            .signed_by(&key, &self.ca)
+            .unwrap_or_else(|e| panic!("{e}"));
+        let private =
+            PrivateKeyDer::try_from(key.serialize_der()).unwrap_or_else(|e| panic!("{e}"));
+        (cert.der().clone(), private)
+    }
+}
+
+/// An upstream that answers every chunk with `echo:` and the chunk.
+async fn echo() -> String {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+    let address = listener
+        .local_addr()
+        .unwrap_or_else(|e| panic!("{e}"))
+        .to_string();
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut buffer = [0u8; 1024];
+                while let Ok(n) = stream.read(&mut buffer).await {
+                    if n == 0 {
+                        break;
+                    }
+                    let mut out = b"echo:".to_vec();
+                    out.extend_from_slice(&buffer[..n]);
+                    if stream.write_all(&out).await.is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+    address
+}
+
+async fn listener(pki: &Pki, routes: &[BindingRoute]) -> (SocketAddr, watch::Sender<bool>) {
+    let (cert, key) = pki.leaf("spiffe://opngw/gateway/g1");
+    let identity = Arc::new(NodeIdentity::default());
+    identity.set(Arc::new(
+        rustls::sign::CertifiedKey::from_der(
+            vec![cert],
+            key,
+            &rustls::crypto::ring::default_provider(),
+        )
+        .unwrap_or_else(|e| panic!("{e}")),
+    ));
+    let peers = Arc::new(Peers::default());
+    peers.set(Some(&NodeTrust {
+        ca_pem: pki.ca_pem.clone(),
+        edges: Vec::new(),
+        gateways: vec!["g1".into()],
+        endpoints: Vec::new(),
+    }));
+    let table = Arc::new(Routes::default());
+    table.set(routes);
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+    let address = listener.local_addr().unwrap_or_else(|e| panic!("{e}"));
+    let (stop, stop_rx) = watch::channel(false);
+    tokio::spawn(run(listener, table, identity, peers, stop_rx));
+    (address, stop)
+}
+
+/// Connects with `identity` (a URI SAN, or none), names `binding`, sends `ping` and returns the
+/// answer; an empty answer means the connection was closed.
+async fn talk(
+    pki: &Pki,
+    address: SocketAddr,
+    identity: Option<&str>,
+    binding: &str,
+) -> Result<Vec<u8>, String> {
+    let mut roots = rustls::RootCertStore::empty();
+    for cert in rustls_pki_types::pem::PemObject::pem_slice_iter(pki.ca_pem.as_bytes()) {
+        roots
+            .add(cert.unwrap_or_else(|e| panic!("{e}")))
+            .unwrap_or_else(|e| panic!("{e}"));
+    }
+    let builder = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_protocol_versions(&[&rustls::version::TLS13])
+    .unwrap_or_else(|e| panic!("{e}"))
+    .with_root_certificates(roots);
+    let config = match identity {
+        Some(uri) => {
+            let (cert, key) = pki.leaf(uri);
+            builder
+                .with_client_auth_cert(vec![cert], key)
+                .unwrap_or_else(|e| panic!("{e}"))
+        }
+        None => builder.with_no_client_auth(),
+    };
+    let stream = TcpStream::connect(address)
+        .await
+        .map_err(|e| e.to_string())?;
+    let name = ServerName::try_from(format!("{binding}{BINDING_SNI_SUFFIX}"))
+        .map_err(|e| e.to_string())?;
+    // The gateway's certificate names no host; this test trusts the CA and skips the name check
+    // by connecting with the name the leaf does not have: use a verifier-free path instead.
+    let connector = tokio_rustls::TlsConnector::from(Arc::new(no_name_check(config)));
+    let mut tls = connector
+        .connect(name, stream)
+        .await
+        .map_err(|e| e.to_string())?;
+    tls.write_all(b"ping").await.map_err(|e| e.to_string())?;
+    let mut buffer = [0u8; 64];
+    let n = tls.read(&mut buffer).await.unwrap_or(0);
+    Ok(buffer[..n].to_vec())
+}
+
+/// The bindings proxy checks the gateway by node identity, not host name; tests accept any
+/// server certificate.
+fn no_name_check(mut config: rustls::ClientConfig) -> rustls::ClientConfig {
+    #[derive(Debug)]
+    struct Any;
+    impl rustls::client::danger::ServerCertVerifier for Any {
+        fn verify_server_cert(
+            &self,
+            _: &CertificateDer<'_>,
+            _: &[CertificateDer<'_>],
+            _: &ServerName<'_>,
+            _: &[u8],
+            _: rustls::pki_types::UnixTime,
+        ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+            Ok(rustls::client::danger::ServerCertVerified::assertion())
+        }
+        fn verify_tls12_signature(
+            &self,
+            _: &[u8],
+            _: &CertificateDer<'_>,
+            _: &rustls::DigitallySignedStruct,
+        ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+            Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+        }
+        fn verify_tls13_signature(
+            &self,
+            _: &[u8],
+            _: &CertificateDer<'_>,
+            _: &rustls::DigitallySignedStruct,
+        ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+            Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+        }
+        fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+            rustls::crypto::ring::default_provider()
+                .signature_verification_algorithms
+                .supported_schemes()
+        }
+    }
+    config.dangerous().set_certificate_verifier(Arc::new(Any));
+    config
+}
+
+#[tokio::test]
+async fn an_environment_reaches_exactly_its_bindings() {
+    let pki = Pki::new();
+    let upstream = echo().await;
+    let (address, _stop) = listener(
+        &pki,
+        &[
+            BindingRoute {
+                environment: ENVIRONMENT.into(),
+                name: "files".into(),
+                kind: "bucket".into(),
+                targets: vec![upstream.clone()],
+            },
+            BindingRoute {
+                environment: ENVIRONMENT.into(),
+                name: "db".into(),
+                kind: "postgres".into(),
+                targets: Vec::new(),
+            },
+        ],
+    )
+    .await;
+    let own = format!("spiffe://opngw/environment/{ENVIRONMENT}");
+    assert_eq!(
+        talk(&pki, address, Some(&own), "files").await,
+        Ok(b"echo:ping".to_vec())
+    );
+    // A binding the environment does not have, one whose database does not run, another
+    // environment, a node identity and no client certificate: nothing passes.
+    assert_eq!(
+        talk(&pki, address, Some(&own), "cache").await,
+        Ok(Vec::new())
+    );
+    assert_eq!(talk(&pki, address, Some(&own), "db").await, Ok(Vec::new()));
+    let other = "spiffe://opngw/environment/0190aaaa-bbbb-7ccc-8ddd-ffffffffffff/production";
+    assert_eq!(
+        talk(&pki, address, Some(other), "files").await,
+        Ok(Vec::new())
+    );
+    assert!(
+        talk(&pki, address, Some("spiffe://opngw/gateway/g1"), "files")
+            .await
+            .is_ok_and(|a| a.is_empty())
+    );
+    assert!(
+        talk(&pki, address, None, "files")
+            .await
+            .is_ok_and(|a| a.is_empty())
+    );
+    // A certificate of another CA with the right identity.
+    let foreign = Pki::new();
+    let mut forged = foreign;
+    forged.ca_pem = pki.ca_pem.clone();
+    assert!(
+        talk(&forged, address, Some(&own), "files")
+            .await
+            .is_ok_and(|a| a.is_empty())
+    );
+}

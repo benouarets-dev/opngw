@@ -192,6 +192,7 @@ async fn control_inner(
             )]),
             postgres_domain: None,
             postgres_port: 5432,
+            bindings: None,
             github_api: github_api.into(),
             github_web: github_api.into(),
         }),

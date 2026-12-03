@@ -279,6 +279,10 @@ pub struct ResourceSpec {
     /// The client of a `kind: oidc` resource.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sign_in: Option<SignIn>,
+    /// A standalone PostgreSQL database of the tenant this resource binds (ADR-0083), by name;
+    /// none: an instance of the environment.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub database: Option<String>,
 }
 
 /// The OpenID Connect client a `kind: oidc` resource asks for.
@@ -346,7 +350,21 @@ impl ResourceSpec {
     /// A PostgreSQL instance opngw runs for the environment.
     #[must_use]
     pub fn runs_postgres(&self) -> bool {
-        self.kind == ResourceKind::Postgres && self.provider == ResourceProvider::Opngw
+        self.kind == ResourceKind::Postgres
+            && self.provider == ResourceProvider::Opngw
+            && self.database.is_none()
+    }
+
+    /// Reached through the bindings proxy under its name (ADR-0083): an opngw bucket, a SQLite
+    /// database or a standalone PostgreSQL database.
+    #[must_use]
+    pub fn is_binding(&self) -> bool {
+        self.provider == ResourceProvider::Opngw
+            && match self.kind {
+                ResourceKind::Bucket | ResourceKind::Sqlite => true,
+                ResourceKind::Postgres => self.database.is_some(),
+                ResourceKind::Mysql | ResourceKind::Oidc => false,
+            }
     }
 
     /// Suffixes of the variables the resource provides.
@@ -355,12 +373,13 @@ impl ResourceSpec {
         self.kind.variables()
     }
 
-    /// Suffixes of the secrets the resource provides; an external PostgreSQL database has no
-    /// superuser password.
+    /// Suffixes of the secrets the resource provides; an external PostgreSQL database and a
+    /// standalone one have no superuser password.
     #[must_use]
     pub fn secrets(&self) -> &'static [&'static str] {
         match (self.kind, self.provider) {
             (ResourceKind::Postgres, ResourceProvider::External) => &POSTGRES_SECRETS[..4],
+            (ResourceKind::Postgres, _) if self.database.is_some() => &POSTGRES_SECRETS[..4],
             (kind, _) => kind.secrets(),
         }
     }
@@ -998,6 +1017,7 @@ struct RawResource {
     provider: Option<Spanned<ResourceProvider>>,
     grants: Option<Spanned<Grants>>,
     owner: Option<Spanned<Owner>>,
+    database: Option<Spanned<String>>,
     directory: Option<Spanned<String>>,
     domain: Option<Spanned<String>>,
     component: Option<Spanned<String>>,
@@ -1212,6 +1232,14 @@ impl Check {
         self.external_variables(&resources, &mut variables, &raw.components.referenced);
         let mut components = components;
         for (name, spec) in &resources {
+            if spec.is_binding() && components.iter().any(|c| &c.name == name) {
+                self.at(
+                    &raw.components.referenced,
+                    format!("resources.{name}"),
+                    "a component has the same name (the binding is reachable under it)",
+                );
+                continue;
+            }
             if !spec.runs_postgres() {
                 continue;
             }
@@ -1256,6 +1284,7 @@ impl Check {
         }
     }
 
+    #[allow(clippy::too_many_lines)] // one check per field
     fn declared_resources(
         &mut self,
         raw: BTreeMap<String, Spanned<RawResource>>,
@@ -1278,6 +1307,12 @@ impl Check {
                         &resource.referenced,
                         format!("resources.{name}"),
                         "use lower-case letters, digits and '-' (1–32, starting with a letter)",
+                    );
+                } else if name.starts_with(RESERVED_PREFIX) {
+                    self.at(
+                        &resource.referenced,
+                        format!("resources.{name}"),
+                        "names starting with opngw are reserved",
                     );
                 }
                 let kind = resource.value.kind.value;
@@ -1305,7 +1340,22 @@ impl Check {
                         "opngw runs no MySQL; use provider: external",
                     );
                 }
-                let version = self.resource_version(&name, kind, provider, resource.value.version);
+                let database = self.standalone_database(
+                    &name,
+                    kind,
+                    provider,
+                    resource.value.database,
+                    (
+                        resource.value.version.as_ref().map(|v| v.referenced),
+                        resource.value.grants.as_ref().map(|g| g.referenced),
+                        resource.value.owner.as_ref().map(|o| o.referenced),
+                    ),
+                );
+                let version = if database.is_some() {
+                    None
+                } else {
+                    self.resource_version(&name, kind, provider, resource.value.version)
+                };
                 let grants = resource.value.grants.map_or(Grants::Default, |g| {
                     if kind != ResourceKind::Postgres || provider != ResourceProvider::Opngw {
                         self.at(
@@ -1343,10 +1393,50 @@ impl Check {
                         grants,
                         owner,
                         sign_in,
+                        database,
                     },
                 )
             })
             .collect()
+    }
+
+    /// The standalone database a PostgreSQL resource binds (ADR-0083): PostgreSQL run by opngw
+    /// only, without the settings of an own instance (the database has them).
+    fn standalone_database(
+        &mut self,
+        name: &str,
+        kind: ResourceKind,
+        provider: ResourceProvider,
+        database: Option<Spanned<String>>,
+        (version, grants, owner): (Option<Location>, Option<Location>, Option<Location>),
+    ) -> Option<String> {
+        let database = database?;
+        let path = format!("resources.{name}.database");
+        if kind != ResourceKind::Postgres || provider != ResourceProvider::Opngw {
+            self.at(
+                &database.referenced,
+                path,
+                "only PostgreSQL resources of opngw can name a standalone database",
+            );
+            return None;
+        }
+        if !is_database_name(&database.value) {
+            self.at(
+                &database.referenced,
+                path,
+                "the name of a standalone database: 1–40 lower-case letters, digits and '-'",
+            );
+        }
+        for (at, field) in [(version, "version"), (grants, "grants"), (owner, "owner")] {
+            if let Some(at) = at {
+                self.at(
+                    &at,
+                    format!("resources.{name}.{field}"),
+                    "a standalone database has its own; leave it out",
+                );
+            }
+        }
+        Some(database.value)
     }
 
     /// The major version of a resource: PostgreSQL run by opngw only.
@@ -1736,6 +1826,8 @@ impl Check {
         let path = format!("components.{name}");
         if !is_label(&name) {
             self.at(&at, &path, LABEL);
+        } else if name.starts_with(RESERVED_PREFIX) {
+            self.at(&at, &path, "names starting with opngw are reserved");
         }
         let kind = raw.kind.value;
         if let Some(preset) = &raw.preset
@@ -2622,6 +2714,21 @@ impl Check {
 const LABEL: &str = "use lower-case letters, digits and '-' (1–63, starting with a letter)";
 
 /// A DNS label that starts with a letter, so it works as internal name and namespace part.
+/// Names of components and resources starting with this are reserved for generated ones
+/// (ADR-0083).
+pub const RESERVED_PREFIX: &str = "opngw";
+
+/// The name of a standalone PostgreSQL database (ADR-0081): 1–40 lower-case letters, digits and
+/// `-`, starting with a letter.
+#[must_use]
+pub fn is_database_name(name: &str) -> bool {
+    (1..=40).contains(&name.len())
+        && name.starts_with(|c: char| c.is_ascii_lowercase())
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
 fn is_label(name: &str) -> bool {
     (1..=63).contains(&name.len())
         && name.starts_with(|c: char| c.is_ascii_lowercase())

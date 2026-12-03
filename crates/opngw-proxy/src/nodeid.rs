@@ -326,3 +326,103 @@ impl rustls::client::ResolvesClientCert for FixedClientCert {
         true
     }
 }
+
+/// The environment in a certificate's single `spiffe://opngw/environment/<application>/
+/// <environment>` URI SAN (ADR-0083): `<application>/<environment>`.
+#[must_use]
+pub fn environment_id(cert: &CertificateDer<'_>) -> Option<String> {
+    let (_, parsed) = x509_parser::parse_x509_certificate(cert).ok()?;
+    let san = parsed.subject_alternative_name().ok().flatten()?;
+    let mut uris = san
+        .value
+        .general_names
+        .iter()
+        .filter_map(|name| match name {
+            x509_parser::extensions::GeneralName::URI(uri) => Some(*uri),
+            _ => None,
+        });
+    let uri = uris.next()?;
+    if uris.next().is_some() {
+        return None;
+    }
+    let id = uri.strip_prefix(opngw_core::snapshot::ENVIRONMENT_IDENTITY)?;
+    let (application, environment) = id.split_once('/')?;
+    let plain = |part: &str| {
+        !part.is_empty() && part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    };
+    (plain(application) && plain(environment)).then(|| id.to_owned())
+}
+
+/// Client certificate verification of a gateway's bindings listener (ADR-0083): certificates of
+/// the infrastructure CA that carry an environment identity. Which bindings the environment
+/// reaches is decided after the handshake.
+#[derive(Debug)]
+pub struct EnvironmentClients(pub Arc<Peers>);
+
+impl ClientCertVerifier for EnvironmentClients {
+    fn root_hint_subjects(&self) -> &[DistinguishedName] {
+        &[]
+    }
+
+    fn verify_client_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        now: UnixTime,
+    ) -> Result<ClientCertVerified, Error> {
+        let members = self.0.members.load_full();
+        let members = members
+            .as_ref()
+            .ok_or_else(|| Error::General("no node trust anchor yet".into()))?;
+        members
+            .client
+            .verify_client_cert(end_entity, intermediates, now)?;
+        environment_id(end_entity).ok_or(Error::InvalidCertificate(
+            CertificateError::ApplicationVerificationFailure,
+        ))?;
+        Ok(ClientCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, Error> {
+        verify_tls12_signature(message, cert, dss, &self.0.algorithms)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, Error> {
+        verify_tls13_signature(message, cert, dss, &self.0.algorithms)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.0.algorithms.supported_schemes()
+    }
+}
+
+/// TLS 1.3 server configuration of a gateway's bindings listener.
+#[must_use]
+pub fn bindings_listener_config(
+    identity: Arc<NodeIdentity>,
+    peers: Arc<Peers>,
+) -> Arc<rustls::ServerConfig> {
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let builder = match rustls::ServerConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13])
+    {
+        Ok(builder) => builder,
+        // Not reachable with the ring provider.
+        Err(_) => rustls::ServerConfig::builder(),
+    };
+    Arc::new(
+        builder
+            .with_client_cert_verifier(Arc::new(EnvironmentClients(peers)))
+            .with_cert_resolver(identity),
+    )
+}

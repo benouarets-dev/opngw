@@ -220,6 +220,10 @@ pub const EXCLUDED: &[(&str, &str)] = &[
     ("user_identities", "console accounts"),
     ("sso_requests", "sign-in in progress"),
     ("certificates", "issued by this installation's CA"),
+    (
+        "environment_bindings",
+        "recorded again by the next deployment of each environment",
+    ),
     ("quota_usage", "counters"),
     ("version_usage", "counters"),
     ("traffic_log", "operational log"),

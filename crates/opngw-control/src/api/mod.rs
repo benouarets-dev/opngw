@@ -519,7 +519,7 @@ async fn require_api_version(request: Request, next: Next) -> Response {
         databases::delete_database, databases::tokens, databases::create_token,
         databases::delete_token, databases::restore, transfer::export, transfer::import,
         postgres::list, postgres::read, postgres::jobs, postgres::job, postgres::export,
-        postgres::download, postgres::import, postgres::create, postgres::update,
+        postgres::download, postgres::import, postgres::create,
         postgres::remove, postgres::connection, postgres::restore,
         pki::certificate_pem, acme::list, acme::create, acme::delete,
         acme::server_info, acme::create_eab_key, acme::delete_eab_key,

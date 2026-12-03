@@ -1040,15 +1040,16 @@ async fn sync_routing(state: &AppState, published: &mut Option<String>) -> Resul
             .await
             .map_err(|e| e.to_string())?;
     }
-    // Standalone PostgreSQL databases appear once their container runs (ADR-0081).
-    let postgres = state
+    // Bindings of environments (ADR-0083); a standalone PostgreSQL database becomes a target
+    // once its container runs.
+    let bindings = state
         .databases
-        .postgres_routes()
+        .binding_routes()
         .await
         .map_err(|e| e.to_string())?;
-    let digest = format!("{rows:?}{postgres:?}");
+    let digest = format!("{rows:?}{bindings:?}");
     if published.as_ref() != Some(&digest) {
-        if published.is_some() || !rows.is_empty() || !postgres.is_empty() {
+        if published.is_some() || !rows.is_empty() || !bindings.is_empty() {
             let version = crate::api::republish(state, None)
                 .await
                 .map_err(|e| format!("cannot publish the configuration: {}", e.message()))?;
@@ -1126,15 +1127,6 @@ async fn ensure_certificates(
             }
         }
     }
-    // Hosts of standalone PostgreSQL databases (ADR-0081): the gateways' PostgreSQL listener
-    // serves the same certificates by SNI.
-    wanted.extend(
-        state
-            .databases
-            .postgres_hosts()
-            .await
-            .map_err(|e| e.to_string())?,
-    );
     let new: Vec<(Uuid, String)> = wanted.difference(asked).cloned().collect();
     if new.is_empty() {
         return Ok(());

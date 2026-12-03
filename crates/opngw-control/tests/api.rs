@@ -221,8 +221,9 @@ async fn harness_inner(
                                 "e".repeat(64)
                             ),
                         )]),
-                        postgres_domain: Some("db.example.test".into()),
+                        postgres_domain: None,
                         postgres_port: 5432,
+                        bindings: None,
                         github_api: url.into(),
                         github_web: url.into(),
                     }

@@ -74,7 +74,7 @@ pub struct Server {
     dns: Option<crate::dns::DnsListener>,
     http: Option<TcpListener>,
     edge: Option<TcpListener>,
-    postgres: Option<TcpListener>,
+    bindings: Option<TcpListener>,
     admin: TcpListener,
     tls: Arc<rustls::ServerConfig>,
     gateway: Arc<Gateway>,
@@ -194,6 +194,12 @@ impl Server {
                 .and_then(|l| l.local_addr().ok())
                 .map(|a| a.to_string())
         });
+        if config.listener.postgres_address.is_some() {
+            tracing::warn!(
+                "[listener] postgres_address is ignored: the public PostgreSQL listener was \
+                 removed (ADR-0083)"
+            );
+        }
         let listener = bind(&config.listener.address).await?;
         let h3 = bind_optional_h3(config, &listener, &tls)?;
         let dns = match &config.dns {
@@ -210,7 +216,7 @@ impl Server {
             },
             edge,
             edge_advertise,
-            postgres: match &config.listener.postgres_address {
+            bindings: match &config.listener.bindings_address {
                 Some(address) => Some(bind(address).await?),
                 None => None,
             },
@@ -279,8 +285,8 @@ impl Server {
 
     /// Address of the PostgreSQL listener, if configured (ADR-0081).
     #[must_use]
-    pub fn postgres_addr(&self) -> Option<SocketAddr> {
-        self.postgres.as_ref().and_then(|l| l.local_addr().ok())
+    pub fn bindings_addr(&self) -> Option<SocketAddr> {
+        self.bindings.as_ref().and_then(|l| l.local_addr().ok())
     }
 
     /// Address of the admin listener.
@@ -320,11 +326,12 @@ impl Server {
         );
 
         let mut background = background;
-        if let Some(listener) = self.postgres {
-            background.push(tokio::spawn(crate::postgres::run(
+        if let Some(listener) = self.bindings {
+            background.push(tokio::spawn(crate::bindings::run(
                 listener,
-                Arc::clone(self.routing.postgres()),
-                Arc::clone(self.routing.listener()),
+                Arc::clone(self.routing.bindings()),
+                Arc::clone(self.routing.node_identity()),
+                Arc::clone(self.routing.peers()),
                 stop_rx.clone(),
             )));
         }
@@ -547,7 +554,7 @@ fn file_snapshot(config: &GatewayConfig) -> Result<RoutingSnapshot, ServerError>
         regional_retention: Vec::new(),
         client_trust,
         dns_zones: Vec::new(),
-        postgres_routes: Vec::new(),
+        bindings: Vec::new(),
     })
 }
 

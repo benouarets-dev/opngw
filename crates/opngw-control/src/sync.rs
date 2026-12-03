@@ -1422,7 +1422,7 @@ mod tests {
             regional_retention: Vec::new(),
             client_trust: Vec::new(),
             dns_zones: Vec::new(),
-            postgres_routes: Vec::new(),
+            bindings: Vec::new(),
         }
     }
 

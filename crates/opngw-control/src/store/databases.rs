@@ -54,7 +54,12 @@ pub struct DatabaseState {
 /// standalone PostgreSQL ([`super::PostgresInstanceStore`]).
 #[async_trait]
 pub trait DatabaseStore:
-    super::PostgresJobStore + super::PostgresInstanceStore + Send + Sync + std::fmt::Debug
+    super::PostgresJobStore
+    + super::PostgresInstanceStore
+    + super::BindingStore
+    + Send
+    + Sync
+    + std::fmt::Debug
 {
     /// A tenant's databases by name whose name contains `query` (any case), and how many match.
     async fn databases(

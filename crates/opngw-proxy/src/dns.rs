@@ -1478,7 +1478,7 @@ mod tests {
             regional_retention: Vec::new(),
             client_trust: Vec::new(),
             dns_zones: vec![zone],
-            postgres_routes: Vec::new(),
+            bindings: Vec::new(),
         };
         opngw_core::dns::validate_dns_zones(&mut snap.dns_zones).unwrap();
         routing.apply(&snap).unwrap();

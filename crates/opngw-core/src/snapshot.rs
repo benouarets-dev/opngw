@@ -63,24 +63,32 @@ pub struct RoutingSnapshot {
     /// Authoritative DNS zones with optional `DNSSEC` keys and health-based records (M14).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub dns_zones: Vec<crate::dns::DnsZoneConfig>,
-    /// Standalone PostgreSQL databases reachable through the gateways' PostgreSQL listener, by
-    /// host (ADR-0081). Left out while empty, so older gateways accept snapshots without them.
+    /// Bindings of application environments, reached through the gateways' bindings listener
+    /// (ADR-0083). Left out while empty, so older gateways accept snapshots without them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub postgres_routes: Vec<PostgresRoute>,
+    pub bindings: Vec<BindingRoute>,
 }
 
-/// A PostgreSQL database behind the gateways' PostgreSQL listener: TLS ends at the gateway (the
-/// certificate is chosen by SNI = `host`), the connection is then passed on to a target.
+/// URI SAN prefix of an environment's identity: `spiffe://opngw/environment/<application id>/
+/// <environment>` (ADR-0083).
+pub const ENVIRONMENT_IDENTITY: &str = "spiffe://opngw/environment/";
+
+/// Suffix of the SNI that names a binding: `<binding>.binding.opngw`.
+pub const BINDING_SNI_SUFFIX: &str = ".binding.opngw";
+
+/// One binding of an application environment: an environment identity (mutual TLS) that names
+/// the binding by SNI is passed on to `targets`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct PostgresRoute {
-    /// Public host name (lowercase).
-    pub host: String,
-    /// `host:port` of the instance on its runner.
+pub struct BindingRoute {
+    /// `<application id>/<environment>`, the path of the environment's identity.
+    pub environment: String,
+    /// Binding (resource) name.
+    pub name: String,
+    /// `bucket`, `sqlite` or `postgres`.
+    pub kind: String,
+    /// `host:port` of the data service; empty while a PostgreSQL instance does not run.
     pub targets: Vec<String>,
-    /// Client networks allowed to connect; empty: any.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub allow: Vec<crate::net::Network>,
 }
 
 /// Consumer mTLS trust configuration of one tenant (or static gateway when `tenant` is empty).
@@ -264,7 +272,7 @@ mod tests {
             regional_retention: Vec::new(),
             client_trust: Vec::new(),
             dns_zones: Vec::new(),
-            postgres_routes: Vec::new(),
+            bindings: Vec::new(),
         };
         let bytes = snapshot.to_json().unwrap();
         assert_eq!(RoutingSnapshot::from_json(&bytes).unwrap(), snapshot);

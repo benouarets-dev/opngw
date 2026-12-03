@@ -87,3 +87,16 @@ alone (`runner_workloads.application_id` references an application).
   runner, removing the volume of a deleted database, PostgreSQL port publishing in
   `install.sh`/compose (the listener is configured by hand), and a manifest reference to a
   standalone database.
+
+## Addendum 2026-12-03: superseded in part by ADR-0083
+
+Data services have no public addresses anymore. The public PostgreSQL listener of the gateways
+(`[listener] postgres_address`, `[hosting] postgres_domain`/`postgres_port`, the snapshot's
+`postgres_routes`, the certificates for those hosts and the allow list) is removed; old settings
+are ignored with a warning. Applications reach a standalone database through a binding,
+`resources.<r>: { kind: postgres, database: <name> }`, which provides the same values as an
+instance of the environment (the "reference left for later" above); people use the database
+editor. The instance view drops `endpoint` and lists the environments that bind the database;
+`PATCH` (allow list) is gone; `connection` returns database, roles and passwords only; a bound
+database cannot be deleted (`409 in_use`). Placement, the workload, backups, point-in-time
+restore, export and import stay as decided here.

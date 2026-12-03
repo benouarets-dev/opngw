@@ -74,11 +74,6 @@ pub trait PostgresInstanceStore: Send + Sync + std::fmt::Debug {
         id: Uuid,
         audit: AuditEntry,
     ) -> StoreResult<()>;
-    /// Routes of the gateways' PostgreSQL listener: every instance with a host and a running
-    /// container with a published address.
-    async fn postgres_routes(&self) -> StoreResult<Vec<opngw_core::snapshot::PostgresRoute>>;
-    /// Tenant and host of every standalone database with a host (certificates).
-    async fn postgres_hosts(&self) -> StoreResult<Vec<(Uuid, String)>>;
 }
 
 #[derive(FromRow)]
@@ -277,45 +272,4 @@ impl PostgresInstanceStore for SqliteStore {
         tx.commit().await?;
         Ok(())
     }
-
-    async fn postgres_routes(&self) -> StoreResult<Vec<opngw_core::snapshot::PostgresRoute>> {
-        let mut conn = self.pool.acquire().await?;
-        routes(&mut conn).await
-    }
-
-    async fn postgres_hosts(&self) -> StoreResult<Vec<(Uuid, String)>> {
-        let rows: Vec<(String, String)> = sqlx::query_as(
-            "SELECT tenant_id, host FROM postgres_instances WHERE host IS NOT NULL ORDER BY host",
-        )
-        .fetch_all(&self.pool)
-        .await?;
-        rows.into_iter()
-            .map(|(tenant, host)| Ok((uuid(&tenant)?, host)))
-            .collect()
-    }
-}
-
-/// Routes of the gateways' PostgreSQL listener (also read while a snapshot is built).
-pub(super) async fn routes(
-    conn: &mut sqlx::SqliteConnection,
-) -> StoreResult<Vec<opngw_core::snapshot::PostgresRoute>> {
-    let rows: Vec<(String, String, String)> = sqlx::query_as(
-        "SELECT i.host, c.address, i.allow FROM postgres_instances i \
-         JOIN runner_containers c ON c.workload_id = i.workload_id AND c.node_id = i.node_id \
-         AND c.replica = 0 \
-         WHERE i.host IS NOT NULL AND c.address IS NOT NULL \
-         AND c.state IN ('running', 'healthy') ORDER BY i.host",
-    )
-    .fetch_all(&mut *conn)
-    .await?;
-    rows.into_iter()
-        .map(|(host, address, allow)| {
-            Ok(opngw_core::snapshot::PostgresRoute {
-                host,
-                targets: vec![address],
-                allow: serde_json::from_str(&allow)
-                    .map_err(|e| StoreError::Corrupt(format!("postgres allow: {e}")))?,
-            })
-        })
-        .collect()
 }

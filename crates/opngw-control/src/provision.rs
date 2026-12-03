@@ -24,12 +24,31 @@ pub(crate) async fn resources(
     present: &BTreeSet<String>,
     audit: &(dyn Fn(&'static str) -> crate::audit::AuditEntry + Sync),
 ) -> Result<BTreeMap<String, String>, PrepareError> {
-    let mut variables = buckets(state, scope, manifest, present, audit).await?;
-    variables.extend(databases(state, scope, manifest, present, audit).await?);
+    let mut bindings = Vec::new();
+    let mut variables = buckets(state, scope, manifest, present, audit, &mut bindings).await?;
+    variables.extend(databases(state, scope, manifest, present, audit, &mut bindings).await?);
     variables.extend(postgres(state, scope, manifest, present, audit).await?);
+    variables.extend(standalone(state, scope, manifest, present, audit, &mut bindings).await?);
     variables.extend(external(state, scope, manifest, present, audit).await?);
     variables.extend(sign_in(state, scope, manifest, present, audit).await?);
+    if bindings_config(state).is_some() {
+        state
+            .databases
+            .set_environment_bindings(scope, &bindings)
+            .await
+            .map_err(|e| PrepareError::Internal(e.to_string()))?;
+        // The gateways learn the bindings with the next published configuration.
+        state.runner_hub.notify();
+    }
     Ok(variables)
+}
+
+/// Where bindings lead, when the installation uses them (ADR-0083).
+fn bindings_config(state: &AppState) -> Option<&crate::config::BindingsConfig> {
+    state
+        .hosting_config
+        .as_ref()
+        .and_then(|h| h.bindings.as_ref())
 }
 
 /// Name of an application resource's bucket or database: `<app>-<environment>-<resource>`,
@@ -68,6 +87,7 @@ async fn buckets(
     manifest: &Manifest,
     present: &BTreeSet<String>,
     audit: &(dyn Fn(&'static str) -> crate::audit::AuditEntry + Sync),
+    bindings: &mut Vec<crate::store::EnvironmentBinding>,
 ) -> Result<BTreeMap<String, String>, PrepareError> {
     let internal = |e: &dyn std::fmt::Display| PrepareError::Internal(e.to_string());
     let mut variables = BTreeMap::new();
@@ -82,15 +102,21 @@ async fn buckets(
     if resources.is_empty() {
         return Ok(variables);
     }
-    let endpoint = state
-        .hosting_config
-        .as_ref()
-        .and_then(|h| h.storage_endpoint.clone())
-        .ok_or_else(|| {
-            PrepareError::Internal(
-                "the object storage is not configured ([hosting] storage_endpoint)".into(),
-            )
-        })?;
+    let config = bindings_config(state);
+    let endpoint = match config {
+        Some(_) => None,
+        None => Some(
+            state
+                .hosting_config
+                .as_ref()
+                .and_then(|h| h.storage_endpoint.clone())
+                .ok_or_else(|| {
+                    PrepareError::Internal(
+                        "the object storage is not configured ([hosting] storage_endpoint)".into(),
+                    )
+                })?,
+        ),
+    };
     let vault = state.vault.as_ref().ok_or(PrepareError::NoVault)?;
     for resource in resources {
         let secret_name = format!("{resource}-{}", opngw_core::manifest::BUCKET_SECRET);
@@ -127,8 +153,22 @@ async fn buckets(
                 (bucket, key_id)
             }
         };
+        if let Some(config) = config {
+            bindings.push(crate::store::EnvironmentBinding {
+                name: resource.clone(),
+                kind: "bucket".into(),
+                target: bucket.clone(),
+                address: Some(config.storage.clone()),
+            });
+        }
         variables.insert(format!("{resource}-bucket"), bucket);
-        variables.insert(format!("{resource}-endpoint"), endpoint.clone());
+        // Through the binding in the environment's network (ADR-0083), else the public endpoint.
+        variables.insert(
+            format!("{resource}-endpoint"),
+            endpoint
+                .clone()
+                .unwrap_or_else(|| format!("http://{resource}")),
+        );
         variables.insert(format!("{resource}-region"), "auto".to_owned());
         variables.insert(format!("{resource}-access-key-id"), key_id);
     }
@@ -211,6 +251,7 @@ async fn databases(
     manifest: &Manifest,
     present: &BTreeSet<String>,
     audit: &(dyn Fn(&'static str) -> crate::audit::AuditEntry + Sync),
+    bindings: &mut Vec<crate::store::EnvironmentBinding>,
 ) -> Result<BTreeMap<String, String>, PrepareError> {
     let internal = |e: &dyn std::fmt::Display| PrepareError::Internal(e.to_string());
     let mut variables = BTreeMap::new();
@@ -223,15 +264,21 @@ async fn databases(
     if resources.is_empty() {
         return Ok(variables);
     }
-    let endpoint = state
-        .hosting_config
-        .as_ref()
-        .and_then(|h| h.database_endpoint.clone())
-        .ok_or_else(|| {
-            PrepareError::Internal(
-                "SQLite databases are not configured ([hosting] database_endpoint)".into(),
-            )
-        })?;
+    let config = bindings_config(state);
+    let endpoint = match config {
+        Some(_) => None,
+        None => Some(
+            state
+                .hosting_config
+                .as_ref()
+                .and_then(|h| h.database_endpoint.clone())
+                .ok_or_else(|| {
+                    PrepareError::Internal(
+                        "SQLite databases are not configured ([hosting] database_endpoint)".into(),
+                    )
+                })?,
+        ),
+    };
     let vault = state.vault.as_ref().ok_or(PrepareError::NoVault)?;
     for resource in resources {
         let secret_name = format!("{resource}-{}", opngw_core::manifest::SQLITE_SECRET);
@@ -263,7 +310,18 @@ async fn databases(
                 id
             }
         };
-        let endpoint = endpoint.trim_end_matches('/');
+        if let Some(config) = config {
+            bindings.push(crate::store::EnvironmentBinding {
+                name: resource.clone(),
+                kind: "sqlite".into(),
+                target: database_id.to_string(),
+                address: Some(config.database.clone()),
+            });
+        }
+        let endpoint = endpoint.as_deref().map_or_else(
+            || format!("http://{resource}"),
+            |e| e.trim_end_matches('/').to_owned(),
+        );
         variables.insert(
             format!("{resource}-url"),
             format!("{endpoint}/v1/databases/{database_id}/query"),
@@ -406,6 +464,99 @@ async fn postgres(
         variables.insert(format!("{resource}-database"), database.clone());
         variables.insert(format!("{resource}-user"), app.clone());
         variables.insert(format!("{resource}-owner-user"), owner.clone());
+    }
+    Ok(variables)
+}
+
+/// Provides the standalone PostgreSQL databases the manifest binds (ADR-0083): the values of an
+/// own instance (ADR-0068), pointing at the binding's name in the environment's network; the
+/// passwords are copied from the database into the environment's secrets.
+async fn standalone(
+    state: &AppState,
+    (tenant, application, environment): (Uuid, Uuid, &str),
+    manifest: &Manifest,
+    present: &BTreeSet<String>,
+    audit: &(dyn Fn(&'static str) -> crate::audit::AuditEntry + Sync),
+    bindings: &mut Vec<crate::store::EnvironmentBinding>,
+) -> Result<BTreeMap<String, String>, PrepareError> {
+    let mut variables = BTreeMap::new();
+    let resources: Vec<(&String, &str)> = manifest
+        .resources
+        .iter()
+        .filter_map(|(name, spec)| spec.database.as_deref().map(|d| (name, d)))
+        .collect();
+    if resources.is_empty() {
+        return Ok(variables);
+    }
+    if bindings_config(state).is_none() {
+        return Err(PrepareError::Refused(
+            "standalone PostgreSQL databases are reached through bindings, which this \
+             installation does not have yet ([hosting.bindings])"
+                .into(),
+        ));
+    }
+    let vault = state.vault.as_ref().ok_or(PrepareError::NoVault)?;
+    let instances = state
+        .databases
+        .postgres_instances(tenant)
+        .await
+        .map_err(|e| PrepareError::Internal(e.to_string()))?;
+    for (resource, name) in resources {
+        let instance = instances.iter().find(|i| i.name == name).ok_or_else(|| {
+            PrepareError::Refused(format!(
+                "resources.{resource}: the tenant has no PostgreSQL database {name:?}"
+            ))
+        })?;
+        let passwords =
+            crate::postgres::open_passwords(vault, instance).map_err(PrepareError::Internal)?;
+        let (database, owner, app) = opngw_core::manifest::postgres_names(&instance.name);
+        let password = |variable: &str| {
+            passwords
+                .get(variable)
+                .cloned()
+                .ok_or_else(|| PrepareError::Internal(format!("database {name} has no {variable}")))
+        };
+        let (app_password, owner_password) =
+            (password("PG_APP_PASSWORD")?, password("PG_OWNER_PASSWORD")?);
+        let url = |role: &str, password: &str| {
+            format!("postgres://{role}:{password}@{resource}:5432/{database}?sslmode=disable")
+        };
+        for (suffix, value) in [
+            ("password", app_password.clone()),
+            ("owner-password", owner_password.clone()),
+            ("url", url(&app, &app_password)),
+            ("owner-url", url(&owner, &owner_password)),
+        ] {
+            let secret = format!("{resource}-{suffix}");
+            let current = if present.contains(&secret) {
+                crate::hosting::open_stored(state, vault, application, environment, &secret)
+                    .await
+                    .ok()
+            } else {
+                None
+            };
+            if current.as_deref() != Some(value.as_str()) {
+                crate::hosting::store_secret(
+                    state,
+                    vault,
+                    (application, environment, &secret),
+                    &value,
+                    audit("application.secret.compute"),
+                )
+                .await?;
+            }
+        }
+        bindings.push(crate::store::EnvironmentBinding {
+            name: resource.clone(),
+            kind: "postgres".into(),
+            target: instance.id.to_string(),
+            address: None,
+        });
+        variables.insert(format!("{resource}-host"), resource.clone());
+        variables.insert(format!("{resource}-port"), "5432".to_owned());
+        variables.insert(format!("{resource}-database"), database);
+        variables.insert(format!("{resource}-user"), app);
+        variables.insert(format!("{resource}-owner-user"), owner);
     }
     Ok(variables)
 }

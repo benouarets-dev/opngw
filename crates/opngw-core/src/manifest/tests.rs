@@ -1037,3 +1037,71 @@ fn sign_in_resources_name_a_directory_and_a_component() {
             .any(|p| p.contains("only sign-in resources (kind: oidc) have it"))
     );
 }
+
+#[test]
+fn standalone_databases_are_bound_by_name() {
+    let text = |resource: &str| {
+        format!(
+            "version: 1\nname: shop\nresources:\n  {resource}\ncomponents:\n  api:\n    kind: worker\n    image: ghcr.io/acme/api:1\n    secrets:\n      DATABASE_URL: db-url\n      OWNER_URL: db-owner-url\n"
+        )
+    };
+    let manifest = parse(&text("db: { kind: postgres, database: orders }")).unwrap();
+    let db = &manifest.resources["db"];
+    assert_eq!(db.database.as_deref(), Some("orders"));
+    assert_eq!(db.version, None);
+    assert!(db.is_binding() && !db.runs_postgres());
+    // No instance of the environment, and no superuser password.
+    assert!(!manifest.components.iter().any(|c| c.name == "db"));
+    assert!(
+        !manifest
+            .resource_secrets()
+            .contains("db-superuser-password")
+    );
+    assert!(manifest.resource_secrets().contains("db-owner-url"));
+    for (resource, expected) in [
+        (
+            "db: { kind: postgres, database: orders, version: \"17\" }",
+            "a standalone database has its own",
+        ),
+        (
+            "db: { kind: postgres, database: orders, grants: explicit }",
+            "a standalone database has its own",
+        ),
+        (
+            "db: { kind: postgres, database: Orders }",
+            "the name of a standalone database",
+        ),
+        (
+            "db: { kind: sqlite, database: orders }",
+            "only PostgreSQL resources of opngw",
+        ),
+        (
+            "db: { kind: postgres, provider: external, database: orders }",
+            "only PostgreSQL resources of opngw",
+        ),
+        ("opngw-db: { kind: sqlite }", "reserved"),
+    ] {
+        let found = problems(&text(resource));
+        assert!(
+            found.iter().any(|p| p.contains(expected)),
+            "missing {expected:?} in {found:#?}"
+        );
+    }
+}
+
+#[test]
+fn bindings_share_the_component_names() {
+    let found = problems(
+        "version: 1\nname: shop\nresources:\n  files: { kind: bucket }\ncomponents:\n  files:\n    kind: worker\n    image: ghcr.io/acme/api:1\n",
+    );
+    assert!(
+        found
+            .iter()
+            .any(|p| p.contains("the binding is reachable under it")),
+        "{found:#?}"
+    );
+    let found = problems(&component(
+        "    kind: worker\n    image: ghcr.io/acme/api:1\n  opngw-bindings:\n    kind: worker\n    image: ghcr.io/acme/api:1\n",
+    ));
+    assert!(found.iter().any(|p| p.contains("reserved")), "{found:#?}");
+}

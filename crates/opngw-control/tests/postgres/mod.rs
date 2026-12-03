@@ -410,7 +410,7 @@ async fn instances_are_exported_and_imported() {
 #[tokio::test]
 #[allow(clippy::too_many_lines)] // one scenario
 async fn standalone_databases_are_created_reached_and_removed() {
-    use opngw_control::store::{ContainerState, PostgresInstanceStore as _};
+    use opngw_control::store::{ContainerState, PostgresInstanceStore as _, RunnerStore as _};
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!("http://{}", listener.local_addr().unwrap());
@@ -447,7 +447,6 @@ async fn standalone_databases_are_created_reached_and_removed() {
         (json!({ "name": "Shop" }), "invalid"),
         (json!({ "name": "postgres" }), "invalid"),
         (json!({ "name": "shop", "version": "15" }), "invalid"),
-        (json!({ "name": "shop", "allow": ["nope"] }), "invalid"),
         (json!({ "name": "shop", "version": "17" }), "not_configured"),
     ] {
         let (_, error) = call(&h.app, "POST", &base, Some(&h.admin), Some(input.clone())).await;
@@ -458,7 +457,7 @@ async fn standalone_databases_are_created_reached_and_removed() {
         "POST",
         &base,
         Some(&h.admin),
-        Some(json!({ "name": "shop", "owner": "bypass-rls", "allow": ["10.0.0.0/8"] })),
+        Some(json!({ "name": "shop", "owner": "bypass-rls" })),
     )
     .await;
     assert_eq!(status, StatusCode::CREATED, "{created}");
@@ -470,12 +469,10 @@ async fn standalone_databases_are_created_reached_and_removed() {
     assert_eq!(created["database"], "shop");
     assert_eq!(created["owner_user"], "shop_owner");
     assert_eq!(created["deployed"], true);
-    assert_eq!(
-        created["endpoint"]["host"],
-        "shop.default.acme.db.example.test"
-    );
-    assert_eq!(created["endpoint"]["port"], 5432);
-    assert_eq!(created["endpoint"]["allow"], json!(["10.0.0.0/8"]));
+    // No public endpoint (ADR-0083); nothing binds it yet.
+    assert_eq!(created["endpoint"], Value::Null, "{created}");
+    assert_eq!(created["bindings"], json!([]));
+    assert!(created["created_at"].is_string());
     let id = created["id"].as_str().unwrap().to_owned();
     assert!(id.starts_with("pg-"), "{id}");
     let (status, _) = call(
@@ -501,8 +498,6 @@ async fn standalone_databases_are_created_reached_and_removed() {
         ["PG_APP_PASSWORD", "PG_OWNER_PASSWORD", "POSTGRES_PASSWORD"]
     );
 
-    // The gateways route it once its container runs.
-    assert_eq!(h.store.postgres_routes().await.unwrap().len(), 0);
     let (version, _) = h.store.assignment(node).await.unwrap();
     h.store
         .report_containers(
@@ -523,11 +518,6 @@ async fn standalone_databases_are_created_reached_and_removed() {
         )
         .await
         .unwrap();
-    let routes = h.store.postgres_routes().await.unwrap();
-    assert_eq!(routes.len(), 1);
-    assert_eq!(routes[0].host, "shop.default.acme.db.example.test");
-    assert_eq!(routes[0].targets, ["10.1.2.3:40000"]);
-    assert_eq!(routes[0].allow.len(), 1);
     let one = format!("{base}/{id}");
     let (_, read) = call(&h.app, "GET", &one, Some(&h.admin), None).await;
     assert_eq!(read["state"], "running", "{read}");
@@ -547,13 +537,9 @@ async fn standalone_databases_are_created_reached_and_removed() {
     assert_eq!(connection["user"], "shop_app");
     assert_eq!(connection["password"].as_str().unwrap().len(), 32);
     assert_ne!(connection["password"], connection["owner_password"]);
-    assert_eq!(
-        connection["url"],
-        format!(
-            "postgres://shop_app:{}@shop.default.acme.db.example.test:5432/shop?sslmode=verify-full",
-            connection["password"].as_str().unwrap()
-        )
-    );
+    assert_eq!(connection["database"], "shop");
+    assert_eq!(connection["host"], Value::Null);
+    assert_eq!(connection["url"], Value::Null);
 
     // Exports work as for application databases.
     let (status, export) = call(
@@ -573,8 +559,8 @@ async fn standalone_databases_are_created_reached_and_removed() {
             .contains("pg_dump -U postgres -d shop -Fc")
     );
 
-    // Allow list, restore.
-    let (status, updated) = call(
+    // No allow list anymore; restore.
+    let (status, _) = call(
         &h.app,
         "PATCH",
         &one,
@@ -582,8 +568,7 @@ async fn standalone_databases_are_created_reached_and_removed() {
         Some(json!({ "allow": [] })),
     )
     .await;
-    assert_eq!(status, StatusCode::OK, "{updated}");
-    assert_eq!(updated["endpoint"]["allow"], json!([]));
+    assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED);
     let at = clock::format(clock::now() - time::Duration::minutes(5));
     let (status, _) = call(
         &h.app,
@@ -600,6 +585,79 @@ async fn standalone_databases_are_created_reached_and_removed() {
             .iter()
             .any(|w| w.id == id && w.postgres_restore.is_some())
     );
+
+    // An environment that binds it (ADR-0083): listed, routed by the gateways to the running
+    // container, and the database cannot be removed meanwhile.
+    {
+        use opngw_control::store::{BindingStore as _, EnvironmentBinding};
+        let manifest = format!(
+            "version: 1\nname: web\nresources:\n  db: {{ kind: postgres, database: shop }}\n\
+             components:\n  api:\n    kind: worker\n    image: ghcr.io/acme/api@sha256:{}\n",
+            "a".repeat(64)
+        );
+        let (status, app) = call(
+            &h.app,
+            "POST",
+            &format!("/api/v1/tenants/{}/applications", h.tenant),
+            Some(&h.admin),
+            Some(json!({ "manifest": manifest })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{app}");
+        let app_id = Uuid::parse_str(app["id"].as_str().unwrap()).unwrap();
+        let instance_id = h
+            .store
+            .postgres_instance_by_workload(&id)
+            .await
+            .unwrap()
+            .unwrap()
+            .id;
+        h.store
+            .set_environment_bindings(
+                (h.tenant, app_id, "production"),
+                &[EnvironmentBinding {
+                    name: "db".into(),
+                    kind: "postgres".into(),
+                    target: instance_id.to_string(),
+                    address: None,
+                }],
+            )
+            .await
+            .unwrap();
+        // Nothing of the environment runs yet: not bound, not routed.
+        assert_eq!(h.store.binding_routes().await.unwrap(), Vec::new());
+        let api = opngw_core::workload::Workload {
+            id: "api-1".into(),
+            ..opngw_core::workload::Workload::default()
+        };
+        h.store
+            .assign(node, h.tenant, app_id, "production", &[api])
+            .await
+            .unwrap();
+        let routes = h.store.binding_routes().await.unwrap();
+        assert_eq!(routes.len(), 1, "{routes:?}");
+        assert_eq!(routes[0].application, app_id);
+        assert_eq!(routes[0].name, "db");
+        assert_eq!(routes[0].targets, ["10.1.2.3:40000"]);
+        let (_, read) = call(&h.app, "GET", &one, Some(&h.admin), None).await;
+        assert_eq!(read["bindings"][0]["environment"], "production", "{read}");
+        assert_eq!(read["bindings"][0]["resource"], "db");
+        assert_eq!(read["bindings"][0]["application"]["name"], "web");
+        let (status, error) = call(
+            &h.app,
+            "DELETE",
+            &one,
+            Some(&h.admin),
+            Some(json!({ "confirm": "shop" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{error}");
+        assert_eq!(error["error"], "in_use");
+        h.store
+            .set_environment_bindings((h.tenant, app_id, "production"), &[])
+            .await
+            .unwrap();
+    }
 
     // Removal needs the name.
     let (status, _) = call(
@@ -638,7 +696,6 @@ async fn standalone_databases_are_created_reached_and_removed() {
         "postgres.create",
         "postgres.connection.reveal",
         "postgres.export",
-        "postgres.update",
         "postgres.restore",
         "postgres.delete",
     ] {

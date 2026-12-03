@@ -6,6 +6,7 @@ mod acme;
 mod acme_server;
 mod applications;
 mod apps;
+mod bindings;
 mod config;
 mod databases;
 mod domains;
@@ -34,6 +35,9 @@ mod storage;
 
 pub use applications::{Application, ApplicationStore};
 pub use apps::{AppLogin, AppLoginStore, MAX_APP_LOGINS, PushTarget};
+pub use bindings::{
+    BindingRoute, BindingStore, BoundEnvironment, EnvironmentBinding, RunnerEnvironment,
+};
 pub use databases::{AppDatabase, DatabaseState, DatabaseStore, DatabaseToken, HostedDatabase};
 pub use domains::JitMember;
 pub use postgres_instances::{PostgresInstance, PostgresInstanceStore};

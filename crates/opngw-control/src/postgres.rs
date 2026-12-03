@@ -288,15 +288,6 @@ pub fn open_passwords(
     serde_json::from_slice(&json).map_err(|e| e.to_string())
 }
 
-/// Public host of a standalone database: `<name>.<tenant slug>.<org slug>.<domain>`.
-#[must_use]
-pub fn standalone_host(name: &str, tenant_slug: &str, org_slug: &str, domain: &str) -> String {
-    format!(
-        "{name}.{tenant_slug}.{org_slug}.{}",
-        domain.trim_matches('.').to_ascii_lowercase()
-    )
-}
-
 /// Whether a key of the PostgreSQL backup bucket is a job's file, not a backup.
 #[must_use]
 pub fn job_file(key: &str) -> bool {

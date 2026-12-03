@@ -247,20 +247,39 @@ pub struct HostingConfig {
     /// `kind: postgres` need their version here.
     #[serde(default)]
     pub postgres_images: std::collections::BTreeMap<String, String>,
-    /// Domain of standalone PostgreSQL databases (ADR-0081): each is reachable as
-    /// `<name>.<tenant slug>.<org slug>.<domain>` on the gateways' PostgreSQL listener (a
-    /// wildcard DNS record points there); without it they have no public host.
+    /// No longer used: standalone PostgreSQL databases have no public host (ADR-0083). Accepted
+    /// so that older configuration files still load.
     #[serde(default)]
     pub postgres_domain: Option<String>,
-    /// Port of the gateways' PostgreSQL listener, as clients use it.
+    /// No longer used (ADR-0083).
     #[serde(default = "default_postgres_port")]
     pub postgres_port: u16,
+    /// Bindings of hosted applications (ADR-0083): data services reached only inside the
+    /// installation. Without it buckets and SQLite databases use the public endpoints above and
+    /// references to standalone PostgreSQL databases are refused.
+    #[serde(default)]
+    pub bindings: Option<BindingsConfig>,
     /// GitHub REST API (only changed for tests).
     #[serde(default = "default_github_api")]
     pub github_api: String,
     /// GitHub web address for OAuth and app creation (only changed for tests).
     #[serde(default = "default_github_web")]
     pub github_web: String,
+}
+
+/// Where the bindings of hosted applications lead (ADR-0083), as the gateways and the runners'
+/// bindings proxies reach them inside the installation.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BindingsConfig {
+    /// The gateways' bindings listener as the bindings proxies reach it (`host:port`, e.g.
+    /// `gateway:7443`).
+    pub address: String,
+    /// The storage node's S3 API as the gateways reach it (e.g. `storage:9000`).
+    pub storage: String,
+    /// The database node's query API as the gateways and the control plane reach it (e.g.
+    /// `database:9100`).
+    pub database: String,
 }
 
 const fn default_postgres_port() -> u16 {
