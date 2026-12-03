@@ -228,7 +228,7 @@ network carries it the same way. Milestones are in [ROADMAP.md](ROADMAP.md) (M23
 | **TURN** | TURN/STUN on edge nodes (UDP, TCP and TLS 443), short-lived credentials issued per application, usage metering. | `kind: turn`, `env.turn.credentials()` | Edge tier, usage metering (M13) | M27 |
 | **Browser Rendering (Browser Run)** | A pool of headless Chromium on runners, a container per session, the CDP WebSocket for Puppeteer and Playwright, and REST quick actions (screenshot, PDF, content, scrape). | `kind: browser`, `env.browser` | Runners, scale to zero | M28 |
 | Network | Anycast edge PoPs, a backbone between PoPs, tunnels for origins behind NAT, TCP/UDP proxying (Spectrum), DNS | edge nodes, the console | M13, M14, ADR-0022/0024 | M29 |
-| Later | Images, Stream, Workers AI, Vectorize, Analytics Engine, Turnstile-like challenges, Pub/Sub | bindings | the above | M30 |
+| Later | Images, Stream, Workers AI, Analytics Engine, Turnstile-like challenges, Pub/Sub (vector search is pgvector, M31) | bindings | the above | M30 |
 
 **WebRTC has its place here:** Realtime and TURN are media between browsers and apps, which is
 what WebRTC is for. Bindings between servers stay on HTTP/2 and mTLS.
@@ -253,24 +253,29 @@ what WebRTC is for. Bindings between servers stay on HTTP/2 and mTLS.
 
 ### 4.2 Database features after Supabase
 
-On top of SQLite and PostgreSQL, opngw adopts what makes Supabase productive (milestone M31):
+Supabase's features, compared with what opngw already has or plans, so nothing is built twice.
+Only the rows marked **new** are milestone M31.
 
-| Supabase | opngw |
-|---|---|
-| **Branching** | Every preview environment (pull request, ADR-0054) gets its own **database branch**: SQLite as a copy of the parent file; PostgreSQL from the parent's newest base backup plus WAL (the ADR-0070 machinery) or a pg_dump of the schema, with optional seed data. Migrations from the branch run in its `release` step; merging deploys them to the parent. Branches expire with their environment. Also by hand: "create branch" on any database. |
-| Studio (table and SQL editor) | The database editor (§3.5), plus a table editor with typed forms, a schema and relation view, the Strata migration history, and an RLS policy editor. |
-| Auto-generated APIs (PostgREST, pg_graphql) | An optional REST API (and later GraphQL) per database, generated from the schema, with row-level security and the identity of opngw's user directories, behind an application route. |
-| Auth | User directories, realms, SSO and passkeys already exist (ADR-0048, 0076). Tokens carry claims that RLS policies read (`auth.uid()`-like helpers). |
-| Realtime (Postgres changes, broadcast, presence) | Change streams from PostgreSQL (logical replication) and SQLite (update hooks) to WebSockets with RLS checks, plus broadcast and presence channels, on Durable Objects (M25). |
-| Storage policies and image transforms | Bucket policies by user and path, signed URLs through the gateway, image transforms with Images (M30). |
-| Edge Functions | Components and isolates (M23). |
-| Database webhooks, pg_cron, pgmq | Triggers that call a component or put a message in Queues (M24); cron on demand (M23). |
-| Vault | Sealed secrets (ADR-0055), readable in the database through a function on request. |
-| Extensions (pgvector, PostGIS, …) | An allow-list of extensions per instance, installed through the manifest. |
-| Supavisor | Pooling in the bindings proxy (ADR-0083). |
-| Read replicas | Streaming replicas of a PostgreSQL instance in another region (ADR-0042). |
-| Type generation | Strata's generators (TypeScript, Go). |
-| Advisors and logs | Security and performance checks (missing RLS, unused or missing indexes, slow queries from `pg_stat_statements`) and query logs in the console. |
+| Supabase | opngw | Where |
+|---|---|---|
+| **Branching** | **New.** Every preview environment (pull request, ADR-0054) gets its own database branch: SQLite as a copy of the parent file; PostgreSQL from the parent's newest base backup plus WAL (the ADR-0070 machinery) or a schema dump, with optional seed data. The branch runs its migrations in its `release` step; merging deploys them to the parent. Branches expire with their environment; manual branches from the console. | M31 |
+| **pgvector** | **New.** Vector columns and indexes (HNSW, IVFFlat) on PostgreSQL, typed in Strata (`vector(1536)`, distance operators). It is opngw's vector search, so there is no separate Vectorize product. | M31 |
+| Other extensions (PostGIS, pg_trgm, …) | **New.** An allow-list of extensions per instance, enabled through the manifest. | M31 |
+| Studio (table and SQL editor) | The database editor (M23). **New:** a table editor with typed forms, a schema and relation view, and an RLS policy editor. | M23, M31 |
+| Realtime: Postgres changes | **New:** change streams from PostgreSQL (logical replication) and SQLite (update hooks) to WebSockets, with RLS checks. | M31 |
+| Realtime: broadcast and presence | Channels on Durable Objects. | M25 |
+| Edge Functions | Workflows (`kind: workflow`, durable steps, triggers by HTTP, cron and events). | M23, M25 |
+| Database webhooks | **New:** triggers that call a workflow or put a message in Queues. | M31 |
+| pg_cron, pgmq | Cron on demand and Queues; no second scheduler or queue in the database. | M23, M24 |
+| Storage | Buckets and the `files` binding. **New:** bucket policies by user and path, and signed URLs through the gateway. Image transforms come with Images. | M31, M30 |
+| Auth | User directories, realms, SSO and passkeys (ADR-0048, 0076). **New:** claims for RLS policies (`auth.uid()`-like helpers). | done, M31 |
+| PITR, backups | Done (ADR-0067, 0069, 0070). | done |
+| Read replicas | **New:** streaming replicas of a PostgreSQL instance in another region (ADR-0042). | M31 |
+| Supavisor | Pooling in the bindings proxy (ADR-0083). | M23 |
+| Vault | Sealed secrets (ADR-0055). | done |
+| Type generation, migrations CLI | Strata (generators, `strata generate` and `strata migrate`). | M23 |
+| Advisors and logs | **New:** security and performance checks (missing RLS, unused or missing indexes, slow queries from `pg_stat_statements`) and query logs. | M31 |
+| PostgREST, pg_graphql | Not adopted: applications define their own API, and the SDK and Strata cover direct access. | – |
 
 ## 5. Order of work
 

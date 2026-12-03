@@ -777,21 +777,27 @@ Builds on M22 (sending).
 ## M30 – More platform products
 
 - [ ] Images (resizing, formats, caching), Stream (upload, transcoding, HLS)
-- [ ] Workers AI-like inference on GPU nodes, Vectorize-like vector indexes
+- [ ] Workers AI-like inference on GPU nodes (vector search is pgvector, M31)
 - [ ] Analytics Engine-like event storage, Turnstile-like challenges, Pub/Sub
 
 ## M31 – Database platform (Supabase-style)
 
+Only what opngw doesn't cover elsewhere (comparison in [PLATFORM.md §4.2](PLATFORM.md)). Edge
+Functions are workflows (M23, M25), pg_cron and pgmq are cron and Queues (M23, M24), broadcast and
+presence are Durable Objects (M25), Supavisor and type generation are M23. PostgREST and
+pg_graphql are not adopted.
+
 - [ ] Database branching: a branch per preview environment (SQLite copy; PostgreSQL from base
   backup + WAL or schema dump, optional seed), migrations on the branch, merge to the parent,
   expiry with the environment; manual branches in the console
+- [ ] pgvector: vector columns and HNSW/IVFFlat indexes, typed in Strata (opngw's vector search)
+- [ ] Extensions allow-list (PostGIS, pg_trgm, …) through the manifest
 - [ ] Table editor, schema and relation view, RLS policy editor on top of the database editor
-- [ ] Generated REST API per database (PostgREST-like, RLS and directory identity), GraphQL later
-- [ ] Realtime: Postgres changes (logical replication) and SQLite changes over WebSockets with RLS
-  checks, broadcast and presence
+- [ ] Database change streams (PostgreSQL logical replication, SQLite update hooks) over
+  WebSockets with RLS checks
+- [ ] Database webhooks into workflows or Queues
 - [ ] Bucket policies by user and path, signed URLs
-- [ ] Database webhooks into components or Queues, cron in the database
-- [ ] Extensions allow-list (pgvector, PostGIS, …) through the manifest
+- [ ] Claims for RLS policies from opngw's user directories (`auth.uid()`-like helpers)
 - [ ] Read replicas in other regions
 - [ ] Advisors (security and performance) and query logs
 - [ ] **Outcome:** the database experience of Supabase on opngw's own infrastructure
