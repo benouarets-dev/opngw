@@ -9,6 +9,7 @@ mod environments;
 mod github;
 mod hosting;
 pub(crate) use config::republish;
+mod bucket_objects;
 mod cache;
 mod cli_login;
 pub(crate) mod config;
@@ -526,6 +527,10 @@ async fn require_api_version(request: Request, next: Next) -> Response {
         github::bind_personal, github::unbind_personal,
         storage::buckets, storage::create_bucket, storage::delete_bucket, storage::keys,
         storage::create_key, storage::delete_key,
+        bucket_objects::list_objects, bucket_objects::usage, bucket_objects::object,
+        bucket_objects::download, bucket_objects::link, bucket_objects::put_object,
+        bucket_objects::delete_object, bucket_objects::create_upload, bucket_objects::upload_part,
+        bucket_objects::complete_upload, bucket_objects::abort_upload,
         databases::databases, databases::database, databases::create_database,
         databases::delete_database, databases::tokens, databases::create_token,
         databases::delete_token, databases::restore, transfer::export, transfer::import,
@@ -1135,6 +1140,7 @@ pub fn router(state: AppStateRef) -> Router {
         .merge(environments::routes())
         .merge(postgres::routes())
         .merge(storage::routes())
+        .merge(bucket_objects::routes())
         .merge(databases::routes())
         .merge(editor::routes())
         .merge(transfer::routes())

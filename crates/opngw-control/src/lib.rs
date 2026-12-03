@@ -7,6 +7,7 @@ pub mod apps;
 pub mod audit;
 pub mod auth;
 pub mod bootstrap;
+pub mod bucket_objects;
 pub mod ca;
 pub mod cli_login;
 pub mod clock;

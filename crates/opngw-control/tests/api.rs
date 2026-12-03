@@ -8107,3 +8107,238 @@ async fn tenant_data_moves_between_installations() {
     assert_eq!(keys["keys"].as_array().unwrap().len(), 1, "{keys}");
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// A raw request with a body of bytes (uploads) and the raw answer.
+async fn call_bytes(
+    app: &Router,
+    method: &str,
+    path: &str,
+    session: &str,
+    body: Vec<u8>,
+) -> (StatusCode, axum::http::HeaderMap, Vec<u8>) {
+    let request = Request::builder()
+        .method(method)
+        .uri(path)
+        .header(header::COOKIE, format!("{SESSION_COOKIE}={session}"))
+        .header(header::ORIGIN, ORIGIN)
+        .header(header::CONTENT_TYPE, "text/plain")
+        .body(Body::from(body))
+        .unwrap();
+    let response = app.clone().oneshot(request).await.unwrap();
+    let status = response.status();
+    let headers = response.headers().clone();
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    (status, headers, bytes.to_vec())
+}
+
+#[tokio::test]
+async fn bucket_objects_are_browsed_uploaded_and_removed() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let h = harness_full(true, None, Some(endpoint)).await;
+    storage_node(h.store.clone(), listener).await;
+    let base = format!("/api/v1/tenants/{}/storage/buckets", h.tenant);
+    let (status, _) = call(
+        &h.app,
+        "POST",
+        &base,
+        Some(&h.admin),
+        Some(json!({ "name": "media" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let objects = format!("{base}/media");
+
+    // Single uploads; the storage node learns the console key within moments.
+    let status = eventually(|| async {
+        let (status, _, body) = call_bytes(
+            &h.app,
+            "PUT",
+            &format!("{objects}/object?key=docs/readme.txt"),
+            &h.admin,
+            b"hello".to_vec(),
+        )
+        .await;
+        if status == StatusCode::CREATED {
+            Ok(status)
+        } else {
+            Err(format!("{status}: {}", String::from_utf8_lossy(&body)))
+        }
+    })
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let (status, _, _) = call_bytes(
+        &h.app,
+        "PUT",
+        &format!("{objects}/object?key=top.txt"),
+        &h.admin,
+        b"top".to_vec(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+
+    // A multipart upload: one 5 MiB part and a short last one.
+    let (status, upload) = call(
+        &h.app,
+        "POST",
+        &format!("{objects}/uploads"),
+        Some(&h.admin),
+        Some(json!({ "key": "docs/big.bin", "content_type": "application/x-test" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{upload}");
+    let upload = upload["upload_id"].as_str().unwrap().to_owned();
+    let mut parts = Vec::new();
+    for (number, body) in [(1, vec![7u8; 5 * 1024 * 1024]), (2, vec![8u8; 10])] {
+        let (status, _, answer) = call_bytes(
+            &h.app,
+            "PUT",
+            &format!("{objects}/uploads/{upload}/parts/{number}?key=docs/big.bin"),
+            &h.admin,
+            body,
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "{}",
+            String::from_utf8_lossy(&answer)
+        );
+        let part: Value = serde_json::from_slice(&answer).unwrap();
+        parts.push(json!({ "number": number, "etag": part["etag"] }));
+    }
+    let (status, done) = call(
+        &h.app,
+        "POST",
+        &format!("{objects}/uploads/{upload}/complete"),
+        Some(&h.admin),
+        Some(json!({ "key": "docs/big.bin", "parts": parts })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{done}");
+
+    // Listing by folder.
+    let (status, top) = call(
+        &h.app,
+        "GET",
+        &format!("{objects}/objects"),
+        Some(&h.admin),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{top}");
+    assert_eq!(top["folders"], json!(["docs/"]));
+    assert_eq!(top["objects"][0]["key"], "top.txt");
+    assert_eq!(top["objects"].as_array().unwrap().len(), 1);
+    let (_, docs) = call(
+        &h.app,
+        "GET",
+        &format!("{objects}/objects?prefix=docs/&limit=1"),
+        Some(&h.admin),
+        None,
+    )
+    .await;
+    assert_eq!(docs["objects"][0]["key"], "docs/big.bin");
+    let token = docs["next_token"].as_str().unwrap().to_owned();
+    let (_, next) = call(
+        &h.app,
+        "GET",
+        &format!(
+            "{objects}/objects?prefix=docs/&limit=1&token={}",
+            percent_encoding::utf8_percent_encode(&token, percent_encoding::NON_ALPHANUMERIC)
+        ),
+        Some(&h.admin),
+        None,
+    )
+    .await;
+    assert_eq!(next["objects"][0]["key"], "docs/readme.txt");
+    assert!(next["next_token"].is_null());
+
+    // Metadata, download, usage.
+    let (status, info) = call(
+        &h.app,
+        "GET",
+        &format!("{objects}/object?key=docs/big.bin"),
+        Some(&h.admin),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{info}");
+    assert_eq!(info["size"], 5 * 1024 * 1024 + 10);
+    assert_eq!(info["content_type"], "application/x-test");
+    let (status, headers, body) = call_bytes(
+        &h.app,
+        "GET",
+        &format!("{objects}/object/content?key=docs/readme.txt"),
+        &h.admin,
+        Vec::new(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body, b"hello");
+    assert_eq!(
+        headers[header::CONTENT_DISPOSITION],
+        "attachment; filename=\"readme.txt\""
+    );
+    let (_, usage) = call(
+        &h.app,
+        "GET",
+        &format!("{objects}/usage"),
+        Some(&h.admin),
+        None,
+    )
+    .await;
+    assert_eq!(
+        usage,
+        json!({ "objects": 3, "bytes": 5 * 1024 * 1024 + 18, "complete": true })
+    );
+
+    // No public endpoint: no presigned link.
+    let (status, _) = call(
+        &h.app,
+        "POST",
+        &format!("{objects}/object/link"),
+        Some(&h.admin),
+        Some(json!({ "key": "top.txt" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+
+    // Removal, and a bucket of another tenant is not reachable.
+    let (status, _) = call(
+        &h.app,
+        "DELETE",
+        &format!("{objects}/object?key=top.txt"),
+        Some(&h.admin),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, _) = call(
+        &h.app,
+        "GET",
+        &format!("{objects}/object?key=top.txt"),
+        Some(&h.admin),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _) = call(
+        &h.app,
+        "GET",
+        &format!("{base}/someone-else/objects"),
+        Some(&h.admin),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _, _) = call_bytes(
+        &h.app,
+        "PUT",
+        &format!("{objects}/object?key=a%00b"),
+        &h.admin,
+        Vec::new(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+}

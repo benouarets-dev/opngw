@@ -196,6 +196,37 @@ pub async fn editor_token(
         .encode(ring::hmac::sign(&key, format!("database-editor:{database}").as_bytes()).as_ref()))
 }
 
+/// The tenant's console key (ADR-0105): the control plane browses the tenant's buckets with it.
+/// Storage nodes receive it with every tenant that has buckets; its id begins with `OGWC`.
+///
+/// # Errors
+///
+/// The store, the random number generator or the vault failed.
+pub async fn console_credentials(
+    store: &dyn StorageStore,
+    vault: &Vault,
+    tenant: Uuid,
+) -> Result<(String, String), String> {
+    let key = seed_key(store, vault).await?;
+    let derive = |label: String| ring::hmac::sign(&key, label.as_bytes()).as_ref().to_vec();
+    let id: String = std::iter::once("OGWC".to_owned())
+        .chain(
+            derive(format!("console-key-id:{tenant}"))
+                .iter()
+                .take(16)
+                .map(|b| {
+                    char::from(KEY_ALPHABET[usize::from(*b) % KEY_ALPHABET.len()]).to_string()
+                }),
+        )
+        .collect();
+    let secret: String = URL_SAFE_NO_PAD
+        .encode(derive(format!("console-key:{tenant}")))
+        .chars()
+        .take(40)
+        .collect();
+    Ok((id, secret))
+}
+
 /// The installation's secrets derive from one sealed random seed, created on first use.
 async fn seed_key(store: &dyn StorageStore, vault: &Vault) -> Result<ring::hmac::Key, String> {
     const CONTEXT: &str = "storage-backup";
@@ -355,6 +386,7 @@ pub async fn opened(
         })
         .collect::<Result<_, Status>>()?;
     let (mut buckets, mut keys): (Vec<Bucket>, Vec<AccessKey>) = (buckets, keys);
+    keys.extend(console_keys(store, vault, &buckets).await?);
     for kind in [BackupBucket::Databases, BackupBucket::Postgres] {
         let backup = backup_credentials(store, vault, kind)
             .await
@@ -392,6 +424,37 @@ pub async fn opened(
         keys,
         quotas,
     })
+}
+
+/// The console key of every tenant with buckets (ADR-0105).
+async fn console_keys(
+    store: &dyn StorageStore,
+    vault: &Vault,
+    buckets: &[Bucket],
+) -> Result<Vec<AccessKey>, Status> {
+    let tenants: std::collections::BTreeSet<&str> =
+        buckets.iter().map(|b| b.tenant.as_str()).collect();
+    let mut keys = Vec::new();
+    for tenant in tenants {
+        let Ok(id) = Uuid::parse_str(tenant) else {
+            continue;
+        };
+        let (key, secret) = console_credentials(store, vault, id)
+            .await
+            .map_err(|error| {
+                tracing::error!(error, "cannot derive a console key");
+                Status::internal("internal error")
+            })?;
+        keys.push(AccessKey {
+            id: key,
+            secret,
+            tenant: tenant.to_owned(),
+            buckets: Vec::new(),
+            all_buckets: true,
+            write: true,
+        });
+    }
+    Ok(keys)
 }
 
 #[tonic::async_trait]

@@ -3147,6 +3147,21 @@ fn tenant_only(
     state
 }
 
+/// The state without the tenant's console key (ADR-0105), and that key.
+fn console_key(
+    mut state: opngw_proto::storage::StorageState,
+) -> (
+    opngw_proto::storage::AccessKey,
+    opngw_proto::storage::StorageState,
+) {
+    let at = state
+        .keys
+        .iter()
+        .position(|k| k.id.starts_with("OGWC"))
+        .unwrap();
+    (state.keys.remove(at), state)
+}
+
 /// A TLS channel to the control plane's node APIs.
 async fn storage_channel(dir: &Path, control: &Control) -> tonic::transport::Channel {
     let ca = std::fs::read(dir.join("sync-ca.pem")).unwrap();
@@ -3346,10 +3361,13 @@ async fn storage_nodes_receive_buckets_and_access_keys() {
     // The latest state reaches the node with data keys and the secret.
     let state = loop {
         let state = tenant_only(next_state(&mut stream).await);
-        if state.buckets.len() == 2 && state.keys.len() == 1 {
+        if state.buckets.len() == 2 && state.keys.len() == 2 {
             break state;
         }
     };
+    // The tenant's console key (ADR-0105) reaches all its buckets; the rest are its own keys.
+    let (console, state) = console_key(state);
+    assert!(console.all_buckets && console.write && console.buckets.is_empty());
     let names: Vec<&str> = state.buckets.iter().map(|b| b.name.as_str()).collect();
     assert_eq!(names, ["backups", "media"]);
     assert!(state.buckets.iter().all(|b| b.data_key.len() == 32));
@@ -3371,7 +3389,9 @@ async fn storage_nodes_receive_buckets_and_access_keys() {
     assert_eq!(status, StatusCode::NO_CONTENT);
     let state = tenant_only(next_state(&mut stream).await);
     assert_eq!(state.buckets.len(), 1);
-    assert_eq!(state.keys.len(), 0, "a key without buckets reaches nothing");
+    // Only the console key is left: the tenant still has a bucket.
+    assert_eq!(state.keys.len(), 1, "a key without buckets reaches nothing");
+    assert!(state.keys[0].id.starts_with("OGWC"));
     // The database stream hands out the same backup key.
     let mut databases = opngw_proto::database::database_client::DatabaseClient::new(
         storage_channel(&dir, &control).await,

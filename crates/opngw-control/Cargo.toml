@@ -31,6 +31,7 @@ opngw-pki = { path = "../opngw-pki" }
 opngw-database.workspace = true
 percent-encoding.workspace = true
 opngw-proto.workspace = true
+opngw-storage.workspace = true
 ring.workspace = true
 rustls.workspace = true
 rustls-pki-types.workspace = true
@@ -55,7 +56,6 @@ webauthn-rs.workspace = true
 webpki-roots.workspace = true
 
 [dev-dependencies]
-opngw-storage.workspace = true
 rcgen.workspace = true
 serde-saphyr.workspace = true
 opngw-identity = { path = "../opngw-identity", features = ["test-util"] }

@@ -27,7 +27,7 @@
 | [M16 – Kubernetes](#m16--kubernetes) | ⚪ not started (0/5) |
 | [M17 – User directory](#m17--user-directory) | 🟢 done (20/20) |
 | [M18 – Application hosting](#m18--application-hosting) | 🟡 in progress (10/24) |
-| [M19 – Data services](#m19--data-services) | 🟡 in progress (6/12) |
+| [M19 – Data services](#m19--data-services) | 🟡 in progress (7/12) |
 | [M20 – Enterprise SSO for applications](#m20--enterprise-sso-for-applications) | ⚪ not started (0/7) |
 | [M21 – Usage & billing](#m21--usage--billing) | ⚪ not started (0/7) |
 | [M22 – Managed DNS & Email Sending](#m22--managed-dns--email-sending) | ⚪ not started (0/13) |
@@ -670,12 +670,13 @@ managed PostgreSQL instances via `containerd`/Docker — for hosted applications
     `${files-bucket}`, `${files-endpoint}`, `${files-access-key-id}` and a secret (ADR-0063)
   - [x] `provider: external` for buckets, PostgreSQL and MySQL: connection details asked for per
     environment, same variable and secret names (ADR-0073)
-- [ ] Console: buckets (browse, keys, usage) and databases (SQLite & PostgreSQL provisioning, query
+- [x] Console: buckets (browse, keys, usage) and databases (SQLite & PostgreSQL provisioning, query
   console, backups, point-in-time restore)
   - [x] Buckets and access keys (create, search, delete; secret shown once)
   - [x] Databases: SQLite and PostgreSQL provisioning, query console (database editor,
     ADR-0083), backups and point-in-time restore (ADR-0067, ADR-0070), PostgreSQL export/import
-  - [ ] Browse bucket objects, bucket usage
+  - [x] Browse bucket objects, bucket usage: folders, paging, uploads in parts, downloads, metadata,
+    presigned links; `opngw storage ls|cp|rm` (ADR-0105)
 - [x] Complete tenant export and import between installations (ADR-0071)
   - [x] Encrypted archive (Argon2id, AES-256-GCM), every tenant table by schema with secrets
     resealed, API with `org:manage`, coverage test for new tables
