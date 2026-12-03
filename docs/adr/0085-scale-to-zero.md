@@ -178,6 +178,33 @@ probe and report only every 10 s, so their cold starts take 10–20 s longer.
 - The control plane logs every transition (`environment asleep`, `environment woken`, `cold start
   finished in … ms`).
 
+### Measured on a real runner
+
+`scripts/e2e-devhost.sh` (2026-12-03; Docker 29 on Debian 13, x86_64, 2 CPUs, 2 GB, inside an LXC
+container; control, gateway, runner and bindings proxy from the repository's compose file): an
+application (Python HTTP server, image already on the host, readiness check `GET /`) with
+`scale_to_zero: { idle: 1m }`, put to sleep and woken by one HTTPS request through the gateway's
+public port, ten times in a row.
+
+| | p50 | p95 | range |
+|---|---|---|---|
+| Client's wait for the held request (gateway hold, wake, start, answer) | 588 ms | 632 ms | 529–632 ms |
+| Control plane's `last_cold_start_ms` (wake to all participants ready) | 579 ms | 624 ms | 521–624 ms |
+
+- Every held request was answered `200`; none waited for the 30 s limit.
+- Where the time goes (one run, from the logs): `Sync.Wake` to the runner's new assignment 8 ms,
+  container create and start 240 ms, the next fast pass with a passing readiness check, the report
+  and the hosting loop about 300 ms, the gateway's snapshot and the request about 10 ms.
+- The environment was `idle` 72 s after its last request every time: 60 s of idle period, 10 s
+  in `stopping`, and the hosting loop's tick.
+- Before agent fa1b151 every cold start took 10.3 s: the pass that created the woken container
+  saw no starting container yet and the runner waited a whole tick (10 s) before probing it. The
+  pass after creating containers now follows after 250 ms.
+- **Bindings across sleep and wake:** an environment with SQLite, a bucket and a standalone
+  PostgreSQL database slept, the bindings proxy container was recreated meanwhile (the runner
+  attached it again to the sleeping environment's network at once), and after the wake every
+  binding answered (SDK RPC, 20 pooled PostgreSQL sessions on 10 server connections).
+
 ## Consequences
 
 - Idle previews and rarely used applications cost no container memory; their PostgreSQL

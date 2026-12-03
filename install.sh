@@ -198,6 +198,7 @@ OPNGW_TAG="${OPNGW_TAG:-}"
 BUILD_IMAGES="${BUILD_IMAGES:-false}"
 NON_INTERACTIVE="${NON_INTERACTIVE:-false}"
 UPDATE="${UPDATE:-false}"
+CONFIGURE_ONLY="false"
 # Object storage and SQLite are reached through bindings inside the installation (ADR-0083);
 # these publish them as platform routes as well, for tools outside it. Not kept for --update.
 PUBLIC_STORAGE="false"
@@ -240,6 +241,9 @@ Options:
   --build                         Build the images from source instead of pulling the published
                                   ones (slower; needs several GB of memory)
   --no-build                      Pull the published images (default)
+  --configure-only                Write the configuration, keys and host firewall, then stop:
+                                  neither pull, build nor start (images loaded by other means,
+                                  e.g. scripts/e2e-devhost.sh; start with docker compose up)
   --registry <prefix>             Image registry prefix (default: ghcr.io/benouarets-dev/opngw,
                                   with --build: opngw)
   --tag <tag>                     Image tag (default: this release's version, with --build: local)
@@ -281,6 +285,7 @@ while [[ $# -gt 0 ]]; do
     --tag) OPNGW_TAG="$2"; shift 2 ;;
     --build) BUILD_IMAGES="true"; shift ;;
     --no-build) BUILD_IMAGES="false"; shift ;;
+    --configure-only) CONFIGURE_ONLY="true"; shift ;;
     --acme-staging) ACME_STAGING="true"; shift ;;
     --install-docker) INSTALL_DOCKER="true"; shift ;;
     --allow-registries) OPNGW_ALLOW_REGISTRIES="$2"; shift 2 ;;
@@ -807,6 +812,10 @@ rm -f "${CONFIG_DIR:?}/Caddyfile" "${CONFIG_DIR:?}/haproxy.cfg"
 
 echo ""
 echo "Configuration written to ${CONFIG_DIR} and ${ENV_FILE}."
+if [[ "$CONFIGURE_ONLY" == "true" ]]; then
+  echo "Configured only (--configure-only): start with docker compose up -d in ${ROOT_DIR}."
+  exit 0
+fi
 
 cd "$ROOT_DIR"
 if [[ "$BUILD_IMAGES" == "true" ]]; then

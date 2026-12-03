@@ -294,6 +294,43 @@ Measured on 2026-12-03:
   statements through `nc` on the container's loopback.
 - Per environment nothing runs besides its own components: the proxy only joins its network.
 
+### Verified on a real Docker host
+
+`scripts/e2e-devhost.sh` (2026-12-03; Docker 29 on Debian 13, x86_64, 2 CPUs, 2 GB, inside an LXC
+container; `install.sh --configure-only` with the repository's compose file: control, gateway,
+runner, bindings proxy, storage and database node, internal registry; images from x86_64 binaries
+cross-compiled with cargo-zigbuild):
+
+- **SDK RPC in a real environment network:** an application (Python, standard library) reached
+  `http://opngw-bindings`: `GET /v1/bindings` listed `cache`, `files` and `db`; SQLite batch in
+  one transaction with a 64-bit integer returned as `"9007199254740993"`, a bad statement
+  `400 sql`; bucket `PUT` with custom metadata, `GET`, `Range` (`206`), list by prefix, `DELETE`
+  (`204`), then `HEAD` `404 object_not_found`. All checks, including PostgreSQL below, took 1.3 s
+  through the gateway.
+- **PostgreSQL pooling through the proxy** (standalone PostgreSQL 18, `pg8000` with SCRAM-SHA-256,
+  simple protocol, no named statements): 20 concurrent client sessions with three transactions each
+  ran on exactly **10 server connections** (`pg_stat_activity` of the application role, 10 distinct
+  backend pids) in 1.1 s, without errors.
+- **Nothing else reachable from the environment's network:** with `opngw-firewall.service`
+  installed, connections to the gateway's bindings listener (`:7443`) and HTTPS port, the storage
+  node, the database node, the sync API, the internal registry, published ports on the bridge
+  address and the host's own address (`:22`, `:443`) all timed out; only `opngw-bindings:80`
+  answered. (The host's address on this LAN is private, so the firewall also drops `:443`; on a
+  public address the gateway stays reachable.)
+- **Nothing public on the host** but the gateway (`80`, `443`, edge listener `8445`) and the
+  sync API (`8444`), by `ss -ltn` on the host and by connecting from another machine (`3000`,
+  `3001`, `5000`, `5080`, `5432`, `7443`, `8080`–`8082`, `9000`, `9090`, `9100` closed).
+  Applications' ports and the standalone database's port are bound to the bridge address
+  `10.233.0.1` only.
+- **Proxy restarts and sleeping environments:** after the proxy container was recreated, the
+  runner attached it again to the network of an environment that was asleep at the time (no
+  container of its own running), and the bindings answered after its next wake.
+- The proxy used 2.8 MiB resident with two environments; the whole installation (seven
+  containers, two applications, one PostgreSQL) about 390 MB of the host's memory.
+- Found and fixed on the way: a standalone database's workload had an empty environment, which
+  runners refuse together with the rest of their assignment, so a runner with a standalone
+  database ran nothing (opngw b517349).
+
 ### Compatible with what comes next
 
 Scale-to-zero for containers, an isolate runtime (workerd) for JavaScript, TypeScript and Wasm

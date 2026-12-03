@@ -255,7 +255,9 @@ environments:
   its cold starts: `GET /api/v1/tenants/{tenant}/applications/{id}/scale`. Gateways count held
   requests in `opngw_cold_start_requests_total` and `opngw_cold_start_wait_seconds`.
 - Runners from agent 0.1.5 start a woken container within a fraction of a second of its
-  readiness check passing; older runners take 10–20 s longer.
+  readiness check passing; older runners take 10–20 s longer. Measured on a small host: a
+  request to a sleeping Python application was answered after 0.6 s (p95 0.63 s), its own start
+  included (ADR-0085).
 
 ## 4. Generated secrets and asked settings
 
