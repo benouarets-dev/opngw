@@ -489,6 +489,9 @@ async fn standalone_databases_are_created_reached_and_removed() {
     let (_, workloads) = h.store.assignment(node).await.unwrap();
     let workload = workloads.iter().find(|w| w.id == id).unwrap();
     assert!(workload.postgres_backup && workload.publish);
+    // Runners check every workload and refuse the whole assignment for one they cannot run.
+    assert_eq!(workload.environment, "standalone");
+    workload.check().unwrap();
     assert_eq!(workload.port, Some(5432));
     assert!(workload.image.ends_with(&"e".repeat(64)));
     assert!(workload.command[2].contains("CREATE ROLE shop_owner"));

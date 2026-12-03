@@ -182,6 +182,10 @@ pub fn valid_name(name: &str) -> bool {
         && !name.starts_with("opngw")
 }
 
+/// Environment of a standalone database's workload. It belongs to no application, but runners
+/// check every workload's environment as a DNS label and refuse the whole assignment otherwise.
+pub const STANDALONE_ENVIRONMENT: &str = "standalone";
+
 /// Workload id of a standalone database.
 #[must_use]
 pub fn standalone_workload_id(id: Uuid) -> String {
@@ -206,7 +210,7 @@ pub fn standalone_workload(
     opngw_core::workload::Workload {
         tenant: tenant.to_string(),
         application: String::new(),
-        environment: String::new(),
+        environment: STANDALONE_ENVIRONMENT.to_owned(),
         component: component.name.clone(),
         kind: opngw_core::workload::WorkloadKind::Service,
         image: image.to_owned(),

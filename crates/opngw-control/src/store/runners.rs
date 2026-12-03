@@ -91,6 +91,18 @@ fn version(value: i64) -> StoreResult<u64> {
     u64::try_from(value).map_err(|_| StoreError::Corrupt(format!("assignment version {value}")))
 }
 
+/// A stored workload. Standalone PostgreSQL databases created before
+/// [`crate::postgres::STANDALONE_ENVIRONMENT`] have an empty environment, which runners refuse
+/// (with the rest of the assignment); they get it here.
+fn decode_workload(spec: &str) -> StoreResult<Workload> {
+    let mut workload: Workload =
+        serde_json::from_str(spec).map_err(|e| StoreError::Corrupt(format!("workload: {e}")))?;
+    if workload.application.is_empty() && workload.environment.is_empty() {
+        crate::postgres::STANDALONE_ENVIRONMENT.clone_into(&mut workload.environment);
+    }
+    Ok(workload)
+}
+
 #[async_trait]
 impl RunnerStore for SqliteStore {
     async fn assignment(&self, node: Uuid) -> StoreResult<(u64, Vec<Workload>)> {
@@ -111,10 +123,7 @@ impl RunnerStore for SqliteStore {
         .await?;
         let workloads = specs
             .iter()
-            .map(|spec| {
-                serde_json::from_str(spec)
-                    .map_err(|e| StoreError::Corrupt(format!("workload: {e}")))
-            })
+            .map(|spec| decode_workload(spec))
             .collect::<StoreResult<_>>()?;
         Ok((current, workloads))
     }
@@ -177,10 +186,7 @@ impl RunnerStore for SqliteStore {
         .bind(id)
         .fetch_optional(&self.pool)
         .await?;
-        spec.map(|spec| {
-            serde_json::from_str(&spec).map_err(|e| StoreError::Corrupt(format!("workload: {e}")))
-        })
-        .transpose()
+        spec.map(|spec| decode_workload(&spec)).transpose()
     }
 
     async fn report_containers(
@@ -253,5 +259,31 @@ impl RunnerStore for SqliteStore {
         .fetch_all(&self.pool)
         .await?;
         rows.into_iter().map(ContainerRow::into_state).collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn standalone_workloads_of_older_versions_get_an_environment() {
+        let mut stored = crate::postgres::standalone_workload(
+            (Uuid::from_u128(7), Uuid::from_u128(1)),
+            "shop",
+            "18",
+            (
+                opngw_core::manifest::Grants::Default,
+                opngw_core::manifest::Owner::Default,
+            ),
+            &format!("postgres:18-alpine@sha256:{}", "e".repeat(64)),
+        );
+        stored.environment.clear();
+        let workload = decode_workload(&serde_json::to_string(&stored).unwrap()).unwrap();
+        assert_eq!(
+            workload.environment,
+            crate::postgres::STANDALONE_ENVIRONMENT
+        );
+        workload.check().unwrap();
     }
 }
