@@ -19,30 +19,37 @@
 | [M8 – Logging, audit & GDPR](#m8--logging-audit--gdpr) | 🟢 done (9/9) |
 | [M9 – Enterprise identity](#m9--enterprise-identity) | 🟢 done (10/10) |
 | [M10 – Hardening & release 1.0](#m10--hardening--release-10) | 🟡 in progress (9/11) |
-| [M11 – Advanced WAF & API protection](#m11--advanced-waf--api-protection) | 🟢 done |
-| [M12 – Bot management & DDoS](#m12--bot-management--ddos) | 🟢 done |
-| [M13 – Edge delivery & programmability](#m13--edge-delivery--programmability) | 🟢 done |
-| [M14 – Zero Trust access & DNS (optional)](#m14--zero-trust-access--dns-optional) | 🟢 done |
-| [M15 – Infrastructure providers & internal DNS](#m15--infrastructure-providers--internal-dns) | 🟡 in progress |
-| [M16 – Kubernetes](#m16--kubernetes) | ⚪ not started |
-| [M17 – User directory](#m17--user-directory) | 🟢 done |
-| [M18 – Application hosting](#m18--application-hosting) | 🟡 in progress (8/25) |
-| [M19 – Data services](#m19--data-services) | 🟡 in progress (4/12) |
-| [M20 – Enterprise SSO for applications](#m20--enterprise-sso-for-applications) | ⚪ not started |
-| [M21 – Usage & billing](#m21--usage--billing) | ⚪ not started |
-| [M22 – Managed DNS & Email Sending](#m22--managed-dns--email-sending) | ⚪ not started |
-| [M23 – Bindings & runtime](#m23--bindings--runtime) | 🟡 in progress (6/11) |
-| [M24 – KV & Queues](#m24--kv--queues) | ⚪ not started |
-| [M25 – Durable Objects & Workflows](#m25--durable-objects--workflows) | ⚪ not started |
-| [M26 – Email Routing](#m26--email-routing) | ⚪ not started |
-| [M27 – Realtime & TURN](#m27--realtime--turn) | ⚪ not started |
-| [M28 – Browser Run](#m28--browser-run) | ⚪ not started |
-| [M29 – Global network](#m29--global-network) | ⚪ not started |
-| [M30 – More platform products](#m30--more-platform-products) | ⚪ not started |
-| [M31 – Database platform (Supabase-style)](#m31--database-platform-supabase-style) | ⚪ not started |
-| [Later](#later) | ⚪ not started |
+| [M11 – Advanced WAF & API protection](#m11--advanced-waf--api-protection) | 🟢 done (8/8) |
+| [M12 – Bot management & DDoS](#m12--bot-management--ddos) | 🟢 done (5/5) |
+| [M13 – Edge delivery & programmability](#m13--edge-delivery--programmability) | 🟢 done (8/8) |
+| [M14 – Zero Trust access & DNS (optional)](#m14--zero-trust-access--dns-optional) | 🟢 done (3/3) |
+| [M15 – Infrastructure providers & internal DNS](#m15--infrastructure-providers--internal-dns) | 🟡 in progress (4/14) |
+| [M16 – Kubernetes](#m16--kubernetes) | ⚪ not started (0/5) |
+| [M17 – User directory](#m17--user-directory) | 🟢 done (20/20) |
+| [M18 – Application hosting](#m18--application-hosting) | 🟡 in progress (8/24) |
+| [M19 – Data services](#m19--data-services) | 🟡 in progress (6/12) |
+| [M20 – Enterprise SSO for applications](#m20--enterprise-sso-for-applications) | ⚪ not started (0/7) |
+| [M21 – Usage & billing](#m21--usage--billing) | ⚪ not started (0/7) |
+| [M22 – Managed DNS & Email Sending](#m22--managed-dns--email-sending) | ⚪ not started (0/13) |
+| [M23 – Bindings & runtime](#m23--bindings--runtime) | 🟡 in progress (6/12) |
+| [M24 – KV & Queues](#m24--kv--queues) | ⚪ not started (0/3) |
+| [M25 – Durable Objects & Workflows](#m25--durable-objects--workflows) | ⚪ not started (0/3) |
+| [M26 – Email Routing](#m26--email-routing) | ⚪ not started (0/6) |
+| [M27 – Realtime & TURN](#m27--realtime--turn) | ⚪ not started (0/4) |
+| [M28 – Browser Run](#m28--browser-run) | ⚪ not started (0/3) |
+| [M29 – Global network](#m29--global-network) | ⚪ not started (0/7) |
+| [M30 – More platform products](#m30--more-platform-products) | ⚪ not started (0/3) |
+| [M31 – Database platform (Supabase-style)](#m31--database-platform-supabase-style) | ⚪ not started (0/11) |
+| [Later](#later) | ⚪ not started (0/2) |
 
-Legend: ⚪ not started · 🟡 in progress · 🟢 done
+Legend: ⚪ not started · 🟡 in progress · 🟢 done. Counts are top-level items (outcome included);
+struck items (`~~…~~`, superseded or redundant) are left out.
+
+## Scope of v0.2.0
+
+v0.2.0 ships every open item of this roadmap that is not struck through, except the items marked
+`(target: 1.0, not 0.2.0)`. Items marked `(needs: …)` depend on resources outside the code (servers,
+accounts, a cluster) and are verified once those are available.
 
 ---
 
@@ -76,6 +83,7 @@ Legend: ⚪ not started · 🟡 in progress · 🟢 done
 - [x] Structured logs (JSON access log without IP, path or query)
 - [x] Fuzzing gate for config and routing parsers in `scripts/check.sh`
 - [ ] Benchmark (throughput, p99, memory under load) on Linux with a separate load generator
+      (needs: Linux host plus a separate load-generator machine)
 - [x] **Outcome:** a gateway forwards `/auth` and `/users` to different targets
       (`crates/opngw-gateway/tests/gateway.rs`)
 
@@ -224,7 +232,7 @@ Legend: ⚪ not started · 🟡 in progress · 🟢 done
 ## M10 – Hardening & release 1.0
 
 - [x] Final threat model (`docs/security/threat-model.md`, v1.0 with component DFDs, D13 BFF assessment, M0–M9 & M17 STRIDE matrix)
-- [ ] External penetration test
+- [ ] External penetration test (needs: external pentest) (target: 1.0, not 0.2.0)
 - [x] Fuzzing campaign (`scripts/fuzz-campaign.sh`, all 9 libFuzzer targets verified with zero crashes; `docs/security/fuzzing-campaign.md`)
 - [x] ISO 27001/NIS2/CRA mapping in `docs/compliance/` (`docs/compliance/iso27001-nis2-mapping.md`)
 - [x] Load and chaos tests (node, region and control plane failure; `crates/opngw-gateway/tests/sync.rs`)
@@ -236,7 +244,7 @@ Legend: ⚪ not started · 🟡 in progress · 🟢 done
 - [x] In-dashboard updates with release channels `final` and `beta` (ADR-0079): prereleases
       `vX.Y.Z-beta.N`, `install.sh --version/--channel`, updater container, platform API
       `/platform/updates` and the platform console's Updates page
-- [ ] **Outcome:** release 1.0
+- [ ] **Outcome:** release 1.0 (target: 1.0, not 0.2.0)
 
 ## M11 – Advanced WAF & API protection
 
@@ -341,13 +349,15 @@ Builds on M6 (setup keys, images, edge); can follow right after it.
   - [x] Show adapter readiness in the provider form and explain that containerd belongs to runner nodes, not provider credentials.
   - [x] Read safe Hetzner Cloud choices (locations, server types, system images, private networks) and Proxmox nodes/image storages through a platform-only API; guide provider settings with those choices and field-level help.
   - [x] Guide provider creation and editing through provider, credentials, settings and review steps.
-- [ ] Proxmox VE provider (API token, cloud-init template clone, node/storage/bridge placement)
-- [ ] Hetzner Cloud provider (servers, private networks, firewalls, placement groups, IPs)
+- [ ] Proxmox VE provider (API token, cloud-init template clone, node/storage/bridge placement);
+  today only a read-only catalog (`providers/proxmox.rs`) (needs: real Proxmox VE host)
+- [x] Hetzner Cloud provider (servers, private networks, firewalls, placement groups, IPs)
+  (`crates/opngw-control/src/providers/hetzner.rs`; all parts below)
   - [x] Create, list and delete opngw-labeled Hetzner Cloud servers via the REST API.
   - [x] Reconcile and delete opngw-owned private networks, with location-derived network zones and subnet creation.
   - [x] Create/update owned firewalls with normalized ingress/egress rules; reserve and release owned IPv4 floating IPs.
   - [x] Create/find/delete opngw-owned spread placement groups and optionally assign created servers to them.
-- [ ] Hetzner Load Balancer managed by the provider (gateways as targets, TCP + PROXY protocol, checks)
+- [x] Hetzner Load Balancer managed by the provider (gateways as targets, TCP + PROXY protocol, checks)
   - [x] Create/reconcile/delete opngw-owned Hetzner load balancers with TCP services, PROXY protocol, health checks and gateway server targets.
 - [ ] Docker provider via local socket (containers on the control plane host)
 - [ ] `opngw-agent` for remote container hosts: containerd for Linux containers, with an explicit
@@ -358,7 +368,9 @@ Builds on M6 (setup keys, images, edge); can follow right after it.
   - [x] Enrollment generates a private key locally and obtains a node identity certificate from `Certify` for later outbound mTLS.
   - [x] Default-deny workload request validation with exact image allowlisting; reject privileged mode, host networking/mounts, and added Linux capabilities.
   - [x] Restricted `opngw-agent workload` start/stop/delete operations through containerd gRPC for existing opngw-labeled containers.
-  - [ ] Add a `runner` node role and an authenticated outbound agent connection using its issued mTLS identity.
+  - [x] Add a `runner` node role and an authenticated outbound agent connection (setup key,
+    `Join`/`Certify`, token-authenticated runner stream; ADR-0053, `opngw-agent run`).
+  - [ ] Authenticate the runner connection with its issued mTLS identity instead of the token.
   - [ ] Create workloads with a constrained OCI spec, exact image allowlist, isolated network and volume policy; select runc or runwasi explicitly.
   - [ ] Dispatch and audit idempotent workload commands from the control plane; report status and failures to the platform console.
 - [ ] Provisioning jobs: single-use setup keys, cloud-init, state machine, cleanup on failure
@@ -391,7 +403,7 @@ Builds on M6 (setup keys, images, edge); can follow right after it.
     pre-mutation `abort_on_drift` gate, pending-intent recovery, multi-revision orphan cleanup,
     and `managed_dns.reconcile` audit summary).
   - [ ] Add Hetzner DNS and a second portable adapter to the same record contract.
-- [ ] Deployment configuration can reference a DNS provider and zone and declare the public
+- [x] Deployment configuration can reference a DNS provider and zone and declare the public
   A/AAAA/CNAME records for its gateway or application hostnames. Show a diff before apply, verify
   zone ownership, reconcile idempotently and track the exact records opngw created. A conflict
   with an unowned record fails without mutation; rollback removes only opngw-owned records.
@@ -403,18 +415,20 @@ Builds on M6 (setup keys, images, edge); can follow right after it.
     before automatic rollout (`POST /tenants/{tenant}/deployments/{revision}/dns/apply`,
     `ConfigDeploy` permission, opt-in `allow_deletes`, per-entry outcomes and `deployment_dns.apply`
     audit summary).
+  - Done for gateway route hosts; application hostnames are the M18 item "Optional deployment
+    DNS binding" (ADR-0082: the building blocks are kept but not extended).
 - [ ] **Outcome:** a new gateway at Proxmox, Hetzner or on a Docker host is one click away and
-  reachable by name
+  reachable by name (needs: real Proxmox VE host and Hetzner Cloud account)
 
 ## M16 – Kubernetes
 
 Lower priority than binary and standalone Docker; builds on M6.
 
-- [ ] Helm chart: control plane, gateways, optional edges; same images, join via setup keys
-- [ ] `LoadBalancer` services with PROXY protocol or `externalTrafficPolicy: Local`
-- [ ] PodDisruptionBudgets, anti-affinity, probes on the admin endpoints, secrets
-- [ ] cert-manager issuer for the internal ACME server
-- [ ] **Outcome:** the same setup as with Docker runs on Kubernetes behind its load balancer
+- [ ] Helm chart: control plane, gateways, optional edges; same images, join via setup keys (needs: Kubernetes cluster)
+- [ ] `LoadBalancer` services with PROXY protocol or `externalTrafficPolicy: Local` (needs: Kubernetes cluster)
+- [ ] PodDisruptionBudgets, anti-affinity, probes on the admin endpoints, secrets (needs: Kubernetes cluster)
+- [ ] cert-manager issuer for the internal ACME server (needs: Kubernetes cluster)
+- [ ] **Outcome:** the same setup as with Docker runs on Kubernetes behind its load balancer (needs: Kubernetes cluster)
 
 ## M17 – User directory
 
@@ -478,6 +492,10 @@ DNS) and, for Kubernetes, M16.
 - [ ] Framework presets: Next.js, Astro, vinext, Angular and static sites for frontends;
   Go, Python/FastAPI, Hono and Express for APIs; Python and TypeScript for workflows. Preserve
   Dockerfile/image and custom build-command escape hatches so the model is framework-neutral.
+  - [x] Presets in `opngw.yaml` and the starters (`opngw_core::manifest::Preset`), Dockerfile,
+    image and build-command escape hatches
+  - [ ] Builds generate the preset's Dockerfile (deployments refuse presets today,
+    `hosting.rs`)
 - [ ] Late M18 migration path for `wrangler.jsonc` (and `wrangler.json`): parse JSONC, preview
   a field-by-field mapping to `opngw.yaml`, then import name/entry point, static assets, build,
   routes, environments, non-secret variables, secret references, service bindings and schedules
@@ -487,8 +505,10 @@ DNS) and, for Kubernetes, M16.
 - [ ] Treat Wrangler configuration compatibility and Workers runtime compatibility separately:
   validate Cloudflare-specific APIs against available opngw runtimes/bindings (M19 for storage,
   queues and databases) and offer explicit migration steps for unsupported behavior.
-- [ ] Workflow components support scheduled, event/queue and explicit API invocation without a
-  mandatory public route; track runs, retries, timeouts and per-run logs separately from services.
+- [ ] ~~Workflow components support scheduled, event/queue and explicit API invocation without a
+  mandatory public route; track runs, retries, timeouts and per-run logs separately from services.~~
+  Redundant: workflows and cron run on demand (M23) with durable steps, retries and a run history
+  (M25), not as permanently running containers (PLATFORM.md §3.6, §4)
 - [ ] Optional deployment DNS binding: choose a configured provider and zone, publish only the
   application's declared public hostnames, and report DNS sync status alongside deployment status.
 - [x] Routes from `opngw.yaml` in the normal route model (WAF, auth, rate limits, identity header)
@@ -523,7 +543,10 @@ DNS) and, for Kubernetes, M16.
   - [x] Sign-in through the console with PKCE (app sessions as bearer tokens, listed and ended in
     the console), push notifications for failed deployments, expiring certificates and security
     events through the Expo push service (ADR-0078, [guide](docs/guides/mobile-app.md))
-  - [ ] App published in the App Store and Google Play
+  - [x] Applications, deployments, traffic and security events of all tenants, deploy and
+    redeploy (`opngw-app`)
+  - [ ] App published in the App Store and Google Play (needs: App Store and Google Play
+    developer accounts)
 - [ ] Single-host installation (`install.sh`, Ubuntu/Debian amd64+arm64): control plane, consoles,
   sign-in pages, gateway, runner, internal registry and BuildKit on one server, all nodes joined
   automatically, expandable with setup keys
@@ -531,21 +554,31 @@ DNS) and, for Kubernetes, M16.
     certificates from opngw's ACME client; no Caddy/HAProxy, ADR-0056)
   - [x] Runner, internal registry (TLS + login, internal only) and rootless BuildKit (mTLS,
     AppArmor profile on Ubuntu 23.10+) generated and wired by the installer (ADR-0057)
-  - [ ] Verified end to end on a fresh server
+  - [ ] Verified end to end on a fresh server (needs: fresh Ubuntu/Debian server)
 - [x] Wildcard hosts in `opngw.yaml` routes (e.g. customer portals on `<slug>.example.com`) with
   DNS-01 certificates; certificates for every host of a live application are requested
   automatically
 - [ ] Kubernetes runtime: namespace per tenant and environment, NetworkPolicies, quotas, rolling updates
+  (needs: Kubernetes cluster)
 - [ ] Private network per application and environment; APIs, application servers and workflows
   reach each other via internal DNS over HTTP/HTTP2 or gRPC (Worker-style service bindings),
   without the public gateway. Issue scoped service identities, optional mTLS from the internal
   ACME server, and stable service discovery/configuration for SDKs. Browser code uses a public
   route or same-origin proxy; private DNS remains unavailable to the browser.
+  - [x] One private network per application environment; components reach each other by
+    component name (ADR-0053), data services only through bindings with an environment
+    identity (ADR-0083)
+  - [ ] Scoped service identities per component, optional mTLS from the internal ACME server,
+    stable service discovery/configuration for SDKs
 - [x] Secrets per application and environment (sealed in the control plane, injected at deploy time)
   - [x] Generated secrets, computed templates and asked inputs/variables in `opngw.yaml`
     (ADR-0055), built-in `${OPNGW_IDENTITY_AUDIENCE}`
   (ADR-0054, `opngw app secret set`)
 - [ ] Environments: production from the default branch, previews per pull request with own hostnames
+  - [x] Environments by branch; a push to the default branch deploys production
+    (`api::hosting::deploy_push`, ADR-0054)
+  - [ ] Previews per pull request with own hostnames (manifest `pull_requests: true` exists;
+    no `pull_request` webhook handling yet)
 - [x] Rolling updates gated by health checks, rollback by image digest, deploy history in the audit log
   (release step, drain, `opngw app deploy --wait`, [guide](docs/guides/deployments.md))
 - [ ] Build and runtime logs and metrics streamed to the console
@@ -592,8 +625,10 @@ managed PostgreSQL instances via `containerd`/Docker — for hosted applications
 - [ ] Encryption at rest, versioning, lifecycle rules, quotas; public buckets and custom domains via
   the gateways
   - [x] Encryption at rest: AES-256-GCM per blob, key from the bucket's data key (ADR-0060)
+  - [x] Quotas per tenant (`[hosting] storage_quota_bytes`, `QuotaExceeded`)
+  - [ ] Versioning, lifecycle rules, public buckets and custom domains via the gateways
 - [ ] SQLite databases (D1 architecture) per application and environment:
-  - [ ] Single-primary writer per database (WAL mode) with HTTP/JSON query API (bound parameters,
+  - [x] Single-primary writer per database (WAL mode) with HTTP/JSON query API (bound parameters,
     transactional batches) and strict resource limits (size, statement time, rows)
     - [x] Engine and query API with authorizer, limits and token hashes (ADR-0064,
       `crates/opngw-database`)
@@ -616,10 +651,17 @@ managed PostgreSQL instances via `containerd`/Docker — for hosted applications
     7-day retention; restore verified against a real Docker Engine (ADR-0069)
   - [x] Point-in-time restore through API and console, rebuilt by the runner stop-first
     (ADR-0070)
-- [ ] Strict database network isolation: databases are never exposed publicly; access is allowed
+  - [x] Connection pooling for standalone databases in the bindings proxy (ADR-0083)
+  - [ ] ~~Connection pooling of an application's own instance~~ — not pooled by decision; its
+    components connect directly inside the environment network (ADR-0083)
+  - [ ] Rolling minor upgrades (open since ADR-0068)
+- [x] Strict database network isolation: databases are never exposed publicly; access is allowed
   **only** via the authenticated HTTP/JSON query API or directly inside the application's private
   virtual network (CNI/overlay + internal DNS, e.g. `db.<app>.internal`, with optional mTLS)
-- [ ] Migrations from the repository (`migrations/`) on deploy
+  (ADR-0083: public PostgreSQL listener removed, `s3.`/`db.<domain>` only with `--public-…`,
+  binding names in the environment network, mTLS beyond it)
+- [x] Migrations from the repository (`migrations/`) on deploy (the manifest's `release` step,
+  ADR-0054; Strata `migrate`)
 - [x] `opngw.yaml` bindings: `provider: opngw` (`engine: sqlite` or `engine: postgres`, plus S3
   buckets) or `provider: external` (Supabase, self-hosted PostgreSQL/MySQL, any S3) with sealed
   credentials, injected as environment variables
@@ -630,6 +672,9 @@ managed PostgreSQL instances via `containerd`/Docker — for hosted applications
 - [ ] Console: buckets (browse, keys, usage) and databases (SQLite & PostgreSQL provisioning, query
   console, backups, point-in-time restore)
   - [x] Buckets and access keys (create, search, delete; secret shown once)
+  - [x] Databases: SQLite and PostgreSQL provisioning, query console (database editor,
+    ADR-0083), backups and point-in-time restore (ADR-0067, ADR-0070), PostgreSQL export/import
+  - [ ] Browse bucket objects, bucket usage
 - [x] Complete tenant export and import between installations (ADR-0071)
   - [x] Encrypted archive (Argon2id, AES-256-GCM), every tenant table by schema with secrets
     resealed, API with `org:manage`, coverage test for new tables
@@ -665,8 +710,10 @@ the platform console.
 - [ ] Plans (subscriptions) with included quotas (requests, bandwidth, routes, nodes, later storage and
   hosting) and prices for usage beyond them; assignment per organization
 - [ ] Usage metering from the gateways (requests, bytes) aggregated per tenant and billing period
+  - [x] Requests per tenant, API and caller from the gateways, CSV/JSON export (M13 usage metering)
+  - [ ] Bytes, aggregation per billing period
 - [ ] Payment provider per installation: Mollie or Stripe (credentials sealed), checkout, customer
-  portal, signed webhooks
+  portal, signed webhooks (needs: Mollie/Stripe test accounts)
 - [ ] Invoices and payment status from the provider; dunning states (grace period, read-only, suspend)
   without dropping configuration
 - [ ] Tenant console: Settings → Usage & billing (current period, quotas used, plan, invoices,
@@ -691,6 +738,7 @@ This milestone adds a mail submission service; the existing SMTP client alone is
 - [ ] Define the outbound delivery path: initially a configured upstream SMTP relay; add direct
   delivery only with dedicated egress IPs, reverse DNS, bounce processing and operational monitoring.
   Reuse the existing outbound SMTP client where appropriate, without implying it is an inbound MTA.
+  (needs: dedicated egress IPs with reverse DNS for direct delivery)
 - [ ] Sign outgoing messages with per-domain DKIM keys held in the vault. Generate a DNS plan for a
   new DKIM selector, a dedicated return-path/bounce subdomain and its SPF/DMARC records as needed.
   Validate alignment and DNS propagation before enabling sending.
@@ -771,6 +819,7 @@ domain onboarding and verification).
 
 - [ ] Inbound mail on edge nodes for verified domains: MX records applied or shown through the same
   DNS plan as M22, TLS, SPF/DKIM/DMARC checks of incoming mail, spam and size limits (25 MiB)
+  (needs: a server reachable on port 25)
 - [ ] Routing rules per address: custom addresses, a catch-all, subaddressing (`user+tag@`), and per
   rule the action forward, drop or send to an application
 - [ ] Destination addresses: forwarding only to addresses that confirmed a verification mail; SRS
@@ -802,6 +851,7 @@ domain onboarding and verification).
 ## M29 – Global network
 
 - [ ] Anycast for edge PoPs (BGP through BIRD or the provider's anycast, DNS geo fallback)
+  (needs: own ASN and IP space or a provider's anycast, several locations)
 - [ ] A backbone between PoPs, gateways and runners (mTLS mesh, WireGuard where useful) with
   latency-based routing
 - [ ] Tunnels: `opngw-agent tunnel` connects origins and runners behind NAT outbound to the
@@ -810,12 +860,13 @@ domain onboarding and verification).
 - [ ] Placement near users or data (like Smart Placement), on top of data regions (ADR-0042)
 - [ ] A new PoP is a VM with `install.sh --role edge` and a setup key; the control plane adds it
   to anycast, DNS and steering
-- [ ] **Outcome:** a network of PoPs that grows by adding nodes, like Cloudflare's
+- [ ] **Outcome:** a network of PoPs that grows by adding nodes, like Cloudflare's (needs: several
+  PoP locations)
 
 ## M30 – More platform products
 
 - [ ] Images (resizing, formats, caching), Stream (upload, transcoding, HLS)
-- [ ] Workers AI-like inference on GPU nodes (vector search is pgvector, M31)
+- [ ] Workers AI-like inference on GPU nodes (vector search is pgvector, M31) (needs: GPU nodes)
 - [ ] Analytics Engine-like event storage, Turnstile-like challenges, Pub/Sub
 
 ## M31 – Database platform (Supabase-style)
