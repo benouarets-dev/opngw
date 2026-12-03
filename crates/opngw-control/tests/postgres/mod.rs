@@ -1,0 +1,408 @@
+//! Managed PostgreSQL instances on the Databases page, their exports and imports (ADR-0080): the
+//! tenant API against a storage node, the runner's side through the store.
+
+use opngw_control::store::{
+    AppDeployment, DeploymentStatus, HostingStore as _, PostgresJobStore as _, RunnerStore as _,
+};
+use opngw_database::backup::ObjectStore as _;
+
+use super::*;
+
+async fn raw(
+    h: &Harness,
+    method: &str,
+    uri: &str,
+    body: Vec<u8>,
+) -> (StatusCode, axum::http::HeaderMap, Vec<u8>) {
+    let request = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header(header::COOKIE, format!("{SESSION_COOKIE}={}", h.admin))
+        .header(header::ORIGIN, ORIGIN)
+        .header(header::CONTENT_TYPE, "application/octet-stream")
+        .body(Body::from(body))
+        .unwrap();
+    let response = h.app.clone().oneshot(request).await.unwrap();
+    let status = response.status();
+    let headers = response.headers().clone();
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    (status, headers, body.to_vec())
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)] // one scenario
+async fn instances_are_exported_and_imported() {
+    use opngw_control::storage::BackupBucket;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let h = harness_full(true, None, Some(endpoint.clone())).await;
+    storage_node(h.store.clone(), listener).await;
+    let base = format!("/api/v1/tenants/{}", h.tenant);
+    let manifest = format!(
+        "version: 1\nname: shop\nresources:\n  db: {{ kind: postgres, version: \"17\" }}\n  \
+         old: {{ kind: postgres, provider: external }}\ncomponents:\n  api:\n    kind: worker\n    \
+         image: ghcr.io/acme/api@sha256:{}\n    depends_on: [db]\n",
+        "a".repeat(64)
+    );
+    let (status, app) = call(
+        &h.app,
+        "POST",
+        &format!("{base}/applications"),
+        Some(&h.admin),
+        Some(json!({ "manifest": manifest })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{app}");
+    let app_id = Uuid::parse_str(app["id"].as_str().unwrap()).unwrap();
+    let hex = app_id.simple().to_string();
+    let workload = format!("{}-production-db", &hex[hex.len() - 12..]);
+    let bucket = backup_bucket(&h, &endpoint, BackupBucket::Postgres).await;
+    let base_key =
+        format!("postgres/{workload}/base/1796151272227-000000010000000000000002.tar.gz");
+    eventually(|| bucket.put(&base_key, b"pg".to_vec())).await;
+
+    // Only PostgreSQL run by opngw is listed; external resources are not.
+    let (status, page) = call(
+        &h.app,
+        "GET",
+        &format!("{base}/postgres"),
+        Some(&h.admin),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    let instance = page["instances"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["environment"] == "production")
+        .unwrap_or_else(|| panic!("{page}"))
+        .clone();
+    assert!(
+        page["instances"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|i| i["resource"] == "db")
+    );
+    assert_eq!(instance["id"], workload.as_str());
+    assert_eq!(instance["application"]["name"], "shop");
+    assert_eq!(instance["version"], "17");
+    assert_eq!(instance["owner_user"], "shop_owner");
+    assert_eq!(instance["user"], "shop_app");
+    assert_eq!(instance["deployed"], false);
+    assert_eq!(
+        instance["backups"]["latest_base_backup_at"],
+        "2026-12-01T18:54:32.227Z"
+    );
+    let (_, filtered) = call(
+        &h.app,
+        "GET",
+        &format!("{base}/postgres?q=nothing"),
+        Some(&h.admin),
+        None,
+    )
+    .await;
+    assert_eq!(filtered["total"], 0, "{filtered}");
+    let one = format!("{base}/postgres/{workload}");
+    let (status, read) = call(&h.app, "GET", &one, Some(&h.admin), None).await;
+    assert_eq!(status, StatusCode::OK, "{read}");
+    assert_eq!(read["resource"], "db");
+    let (status, _) = call(
+        &h.app,
+        "GET",
+        &format!("{base}/postgres/nope"),
+        Some(&h.admin),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // Without a live deployment nothing runs the database.
+    let (status, error) = call(
+        &h.app,
+        "POST",
+        &format!("{one}/exports"),
+        Some(&h.admin),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{error}");
+    assert_eq!(error["error"], "not_deployed", "{error}");
+    let (status, runner) = call(
+        &h.app,
+        "POST",
+        "/api/v1/nodes",
+        Some(&h.admin),
+        Some(json!({ "name": "runner-1", "role": "runner" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{runner}");
+    let node = Uuid::parse_str(runner["node"]["id"].as_str().unwrap()).unwrap();
+    let now = clock::now();
+    let deployment = AppDeployment {
+        id: Uuid::new_v4(),
+        tenant_id: h.tenant,
+        application_id: app_id,
+        environment: "production".into(),
+        manifest: manifest.clone(),
+        images: std::collections::BTreeMap::new(),
+        releases: Vec::new(),
+        services: Vec::new(),
+        node_id: node,
+        status: DeploymentStatus::Succeeded,
+        message: None,
+        created_by: None,
+        created_at: now,
+        updated_at: now,
+    };
+    h.store
+        .create_app_deployment(&deployment, &[], AuditEntry::new(None, "test", "t"))
+        .await
+        .unwrap();
+    let workload_spec = opngw_core::workload::Workload {
+        id: workload.clone(),
+        postgres_backup: true,
+        ..opngw_core::workload::Workload::default()
+    };
+    h.store
+        .assign(node, h.tenant, app_id, "production", &[workload_spec])
+        .await
+        .unwrap();
+
+    // An export: queued, one at a time, handed to the instance's runner only.
+    let (status, export) = call(
+        &h.app,
+        "POST",
+        &format!("{one}/exports"),
+        Some(&h.admin),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{export}");
+    assert_eq!(export["status"], "pending");
+    assert_eq!(export["kind"], "export");
+    let (status, _) = call(
+        &h.app,
+        "POST",
+        &format!("{one}/exports"),
+        Some(&h.admin),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let other = h
+        .store
+        .claim_postgres_jobs(Uuid::new_v4(), true)
+        .await
+        .unwrap();
+    assert_eq!(other.len(), 0);
+    let claimed = h.store.claim_postgres_jobs(node, false).await.unwrap();
+    assert_eq!(claimed.len(), 1);
+    assert!(
+        claimed[0]
+            .script
+            .contains("pg_dump -U postgres -d shop -Fc")
+    );
+    assert_eq!(
+        claimed[0].key(),
+        format!("postgres/{workload}/exports/{}.dump", claimed[0].id)
+    );
+    // Taken once; again only after the runner restarted.
+    assert_eq!(
+        h.store
+            .claim_postgres_jobs(node, false)
+            .await
+            .unwrap()
+            .len(),
+        0
+    );
+    assert_eq!(
+        h.store.claim_postgres_jobs(node, true).await.unwrap().len(),
+        1
+    );
+    let job = claimed[0].id;
+    let (_, running) = call(
+        &h.app,
+        "GET",
+        &format!("{one}/jobs/{job}"),
+        Some(&h.admin),
+        None,
+    )
+    .await;
+    assert_eq!(running["status"], "running", "{running}");
+    assert_eq!(running["downloadable"], false);
+    bucket
+        .put(&claimed[0].key(), b"PGDMP-dump".to_vec())
+        .await
+        .unwrap();
+    assert!(
+        h.store
+            .finish_postgres_job(node, job, None, Some(10))
+            .await
+            .unwrap()
+    );
+    assert!(
+        !h.store
+            .finish_postgres_job(node, job, None, Some(10))
+            .await
+            .unwrap()
+    );
+    let (_, done) = call(
+        &h.app,
+        "GET",
+        &format!("{one}/jobs/{job}"),
+        Some(&h.admin),
+        None,
+    )
+    .await;
+    assert_eq!(done["status"], "succeeded", "{done}");
+    assert_eq!(done["bytes"], 10);
+    assert_eq!(done["downloadable"], true);
+    assert!(done["expires_at"].is_string());
+    let (status, headers, body) = raw(
+        &h,
+        "GET",
+        &format!("{one}/exports/{job}/download"),
+        Vec::new(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body, b"PGDMP-dump");
+    let disposition = headers[header::CONTENT_DISPOSITION].to_str().unwrap();
+    assert!(
+        disposition.starts_with("attachment; filename=\"shop-production-db-")
+            && disposition.ends_with(".dump\""),
+        "{disposition}"
+    );
+
+    // An import needs the resource name as confirmation; the upload is stored before it is queued.
+    let (status, _, body) = raw(
+        &h,
+        "POST",
+        &format!("{one}/imports?confirm=wrong"),
+        b"SELECT 1;".to_vec(),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        String::from_utf8_lossy(&body)
+    );
+    let (status, _, body) = raw(
+        &h,
+        "POST",
+        &format!("{one}/imports?confirm=db&file_name=backup.sql"),
+        b"CREATE TABLE t (x int);\n".to_vec(),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "{}",
+        String::from_utf8_lossy(&body)
+    );
+    let import: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(import["format"], "sql");
+    assert_eq!(import["bytes"], 24);
+    assert_eq!(import["file_name"], "backup.sql");
+    let id = import["id"].as_str().unwrap();
+    let key = format!("postgres/{workload}/imports/{id}");
+    assert_eq!(
+        bucket.get(&key).await.unwrap().as_deref(),
+        Some(&b"CREATE TABLE t (x int);\n"[..])
+    );
+    let (status, _, _) = raw(
+        &h,
+        "POST",
+        &format!("{one}/imports?confirm=db"),
+        b"PGDMP".to_vec(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let claimed = h.store.claim_postgres_jobs(node, false).await.unwrap();
+    assert!(
+        claimed[0]
+            .script
+            .contains("psql -X -q -v ON_ERROR_STOP=1 -U shop_owner -d opngw_import")
+    );
+    h.store
+        .finish_postgres_job(node, claimed[0].id, Some("syntax error"), Some(0))
+        .await
+        .unwrap();
+
+    // History, newest first; the instance shows its last export and import.
+    let (_, jobs) = call(
+        &h.app,
+        "GET",
+        &format!("{one}/jobs?limit=1"),
+        Some(&h.admin),
+        None,
+    )
+    .await;
+    assert_eq!(jobs["total"], 2, "{jobs}");
+    assert_eq!(jobs["jobs"][0]["kind"], "import");
+    assert_eq!(jobs["jobs"][0]["status"], "failed");
+    assert_eq!(jobs["jobs"][0]["message"], "syntax error");
+    let (_, read) = call(&h.app, "GET", &one, Some(&h.admin), None).await;
+    assert_eq!(read["deployed"], true, "{read}");
+    assert_eq!(read["last_export"]["status"], "succeeded", "{read}");
+    assert_eq!(read["last_import"]["status"], "failed", "{read}");
+
+    // Finished imports' files can go at once, exports' after seven days.
+    let removable = h
+        .store
+        .removable_postgres_files(clock::now())
+        .await
+        .unwrap();
+    assert_eq!(removable.len(), 1);
+    assert_eq!(removable[0].kind, "import");
+    let later = clock::now() + time::Duration::days(8);
+    assert_eq!(
+        h.store.removable_postgres_files(later).await.unwrap().len(),
+        2
+    );
+    h.store
+        .postgres_file_removed(removable[0].id)
+        .await
+        .unwrap();
+    assert_eq!(
+        h.store.removable_postgres_files(later).await.unwrap().len(),
+        1
+    );
+    // Unclaimed and silent jobs fail.
+    let (status, _) = call(
+        &h.app,
+        "POST",
+        &format!("{one}/exports"),
+        Some(&h.admin),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(
+        h.store
+            .fail_stale_postgres_jobs(later, later)
+            .await
+            .unwrap(),
+        1
+    );
+    let (_, audit) = call(
+        &h.app,
+        "GET",
+        &format!("{base}/audit"),
+        Some(&h.admin),
+        None,
+    )
+    .await;
+    let text = audit.to_string();
+    for action in [
+        "application.postgres.export",
+        "application.postgres.export.download",
+        "application.postgres.import",
+    ] {
+        assert!(text.contains(&format!("\"{action}\"")), "{action}: {text}");
+    }
+}

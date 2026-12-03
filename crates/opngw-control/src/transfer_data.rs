@@ -82,7 +82,7 @@ fn vault(state: &AppState) -> Result<&opngw_pki::vault::Vault, TransferError> {
 }
 
 /// A client of a platform backup bucket.
-async fn backup_store(
+pub(crate) async fn backup_store(
     state: &AppState,
     endpoint: &str,
     bucket: BackupBucket,
@@ -303,6 +303,10 @@ pub async fn export(
     for (bucket, prefix) in backup_prefixes(tables) {
         let store = backup_store(state, &endpoint, bucket).await?;
         for object in store.list(&prefix).await.map_err(|e| internal(&e))? {
+            // Exports and imports of PostgreSQL instances (ADR-0080) are not backups.
+            if crate::postgres::job_file(&object) {
+                continue;
+            }
             if !store
                 .get_to_file(&object, &file)
                 .await

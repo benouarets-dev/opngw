@@ -9,7 +9,8 @@ use opngw_core::workload::Assignment;
 use opngw_proto::runner::runner_server::Runner;
 use opngw_proto::runner::{
     BackupTargetRequest, BackupTargetResponse, BuildJob, BuildReport, BuildReportResponse,
-    BuildsRequest, LogAnswer, LogLine, LogQuery, RunnerReport, RunnerReportResponse,
+    BuildsRequest, LogAnswer, LogLine, LogQuery, PostgresJob, PostgresJobReport,
+    PostgresJobReportResponse, PostgresJobsRequest, RunnerReport, RunnerReportResponse,
     SecretsRequest, SecretsResponse, SignedAssignment, WatchRequest,
 };
 use tokio::sync::{mpsc, watch};
@@ -184,6 +185,7 @@ pub struct RunnerService {
     secrets: Option<(Arc<dyn HostingStore>, Arc<opngw_pki::vault::Vault>)>,
     github: Option<(Arc<dyn crate::store::GitHubStore>, crate::github::GitHub)>,
     backup: Option<crate::databases::BackupTarget>,
+    postgres: Option<Arc<dyn crate::store::DatabaseStore>>,
 }
 
 impl RunnerService {
@@ -214,7 +216,15 @@ impl RunnerService {
             secrets: None,
             github: None,
             backup: None,
+            postgres: None,
         }
+    }
+
+    /// Hands runners the exports and imports of the PostgreSQL instances they run (ADR-0080).
+    #[must_use]
+    pub fn with_postgres_jobs(mut self, store: Arc<dyn crate::store::DatabaseStore>) -> Self {
+        self.postgres = Some(store);
+        self
     }
 
     /// Hands runners the bucket of PostgreSQL backups (ADR-0069).
@@ -384,6 +394,90 @@ impl Runner for RunnerService {
     type WatchStream = ReceiverStream<Result<SignedAssignment, Status>>;
     type BuildsStream = ReceiverStream<Result<BuildJob, Status>>;
     type LogsStream = ReceiverStream<Result<LogQuery, Status>>;
+    type PostgresJobsStream = ReceiverStream<Result<PostgresJob, Status>>;
+
+    async fn postgres_jobs(
+        &self,
+        request: Request<PostgresJobsRequest>,
+    ) -> Result<Response<Self::PostgresJobsStream>, Status> {
+        let node = self.authenticate(&request).await?;
+        let store = self.postgres.clone();
+        let mut changed = self.hub.changed.subscribe();
+        let (tx, rx) = mpsc::channel(4);
+        tokio::spawn(async move {
+            // A runner that opens the stream again lost the jobs it had taken.
+            let mut restart = true;
+            loop {
+                let jobs = match &store {
+                    Some(store) => store.claim_postgres_jobs(node.id, restart).await,
+                    None => Ok(Vec::new()),
+                };
+                match jobs {
+                    Ok(jobs) => {
+                        for job in jobs {
+                            tracing::info!(node = %node.name, job = %job.id, kind = job.kind, "PostgreSQL job handed out");
+                            let key = job.key();
+                            let export = job.kind == "export";
+                            let message = PostgresJob {
+                                id: job.id.to_string(),
+                                workload: job.workload_id,
+                                input: if export { String::new() } else { key.clone() },
+                                output: if export { key } else { String::new() },
+                                script: job.script,
+                            };
+                            if tx.send(Ok(message)).await.is_err() {
+                                return;
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        tracing::error!(error = %err, "cannot hand out PostgreSQL jobs");
+                        let _ = tx.send(Err(Status::internal("internal error"))).await;
+                        return;
+                    }
+                }
+                restart = false;
+                tokio::select! {
+                    result = changed.changed() => if result.is_err() { return },
+                    () = tokio::time::sleep(POLL) => {}
+                    () = tx.closed() => return,
+                }
+            }
+        });
+        Ok(Response::new(ReceiverStream::new(rx)))
+    }
+
+    async fn postgres_job_result(
+        &self,
+        request: Request<PostgresJobReport>,
+    ) -> Result<Response<PostgresJobReportResponse>, Status> {
+        let node = self.authenticate(&request).await?;
+        let report = request.into_inner();
+        let id: Uuid = report
+            .id
+            .parse()
+            .map_err(|_| Status::invalid_argument("invalid job id"))?;
+        let store = self
+            .postgres
+            .as_ref()
+            .ok_or_else(|| Status::failed_precondition("PostgreSQL jobs are not configured"))?;
+        let error: String = report.error.chars().take(2048).collect();
+        let error = (!error.is_empty()).then_some(error);
+        let known = store
+            .finish_postgres_job(node.id, id, error.as_deref(), Some(report.output_bytes))
+            .await
+            .map_err(|err| {
+                tracing::error!(error = %err, "cannot store the PostgreSQL job result");
+                Status::internal("internal error")
+            })?;
+        if !known {
+            return Err(Status::not_found(
+                "no running PostgreSQL job with this id on this runner",
+            ));
+        }
+        tracing::info!(node = %node.name, job = %id, ok = error.is_none(), "PostgreSQL job finished");
+        Ok(Response::new(PostgresJobReportResponse {}))
+    }
 
     async fn logs(
         &self,

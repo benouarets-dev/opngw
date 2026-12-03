@@ -28,7 +28,40 @@ service Runner {
   // Where the runner keeps the WAL and base backups of the PostgreSQL instances it runs
   // (ADR-0069); an empty endpoint: no backups. The secret travels only over this call.
   rpc BackupTarget(BackupTargetRequest) returns (BackupTargetResponse);
+  // Exports and imports of PostgreSQL instances this runner runs (ADR-0080): streams the queued
+  // jobs of its workloads now and whenever new ones are queued. A job is handed out once; a
+  // runner that opens the stream again gets the jobs it had taken but not reported.
+  rpc PostgresJobs(PostgresJobsRequest) returns (stream PostgresJob);
+  // Result of a PostgreSQL job.
+  rpc PostgresJobResult(PostgresJobReport) returns (PostgresJobReportResponse);
 }
+
+message PostgresJobsRequest {}
+
+// One command in a running PostgreSQL instance. The runner accepts it only for a workload of its
+// assignment with `postgres_backup`, and only with object keys below `postgres/<workload>/` of the
+// backup bucket (BackupTarget).
+message PostgresJob {
+  string id = 1;
+  string workload = 2;
+  // Object copied into the instance's container as /var/lib/postgresql/opngw-job/input before the
+  // script runs (and removed after it); "" = none.
+  string input = 3;
+  // Object the script's standard output is stored as; "" = the output is discarded.
+  string output = 4;
+  // Run with `sh -c` as `postgres` in the container of replica 0.
+  string script = 5;
+}
+
+message PostgresJobReport {
+  string id = 1;
+  // Empty when the script exited with 0 (and the output was stored).
+  string error = 2;
+  // Size of the stored output.
+  uint64 output_bytes = 3;
+}
+
+message PostgresJobReportResponse {}
 
 message BackupTargetRequest {}
 

@@ -50,8 +50,9 @@ pub struct DatabaseState {
     pub databases: Vec<(HostedDatabase, Vec<Vec<u8>>)>,
 }
 
+/// Includes the exports and imports of PostgreSQL instances ([`super::PostgresJobStore`]).
 #[async_trait]
-pub trait DatabaseStore: Send + Sync + std::fmt::Debug {
+pub trait DatabaseStore: super::PostgresJobStore + Send + Sync + std::fmt::Debug {
     /// A tenant's databases by name whose name contains `query` (any case), and how many match.
     async fn databases(
         &self,

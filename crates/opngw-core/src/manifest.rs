@@ -396,16 +396,13 @@ pub fn postgres_names(application: &str) -> (String, String, String) {
     (base.clone(), format!("{base}_owner"), format!("{base}_app"))
 }
 
-/// The worker component that runs a PostgreSQL resource: the official image of the version
-/// (pinned by the control plane at deployment), data in a volume, and an init script that creates
-/// the owner and application roles on the first start.
-fn postgres_component(
-    application: &str,
-    name: &str,
-    version: &str,
-    (grants, owner_role): (Grants, Owner),
-) -> Component {
-    let (database, owner, app) = postgres_names(application);
+/// The privileges of a PostgreSQL resource's database `database` (ADR-0068): the owner role owns
+/// it and `public`, only the application role may connect besides, and (unless `grants: explicit`)
+/// the application role gets default privileges on what the owner creates. Run as the superuser
+/// in that database, by the init script and before an import fills a new database (ADR-0080).
+#[must_use]
+pub fn postgres_setup(database: &str, application: &str, grants: Grants) -> String {
+    let (_, owner, app) = postgres_names(application);
     let defaults = if grants == Grants::Explicit {
         String::new()
     } else {
@@ -418,6 +415,27 @@ fn postgres_component(
                GRANT EXECUTE ON FUNCTIONS TO {app};\n"
         )
     };
+    format!(
+        "ALTER DATABASE {database} OWNER TO {owner};\n\
+         ALTER SCHEMA public OWNER TO {owner};\n\
+         REVOKE ALL ON DATABASE {database} FROM PUBLIC;\n\
+         GRANT CONNECT ON DATABASE {database} TO {app};\n\
+         GRANT USAGE ON SCHEMA public TO {app};\n\
+         {defaults}"
+    )
+}
+
+/// The worker component that runs a PostgreSQL resource: the official image of the version
+/// (pinned by the control plane at deployment), data in a volume, and an init script that creates
+/// the owner and application roles on the first start.
+fn postgres_component(
+    application: &str,
+    name: &str,
+    version: &str,
+    (grants, owner_role): (Grants, Owner),
+) -> Component {
+    let (database, owner, app) = postgres_names(application);
+    let setup = postgres_setup(&database, application, grants);
     // Also for a database created before: retried until the owner role exists (the init script
     // creates it on the first start) and the server answers on its socket.
     let bypass = if owner_role == Owner::BypassRls {
@@ -435,12 +453,7 @@ fn postgres_component(
            --set owner_password=\"$PG_OWNER_PASSWORD\" --set app_password=\"$PG_APP_PASSWORD\" <<'SQL'\n\
          CREATE ROLE {owner} LOGIN PASSWORD :'owner_password';\n\
          CREATE ROLE {app} LOGIN NOBYPASSRLS PASSWORD :'app_password';\n\
-         ALTER DATABASE {database} OWNER TO {owner};\n\
-         ALTER SCHEMA public OWNER TO {owner};\n\
-         REVOKE ALL ON DATABASE {database} FROM PUBLIC;\n\
-         GRANT CONNECT ON DATABASE {database} TO {app};\n\
-         GRANT USAGE ON SCHEMA public TO {app};\n\
-         {defaults}\
+         {setup}\
          SQL\n\
          INIT\n\
          {bypass}\

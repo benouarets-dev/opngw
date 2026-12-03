@@ -16,6 +16,7 @@ mod hosting;
 mod infrastructure;
 mod nodes;
 mod pki;
+mod postgres_jobs;
 mod privacy;
 mod realm;
 mod realm_attributes;
@@ -34,6 +35,7 @@ pub use applications::{Application, ApplicationStore};
 pub use apps::{AppLogin, AppLoginStore, MAX_APP_LOGINS, PushTarget};
 pub use databases::{AppDatabase, DatabaseState, DatabaseStore, DatabaseToken, HostedDatabase};
 pub use domains::JitMember;
+pub use postgres_jobs::{EXPORT_DAYS as POSTGRES_EXPORT_DAYS, PostgresJob, PostgresJobStore};
 pub use privacy::CredentialErasure;
 pub use realm::{
     Asset, AuthRequest, Grant, LinkKind, RealmKey, RealmLink, RealmPasskey, RealmSession,

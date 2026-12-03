@@ -28,6 +28,7 @@ use uuid::Uuid;
 use webauthn_rs::WebauthnBuilder;
 
 mod apps;
+mod postgres;
 mod realms;
 mod registry;
 mod skills;

@@ -377,7 +377,8 @@ fn sync_service(state: &Arc<AppState>) -> SyncService {
             Arc::clone(&state.signer),
         )
         .with_secrets(Arc::clone(&state.hosting), state.vault.clone())
-        .with_backup(backup_target(state)),
+        .with_backup(backup_target(state))
+        .with_postgres_jobs(Arc::clone(&state.databases)),
     )
     .with_storage(
         crate::storage::StorageService::new(

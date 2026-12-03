@@ -240,6 +240,10 @@ pub const EXCLUDED: &[(&str, &str)] = &[
         "runtime state, recreated by deployments",
     ),
     ("application_postgres_restores", "set by the import itself"),
+    (
+        "postgres_jobs",
+        "exports and imports of this installation; their files are not part of the backups",
+    ),
     ("acme_challenges", "certificate orders in progress"),
     ("realm_sessions", "sign-ins in progress"),
     ("realm_grants", "sign-ins in progress"),

@@ -27,6 +27,7 @@ mod organizations;
 mod pki;
 mod platform;
 mod portal;
+mod postgres;
 mod privacy;
 mod realm_attributes;
 mod realm_federation;
@@ -517,6 +518,8 @@ async fn require_api_version(request: Request, next: Next) -> Response {
         databases::databases, databases::database, databases::create_database,
         databases::delete_database, databases::tokens, databases::create_token,
         databases::delete_token, databases::restore, transfer::export, transfer::import,
+        postgres::list, postgres::read, postgres::jobs, postgres::job, postgres::export,
+        postgres::download, postgres::import,
         pki::certificate_pem, acme::list, acme::create, acme::delete,
         acme::server_info, acme::create_eab_key, acme::delete_eab_key,
         acme::list_dns_providers, acme::create_dns_provider, acme::delete_dns_provider, acme::preview_dns_record,
@@ -546,7 +549,7 @@ async fn require_api_version(request: Request, next: Next) -> Response {
          (name = "firewall", description = "Custom firewall rules and named lists (draft)"),
          (name = "applications", description = "Hosted applications and their manifests"),
          (name = "storage", description = "Object storage buckets and access keys"),
-         (name = "databases", description = "SQLite databases and their tokens"),
+         (name = "databases", description = "SQLite databases and their tokens, managed PostgreSQL instances"),
          (name = "registry", description = "Image registries of the organizations"),
          (name = "logs", description = "Traffic log, retention periods and log export"))
 )]
@@ -1110,6 +1113,7 @@ pub fn router(state: AppStateRef) -> Router {
         .merge(realm_federation::routes())
         .merge(applications::routes())
         .merge(hosting::routes())
+        .merge(postgres::routes())
         .merge(storage::routes())
         .merge(databases::routes())
         .merge(transfer::routes())
