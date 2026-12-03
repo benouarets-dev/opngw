@@ -45,12 +45,67 @@ opngw --tenant staging config export # another tenant for one command (OPNGW_TEN
 
 After `opngw login` the tenant is the one chosen before, else the first you can open.
 
+## Projects: link, deploy, logs, env
+
+Inside the directory of an application (the one with `opngw.yaml`), bind it to the application
+once; the following commands then need no names:
+
+```sh
+opngw link                       # the application of ./opngw.yaml, else chosen from a list
+opngw env ls                     # what the first environment needs, and what is set
+opngw env add SMTP_PASSWORD -e production   # hidden prompt; or pipe the value
+opngw deploy --prod --wait       # stores a changed opngw.yaml, deploys, follows, prints the URLs
+opngw logs --follow --since 1h   # output of every component's containers
+opngw logs --build               # build output of the newest deployment
+opngw env pull                   # variables into .env.local for local development
+opngw unlink
+```
+
+- **`opngw link [--app <name|id>] [--yes]`** writes `.opngw/project.json` (server, tenant id,
+  application id and name) and adds `.opngw/` to `.gitignore` when the directory is in a git
+  repository. Without `--app` it takes the application named in `./opngw.yaml` (asking first on
+  a terminal), else lets you choose from the tenant's applications; when none has that name it
+  offers to create it from `./opngw.yaml` (`--yes` creates it without asking). The link is found
+  from subdirectories too, up to the root of the git repository. The linked tenant wins over the
+  one chosen with `opngw switch`. `opngw unlink` removes the link.
+- **`opngw deploy [--env <name> | --prod] [--image component=ref …] [--wait]`** deploys to the
+  environment given, `production` with `--prod`, else the manifest's first. When `./opngw.yaml`
+  differs from the stored manifest it is stored first (as `opngw app push` does); an application
+  built from a connected repository reads `opngw.yaml` there, so the command only says that the
+  local change has to be pushed. With `--wait` it shows the status, new build output and the
+  containers until the deployment is live, then prints its public addresses. The exit code is 0
+  when it is live and 1 when it fails or is superseded.
+- **`opngw logs [--env …] [--component …] [--follow] [--since 1h] [--tail 200]`** shows the
+  recent output of the containers (read from the runner on request; nothing is stored), oldest
+  first, for all components or one. `--follow` asks again every two seconds and prints only new
+  lines; `--since` takes `30s`, `15m`, `1h` or `2d`. `--build` shows the build output of the
+  environment's newest deployment instead, and with `--follow` follows a running build to its end.
+  Reading logs needs the right to deploy, since output may contain personal data.
+- **`opngw env ls|add|rm|pull [--env …]`** works on the secrets and variables the manifest
+  declares, per environment. `ls` shows variables with their values and secrets only as set,
+  missing, generated or computed. `add NAME` decides from the manifest whether NAME is a variable
+  or a secret; it reads the value from standard input (`printf %s "$VALUE" | opngw env add NAME`)
+  or a prompt that does not echo, never from an argument, so it stays out of the shell history.
+  `rm NAME` removes a secret or a variable's value (its default applies again) and asks first
+  (`--yes` does not). `pull [file]` writes the variables to `.env.local` (mode 0600; `--yes`
+  replaces an existing file). Secret values are write-only in opngw, so the file lists the secrets
+  only as comments to fill in by hand; when there is no variable with a value, nothing is written.
+
+Changes to secrets and variables apply from the next deployment. Every one of these commands takes
+`--app <name|id>` instead of the link (the way to use them in pipelines), `--cwd <dir>` instead
+of the current directory, and `--json` where the output is data (`link`, `deploy`, `logs`,
+`env ls`). Errors name the next step, e.g. "run `opngw login`" or "run `opngw link`".
+
 ## Commands
 
 | Command | What it does |
 |---|---|
 | `opngw config export\|apply` | Declarative configuration of the tenant ([guide](declarative-configuration.md)) |
 | `opngw audit export\|verify` | The tenant's audit log, verified offline |
+| `opngw link\|unlink` | Binds a directory to an application (`.opngw/project.json`) |
+| `opngw deploy` | Deploys the linked application, following it with `--wait` |
+| `opngw logs` | Container output or build output of the linked application |
+| `opngw env ls\|add\|rm\|pull` | Secrets and variables of the linked application per environment |
 | `opngw app validate\|push\|import\|deploy\|secret set` | Applications ([manifest](application-manifest.md), [deployments](deployments.md)) |
 | `opngw registry setup <host>` | Makes opngw the docker CLI's credential helper: `docker push` signs in through the browser ([guide](registry.md)) |
 | `opngw registry repos\|tags <repo>\|delete <repo>@<digest\|tag>` | Repositories and tags of the organization's registry |
@@ -79,7 +134,8 @@ short expiry), which always wins over a stored login:
 export OPNGW_URL=https://console.example.com
 export OPNGW_TOKEN=opngw_pat_…        # a secret of the pipeline
 opngw config apply -f opngw.yaml --deploy
-opngw app deploy shop --image "api=${digest}" --wait
+opngw deploy --app shop --prod --image "api=${digest}" --wait   # exit 1 if it fails
+printf %s "$SMTP_PASSWORD" | opngw env add smtp-password --app shop -e production
 ```
 
 Without `OPNGW_URL` the stored server is used. A management token works only for its own tenant,
@@ -97,5 +153,10 @@ tenant's organization with the `registry:*` scopes.
 | Configuration directory | `--config-dir` | `OPNGW_CONFIG_DIR` |
 
 The tool calls the management API under `/api/v1`, which the console passes on to the control
-plane, so the console's address is all it needs. Device login endpoints: `POST /api/v1/cli/device`,
+plane, so the console's address is all it needs. `link`, `deploy`, `logs` and `env` use the
+console's endpoints of applications (OpenAPI tag `applications`): the application list and
+`GET|PUT /tenants/{tenant}/applications/{id}`, `…/source`, `POST …/deployments`,
+`GET …/deployments[/{deployment}]` (status, builds with the end of their output, containers),
+`GET /tenants/{tenant}/managed-routes` (addresses), `GET …/logs`, `GET …/inputs` and
+`PUT|DELETE …/secrets|variables/{environment}/{name}`. Device login endpoints: `POST /api/v1/cli/device`,
 `POST /api/v1/cli/token`, `POST /api/v1/cli/revoke` (OpenAPI tag `account`).

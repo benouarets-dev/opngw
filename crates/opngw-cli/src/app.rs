@@ -35,7 +35,11 @@ struct Deployment {
 }
 
 /// The id of the tenant's application called `name`, if any.
-async fn find(client: &Client, tenant: &str, name: &str) -> Result<Option<String>, Error> {
+pub(crate) async fn find(
+    client: &Client,
+    tenant: &str,
+    name: &str,
+) -> Result<Option<String>, Error> {
     if name.is_empty()
         || name
             .bytes()
@@ -237,7 +241,7 @@ pub(crate) async fn set_secret(
 }
 
 /// Parses `component=image` pairs.
-fn images(pairs: &[String]) -> Result<BTreeMap<String, String>, Error> {
+pub(crate) fn images(pairs: &[String]) -> Result<BTreeMap<String, String>, Error> {
     pairs
         .iter()
         .map(|pair| {

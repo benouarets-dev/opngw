@@ -90,6 +90,42 @@
     directory is writable, else in `~/.local/bin`, with a hint when that directory is not on
     `PATH`.
 
+## Step 2: link, deploy, logs, env
+
+- **`opngw link`** binds a directory to an application in `.opngw/project.json` (server, tenant
+  id, organization id, application id and name; unknown keys kept; mode 0600). Without `--app`
+  it uses the application named in `./opngw.yaml`, lets the person choose from the tenant's
+  applications, or creates it from `./opngw.yaml`. It adds `.opngw/` to `.gitignore` in a git
+  repository: the link is per person and machine, like Vercel's `.vercel/`. The starters' local
+  gateway (`setup.sh` of the skill `opngw-app`) keeps its files in the same local-only directory;
+  `unlink` removes only `project.json` (and `.opngw/` when it is empty then). The link is looked
+  up from the working directory (`--cwd`) upwards to the root of the git repository. A linked
+  tenant overrides the one chosen with `opngw switch`; a link to another server or (with
+  `OPNGW_TOKEN`) another tenant is refused with the next step. `opngw unlink` removes it.
+- **`opngw deploy`, `logs` and `env`** act on the linked application, or on `--app <name|id>`
+  (pipelines, with `OPNGW_TOKEN`). They use only the endpoints the console uses; no endpoint was
+  added:
+  - `deploy` compares `./opngw.yaml` with the stored manifest and stores it
+    (`PUT …/applications/{id}`) unless the application has a connected repository
+    (`GET …/source`), whose `opngw.yaml` the deployment reads. It starts the deployment
+    (`POST …/deployments`) and with `--wait` polls `GET …/deployments/{id}` every two seconds:
+    status changes, new lines of each build's output tail (the API keeps the end of the output, so
+    the tool prints what follows the last line it showed), and container states. When it is live
+    it prints the addresses from `GET /tenants/{tenant}/managed-routes`. Exit code 1 when it fails
+    or is superseded.
+  - `logs` reads `GET …/logs` per component (the runner's recent output; nothing is stored) and
+    merges it by time. `--follow` polls and prints only lines not shown before; `--since` filters
+    by the lines' times. `--build` prints the build output of the environment's newest
+    deployment (`GET …/deployments`, then the single read), following a running build.
+    A log stream from the runner would make `--follow` immediate; polling suffices for now.
+  - `env ls|add|rm|pull` read `GET …/inputs?environment=` and write
+    `PUT|DELETE …/secrets|variables/{environment}/{name}`; the manifest decides whether a name is
+    a secret or a variable. `add` takes the value only from standard input or a prompt without
+    echo, never from an argument. Secret values are write-only, so `pull` writes only variables
+    (value, else default) to `.env.local` and lists the secrets as comments.
+- `--json` prints data (`link`, `deploy`, `logs`, `env ls`). Errors name the next step
+  (`opngw login`, `opngw link`, `opngw deploy`).
+
 ## Consequences
 
 - People sign in once in the browser; `docker push` to a configured registry opens the browser
@@ -98,4 +134,4 @@
   the console or expires, like an app session. Device binding is left for later (ADR-0078).
 - At most 50 logins per person cover CLI and docker together (ADR-0077).
 - Step 2 builds on the same login: `opngw link` (bind a directory to an application),
-  `opngw deploy`, `opngw logs` and `opngw env`.
+  `opngw deploy`, `opngw logs` and `opngw env`, on the existing application endpoints.

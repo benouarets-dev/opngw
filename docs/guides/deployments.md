@@ -38,7 +38,10 @@ export OPNGW_URL=https://api.example.com OPNGW_TOKEN=opngw_pat_…
 opngw app push -f opngw.yaml      # creates the application or replaces its manifest
 ```
 
-Or **Hosting → Applications → Import opngw.yaml** in the console.
+Or **Hosting → Applications → Import opngw.yaml** in the console. From the application's
+directory, `opngw link` once and then `opngw deploy --wait` store a changed `opngw.yaml` and
+deploy in one step; `opngw env add` sets secrets and `opngw logs` shows the output
+([cli.md](cli.md)).
 
 ## 2. Provide what the manifest asks for
 

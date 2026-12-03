@@ -12,6 +12,15 @@
 //! opngw registry delete shop/api@sha256:…
 //! opngw logout
 //!
+//! opngw link                                     # bind this directory to an application
+//! opngw env ls
+//! opngw env add SMTP_PASSWORD --env production   # value from stdin or a hidden prompt
+//! opngw env pull                                 # variables into .env.local
+//! opngw deploy --prod --wait                     # pushes a changed opngw.yaml first
+//! opngw logs --follow --since 1h
+//! opngw logs --build
+//! opngw unlink
+//!
 //! export OPNGW_URL=https://console.example.com OPNGW_TOKEN=opngw_pat_…   # pipelines
 //! opngw config export -o opngw.yaml
 //! opngw config apply -f opngw.yaml --dry-run
@@ -28,12 +37,20 @@
 
 mod app;
 pub mod client;
+#[cfg(test)]
+mod command_tests;
 pub mod credential_helper;
+mod deploy;
 mod device;
+mod env;
 mod login;
+mod logs;
 pub mod node;
 mod profile;
+mod project;
 mod registry;
+#[cfg(test)]
+mod testing;
 
 use std::ffi::OsString;
 use std::io::{IsTerminal, Write};
@@ -93,6 +110,9 @@ struct Cli {
     /// Directory of opngw's own configuration (default `~/.config/opngw`).
     #[arg(long, env = "OPNGW_CONFIG_DIR", global = true, hide = true)]
     config_dir: Option<PathBuf>,
+    /// Directory to act on instead of the current one (`link`, `deploy`, `logs`, `env`).
+    #[arg(long, global = true)]
+    cwd: Option<PathBuf>,
     #[command(subcommand)]
     command: Command,
 }
@@ -126,6 +146,129 @@ enum Command {
     /// Image registry of the organization (ADR-0077): docker sign-in, repositories and tags.
     #[command(subcommand)]
     Registry(RegistryCommand),
+    /// Bind this directory to an application (`.opngw/project.json`); `deploy`, `logs` and `env`
+    /// then act on it.
+    Link {
+        /// Application name or id; else the one named in `./opngw.yaml`, or chosen from a list.
+        #[arg(long)]
+        app: Option<String>,
+        /// Do not ask: link the application of `./opngw.yaml`, creating it if needed.
+        #[arg(long, short)]
+        yes: bool,
+        /// Print the link as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Remove the link of this directory.
+    Unlink,
+    /// Deploy the linked application; a changed `./opngw.yaml` is stored first.
+    Deploy {
+        /// Application name or id instead of the link.
+        #[arg(long)]
+        app: Option<String>,
+        /// Environment from the manifest (default: its first).
+        #[arg(long = "env", short = 'e', visible_alias = "environment")]
+        environment: Option<String>,
+        /// Deploy to the environment `production`.
+        #[arg(long, conflicts_with = "environment")]
+        prod: bool,
+        /// Image of a component as `component=registry/name@sha256:…`; repeat per component.
+        #[arg(long = "image")]
+        images: Vec<String>,
+        /// Follow the deployment until it is live and print its addresses (exit 1 if it fails).
+        #[arg(long)]
+        wait: bool,
+        /// Print the result as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Output of the linked application's containers, or the build output of its newest
+    /// deployment.
+    Logs {
+        /// Application name or id instead of the link.
+        #[arg(long)]
+        app: Option<String>,
+        /// Environment from the manifest (default: its first).
+        #[arg(long = "env", short = 'e', visible_alias = "environment")]
+        environment: Option<String>,
+        /// Only this component (default: all).
+        #[arg(long, short)]
+        component: Option<String>,
+        /// Keep showing new lines (a running build until it ends).
+        #[arg(long, short)]
+        follow: bool,
+        /// Only lines newer than this, e.g. `30s`, `15m`, `1h`, `2d`.
+        #[arg(long)]
+        since: Option<String>,
+        /// Build output of the environment's newest deployment.
+        #[arg(long)]
+        build: bool,
+        /// Lines per container to read (at most 1000).
+        #[arg(long, default_value_t = 200)]
+        tail: u32,
+        /// One JSON object per line.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Secrets and variables of the linked application, per environment.
+    #[command(subcommand)]
+    Env(EnvCommand),
+}
+
+/// Which application and environment `opngw env` acts on.
+#[derive(Debug, clap::Args)]
+pub(crate) struct EnvScope {
+    /// Application name or id instead of the link.
+    #[arg(long)]
+    app: Option<String>,
+    /// Environment from the manifest (default: its first).
+    #[arg(long = "env", short = 'e', visible_alias = "environment")]
+    environment: Option<String>,
+}
+
+#[derive(Debug, Subcommand)]
+pub(crate) enum EnvCommand {
+    /// List the secrets and variables the environment needs, and which are set (no secret
+    /// values).
+    #[command(visible_alias = "list")]
+    Ls {
+        #[command(flatten)]
+        scope: EnvScope,
+        /// Print the API's answer as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Set a secret or variable; the value comes from standard input or a hidden prompt, never
+    /// from an argument.
+    Add {
+        /// Name from the manifest.
+        name: String,
+        #[command(flatten)]
+        scope: EnvScope,
+    },
+    /// Remove a secret, or a variable's value (its default applies again).
+    #[command(visible_alias = "remove")]
+    Rm {
+        /// Name from the manifest.
+        name: String,
+        #[command(flatten)]
+        scope: EnvScope,
+        /// Do not ask.
+        #[arg(long, short)]
+        yes: bool,
+    },
+    /// Write the environment's variables to a dotenv file for local development (secret values
+    /// are write-only and not included).
+    Pull {
+        /// File to write.
+        #[arg(default_value = ".env.local")]
+        file: PathBuf,
+        #[command(flatten)]
+        scope: EnvScope,
+        /// Replace an existing file without asking.
+        #[arg(long, short)]
+        yes: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -385,6 +528,13 @@ where
     if let Command::App(AppCommand::Validate { file }) = &cli.command {
         return validate_manifest(file, out);
     }
+    let cwd = match cli.cwd {
+        Some(cwd) => cwd,
+        None => std::env::current_dir().map_err(|e| Error::Io("current directory".into(), e))?,
+    };
+    if let Command::Unlink = &cli.command {
+        return project::unlink(&cwd, out);
+    }
     let dir = profile::dir(cli.config_dir.as_deref())?;
     let options = login::Options {
         url: cli.url,
@@ -406,6 +556,18 @@ where
             return login::switch(&options, &dir, &mut stdin.lock(), out).await;
         }
         Command::Registry(command) => return run_registry(command, &options, &dir, out).await,
+        project @ (Command::Link { .. }
+        | Command::Deploy { .. }
+        | Command::Logs { .. }
+        | Command::Env(_)) => {
+            // Locked only on a terminal: `env add` reads a piped value from standard input.
+            let stdin = std::io::stdin();
+            let mut lock = stdin.is_terminal().then(|| stdin.lock());
+            let mut prompt = project::Prompt {
+                input: lock.as_mut().map(|l| l as &mut dyn std::io::BufRead),
+            };
+            return run_project(project, &options, (&dir, &cwd), &mut prompt, out).await;
+        }
         other => other,
     };
     let connection = login::connect(&options, &dir).await?;
@@ -446,6 +608,96 @@ where
         }
     }
     Ok(())
+}
+
+/// `link`, `deploy`, `logs` and `env`: commands on one application.
+async fn run_project(
+    command: Command,
+    options: &login::Options,
+    (dir, cwd): (&Path, &Path),
+    prompt: &mut project::Prompt<'_>,
+    out: &mut dyn Write,
+) -> Result<(), Error> {
+    match command {
+        Command::Link { app, yes, json } => {
+            project::link(options, dir, cwd, (app.as_deref(), yes, json), prompt, out).await
+        }
+        Command::Deploy {
+            app,
+            environment,
+            prod,
+            images,
+            wait,
+            json,
+        } => {
+            let target = project::target(options, dir, cwd, app.as_deref()).await?;
+            let request = deploy::Request {
+                environment: environment.as_deref(),
+                prod,
+                images: &images,
+                wait,
+                json,
+            };
+            deploy::deploy(target, &request, out).await
+        }
+        Command::Logs {
+            app,
+            environment,
+            component,
+            follow,
+            since,
+            build,
+            tail,
+            json,
+        } => {
+            let target = project::target(options, dir, cwd, app.as_deref()).await?;
+            let request = logs::Request {
+                environment: environment.as_deref(),
+                component: component.as_deref(),
+                follow,
+                since: since.as_deref(),
+                build,
+                tail,
+                json,
+            };
+            logs::logs(&target, &request, out).await
+        }
+        Command::Env(command) => {
+            let scope = match &command {
+                EnvCommand::Ls { scope, .. }
+                | EnvCommand::Add { scope, .. }
+                | EnvCommand::Rm { scope, .. }
+                | EnvCommand::Pull { scope, .. } => scope,
+            };
+            let target = project::target(options, dir, cwd, scope.app.as_deref()).await?;
+            let environment = scope.environment.as_deref();
+            match &command {
+                EnvCommand::Ls { json, .. } => env::list(&target, environment, *json, out).await,
+                EnvCommand::Add { name, .. } => {
+                    let terminal = prompt.interactive();
+                    env::add(
+                        &target,
+                        (name, environment),
+                        || env::read_value(name, terminal),
+                        out,
+                    )
+                    .await
+                }
+                EnvCommand::Rm { name, yes, .. } => {
+                    env::remove(&target, (name, environment, *yes), prompt, out).await
+                }
+                EnvCommand::Pull { file, yes, .. } => {
+                    let file = if file.is_absolute() {
+                        file.clone()
+                    } else {
+                        cwd.join(file)
+                    };
+                    env::pull(&target, (&file, environment, *yes), prompt, out).await
+                }
+            }
+        }
+        _ => unreachable!("not a project command"),
+    }
 }
 
 async fn run_registry(

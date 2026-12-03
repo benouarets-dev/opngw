@@ -79,6 +79,9 @@ opngw config apply -f opngw.yaml --deploy
 
 See [declarative-configuration.md](declarative-configuration.md).
 
+For a hosted application, bind its directory once and work from there: `opngw link`,
+`opngw env ls|add|pull`, `opngw deploy --wait` and `opngw logs --follow` ([cli.md](cli.md)).
+
 ## 6. Observability, audit, and GDPR
 
 - **Live view** (**Overview → Live**): real-time requests/second, latency percentiles, busiest
