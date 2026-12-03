@@ -179,10 +179,18 @@ jobs:
           - { name: platform, kind: web, source: opngw-platform }
           - { name: login, kind: web, source: opngw-login }
           - { name: updater, kind: updater, source: opngw }
+          # workerd for isolate hosts (ADR-0086): the agent's Dockerfile, target workerd.
+          - { name: workerd, kind: workerd, source: opngw-agent }
     steps:
       - uses: actions/checkout@v4
         with:
           ref: ${{ env.TAG }}
+      - uses: actions/checkout@v4
+        if: matrix.kind == 'workerd'
+        with:
+          repository: benouarets-dev/opngw-agent
+          ref: ${{ needs.plan.outputs.agent }}
+          path: agent
       - uses: actions/download-artifact@v4
         if: matrix.kind == 'rust'
         with:
@@ -224,7 +232,30 @@ jobs:
           exit 1
       # Only COPY steps (except the updater): both platforms build without emulation. The
       # annotation on the index links the package to its repository.
+      # workerd's release binary (Apache-2.0), pinned by version and SHA-256 in the agent's
+      # Dockerfile; downloaded on the build platform, so no emulation.
       - uses: docker/build-push-action@v6
+        if: matrix.kind == 'workerd'
+        with:
+          context: agent
+          file: agent/Dockerfile
+          target: workerd
+          platforms: linux/amd64,linux/arm64
+          push: true
+          provenance: mode=max
+          sbom: true
+          tags: |
+            ${{ env.REGISTRY }}/workerd:${{ needs.plan.outputs.version }}
+            ${{ env.REGISTRY }}/workerd:${{ needs.plan.outputs.channel_tag }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/benouarets-dev/opngw-agent
+            org.opencontainers.image.licenses=Apache-2.0
+            org.opencontainers.image.version=${{ needs.plan.outputs.version }}
+          annotations: |
+            index,manifest:org.opencontainers.image.source=https://github.com/benouarets-dev/opngw-agent
+            index,manifest:org.opencontainers.image.licenses=Apache-2.0
+      - uses: docker/build-push-action@v6
+        if: matrix.kind != 'workerd'
         with:
           context: ${{ matrix.kind == 'updater' && 'deploy/updater' || 'stage' }}
           file: ${{ matrix.kind == 'updater' && 'deploy/updater/Dockerfile' || (matrix.kind == 'rust' && 'deploy/docker/release.Dockerfile' || 'deploy/docker/web-release.Dockerfile') }}
@@ -284,7 +315,7 @@ jobs:
             opngw-console ${{ needs.plan.outputs.console }}, opngw-platform
             ${{ needs.plan.outputs.platform }}, opngw-login ${{ needs.plan.outputs.login }}.
         run: |
-          notes="Images: \`$REGISTRY/{control,gateway,edge,agent,console,platform,login,updater}:$VERSION\` (linux/amd64, linux/arm64).
+          notes="Images: \`$REGISTRY/{control,gateway,edge,agent,console,platform,login,updater,workerd}:$VERSION\` (linux/amd64, linux/arm64).
           $REFS
 
           Install or update on a server:

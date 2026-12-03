@@ -738,14 +738,44 @@ fn prepare_error(error: crate::hosting::PrepareError) -> ApiError {
 }
 
 /// The runner of an environment: the live deployment's, else an approved runner with the
-/// fewest workloads.
-async fn runner(state: &AppStateRef, app: Uuid, environment: &str) -> ApiResult<Uuid> {
+/// fewest workloads. With `isolates`, only a runner that hosts them (ADR-0086).
+async fn runner(
+    state: &AppStateRef,
+    app: Uuid,
+    environment: &str,
+    isolates: bool,
+) -> ApiResult<Uuid> {
+    let without_isolates = || {
+        ApiError::new(
+            StatusCode::CONFLICT,
+            "no_isolate_runner",
+            format!(
+                "isolate components need a runner from agent {ISOLATE_RUNNER} on; update the runner"
+            ),
+        )
+    };
     if let Some(live) = state.hosting.live_app_deployment(app, environment).await? {
+        if isolates {
+            let node = state
+                .config
+                .nodes()
+                .await?
+                .into_iter()
+                .find(|n| n.id == live.node_id);
+            if !node.is_some_and(|n| hosts_isolates(n.software_version.as_deref())) {
+                return Err(without_isolates());
+            }
+        }
         return Ok(live.node_id);
     }
     let mut best: Option<(usize, Uuid)> = None;
+    let mut skipped = false;
     for node in state.config.nodes().await? {
         if node.role != NodeRole::Runner || !node.approved {
+            continue;
+        }
+        if isolates && !hosts_isolates(node.software_version.as_deref()) {
+            skipped = true;
             continue;
         }
         let load = state.runners.assignment(node.id).await?.1.len();
@@ -754,12 +784,32 @@ async fn runner(state: &AppStateRef, app: Uuid, environment: &str) -> ApiResult<
         }
     }
     best.map(|(_, id)| id).ok_or_else(|| {
+        if skipped {
+            return without_isolates();
+        }
         ApiError::new(
             StatusCode::CONFLICT,
             "no_runner",
             "no approved runner node; join one with a runner setup key",
         )
     })
+}
+
+/// The first agent release whose runner hosts isolates (ADR-0086).
+const ISOLATE_RUNNER: &str = "0.1.5";
+
+/// Whether a runner of this software version hosts isolates.
+fn hosts_isolates(version: Option<&str>) -> bool {
+    let parse = |v: &str| -> Option<(u64, u64, u64)> {
+        let core = v.trim().trim_start_matches('v');
+        let core = core.split(['-', '+']).next()?;
+        let mut parts = core.split('.').map(|p| p.parse::<u64>().ok());
+        Some((parts.next()??, parts.next()??, parts.next()??))
+    };
+    match (version.and_then(parse), parse(ISOLATE_RUNNER)) {
+        (Some(have), Some(need)) => have >= need,
+        _ => false,
+    }
 }
 
 /// Validates and stores a deployment; the driver rolls it out.
@@ -901,7 +951,11 @@ async fn start(
         .filter(|s| s.environment == input.environment)
         .map(|s| (s.name, s.updated_at))
         .collect();
-    let node_id = runner(state, app.id, &input.environment).await?;
+    let isolates = manifest
+        .components
+        .iter()
+        .any(|c| c.kind == opngw_core::manifest::ComponentKind::Isolate);
+    let node_id = runner(state, app.id, &input.environment, isolates).await?;
     let now = crate::clock::now();
     let id = Uuid::now_v7();
     let builds = if unbuilt.is_empty() {
@@ -2000,4 +2054,19 @@ pub async fn managed_routes(
     }
     list.sort_by(|a, b| (&a.host, &a.prefix).cmp(&(&b.host, &b.prefix)));
     Ok(Json(list))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::hosts_isolates;
+
+    #[test]
+    fn isolates_need_a_recent_runner() {
+        assert!(hosts_isolates(Some("0.1.5")));
+        assert!(hosts_isolates(Some("0.2.0")));
+        assert!(hosts_isolates(Some("v0.1.6-beta.1")));
+        assert!(!hosts_isolates(Some("0.1.4")));
+        assert!(!hosts_isolates(Some("unknown")));
+        assert!(!hosts_isolates(None));
+    }
 }

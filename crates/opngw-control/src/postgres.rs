@@ -235,6 +235,7 @@ pub fn standalone_workload(
         network: workload_id.clone(),
         postgres_backup: true,
         postgres_restore: None,
+        isolate: None,
         id: workload_id,
     }
 }

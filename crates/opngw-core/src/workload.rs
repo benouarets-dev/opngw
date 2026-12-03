@@ -87,6 +87,11 @@ pub struct Workload {
     /// from the backups before it creates the container, once per id (ADR-0070).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub postgres_restore: Option<PostgresRestore>,
+    /// An isolate in workerd instead of a container (ADR-0086): the image carries the bundle in
+    /// `/worker`. Stays the last field: runners on an older core take it out before parsing and
+    /// compute the fingerprint with it appended.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub isolate: Option<crate::manifest::Isolate>,
 }
 
 /// A point-in-time restore of a PostgreSQL instance.
@@ -183,6 +188,37 @@ pub fn repository(image: &str) -> String {
     }
 }
 
+/// An isolate runs its bundle in workerd: no port, command, volumes or readiness check of its
+/// own, one instance per runner.
+fn check_isolate(workload: &Workload, isolate: &crate::manifest::Isolate) -> Result<(), String> {
+    if workload.kind != WorkloadKind::Service
+        || workload.replicas != 1
+        || workload.port.is_some()
+        || !workload.command.is_empty()
+        || !workload.volumes.is_empty()
+        || workload.health.is_some()
+        || workload.postgres_backup
+    {
+        return Err("an isolate has one instance and no port, command, volumes or check".into());
+    }
+    let main = &isolate.main;
+    if main.is_empty()
+        || main.starts_with('/')
+        || main
+            .split('/')
+            .any(|p| p.is_empty() || p == "." || p == "..")
+        || !std::path::Path::new(main)
+            .extension()
+            .is_some_and(|e| e == "js" || e == "mjs")
+    {
+        return Err(format!("invalid isolate main module {main:?}"));
+    }
+    if !crate::manifest::compatibility_date(&isolate.compatibility_date) {
+        return Err("invalid isolate compatibility date".into());
+    }
+    Ok(())
+}
+
 impl Workload {
     /// Checks the workload before anything runs (the runner trusts nothing it did not check).
     ///
@@ -213,7 +249,9 @@ impl Workload {
         if self.kind == WorkloadKind::Release && (self.replicas != 1 || self.publish) {
             return Err("a release runs once and is not published".into());
         }
-        if self.publish && self.port.is_none_or(|p| p == 0) {
+        if let Some(isolate) = &self.isolate {
+            check_isolate(self, isolate)?;
+        } else if self.publish && self.port.is_none_or(|p| p == 0) {
             return Err("a published workload needs a port".into());
         }
         if self.health.is_some() && !self.publish {

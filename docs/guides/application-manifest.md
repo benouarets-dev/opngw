@@ -155,8 +155,11 @@ export default {
   the tenant's other isolates on that runner until the runner replaces the process.
 - Isolates sleep with their environment like routed APIs ([Scale to zero](#scale-to-zero)); waking
   one takes milliseconds plus the gateway's round trip.
-- Status: the manifest accepts isolates; deploying them comes with the runner support (agent
-  release after 0.1.5). Until then a deployment with an isolate is refused.
+- Runners: an environment with isolates goes to a runner from agent 0.1.5 on that was started
+  with `--workerd-image` (and `--bindings-volume` for bindings); otherwise the deployment is
+  refused (`no_isolate_runner`) or the isolates report why they can't run. One workerd process
+  per tenant and runner; a request that runs away for 10 s gets the process replaced.
+- `opngw logs` shows an isolate's `console.log` lines and uncaught exceptions.
 
 Presets and their default ports: `nextjs` 3000, `astro` 4321, `vinext` 3000, `angular` 4000,
 `static` 8080 (applications); `go` 8080, `fastapi` 8000, `hono` 3000, `express` 3000 (APIs);

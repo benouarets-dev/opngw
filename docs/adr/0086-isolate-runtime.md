@@ -122,9 +122,10 @@ the container before it starts (Docker's archive API; root-owned, read-only for 
 ### Bindings in `env`
 
 - **One socket per environment.** The bindings proxy (ADR-0083) also listens on
-  `/run/opngw-bindings/<tenant>/<network>.sock` for every environment with isolates; the proxy and
-  the isolate hosts share this directory as a Docker volume, and a host mounts only its tenant's
-  subdirectory, read-only. The proxy knows the caller by the socket a connection arrives on, as it
+  `sockets/<tenant>/<network>.sock` in its directory (the bindings volume) for every environment
+  of its binding set, including environments with isolates only; a host mounts only its tenant's
+  subdirectory, read-only, at `/run/opngw-bindings`. Sockets are mode 0666 (the hosts run as
+  another user); only the SDK endpoint answers on them, not the native protocols. The proxy knows the caller by the socket a connection arrives on, as it
   knows a container by its network. The socket speaks the SDK endpoint (bindings RPC v1).
 - In the config, each environment gets an external service `unix:…/<network>.sock`; workers'
   own outbound traffic cannot reach Unix sockets or private addresses, only this service binding.
@@ -168,17 +169,24 @@ per isolate (replicas as placement) come with multi-runner placement.
 
 ### Runner and control plane versions
 
-- Runners announce `isolates` in their watch request (`features`); the control plane places
-  isolate workloads only on such runners and refuses a deployment with isolates when none
-  exists. An assignment for an older runner never carries the new fields, so its strict parsing
-  keeps working.
-- The workload carries the isolate's settings (`isolate`: main module, compatibility date and
-  flags); the image is the bundle.
+- The control plane places environments with isolates only on runners whose reported software
+  version is at least the first agent release with isolate hosts (0.1.5) and refuses the
+  deployment otherwise; an assignment for an older runner never carries the new field, so its
+  strict parsing keeps working. (A feature list in the watch request would be cleaner; the
+  agent can send one once it moves to an opngw tag whose protocol has it.)
+- The workload carries the isolate's settings as its last field (`isolate`: main module,
+  compatibility date and flags); the image is the bundle. Until the agent depends on an opngw
+  tag that knows the field, it takes the settings out of the assignment before parsing and
+  computes the control plane's fingerprint with them appended.
+- A runner hosts isolates only with `--workerd-image` (and `--bindings-volume` for bindings);
+  without them it reports the isolates as failed with the reason.
 
 ### Logs and metrics
 
-- `console.log` and uncaught errors are JSON lines on the host's stdout with the worker's name;
-  the runner splits them per workload for `opngw logs` and the console.
+- `console.log` and uncaught errors are JSON lines on the host's stdout (workerd's structured
+  logging). workerd does not name the worker in them; a tail worker per host that adds the
+  name, so the runner can split the lines per workload for `opngw logs`, is the next step (until
+  then the host's log is not attached to the workloads).
 - Per isolate, the gateway's metrics apply (requests, status codes, latency per route and pool).
   Per host, the runner reports memory, CPU, generation, restarts and watchdog replacements.
 

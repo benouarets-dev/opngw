@@ -467,6 +467,10 @@ pub fn images(
     }
 }
 
+/// Memory and CPU budget of an isolate without `resources` (ADR-0086).
+const ISOLATE_MEMORY: u64 = 128 << 20;
+const ISOLATE_CPU_MILLIS: u32 = 100;
+
 /// Ready images by component, and the components that still need a build.
 pub type ImagePlan = (BTreeMap<String, String>, Vec<String>);
 
@@ -611,14 +615,6 @@ pub fn workloads(
             ));
             continue;
         }
-        if component.kind == ComponentKind::Isolate {
-            // Runners host isolates in workerd from a later step of ADR-0086 on.
-            problems.push(format!(
-                "components.{}: isolates cannot be deployed yet",
-                component.name
-            ));
-            continue;
-        }
         let Some(image) = images.get(&component.name) else {
             problems.push(format!("images.{}: missing", component.name));
             continue;
@@ -713,7 +709,20 @@ pub fn workloads(
             network: network.clone(),
             postgres_backup: component.postgres,
             postgres_restore: None,
+            isolate: None,
         };
+        if let Some(isolate) = &component.isolate {
+            // An isolate in the tenant's workerd host (ADR-0086): its budget is the default
+            // isolate's unless the manifest sets one.
+            services.push(Workload {
+                publish: !component.routes.is_empty(),
+                memory_bytes: Some(resources.memory_bytes.unwrap_or(ISOLATE_MEMORY)),
+                cpu_millis: Some(resources.cpu_millis.unwrap_or(ISOLATE_CPU_MILLIS)),
+                isolate: Some(isolate.clone()),
+                ..base
+            });
+            continue;
+        }
         if let Some(release) = &component.release {
             releases.push(Workload {
                 id: label(&[&app, environment, &component.name, "release"]),
@@ -1642,6 +1651,69 @@ environments:
 
     fn digest(c: char) -> String {
         format!("@sha256:{}", c.to_string().repeat(64))
+    }
+
+    /// Isolates become workloads with their settings, no port and the default budget
+    /// (ADR-0086).
+    #[test]
+    fn isolates_become_isolate_workloads() {
+        let manifest = opngw_core::manifest::parse(
+            r"
+version: 1
+name: edge
+components:
+  edge:
+    kind: isolate
+    build: { context: ., dockerfile: Dockerfile }
+    isolate: { main: dist/index.js, compatibility_date: 2026-11-01 }
+    env: { GREETING: hi }
+    routes:
+      - { host: edge.example.com, access: { public: true } }
+  web:
+    kind: application
+    image: ghcr.io/acme/web@sha256:0115267ab5a509022df9319c77be365cef335adb71556c75f60f5360ee247e71
+    port: 3000
+environments:
+  production: {}
+",
+        )
+        .unwrap_or_else(|e| panic!("{e:?}"));
+        let images = BTreeMap::from([
+            (
+                "edge".to_owned(),
+                format!("ghcr.io/acme/edge{}", digest('c')),
+            ),
+            ("web".to_owned(), format!("ghcr.io/acme/web{}", digest('d'))),
+        ]);
+        let (releases, services) = workloads(
+            Uuid::now_v7(),
+            Uuid::now_v7(),
+            &manifest,
+            "production",
+            &images,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        assert_eq!(releases, Vec::new());
+        let edge = services.iter().find(|w| w.component == "edge").unwrap();
+        let isolate = edge.isolate.as_ref().unwrap();
+        assert_eq!(isolate.main, "dist/index.js");
+        assert_eq!(edge.port, None);
+        assert!(edge.publish);
+        assert_eq!(edge.memory_bytes, Some(128 << 20));
+        assert_eq!(edge.cpu_millis, Some(100));
+        assert_eq!(edge.env["GREETING"], "hi");
+        let web = services.iter().find(|w| w.component == "web").unwrap();
+        assert_eq!(web.isolate, None);
+        // The settings are the workload's last field: older runners rely on it.
+        let json = serde_json::to_string(edge).unwrap();
+        assert!(
+            json.ends_with(
+                r#","isolate":{"main":"dist/index.js","compatibility_date":"2026-11-01"}}"#
+            ),
+            "{json}"
+        );
     }
 
     #[test]
