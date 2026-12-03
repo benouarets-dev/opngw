@@ -1850,13 +1850,10 @@ async fn firewall_rules_are_deployed_and_enforced() {
         "a rule uses the list"
     );
 
-    // Only the draft changed: nothing is enforced until the deployment.
+    // Firewall changes go live on save (ADR-0082): nothing stays in the draft.
     let (_, changes) = call(app, session, "GET", &format!("{base}/changes"), None).await;
-    assert_eq!(changes["rules"]["added"], 4, "{changes}");
-    assert_eq!(changes["lists"]["added"], 1, "{changes}");
-    assert_eq!(get(&gw, "/fw/x?evil=1").await.0, StatusCode::OK);
-    let (status, deployed) = call(app, session, "POST", &format!("{base}/deployments"), None).await;
-    assert_eq!(status, StatusCode::CREATED, "{deployed}");
+    assert_eq!(changes["rules"]["added"], 0, "{changes}");
+    assert_eq!(changes["lists"]["added"], 0, "{changes}");
 
     let deadline = Instant::now() + Duration::from_secs(10);
     while get(&gw, "/fw/x").await.1 != "fw /fw/x tier=fw" {
@@ -1872,7 +1869,7 @@ async fn firewall_rules_are_deployed_and_enforced() {
         "client is in $office"
     );
 
-    // Changing the list (and deploying) blocks the admin path for this client.
+    // Changing the list (live on save) blocks the admin path for this client.
     let (status, _) = call(
         app,
         session,
@@ -1882,7 +1879,6 @@ async fn firewall_rules_are_deployed_and_enforced() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    call(app, session, "POST", &format!("{base}/deployments"), None).await;
     let deadline = Instant::now() + Duration::from_secs(10);
     while get(&gw, "/fw/admin/users").await.0 != StatusCode::FORBIDDEN {
         assert!(Instant::now() < deadline, "list change not active");
@@ -2685,9 +2681,9 @@ async fn managed_rules_block_attacks_and_honor_exceptions() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
+    // Live on save (ADR-0082): nothing stays in the draft.
     let (_, changes) = call(app, session, "GET", &format!("{base}/changes"), None).await;
-    assert_eq!(changes["waf"]["changed"], 1, "{changes}");
-    call(app, session, "POST", &format!("{base}/deployments"), None).await;
+    assert_eq!(changes["waf"]["changed"], 0, "{changes}");
 
     let deadline = Instant::now() + Duration::from_secs(10);
     while get(&gw, sqli).await.0 != StatusCode::FORBIDDEN {
@@ -7325,7 +7321,8 @@ async fn firewall_simulation_replays_live_gateway_traffic_samples() {
     let (status, _) = get_with(&gw, "/orders/empty-ua", &[("user-agent", "")]).await;
     assert_eq!(status, StatusCode::OK);
 
-    // Draft a new custom block rule and a route CRS block rule WITHOUT deploying them.
+    // A new custom block rule goes live at once (ADR-0082); the route's CRS block rule stays a
+    // draft.
     let (status, _) = call(
         app,
         session,
@@ -7384,9 +7381,10 @@ async fn firewall_simulation_replays_live_gateway_traffic_samples() {
 
     assert_eq!(sim["sample_source"], "live");
     assert_eq!(sim["partial_gateways"], 0);
-    assert_eq!(sim["baseline"]["blocked"], 0);
+    // The admin rule is already deployed; only the CRS block is new.
+    assert_eq!(sim["baseline"]["blocked"], 1, "{sim}");
     assert_eq!(sim["candidate"]["blocked"], 2, "{sim}");
-    assert_eq!(sim["diff"]["newly_blocked"], 2, "{sim}");
+    assert_eq!(sim["diff"]["newly_blocked"], 1, "{sim}");
 
     // Confirm sensitive headers were never captured into the gateway sampler.
     let (status, secret_sim) = call(
@@ -7408,9 +7406,19 @@ async fn firewall_simulation_replays_live_gateway_traffic_samples() {
     assert!(secret_sim["candidate"]["total"].as_u64().unwrap() >= 4);
     assert_eq!(secret_sim["candidate"]["blocked"], 0);
 
-    // Live gateway is still unaffected because the draft was not deployed.
+    // The admin rule is live (ADR-0082); the route's CRS block is still a draft.
     assert_eq!(
-        get_with(&gw, "/orders/admin/still-open", &[("user-agent", "")])
+        get_with(
+            &gw,
+            "/orders/admin/now-closed",
+            &[("user-agent", "Mozilla/5.0")]
+        )
+        .await
+        .0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        get_with(&gw, "/orders/still-open", &[("user-agent", "")])
             .await
             .0,
         StatusCode::OK
