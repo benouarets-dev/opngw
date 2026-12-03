@@ -881,9 +881,6 @@ async fn organization_images(
         return Ok(Ok(images));
     };
     let org = match state.store.tenant(tenant).await? {
-    let documents = super::environments::openapi_documents(state, app, &manifest, None)
-        .await?
-        .map_err(invalid)?;
         Some(tenant) => state.store.organization(tenant.organization_id).await?,
         None => None,
     }
@@ -930,11 +927,11 @@ async fn start(
     let manifest = opngw_core::manifest::parse(manifest_text)
         .map_err(|problems| invalid(problems.iter().map(ToString::to_string).collect()))?;
     let requested = postgres_images(state, &manifest, &input.images).map_err(invalid)?;
-    crate::hosting::apply_replicas(state, app.id, &input.environment, &mut services)
-        .await
-        .map_err(|e| ApiError::internal(&e))?;
     let (images, unbuilt) = crate::hosting::plan_images(&manifest, &requested).map_err(invalid)?;
     let images = organization_images(state, app.tenant_id, images)
+        .await?
+        .map_err(invalid)?;
+    let documents = super::environments::openapi_documents(state, app, &manifest, None)
         .await?
         .map_err(invalid)?;
     let tenant = app.tenant_id;
@@ -971,12 +968,6 @@ async fn start(
             .await
             .map_err(invalid)?
     };
-    if !documents.is_empty() {
-        state
-            .hosting
-            .set_deployment_openapi(deployment.id, &documents)
-            .await?;
-    }
     // With builds, the workloads follow once the images exist (the driver builds them then).
     let (releases, services) = if builds.is_empty() {
         crate::hosting::workloads(
@@ -993,6 +984,9 @@ async fn start(
         (Vec::new(), Vec::new())
     };
     let mut services = services;
+    crate::hosting::apply_replicas(state, app.id, &input.environment, &mut services)
+        .await
+        .map_err(|e| ApiError::internal(&e))?;
     crate::provision::postgres_restores(state, app.id, &input.environment, &mut services)
         .await
         .map_err(|e| ApiError::internal(&e))?;
@@ -1031,6 +1025,12 @@ async fn start(
         .hosting
         .create_app_deployment(&deployment, &builds, entry)
         .await?;
+    if !documents.is_empty() {
+        state
+            .hosting
+            .set_deployment_openapi(deployment.id, &documents)
+            .await?;
+    }
     // Wake the runner for its builds.
     state.runner_hub.notify();
     Ok(deployment)

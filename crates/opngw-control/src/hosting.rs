@@ -1073,6 +1073,15 @@ fn routing(
             match serde_json::from_value::<RouteConfig>(config) {
                 Ok(mut config) => {
                     route_options(&mut config, route);
+                    routing.routes.push(config);
+                }
+                Err(err) => tracing::error!(error = %err, "cannot build an application route"),
+            }
+        }
+    }
+    Some(routing)
+}
+
 /// The options of a manifest route on its gateway route (ADR-0082): timeout, retries, CORS,
 /// body limit and WebSocket upgrades.
 fn route_options(config: &mut RouteConfig, route: &opngw_core::manifest::Route) {
@@ -1149,15 +1158,6 @@ pub(crate) async fn apply_replicas(
     Ok(())
 }
 
-                    routing.routes.push(config);
-                }
-                Err(err) => tracing::error!(error = %err, "cannot build an application route"),
-            }
-        }
-    }
-    Some(routing)
-}
-
 /// Replaces the directory names in `access` with the ids the snapshot uses; `Err` names the
 /// directory the tenant does not have.
 fn directory_ids(
@@ -1206,7 +1206,6 @@ async fn sync_routing(state: &AppState, published: &mut Option<String>) -> Resul
             .map_err(|e| format!("{e:?}"))?;
         let scale = scaled.iter().find(|s| {
             s.config.application == d.application_id && s.config.environment == d.environment
-            with_openapi(&mut routing, &d, &documents);
         });
         let documents = state
             .hosting
@@ -1216,6 +1215,7 @@ async fn sync_routing(state: &AppState, published: &mut Option<String>) -> Resul
         if let Some(mut routing) =
             routing(&d, &containers, &directories, scale).filter(|r| !r.routes.is_empty())
         {
+            with_openapi(&mut routing, &d, &documents);
             let text = serde_json::to_string(&routing).map_err(|e| e.to_string())?;
             rows.push((d.application_id, d.environment.clone(), d.tenant_id, text));
         }
@@ -1649,7 +1649,6 @@ async fn built(
         .collect();
     let (releases, services) = workloads(
         d.tenant_id,
-    apply_replicas(state, d.application_id, &d.environment, &mut services).await?;
         d.application_id,
         &manifest,
         &d.environment,
@@ -1659,6 +1658,7 @@ async fn built(
     )
     .map_err(|problems| problems.join("; "))?;
     let mut services = services;
+    apply_replicas(state, d.application_id, &d.environment, &mut services).await?;
     crate::provision::postgres_restores(state, d.application_id, &d.environment, &mut services)
         .await?;
     state
@@ -1924,6 +1924,78 @@ environments:
     fn state(w: &Workload, replica: u32, state: &str) -> ContainerState {
         ContainerState {
             node_id: Uuid::nil(),
+            workload_id: w.id.clone(),
+            replica,
+            state: state.into(),
+            fingerprint: w.fingerprint(),
+            address: None,
+            exit_code: (state == "failed").then_some(1),
+            message: None,
+            updated_at: crate::clock::now(),
+        }
+    }
+
+    #[test]
+    fn routing_points_at_ready_containers_only() {
+        let manifest = opngw_core::manifest::parse(MANDUO).unwrap();
+        let requested = BTreeMap::from([
+            (
+                "api".to_owned(),
+                format!("ghcr.io/acme/manduo{}", digest('a')),
+            ),
+            (
+                "web".to_owned(),
+                format!("ghcr.io/acme/manduo-web{}", digest('b')),
+            ),
+        ]);
+        let images = images(&manifest, &requested).unwrap();
+        let (tenant, app) = (Uuid::now_v7(), Uuid::now_v7());
+        let now = crate::clock::now();
+        let secrets = BTreeMap::from([
+            ("db-password".to_owned(), now),
+            ("database-url".to_owned(), now),
+        ]);
+        let (releases, services) = workloads(
+            tenant,
+            app,
+            &manifest,
+            "production",
+            &images,
+            &secrets,
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        let deployment = AppDeployment {
+            id: Uuid::now_v7(),
+            tenant_id: tenant,
+            application_id: app,
+            environment: "production".into(),
+            manifest: MANDUO.into(),
+            images,
+            releases,
+            services: services.clone(),
+            node_id: Uuid::nil(),
+            status: DeploymentStatus::Succeeded,
+            message: None,
+            created_by: None,
+            created_at: now,
+            updated_at: now,
+        };
+        let api = services.iter().find(|w| w.component == "api").unwrap();
+        let at = |replica: u32, s: &str, port: u16| ContainerState {
+            address: Some(format!("10.0.0.5:{port}")),
+            ..state(api, replica, s)
+        };
+        let containers = [at(0, "healthy", 32768), at(1, "starting", 32769)];
+        let routing = routing(&deployment, &containers, &[], None).unwrap();
+        // web has no ready container: left out; db is never routed.
+        assert_eq!(routing.pools.len(), 1);
+        assert_eq!(routing.pools[0].targets, ["10.0.0.5:32768"]);
+        assert_eq!(routing.routes.len(), 1);
+        assert_eq!(routing.routes[0].prefix, "/v1");
+        assert_eq!(routing.routes[0].tenant, Some(tenant.to_string()));
+    }
+
     #[test]
     fn route_options_and_openapi_reach_the_gateway() {
         let text = MANDUO
@@ -2006,78 +2078,6 @@ environments:
         );
         // The whole routing still passes the gateway's checks.
         opngw_core::config::validate_routing(&routing.pools, &mut routing.routes).unwrap();
-    }
-
-            workload_id: w.id.clone(),
-            replica,
-            state: state.into(),
-            fingerprint: w.fingerprint(),
-            address: None,
-            exit_code: (state == "failed").then_some(1),
-            message: None,
-            updated_at: crate::clock::now(),
-        }
-    }
-
-    #[test]
-    fn routing_points_at_ready_containers_only() {
-        let manifest = opngw_core::manifest::parse(MANDUO).unwrap();
-        let requested = BTreeMap::from([
-            (
-                "api".to_owned(),
-                format!("ghcr.io/acme/manduo{}", digest('a')),
-            ),
-            (
-                "web".to_owned(),
-                format!("ghcr.io/acme/manduo-web{}", digest('b')),
-            ),
-        ]);
-        let images = images(&manifest, &requested).unwrap();
-        let (tenant, app) = (Uuid::now_v7(), Uuid::now_v7());
-        let now = crate::clock::now();
-        let secrets = BTreeMap::from([
-            ("db-password".to_owned(), now),
-            ("database-url".to_owned(), now),
-        ]);
-        let (releases, services) = workloads(
-            tenant,
-            app,
-            &manifest,
-            "production",
-            &images,
-            &secrets,
-            &BTreeMap::new(),
-        )
-        .unwrap();
-        let deployment = AppDeployment {
-            id: Uuid::now_v7(),
-            tenant_id: tenant,
-            application_id: app,
-            environment: "production".into(),
-            manifest: MANDUO.into(),
-            images,
-            releases,
-            services: services.clone(),
-            node_id: Uuid::nil(),
-            status: DeploymentStatus::Succeeded,
-            message: None,
-            created_by: None,
-            created_at: now,
-            updated_at: now,
-        };
-        let api = services.iter().find(|w| w.component == "api").unwrap();
-        let at = |replica: u32, s: &str, port: u16| ContainerState {
-            address: Some(format!("10.0.0.5:{port}")),
-            ..state(api, replica, s)
-        };
-        let containers = [at(0, "healthy", 32768), at(1, "starting", 32769)];
-        let routing = routing(&deployment, &containers, &[], None).unwrap();
-        // web has no ready container: left out; db is never routed.
-        assert_eq!(routing.pools.len(), 1);
-        assert_eq!(routing.pools[0].targets, ["10.0.0.5:32768"]);
-        assert_eq!(routing.routes.len(), 1);
-        assert_eq!(routing.routes[0].prefix, "/v1");
-        assert_eq!(routing.routes[0].tenant, Some(tenant.to_string()));
     }
 
     #[test]

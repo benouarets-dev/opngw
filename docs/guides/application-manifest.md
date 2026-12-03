@@ -174,6 +174,9 @@ user directories (sign-in pages, issuer of `kind: oidc`) get theirs the same way
 Routes are default-deny like hand-made routes: choose `access: { public: true }` or
 `api_key`, `oauth`, `mtls` or `zero_trust`. WAF, rate limits and the identity header apply as usual.
 `oauth` and `zero_trust` name the tenant's user directory by name (or id). A route whose
+directory the tenant does not have stays offline (the control log names it); the other
+applications and tenants are not affected.
+
 ### Route options and OpenAPI
 
 Routes take the options the gateway offers per route (ADR-0082); without them the gateway's
@@ -206,13 +209,13 @@ components:
 - The document as an environment runs it:
   `GET /api/v1/tenants/{tenant}/applications/{id}/environments/{environment}/openapi/{component}`.
 
-directory the tenant does not have stays offline (the control log names it); the other
-applications and tenants are not affected.
-
 ## 3. Environments
 
 Without an `environments` section the application has `production`, deployed from the default
 branch. Each environment deploys either a `branch`, the default branch (one environment without
+`branch`) or pull request previews (`pull_requests: true`, one environment). `components` changes
+`replicas`, `resources`, `env` and `secrets` of single components there.
+
 Replicas can also be changed without a commit, from the console, the app or the API (ADR-0082):
 `PUT /api/v1/tenants/{tenant}/applications/{id}/replicas` with
 `{ "environment": "production", "component": "api", "replicas": 4 }` changes the live version right
@@ -220,9 +223,6 @@ away (a sleeping environment takes it when it wakes) and wins over `opngw.yaml` 
 deployments; `"replicas": null` hands the decision back to the manifest. `GET …/replicas` lists
 the manifest's value, the override and what runs, per environment and component. It needs
 `config:deploy` and is audited as `application.replicas.set`.
-
-`branch`) or pull request previews (`pull_requests: true`, one environment). `components` changes
-`replicas`, `resources`, `env` and `secrets` of single components there.
 
 ### Scale to zero
 
