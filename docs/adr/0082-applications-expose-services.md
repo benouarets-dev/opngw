@@ -1,0 +1,45 @@
+# ADR-0082: Applications are the only way to expose a service
+
+- **Status:** accepted
+- **Date:** 2026-12-03
+- **Context:** ADR-0007 (pools, targets, routes), ADR-0028/0032/0035 (APIs, versions, OpenAPI,
+  usage), ADR-0052 (manifest), ADR-0054 (application routing)
+
+## Context
+
+The tenant console offered two ways to put a service behind the gateway: hosted applications,
+whose `opngw.yaml` declares components (`api`, `app`, `worker`) with routes, replicas and health
+checks, and five pages of gateway building blocks (APIs, Routes, Targets, Target pools, Rollout)
+for services running elsewhere. Applications build their pools and routes themselves
+(ADR-0054) and none of that shows on those pages, so a tenant that hosts its services saw five
+pages without its own routes on them. An API in opngw is a component of an application; scaling
+(replicas), health and routing belong to it.
+
+## Decision
+
+- **The console offers applications only.** The APIs, Routes, Targets, Target pools and Rollout
+  pages and the gateway setup guide are removed. Routes of applications are shown with their
+  application and component, as before.
+- **Revisions of the gateway configuration** that people still edit by hand — firewall rules,
+  lists and the managed WAF — move to the firewall's **History** tab: rollout state on the
+  gateway nodes, deploying the draft, rolling back to an earlier revision. The deploy banner for
+  drafts stays.
+- **The management API keeps the building blocks** (`/tenants/{t}/apis`, `/pools`, `/routes`,
+  `/deployments`, OpenAPI import, the declarative configuration of ADR-0033), so the Terraform
+  provider and existing automation keep working. They are not extended; removing them later
+  needs its own announcement and migration path to applications.
+- **What only the building blocks offered moves into the manifest** (follow-up, same ADR):
+  - an `api` component may name an OpenAPI document (`openapi: ./openapi.yaml`): request
+    validation, API versions with lifecycle and the developer portal entry come from it;
+  - routes of a component may set `timeout`, `retries`, `cors`, `max_body` and `websocket`;
+  - replicas per component and environment are shown and can be changed as an environment
+    override from the console and the app, without a commit.
+
+## Consequences
+
+- One mental model: a service is a component of an application; its routes, replicas, health and
+  API contract live in `opngw.yaml`.
+- Services that run outside opngw can be put behind the gateway only through the API, Terraform
+  or the declarative configuration until applications can describe an external upstream.
+- Upstream TLS, HTTP/2 upstreams, circuit breakers and slow start stay reachable through the API
+  only; applications get them when a component needs them.

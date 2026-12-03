@@ -6,8 +6,10 @@ version).
 
 ## 1. Versions and routes
 
-On the API page (**Traffic → API management → APIs → your API**) create a version per major
-release, e.g. `1` and `2`. Each version has a status:
+Create a version per major release, e.g. `1` and `2`, through the management API
+(`POST /api/v1/tenants/{tenant}/apis/{api}/versions`), Terraform or the declarative configuration;
+the console no longer edits APIs (ADR-0082), and `api` components of applications will carry
+their versions in `opngw.yaml`. Each version has a status:
 
 | Status | Reachable | Responses |
 |---|---|---|
@@ -55,7 +57,7 @@ every version; `api.version == "1"` limits a rule to one.
 ## 4. Retirement
 
 At the sunset the gateways answer `410 Gone` for the version on their own – no deployment is
-needed, and the console shows the version as retired ("sunset reached"). Afterwards set its
+needed, and the API reports the version as retired ("sunset reached"). Afterwards set its
 status to `retired` (or move the sunset if clients need more time: the version serves again
 after the next deployment). A version with routes cannot be deleted; delete its routes first.
 

@@ -540,6 +540,12 @@ DNS) and, for Kubernetes, M16.
     applications first (cards with status, domains, last deployment), application tabs
     (overview, deployments, logs, variables & secrets, domains, settings); APIs and routes move
     under Hosting, and routes/APIs of applications are listed there as managed
+  - [x] Applications are the only way to expose a service in the console (ADR-0082): the APIs,
+    Routes, Targets, Target pools and Rollout pages are gone; gateway revisions and rollback
+    live in the firewall's History tab
+  - [ ] OpenAPI document per `api` component (validation, versions, portal), route options
+    (`timeout`, `retries`, `cors`, `max_body`, `websocket`) and replica overrides from the
+    console and the app (ADR-0082)
 - [ ] **Outcome:** a push to a connected monorepo with a UI, API and workflow deploys them as one
   application; server-side components call each other by internal name over HTTP or gRPC
 

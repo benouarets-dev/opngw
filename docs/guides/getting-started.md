@@ -9,7 +9,7 @@ opngw organizes access in two levels:
 
 - **Organizations** own tenants, verified e-mail domains, SSO identity providers, and billing scope.
   Organization roles: `owner`, `admin`, `compliance`, `member`.
-- **Tenants** isolate APIs, target pools, routes, WAF rules, API keys, certificates, user
+- **Tenants** isolate applications, databases, storage, WAF rules, API keys, certificates, user
   directories, traffic logs, and retention periods.
   Tenant roles: `admin`, `editor`, `operator`, `viewer`, `auditor`.
 
@@ -18,23 +18,25 @@ organization's **OIDC / SAML 2.0** identity provider.
 
 ## 2. Publishing your first API
 
-You can follow the built-in **Setup guide** dialog from the console overview or configure each
-resource manually:
+An API is a component of an application (ADR-0082): describe it in `opngw.yaml` with its port,
+routes, replicas and health check, and deploy the application. The console's quick start walks
+through it (**Overview**): connect GitHub, create the application, deploy, add data. Details:
+[deployments.md](deployments.md).
 
-1. **Create a target pool** (**Traffic → Targets**): add one or more upstream `host:port`
-   addresses, configure active HTTP health checks, optional mTLS to targets, HTTP/1.1 or HTTP/2,
-   circuit breaker, and slow start.
-2. **Create an API** (**Traffic → APIs**): group related routes and optionally upload an OpenAPI
-   document for positive request validation or one-click route import.
-3. **Create routes** (**Traffic → Routes**): bind a host and path prefix to a pool. Every route
-   requires an explicit access rule (default-deny):
-   - **Public** – explicitly open without authentication.
-   - **API key** – validates `opngw_live_*` keys (optional required scopes).
-   - **OAuth / OIDC** – validates JWTs or opaque tokens from a token issuer or built-in user
-     directory (optional required scopes, permissions, and organization binding).
-4. **Deploy:** When a tenant has undeployed draft changes, the sticky bottom banner lets you
-   **Deploy** (creates a signed revision and pushes it live to all nodes) or **Discard** (resets
-   the draft to the currently deployed revision).
+Every route in `opngw.yaml` requires an explicit access rule (default-deny):
+
+- **Public** – explicitly open without authentication.
+- **API key** – validates `opngw_live_*` keys (optional required scopes).
+- **OAuth / OIDC** – validates JWTs or opaque tokens from a token issuer or built-in user
+  directory (optional required scopes, permissions, and organization binding).
+
+Services that run outside opngw are put behind the gateway through the management API, the
+Terraform provider or the declarative configuration (target pools, APIs and routes; ADR-0007,
+ADR-0033); the console no longer edits these building blocks.
+
+Firewall rules, lists and the managed WAF are drafts: when a tenant has undeployed changes, the
+sticky bottom banner lets you **Deploy** (a signed revision pushed to all nodes) or **Discard**.
+**Security → Firewall → History** shows the revisions and rolls back to an earlier one.
 
 ## 3. Protecting APIs
 
