@@ -611,6 +611,14 @@ pub fn workloads(
             ));
             continue;
         }
+        if component.kind == ComponentKind::Isolate {
+            // Runners host isolates in workerd from a later step of ADR-0086 on.
+            problems.push(format!(
+                "components.{}: isolates cannot be deployed yet",
+                component.name
+            ));
+            continue;
+        }
         let Some(image) = images.get(&component.name) else {
             problems.push(format!("images.{}: missing", component.name));
             continue;

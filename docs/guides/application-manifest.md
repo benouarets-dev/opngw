@@ -73,7 +73,7 @@ environments:
 
 | Field | `api` / `application` | `workflow` | Notes |
 |---|---|---|---|
-| `kind` | required | required | `worker`: see below |
+| `kind` | required | required | `worker`, `isolate`: see below |
 | `preset` | optional | optional | must match the kind; see below |
 | `build` | `context` (default `.`), `dockerfile`, `command`, `args` | same | `dockerfile` or a preset is needed |
 | `image` | instead of `build` | instead of `build` | no preset with an image |
@@ -90,6 +90,7 @@ environments:
 | `routes` | `host`, `prefix`, `access`, `rate_limits` | – | the normal route model |
 | `scale_to_zero` | `true` / `false` | – | see [Scale to zero](#scale-to-zero) |
 | `workflow` | – | `entry`, `schedules`, `events`, `api`, `retries`, `timeout` | at least one trigger |
+| `isolate` | – | – | `kind: isolate` only: `main`, `compatibility_date`, `compatibility_flags` |
 
 A `worker` runs continuously without a public route: a queue consumer without a port, or with
 `port` and `protocol: tcp` a service only other components reach, such as a database with a
@@ -113,6 +114,49 @@ HTTP port.
     start: shop worker        # same image as the API, other command
     depends_on: [db]
 ```
+
+An `isolate` runs JavaScript, TypeScript (compiled) or WebAssembly as a V8 isolate in workerd on
+the runner instead of a container (ADR-0086): many isolates share one process per tenant, an idle
+one costs about 2 MiB, and it starts in milliseconds. It serves HTTP routes like an `api`, with a
+Workers-style module:
+
+```yaml
+  edge:
+    kind: isolate
+    build: { context: apps/edge, dockerfile: Dockerfile }   # the image's /worker holds the bundle
+    isolate:
+      main: index.js                   # module in /worker, default index.js
+      compatibility_date: 2026-11-01   # required: a past date, as in wrangler
+      compatibility_flags: [nodejs_compat]
+    resources: { memory: 128Mi }       # 16Mi–512Mi, default 128Mi
+    env: { GREETING: hello }
+    routes:
+      - { host: edge.example.com, access: { public: true } }
+```
+
+```js
+// apps/edge/src/index.js, bundled to /worker/index.js
+export default {
+  async fetch(request, env) {
+    const { results } = await env.cache.prepare("SELECT 1 AS one").all()  // a SQLite binding
+    return Response.json({ greeting: env.GREETING, results })
+  },
+}
+```
+
+- The image is only a carrier: the runner copies `/worker` out of it and never runs it. A
+  Dockerfile that bundles with esbuild and copies the output into a `scratch` stage is enough:
+  `FROM scratch` / `COPY --from=build /src/dist/ /worker/`. Modules by extension: `.js`/`.mjs`
+  ES modules, `.cjs` CommonJS, `.wasm`, `.json`, `.txt`/`.html` text, anything else data.
+- `env` holds the variables, secrets and bindings: SQLite (`prepare`/`bind`/`all`, like D1) and
+  buckets (`get`/`put`/`list`, like R2). PostgreSQL bindings are not available in isolates yet.
+- Not allowed: `port`, `protocol`, `start`, `release`, `health`, `volumes`, `preset`, `workflow`
+  and `replicas` other than 1. There is no per-request CPU limit; a request that runs away blocks
+  the tenant's other isolates on that runner until the runner replaces the process.
+- Isolates sleep with their environment like routed APIs ([Scale to zero](#scale-to-zero)); waking
+  one takes milliseconds plus the gateway's round trip.
+- Status: the manifest accepts isolates; deploying them comes with the runner support (agent
+  release after 0.1.5). Until then a deployment with an isolate is refused.
 
 Presets and their default ports: `nextjs` 3000, `astro` 4321, `vinext` 3000, `angular` 4000,
 `static` 8080 (applications); `go` 8080, `fastapi` 8000, `hono` 3000, `express` 3000 (APIs);
@@ -151,7 +195,8 @@ environments:
 - After `idle` without a request to any of its sleeping components, the environment stops them;
   the next request waits while they start again (a cold start of a few seconds) and then goes
   through. If they aren't ready within 30 s the gateway answers `503` with `Retry-After: 5`.
-- Sleeping components: by default every `api` and `application` with routes and without volumes.
+- Sleeping components: by default every `api`, `application` and `isolate` with routes and
+  without volumes.
   `scale_to_zero: true` on a component adds it even with volumes (the volumes are kept) or without
   routes (an internal service that wakes with the environment); `scale_to_zero: false` keeps it
   running. PostgreSQL instances, buckets and SQLite databases never sleep.

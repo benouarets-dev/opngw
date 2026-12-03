@@ -148,7 +148,7 @@ fn reports_syntax_errors_with_positions() {
     assert_eq!(
         problems(&component("    kind: api\n    prt: 80\n")),
         [
-            "6:5: unknown field `prt`, expected one of kind, preset, build, image, start, release, port, protocol, replicas, resources, health, volumes, env, secrets, depends_on, routes, workflow, scale_to_zero"
+            "6:5: unknown field `prt`, expected one of kind, preset, build, image, start, release, port, protocol, replicas, resources, health, volumes, env, secrets, depends_on, routes, workflow, scale_to_zero, isolate"
         ]
     );
     let unknown_kind = problems(&component("    kind: job\n"));
@@ -429,6 +429,7 @@ fn starters_are_valid_manifests() {
         ComponentKind::Application,
         ComponentKind::Workflow,
         ComponentKind::Worker,
+        ComponentKind::Isolate,
     ] {
         let presets = [
             None,
@@ -529,11 +530,11 @@ fn checks_workers_and_tcp() {
     for (body, expected) in [
         (
             "    kind: worker\n    image: x\n    routes: [{ host: a.example.com, access: { public: true } }]\n",
-            "only HTTP components of kind api or application have public routes",
+            "only HTTP components of kind api, application or isolate have public routes",
         ),
         (
             "    kind: api\n    image: x\n    port: 5432\n    protocol: tcp\n    routes: [{ host: a.example.com, access: { public: true } }]\n",
-            "only HTTP components of kind api or application have public routes",
+            "only HTTP components of kind api, application or isolate have public routes",
         ),
         (
             "    kind: worker\n    image: x\n    health: { path: /h }\n",
@@ -1222,4 +1223,163 @@ fn checks_scale_to_zero() {
             "{yaml}: {found:?}"
         );
     }
+}
+
+/// An isolate component (ADR-0086).
+const EDGE: &str = r"
+version: 1
+name: edge
+components:
+  edge:
+    kind: isolate
+    build: { context: ., dockerfile: Dockerfile }
+    isolate:
+      main: ./dist/index.mjs
+      compatibility_date: 2026-11-01
+      compatibility_flags: [nodejs_compat]
+    resources: { memory: 64Mi }
+    env: { GREETING: hello }
+    routes:
+      - host: edge.example.com
+        access: { public: true }
+environments:
+  production: {}
+";
+
+#[test]
+fn isolates_take_their_settings_and_serve_routes() {
+    let manifest = parse(EDGE).unwrap_or_else(|e| panic!("{e:?}"));
+    let edge = &manifest.components[0];
+    assert_eq!(edge.kind, ComponentKind::Isolate);
+    assert_eq!(edge.port, None);
+    assert_eq!(edge.replicas, 1);
+    assert_eq!(edge.routes.len(), 1);
+    assert!(edge.sleeps());
+    let isolate = edge.isolate.as_ref().expect("isolate settings");
+    assert_eq!(isolate.main, "dist/index.mjs");
+    assert_eq!(isolate.compatibility_date, "2026-11-01");
+    assert_eq!(isolate.compatibility_flags, ["nodejs_compat"]);
+    // The default main module.
+    let plain = EDGE.replace("      main: ./dist/index.mjs\n", "");
+    let manifest = parse(&plain).unwrap_or_else(|e| panic!("{e:?}"));
+    assert_eq!(
+        manifest.components[0].isolate.as_ref().unwrap().main,
+        ISOLATE_MAIN
+    );
+}
+
+#[test]
+fn isolates_reject_what_a_process_has() {
+    let with = |extra: &str| {
+        EDGE.replace(
+            "    env: { GREETING: hello }\n",
+            &format!("    env: {{ GREETING: hello }}\n{extra}"),
+        )
+    };
+    for (extra, path) in [
+        ("    port: 8080\n", "components.edge.port"),
+        ("    start: node index.js\n", "components.edge.start"),
+        (
+            "    release: { command: migrate }\n",
+            "components.edge.release",
+        ),
+        ("    health: { path: /healthz }\n", "components.edge.health"),
+        (
+            "    volumes: [{ name: data, path: /data }]\n",
+            "components.edge.volumes",
+        ),
+        ("    replicas: 3\n", "components.edge.replicas"),
+        ("    preset: hono\n", "components.edge.preset"),
+        ("    protocol: grpc\n", "components.edge.protocol"),
+    ] {
+        let found = problems(&with(extra));
+        assert!(found.iter().any(|p| p.contains(path)), "{extra}: {found:?}");
+    }
+    let found = problems(&EDGE.replace(
+        "    resources: { memory: 64Mi }",
+        "    resources: { memory: 1Gi }",
+    ));
+    assert!(
+        found
+            .iter()
+            .any(|p| p.contains("components.edge.resources.memory")),
+        "{found:?}"
+    );
+}
+
+#[test]
+fn isolate_settings_are_checked() {
+    let without = EDGE
+        .replace("    isolate:\n      main: ./dist/index.mjs\n      compatibility_date: 2026-11-01\n      compatibility_flags: [nodejs_compat]\n", "");
+    assert!(
+        problems(&without)
+            .iter()
+            .any(|p| p.contains("isolate settings")),
+        "{:?}",
+        problems(&without)
+    );
+    for (from, to, path) in [
+        (
+            "./dist/index.mjs",
+            "../index.js",
+            "components.edge.isolate.main",
+        ),
+        (
+            "./dist/index.mjs",
+            "index.ts",
+            "components.edge.isolate.main",
+        ),
+        (
+            "2026-11-01",
+            "2026-02-30",
+            "components.edge.isolate.compatibility_date",
+        ),
+        (
+            "2026-11-01",
+            "2099-01-01",
+            "components.edge.isolate.compatibility_date",
+        ),
+        (
+            "2026-11-01",
+            "2020-01-01",
+            "components.edge.isolate.compatibility_date",
+        ),
+        (
+            "[nodejs_compat]",
+            "[Nodejs-Compat]",
+            "components.edge.isolate.compatibility_flags",
+        ),
+        (
+            "[nodejs_compat]",
+            "[nodejs_compat, nodejs_compat]",
+            "components.edge.isolate.compatibility_flags",
+        ),
+    ] {
+        let found = problems(&EDGE.replace(from, to));
+        assert!(found.iter().any(|p| p.contains(path)), "{to}: {found:?}");
+    }
+    // Isolate settings belong to isolates only.
+    let api = SHOP.replace(
+        "    port: 8080\n    protocol: grpc\n",
+        "    port: 8080\n    protocol: grpc\n    isolate: { compatibility_date: 2026-11-01 }\n",
+    );
+    assert!(
+        problems(&api)
+            .iter()
+            .any(|p| p.contains("components.api.isolate")),
+        "{:?}",
+        problems(&api)
+    );
+}
+
+#[test]
+fn compatibility_dates_are_calendar_days_up_to_today() {
+    assert!(compatibility_date("2024-02-29"));
+    assert!(!compatibility_date("2023-02-29"));
+    assert!(!compatibility_date("2026-13-01"));
+    assert!(!compatibility_date("2026-1-01"));
+    assert!(!compatibility_date("2021-11-02"));
+    assert!(compatibility_date("2021-11-03"));
+    assert_eq!(civil_date(0), "1970-01-01");
+    assert_eq!(civil_date(20_788), "2026-12-01");
 }

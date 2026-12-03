@@ -69,6 +69,9 @@ pub enum ComponentKind {
     /// Runs continuously without a public route, e.g. a queue consumer; with a port it serves only
     /// other components (a database, a cache).
     Worker,
+    /// JavaScript, TypeScript or WebAssembly in a V8 isolate in workerd, with a Workers-style
+    /// `fetch` handler; serves HTTP routes like `api` and `application` (ADR-0086).
+    Isolate,
 }
 
 impl ComponentKind {
@@ -80,6 +83,7 @@ impl ComponentKind {
             Self::Application => "application",
             Self::Workflow => "workflow",
             Self::Worker => "worker",
+            Self::Isolate => "isolate",
         }
     }
 }
@@ -498,6 +502,7 @@ pub fn postgres_component(
         protocol: Protocol::Tcp,
         replicas: 1,
         resources: Resources::default(),
+        isolate: None,
         health: None,
         volumes: vec![Volume {
             name: "data".into(),
@@ -774,7 +779,29 @@ pub struct Component {
     /// with volumes or without routes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scale_to_zero: Option<bool>,
+    /// How an isolate runs (`kind: isolate` only, ADR-0086).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub isolate: Option<Isolate>,
 }
+
+/// Settings of an isolate component (ADR-0086).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Isolate {
+    /// Main module, relative to `/worker` of the image.
+    pub main: String,
+    /// workerd compatibility date (`YYYY-MM-DD`).
+    pub compatibility_date: String,
+    /// workerd compatibility flags.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub compatibility_flags: Vec<String>,
+}
+
+/// Default main module of an isolate.
+pub const ISOLATE_MAIN: &str = "index.js";
+/// Memory limits of an isolate (`resources.memory`).
+pub const ISOLATE_MEMORY: std::ops::RangeInclusive<u64> = (16 << 20)..=(512 << 20);
+/// Most compatibility flags of an isolate.
+const MAX_FLAGS: usize = 32;
 
 impl Component {
     /// Whether the component sleeps in an environment with scale to zero (ADR-0085).
@@ -786,8 +813,10 @@ impl Component {
         match self.scale_to_zero {
             Some(choice) => choice,
             None => {
-                matches!(self.kind, ComponentKind::Api | ComponentKind::Application)
-                    && !self.routes.is_empty()
+                matches!(
+                    self.kind,
+                    ComponentKind::Api | ComponentKind::Application | ComponentKind::Isolate
+                ) && !self.routes.is_empty()
                     && self.volumes.is_empty()
             }
         }
@@ -998,13 +1027,14 @@ pub fn starter(name: &str, kind: ComponentKind, preset: Option<Preset>) -> Resul
         ComponentKind::Application => ("web", preset),
         ComponentKind::Workflow => ("jobs", preset.or(Some(Preset::Python))),
         ComponentKind::Worker => ("worker", preset),
+        ComponentKind::Isolate => ("edge", preset),
     };
     let source = match (preset, kind) {
         (Some(preset), _) => format!(
             "    preset: {}\n    build:\n      context: .\n",
             preset.as_str()
         ),
-        (None, ComponentKind::Worker) => {
+        (None, ComponentKind::Worker | ComponentKind::Isolate) => {
             "    build:\n      context: .\n      dockerfile: Dockerfile\n".into()
         }
         (None, _) => {
@@ -1013,16 +1043,27 @@ pub fn starter(name: &str, kind: ComponentKind, preset: Option<Preset>) -> Resul
     };
     let rest = match (kind, preset) {
         (ComponentKind::Workflow, Some(Preset::Typescript)) => {
-            "    workflow:\n      entry: src/main.ts\n      api: true\n"
+            "    workflow:\n      entry: src/main.ts\n      api: true\n".to_owned()
         }
-        (ComponentKind::Workflow, _) => "    workflow:\n      entry: main.py\n      api: true\n",
+        (ComponentKind::Workflow, _) => {
+            "    workflow:\n      entry: main.py\n      api: true\n".to_owned()
+        }
         (ComponentKind::Api, _) => {
-            "    health:\n      path: /healthz\n    # routes:\n    #   - host: api.example.com\n    #     access: { api_key: {} }\n"
+            "    health:\n      path: /healthz\n    # routes:\n    #   - host: api.example.com\n    #     access: { api_key: {} }\n".to_owned()
         }
         (ComponentKind::Application, _) => {
-            "    # routes:\n    #   - host: www.example.com\n    #     access: { public: true }\n"
+            "    # routes:\n    #   - host: www.example.com\n    #     access: { public: true }\n".to_owned()
         }
-        (ComponentKind::Worker, _) => "",
+        (ComponentKind::Worker, _) => String::new(),
+        (ComponentKind::Isolate, _) => {
+            let today = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs() / 86_400);
+            format!(
+                "    # The image's /worker holds the bundle (e.g. esbuild output); see ADR-0086.\n    isolate:\n      main: index.js\n      compatibility_date: {}\n    # routes:\n    #   - host: edge.example.com\n    #     access: {{ public: true }}\n",
+                civil_date(today)
+            )
+        }
     };
     Ok(format!(
         "# Application manifest (docs/guides/application-manifest.md)\nversion: {FORMAT}\nname: {name}\ncomponents:\n  {component}:\n    kind: {}\n{source}{rest}",
@@ -1114,6 +1155,16 @@ struct RawComponent {
     routes: Vec<Spanned<RawRoute>>,
     workflow: Option<Spanned<RawWorkflow>>,
     scale_to_zero: Option<Spanned<bool>>,
+    isolate: Option<Spanned<RawIsolate>>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawIsolate {
+    main: Option<Spanned<String>>,
+    compatibility_date: Spanned<String>,
+    #[serde(default)]
+    compatibility_flags: Vec<Spanned<String>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1875,7 +1926,12 @@ impl Check {
             self.at(&at, &path, "names starting with opngw are reserved");
         }
         let kind = raw.kind.value;
+        let isolate = kind == ComponentKind::Isolate;
+        if isolate {
+            self.isolate_rejects(&path, &raw);
+        }
         if let Some(preset) = &raw.preset
+            && !isolate
             && !preset.value.fits(kind)
         {
             self.at(
@@ -1926,7 +1982,7 @@ impl Check {
                 }
             }
             (None, true) => None,
-            (None, false) if worker => None,
+            (None, false) if worker || isolate => None,
             (None, false) => {
                 let port = preset.and_then(Preset::port);
                 if port.is_none() {
@@ -1965,11 +2021,29 @@ impl Check {
                 );
                 0
             }
+            Some(replicas) if isolate && replicas.value != 1 => {
+                self.at(
+                    &replicas.referenced,
+                    format!("{path}.replicas"),
+                    "an isolate runs once per runner and serves requests concurrently; replicas must be 1",
+                );
+                1
+            }
             Some(replicas) => self.replicas(&replicas, &format!("{path}.replicas")),
             None if workflow => 0,
             None => 1,
         };
         let resources = self.resources(&raw.resources, &format!("{path}.resources"));
+        if isolate
+            && let (Some(memory), Some(bytes)) = (&raw.resources.memory, resources.memory_bytes)
+            && !ISOLATE_MEMORY.contains(&bytes)
+        {
+            self.at(
+                &memory.referenced,
+                format!("{path}.resources.memory"),
+                "an isolate takes 16Mi–512Mi",
+            );
+        }
         let health = raw.health.map(|health| {
             if workflow {
                 self.at(
@@ -1977,7 +2051,7 @@ impl Check {
                     format!("{path}.health"),
                     "workflows have no readiness check",
                 );
-            } else if port.is_none() || tcp {
+            } else if (port.is_none() || tcp) && !isolate {
                 self.at(
                     &health.referenced,
                     format!("{path}.health"),
@@ -2037,7 +2111,7 @@ impl Check {
                     self.at(
                         &route.referenced,
                         route_path,
-                        "only HTTP components of kind api or application have public routes",
+                        "only HTTP components of kind api, application or isolate have public routes",
                     );
                     return None;
                 }
@@ -2069,6 +2143,31 @@ impl Check {
                 None
             }
             (None, false) => None,
+        };
+        let isolate_settings = match raw.isolate {
+            Some(settings) if isolate => {
+                Some(self.isolate(settings.value, &format!("{path}.isolate")))
+            }
+            Some(settings) => {
+                self.at(
+                    &settings.referenced,
+                    format!("{path}.isolate"),
+                    format!(
+                        "only isolate components take isolate settings, not a {}",
+                        kind.as_str()
+                    ),
+                );
+                None
+            }
+            None if isolate => {
+                self.at(
+                    &at,
+                    &path,
+                    "isolate components need isolate settings (at least compatibility_date)",
+                );
+                None
+            }
+            None => None,
         };
         let scale_to_zero = raw.scale_to_zero.map(|choice| {
             if workflow && choice.value {
@@ -2102,6 +2201,133 @@ impl Check {
             command: Vec::new(),
             postgres: false,
             scale_to_zero,
+            isolate: isolate_settings,
+        }
+    }
+
+    /// Settings an isolate cannot have: it is not a process with a port, a start command or a
+    /// file system (ADR-0086).
+    fn isolate_rejects(&mut self, path: &str, raw: &RawComponent) {
+        let reject: [(&str, Option<&Location>, &str); 7] = [
+            (
+                "port",
+                raw.port.as_ref().map(|v| &v.referenced),
+                "an isolate gets its socket from the runner; remove port",
+            ),
+            (
+                "protocol",
+                raw.protocol.as_ref().map(|v| &v.referenced),
+                "an isolate serves HTTP only; remove protocol",
+            ),
+            (
+                "start",
+                raw.start.as_ref().map(|v| &v.referenced),
+                "an isolate runs isolate.main, not a command",
+            ),
+            (
+                "release",
+                raw.release.as_ref().map(|v| &v.referenced),
+                "isolates have no release step; run migrations from a container component",
+            ),
+            (
+                "health",
+                raw.health.as_ref().map(|v| &v.referenced),
+                "the runner checks the isolate host itself; remove health",
+            ),
+            (
+                "preset",
+                raw.preset.as_ref().map(|v| &v.referenced),
+                "no preset builds isolates yet; build the bundle into /worker with a Dockerfile",
+            ),
+            (
+                "workflow",
+                raw.workflow.as_ref().map(|v| &v.referenced),
+                "isolates take isolate settings, not workflow settings",
+            ),
+        ];
+        for (field, at, message) in reject {
+            if let Some(at) = at {
+                self.at(at, format!("{path}.{field}"), message);
+            }
+        }
+        if let Some(volume) = raw.volumes.first() {
+            self.at(
+                &volume.referenced,
+                format!("{path}.volumes"),
+                "isolates have no file system; use a bucket or SQLite binding",
+            );
+        }
+    }
+
+    fn isolate(&mut self, raw: RawIsolate, path: &str) -> Isolate {
+        let main = match raw.main {
+            Some(main) => {
+                let value = main.value.trim_start_matches("./").to_owned();
+                let valid = !value.is_empty()
+                    && !value.starts_with('/')
+                    && !value
+                        .split('/')
+                        .any(|p| p.is_empty() || p == "." || p == "..")
+                    && std::path::Path::new(&value)
+                        .extension()
+                        .is_some_and(|e| e == "js" || e == "mjs")
+                    && !value.contains(char::is_whitespace);
+                if !valid {
+                    self.at(
+                        &main.referenced,
+                        format!("{path}.main"),
+                        "a .js or .mjs module relative to /worker, e.g. index.js",
+                    );
+                }
+                value
+            }
+            None => ISOLATE_MAIN.to_owned(),
+        };
+        let date = raw.compatibility_date.value;
+        if !compatibility_date(&date) {
+            self.at(
+                &raw.compatibility_date.referenced,
+                format!("{path}.compatibility_date"),
+                "a date as YYYY-MM-DD, not in the future (e.g. the day you last tested)",
+            );
+        }
+        let mut flags: Vec<String> = Vec::new();
+        for flag in raw.compatibility_flags {
+            let valid = !flag.value.is_empty()
+                && flag.value.len() <= 64
+                && flag
+                    .value
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_');
+            if !valid {
+                self.at(
+                    &flag.referenced,
+                    format!("{path}.compatibility_flags"),
+                    format!(
+                        "{:?} is not a flag name (lowercase letters, digits, _)",
+                        flag.value
+                    ),
+                );
+            } else if flags.contains(&flag.value) {
+                self.at(
+                    &flag.referenced,
+                    format!("{path}.compatibility_flags"),
+                    "listed twice",
+                );
+            } else if flags.len() == MAX_FLAGS {
+                self.at(
+                    &flag.referenced,
+                    format!("{path}.compatibility_flags"),
+                    format!("at most {MAX_FLAGS} flags"),
+                );
+            } else {
+                flags.push(flag.value);
+            }
+        }
+        Isolate {
+            main,
+            compatibility_date: date,
+            compatibility_flags: flags,
         }
     }
 
@@ -2805,6 +3031,56 @@ pub fn is_database_name(name: &str) -> bool {
         && name
             .bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+/// Whether `date` is a valid `YYYY-MM-DD` date from 2021-11-03 (workerd's oldest date) up to
+/// today (UTC).
+#[must_use]
+pub fn compatibility_date(date: &str) -> bool {
+    let bytes = date.as_bytes();
+    if bytes.len() != 10 || bytes[4] != b'-' || bytes[7] != b'-' {
+        return false;
+    }
+    let number = |range: std::ops::Range<usize>| -> Option<u32> {
+        let part = &date[range];
+        part.bytes()
+            .all(|b| b.is_ascii_digit())
+            .then(|| part.parse().ok())
+            .flatten()
+    };
+    let (Some(year), Some(month), Some(day)) = (number(0..4), number(5..7), number(8..10)) else {
+        return false;
+    };
+    let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
+    let days = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if leap => 29,
+        2 => 28,
+        _ => return false,
+    };
+    if day == 0 || day > days || date < "2021-11-03" {
+        return false;
+    }
+    let today = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() / 86_400);
+    date <= civil_date(today).as_str()
+}
+
+/// `YYYY-MM-DD` of a day number since 1970-01-01 (Howard Hinnant's `civil_from_days`).
+#[allow(clippy::cast_possible_wrap, clippy::cast_sign_loss)]
+fn civil_date(days: u64) -> String {
+    let z = days as i64 + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!("{year:04}-{month:02}-{day:02}")
 }
 
 fn is_label(name: &str) -> bool {
