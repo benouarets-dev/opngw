@@ -9,11 +9,13 @@ cd "$ROOT"
 export PATH="/opt/homebrew/opt/rustup/bin:$HOME/.cargo/bin:$PATH"
 
 # Incremental caches, debug symbol bundles, and build-script output grow without bound.
+# target/wt* belongs to worktree builds of other sessions (e.g. a running dev control plane)
+# and is left alone.
 for dir in target fuzz/target; do
   [ -d "$dir" ] || continue
-  find "$dir" -maxdepth 3 -type d \( -name incremental -o -name build -o -name '*.dSYM' \) -prune -exec rm -rf {} +
+  find "$dir" -maxdepth 3 -path 'target/wt*' -prune -o -type d \( -name incremental -o -name build -o -name '*.dSYM' \) -prune -exec rm -rf {} +
   # Prune hashed test binaries and rlib/rmeta artifacts older than 24 h.
-  find "$dir" -maxdepth 4 -path '*/deps/*' -mtime +1 -delete 2>/dev/null || true
+  find "$dir" -maxdepth 4 -path 'target/wt*' -prune -o -path '*/deps/*' -mtime +1 -delete 2>/dev/null || true
 done
 
 if command -v go >/dev/null 2>&1; then
