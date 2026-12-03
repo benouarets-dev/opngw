@@ -137,6 +137,18 @@ async fn releases_are_listed_per_channel() {
     assert_eq!(body["latest"]["prerelease"], true);
     // The list is cached: GitHub was asked once.
     assert_eq!(calls.load(Ordering::SeqCst), 1);
+    // "Check now" answers like the status, but a list younger than 30 seconds is kept.
+    let (status, body) = call(
+        &h.app,
+        "POST",
+        "/api/v1/platform/updates/check",
+        admin,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["latest"]["version"], "0.2.0-beta.2");
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
 
     let (status, _) = call(
         &h.app,
@@ -317,7 +329,7 @@ async fn the_beta_channel_offers_prereleases() {
 
 #[tokio::test]
 async fn github_failures_are_reported() {
-    let (h, dir, _) = updates_harness(StatusCode::FORBIDDEN).await;
+    let (h, dir, calls) = updates_harness(StatusCode::FORBIDDEN).await;
     let admin = Some(h.admin.as_str());
     let (status, body) = call(&h.app, "GET", "/api/v1/platform/updates", admin, None).await;
     assert_eq!(status, StatusCode::OK);
@@ -328,6 +340,19 @@ async fn github_failures_are_reported() {
         body["error"],
         "GitHub answered HTTP 403: API rate limit exceeded"
     );
+    // A failed attempt is never kept back from "Check now".
+    let asked = calls.load(Ordering::SeqCst);
+    let (status, body) = call(
+        &h.app,
+        "POST",
+        "/api/v1/platform/updates/check",
+        admin,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body["error"].is_string());
+    assert_eq!(calls.load(Ordering::SeqCst), asked + 1);
     let (status, body) = call(
         &h.app,
         "POST",
@@ -381,6 +406,7 @@ async fn updates_need_the_updater_and_platform_rights() {
             "/api/v1/platform/updates",
             Some(json!({ "version": "0.1.11" })),
         ),
+        ("POST", "/api/v1/platform/updates/check", None),
     ] {
         let (status, _) = call(&h.app, method, path, Some(&member), body).await;
         assert_eq!(status, StatusCode::FORBIDDEN, "{method} {path}");

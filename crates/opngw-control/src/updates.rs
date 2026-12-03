@@ -34,6 +34,8 @@ use crate::store::{StoreResult, UpdateStore};
 const CACHE: Duration = Duration::from_mins(10);
 /// How long a failure to list releases is kept (GitHub's rate limit is per address).
 const ERROR_CACHE: Duration = Duration::from_secs(60);
+/// A manual check fetches again at most this often (GitHub allows 60 anonymous requests an hour).
+const MIN_CHECK: Duration = Duration::from_secs(30);
 const TIMEOUT: Duration = Duration::from_secs(20);
 /// Releases listed per channel.
 pub const LISTED: usize = 10;
@@ -479,6 +481,19 @@ impl Updates {
             result: result.clone(),
         });
         (result, Some(checked_at))
+    }
+
+    /// Forgets the cached release list so the next [`Self::releases`] asks GitHub again (the
+    /// "Check now" of the consoles and the app); a list fetched in the last 30 seconds is kept,
+    /// a failed attempt never.
+    pub async fn forget_releases(&self) {
+        let mut cache = self.cache.lock().await;
+        if cache
+            .as_ref()
+            .is_some_and(|c| c.result.is_err() || c.at.elapsed() >= MIN_CHECK)
+        {
+            *cache = None;
+        }
     }
 
     async fn fetch(&self, url: &str) -> Result<Vec<Release>, String> {

@@ -66,6 +66,23 @@ pub async fn status(
     authed: Authed,
 ) -> ApiResult<Json<UpdateStatus>> {
     authed.require(Permission::PlatformManage, Scope::Platform)?;
+    Ok(Json(current_status(&state).await?))
+}
+
+/// Checks GitHub for releases now instead of using the list cached for ten minutes (at most once
+/// every 30 seconds), and answers like `GET /api/v1/platform/updates`.
+#[utoipa::path(post, path = "/api/v1/platform/updates/check", tag = "platform",
+    responses((status = 200, body = UpdateStatus), (status = 403, body = super::ErrorBody)))]
+pub async fn check(
+    State(state): State<AppStateRef>,
+    authed: Authed,
+) -> ApiResult<Json<UpdateStatus>> {
+    authed.require(Permission::PlatformManage, Scope::Platform)?;
+    state.updates.forget_releases().await;
+    Ok(Json(current_status(&state).await?))
+}
+
+async fn current_status(state: &AppStateRef) -> ApiResult<UpdateStatus> {
     let updates = &state.updates;
     let channel = updates.channel().await?;
     let (result, checked_at) = updates.releases().await;
@@ -81,7 +98,7 @@ pub async fn status(
         .as_ref()
         .and_then(Release::parsed)
         .is_some_and(|v| *v > current);
-    Ok(Json(UpdateStatus {
+    Ok(UpdateStatus {
         available: updates.available(),
         current: updates.current().to_owned(),
         channel,
@@ -91,7 +108,7 @@ pub async fn status(
         job: updates.job(),
         checked_at,
         error,
-    }))
+    })
 }
 
 /// Chooses the release channel the updates come from.

@@ -6,7 +6,9 @@ use axum::extract::{DefaultBodyLimit, Path, Query, State};
 use axum::http::StatusCode;
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use opngw_core::manifest::{self, ComponentKind, Diagnostic, Manifest, Preset};
+use opngw_core::manifest::{
+    self, Component, ComponentKind, Diagnostic, Manifest, Preset, ResourceKind, ResourceProvider,
+};
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 use uuid::Uuid;
@@ -97,8 +99,27 @@ pub struct ComponentView {
     pub port: Option<u16>,
     /// Public routes as `host/prefix`.
     pub routes: Vec<String>,
-    /// A PostgreSQL instance from `resources` (backed up, restorable).
+    /// A PostgreSQL instance from `resources` (backed up, restorable); the resource of the same
+    /// name, not a component of its own.
     pub postgres: bool,
+    /// Resources the component uses through their variables or secrets (`${db-host}`,
+    /// `db-password`), by name.
+    pub bindings: Vec<String>,
+}
+
+/// A resource the application declares (`resources:` in `opngw.yaml`) and who uses it.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct ResourceView {
+    /// Name; the prefix of the variables and secrets it provides.
+    pub name: String,
+    /// `bucket`, `sqlite`, `postgres`, `mysql` or `oidc`.
+    pub kind: &'static str,
+    /// `opngw` (created and run by opngw) or `external` (connection details asked for).
+    pub provider: &'static str,
+    /// Major version (PostgreSQL).
+    pub version: Option<String>,
+    /// Components bound to it, by name.
+    pub used_by: Vec<String>,
 }
 
 /// An application.
@@ -109,6 +130,8 @@ pub struct ApplicationView {
     pub name: String,
     /// Components by name.
     pub components: Vec<ComponentView>,
+    /// Resources (bindings) by name.
+    pub resources: Vec<ResourceView>,
     /// Environment names.
     pub environments: Vec<String>,
     /// `opngw.yaml` as stored (only on single reads and writes).
@@ -163,36 +186,84 @@ fn checked(text: &str) -> ApiResult<Manifest> {
     })
 }
 
+const fn kind_name(kind: ResourceKind) -> &'static str {
+    match kind {
+        ResourceKind::Bucket => "bucket",
+        ResourceKind::Sqlite => "sqlite",
+        ResourceKind::Postgres => "postgres",
+        ResourceKind::Mysql => "mysql",
+        ResourceKind::Oidc => "oidc",
+    }
+}
+
+/// Whether a component uses a resource: a variable refers to one of its values (`${db-host}`) or a
+/// secret of it fills a variable (`db-password`).
+fn binds(component: &Component, resource: &str) -> bool {
+    let prefix = format!("{resource}-");
+    let reference = format!("${{{prefix}");
+    component.env.values().any(|v| v.contains(&reference))
+        || component.secrets.values().any(|s| s.starts_with(&prefix))
+}
+
 fn view(app: Application, with_manifest: bool) -> ApplicationView {
     // Stored manifests were valid when written; a newer opngw that rejects one still lists it.
     let parsed = manifest::parse(&app.manifest).ok();
-    let (components, environments) = parsed.map_or_else(
-        || (Vec::new(), Vec::new()),
+    let (components, resources, environments) = parsed.map_or_else(
+        || (Vec::new(), Vec::new(), Vec::new()),
         |m| {
+            let resources: Vec<ResourceView> = m
+                .resources
+                .iter()
+                .map(|(name, spec)| ResourceView {
+                    name: name.clone(),
+                    kind: kind_name(spec.kind),
+                    provider: match spec.provider {
+                        ResourceProvider::Opngw => "opngw",
+                        ResourceProvider::External => "external",
+                    },
+                    version: spec.version.clone(),
+                    used_by: m
+                        .components
+                        .iter()
+                        .filter(|c| !c.postgres && binds(c, name))
+                        .map(|c| c.name.clone())
+                        .collect(),
+                })
+                .collect();
             let components = m
                 .components
-                .into_iter()
+                .iter()
                 .map(|c| ComponentView {
-                    name: c.name,
+                    name: c.name.clone(),
                     kind: c.kind.as_str(),
                     preset: c.preset.map(Preset::as_str),
                     port: c.port,
                     routes: c
                         .routes
-                        .into_iter()
+                        .iter()
                         .map(|r| format!("{}{}", r.host, r.prefix))
                         .collect(),
                     postgres: c.postgres,
+                    bindings: if c.postgres {
+                        Vec::new()
+                    } else {
+                        m.resources
+                            .keys()
+                            .filter(|name| binds(c, name))
+                            .cloned()
+                            .collect()
+                    },
                 })
                 .collect();
             let environments = m.environments.into_iter().map(|e| e.name).collect();
-            (components, environments)
+            (components, resources, environments)
         },
     );
     ApplicationView {
         id: app.id,
         name: app.name,
         components,
+        resources,
         environments,
         manifest: with_manifest.then_some(app.manifest),
         latest_deployment: None,
@@ -396,4 +467,69 @@ pub async fn remove(
     // Runners remove the containers of the deleted application.
     state.runner_hub.notify();
     Ok(StatusCode::NO_CONTENT)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resources_list_the_components_bound_to_them() {
+        let manifest = r#"
+version: 1
+name: shop
+resources:
+  db: { kind: postgres, version: "18" }
+  files: { kind: bucket }
+  cache: { kind: sqlite }
+components:
+  api:
+    kind: api
+    image: ghcr.io/acme/api@sha256:0000000000000000000000000000000000000000000000000000000000000000
+    port: 8080
+    depends_on: [db]
+    env:
+      S3_BUCKET: "${files-bucket}"
+    secrets:
+      DATABASE_URL: db-url
+  web:
+    kind: application
+    image: ghcr.io/acme/web@sha256:0000000000000000000000000000000000000000000000000000000000000000
+    port: 3000
+"#;
+        let app = Application {
+            id: Uuid::nil(),
+            tenant_id: Uuid::nil(),
+            name: "shop".into(),
+            manifest: manifest.into(),
+            created_at: crate::clock::now(),
+            updated_at: crate::clock::now(),
+        };
+        manifest::parse(manifest).unwrap();
+        let view = view(app, false);
+        let resources: Vec<(&str, &str, Vec<&str>)> = view
+            .resources
+            .iter()
+            .map(|r| {
+                (
+                    r.name.as_str(),
+                    r.kind,
+                    r.used_by.iter().map(String::as_str).collect(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            resources,
+            [
+                ("cache", "sqlite", vec![]),
+                ("db", "postgres", vec!["api"]),
+                ("files", "bucket", vec!["api"]),
+            ]
+        );
+        let api = view.components.iter().find(|c| c.name == "api").unwrap();
+        assert_eq!(api.bindings, ["db", "files"]);
+        // The PostgreSQL instance is the resource, flagged on its component.
+        let db = view.components.iter().find(|c| c.name == "db").unwrap();
+        assert!(db.postgres && db.bindings.is_empty());
+    }
 }

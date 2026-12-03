@@ -540,6 +540,7 @@ async fn require_api_version(request: Request, next: Next) -> Response {
         registry::revoke_login,
         apps::authorize, apps::token, apps::list, apps::revoke, apps::sign_out, apps::set_push,
         apps::clear_push, updates::status, updates::set_channel, updates::request,
+        updates::check,
     ),
     components(schemas(ErrorBody)),
     tags((name = "account", description = "Setup, sign-in and own account"),
@@ -578,6 +579,7 @@ fn platform_routes() -> Router<AppStateRef> {
             get(updates::status).post(updates::request),
         )
         .route("/platform/updates/channel", put(updates::set_channel))
+        .route("/platform/updates/check", post(updates::check))
         .route(
             "/platform/infrastructure/providers",
             get(infrastructure::list).post(infrastructure::create),
