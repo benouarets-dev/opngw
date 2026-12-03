@@ -37,3 +37,4 @@ pub mod sync;
 pub mod tenant_archive;
 pub mod transfer;
 pub mod transfer_data;
+pub mod updates;

@@ -252,6 +252,7 @@ async fn control_inner(
             )
             .unwrap(),
         ),
+        updates: Arc::new(opngw_control::updates::Updates::new(None, store.clone())),
     });
 
     // Sync API with a self-signed certificate; the gateway trusts exactly this certificate.

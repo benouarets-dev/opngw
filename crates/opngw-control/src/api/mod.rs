@@ -43,6 +43,7 @@ mod storage;
 pub(crate) mod tokens;
 mod traffic;
 mod transfer;
+mod updates;
 mod versions;
 
 pub(crate) use pki::{TENANT_CA, authority, create_authorities, revocation, revocation_urls};
@@ -168,6 +169,8 @@ pub struct AppState {
     pub registry_store: Arc<dyn crate::store::RegistryStore>,
     /// Sign-ins and push notifications of the mobile app (ADR-0078), shared by both surfaces.
     pub apps: Arc<crate::apps::Apps>,
+    /// In-dashboard updates through the updater container (ADR-0079).
+    pub updates: Arc<crate::updates::Updates>,
 }
 
 pub(crate) type AppStateRef = Arc<AppState>;
@@ -533,7 +536,7 @@ async fn require_api_version(request: Request, next: Next) -> Response {
         registry::device, registry::approve, registry::deny, registry::logins,
         registry::revoke_login,
         apps::authorize, apps::token, apps::list, apps::revoke, apps::sign_out, apps::set_push,
-        apps::clear_push,
+        apps::clear_push, updates::status, updates::set_channel, updates::request,
     ),
     components(schemas(ErrorBody)),
     tags((name = "account", description = "Setup, sign-in and own account"),
@@ -567,6 +570,11 @@ fn platform_routes() -> Router<AppStateRef> {
         )
         .route("/platform/admins/{user}", delete(platform::revoke))
         .route("/platform/super-admin", post(platform::transfer))
+        .route(
+            "/platform/updates",
+            get(updates::status).post(updates::request),
+        )
+        .route("/platform/updates/channel", put(updates::set_channel))
         .route(
             "/platform/infrastructure/providers",
             get(infrastructure::list).post(infrastructure::create),

@@ -22,6 +22,8 @@
 #                 network; public through the gateway as a platform route, e.g. s3.<domain>)
 #   database    - opngw-agent database: SQLite databases (query API on database:9100 in the
 #                 `opngw` network; public through the gateway as a platform route, e.g. db.<domain>)
+#   updater     - carries out updates requested in the platform console with install.sh (ADR-0079);
+#                 shares the volume `updates` with control only
 #
 # Sources: control and gateway are built from this repository; console, platform, login and the
 # agent (runner, storage, database) from tagged releases of benouarets-dev/opngw-console,
@@ -72,6 +74,8 @@ services:
       - ./.opngw/config/control.toml:/etc/opngw/control.toml:ro
       - control-data:/var/lib/opngw
       - shared:/shared
+      # Update requests for the updater and its reports (ADR-0079).
+      - updates:/var/lib/opngw/updates
       # CA of the internal registry's certificate (the local PKI of install.sh).
       - ./.opngw/registry/ca.crt:/etc/opngw/registry-ca.crt:ro
     ports:
@@ -232,6 +236,25 @@ services:
       - database-data:/var/lib/opngw-database
     tmpfs: [/tmp]
 
+  # Carries out updates requested in the platform console (ADR-0079): runs install.sh --update for
+  # the requested release and recreates every other service. It controls the host's Docker Engine
+  # (like the runner) and sees the installation directory at the host's path, so the bind mounts
+  # of the other services resolve; the host network lets the installer check the gateway's
+  # readiness on 127.0.0.1:9090.
+  updater:
+    image: ${OPNGW_REGISTRY:-opngw}/updater:${OPNGW_TAG:-local}
+    build:
+      context: deploy/updater
+    restart: unless-stopped
+    network_mode: host
+    environment:
+      OPNGW_INSTALL_DIR: ${OPNGW_INSTALL_DIR:?run ./install.sh to set the installation directory}
+      OPNGW_UPDATES_DIR: /updates
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - ${OPNGW_INSTALL_DIR:?run ./install.sh}:${OPNGW_INSTALL_DIR:?run ./install.sh}
+      - updates:/updates
+
   registry:
     image: registry:2.8.3
     restart: unless-stopped
@@ -284,3 +307,4 @@ volumes:
   buildkit-data:
   storage-data:
   database-data:
+  updates:

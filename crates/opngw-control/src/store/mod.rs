@@ -54,6 +54,7 @@ pub use transfer::{
 };
 mod traffic;
 mod transfer;
+mod updates;
 
 use async_trait::async_trait;
 use time::OffsetDateTime;
@@ -72,6 +73,7 @@ pub use infrastructure::InfrastructureStore;
 pub use pki::{PkiStore, StoredCa, StoredCert};
 pub use sqlite::SqliteStore;
 pub use sso::{BindTarget, SsoStore};
+pub use updates::UpdateStore;
 
 use crate::audit::{AuditEntry, AuditRecord};
 use crate::domain::{

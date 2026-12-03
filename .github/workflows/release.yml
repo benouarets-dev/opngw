@@ -2,8 +2,11 @@
 # multi-arch images of every component and the GitHub release. Quality gates stay local
 # (scripts/check.sh before tagging); this workflow only builds and publishes.
 #
-# Control, gateway, edge and the CLI come from the tagged commit; the agent and the web apps from
-# the refs docker-compose.yml builds (OPNGW_*_REF). Images: ghcr.io/benouarets-dev/opngw/<name>.
+# Control, gateway, edge, the CLI and the updater come from the tagged commit; the agent and the web
+# apps from the refs docker-compose.yml builds (OPNGW_*_REF). Images: ghcr.io/benouarets-dev/opngw/<name>.
+#
+# Channels (ADR-0079): a tag vX.Y.Z is a final release (images also tagged `latest`); a tag with a
+# prerelease suffix, e.g. vX.Y.Z-beta.N, is a beta: a GitHub prerelease, images also tagged `beta`.
 name: release
 
 on:
@@ -31,6 +34,8 @@ jobs:
     runs-on: ubuntu-24.04
     outputs:
       version: ${{ steps.refs.outputs.version }}
+      prerelease: ${{ steps.refs.outputs.prerelease }}
+      channel_tag: ${{ steps.refs.outputs.channel_tag }}
       agent: ${{ steps.refs.outputs.agent }}
       console: ${{ steps.refs.outputs.console }}
       platform: ${{ steps.refs.outputs.platform }}
@@ -44,9 +49,19 @@ jobs:
         run: |
           version="$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)"
           [ "v$version" = "$TAG" ] || { echo "tag $TAG does not match Cargo.toml version $version" >&2; exit 1; }
+          if echo "$version" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then
+            prerelease=false channel_tag=latest
+          elif echo "$version" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+-[0-9A-Za-z.-]+$'; then
+            prerelease=true channel_tag=beta
+          else
+            echo "version $version is neither X.Y.Z nor X.Y.Z-beta.N" >&2
+            exit 1
+          fi
           ref() { sed -n "s/.*OPNGW_$1_REF:-\(v[0-9][^}]*\)}.*/\1/p" docker-compose.yml | head -n 1; }
           {
             echo "version=$version"
+            echo "prerelease=$prerelease"
+            echo "channel_tag=$channel_tag"
             echo "agent=$(ref AGENT)"
             echo "console=$(ref CONSOLE)"
             echo "platform=$(ref PLATFORM)"
@@ -162,6 +177,7 @@ jobs:
           - { name: console, kind: web, source: opngw-console }
           - { name: platform, kind: web, source: opngw-platform }
           - { name: login, kind: web, source: opngw-login }
+          - { name: updater, kind: updater, source: opngw }
     steps:
       - uses: actions/checkout@v4
         with:
@@ -188,6 +204,9 @@ jobs:
       - name: Unpack the web app
         if: matrix.kind == 'web'
         run: mkdir -p stage && tar -C stage -xf web-${{ matrix.name }}.tar
+      # The updater installs packages (RUN): the other platform builds under emulation.
+      - uses: docker/setup-qemu-action@v3
+        if: matrix.kind == 'updater'
       - uses: docker/setup-buildx-action@v3
       # ghcr.io answers EOF now and then; a few attempts instead of a failed release.
       - name: Log in to ghcr.io
@@ -202,12 +221,12 @@ jobs:
             sleep $((attempt * 10))
           done
           exit 1
-      # Only COPY steps: both platforms build without emulation. The annotation on the index links
-      # the package to its repository.
+      # Only COPY steps (except the updater): both platforms build without emulation. The
+      # annotation on the index links the package to its repository.
       - uses: docker/build-push-action@v6
         with:
-          context: stage
-          file: ${{ matrix.kind == 'rust' && 'deploy/docker/release.Dockerfile' || 'deploy/docker/web-release.Dockerfile' }}
+          context: ${{ matrix.kind == 'updater' && 'deploy/updater' || 'stage' }}
+          file: ${{ matrix.kind == 'updater' && 'deploy/updater/Dockerfile' || (matrix.kind == 'rust' && 'deploy/docker/release.Dockerfile' || 'deploy/docker/web-release.Dockerfile') }}
           target: ${{ matrix.kind == 'rust' && matrix.name || '' }}
           build-args: SOURCE_REPOSITORY=${{ matrix.source }}
           platforms: linux/amd64,linux/arm64
@@ -216,7 +235,7 @@ jobs:
           sbom: true
           tags: |
             ${{ env.REGISTRY }}/${{ matrix.name }}:${{ needs.plan.outputs.version }}
-            ${{ env.REGISTRY }}/${{ matrix.name }}:latest
+            ${{ env.REGISTRY }}/${{ matrix.name }}:${{ needs.plan.outputs.channel_tag }}
           labels: |
             org.opencontainers.image.source=https://github.com/benouarets-dev/${{ matrix.source }}
             org.opencontainers.image.licenses=AGPL-3.0-only
@@ -258,21 +277,30 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ needs.plan.outputs.version }}
+          PRERELEASE: ${{ needs.plan.outputs.prerelease }}
           REFS: >-
             Built from opngw ${{ env.TAG }}, opngw-agent ${{ needs.plan.outputs.agent }},
             opngw-console ${{ needs.plan.outputs.console }}, opngw-platform
             ${{ needs.plan.outputs.platform }}, opngw-login ${{ needs.plan.outputs.login }}.
         run: |
-          notes="Images: \`$REGISTRY/{control,gateway,edge,agent,console,platform,login}:$VERSION\` (linux/amd64, linux/arm64).
+          notes="Images: \`$REGISTRY/{control,gateway,edge,agent,console,platform,login,updater}:$VERSION\` (linux/amd64, linux/arm64).
           $REFS
 
           Install or update on a server:
           \`\`\`
           curl -fsSL https://raw.githubusercontent.com/benouarets-dev/opngw/main/install.sh | bash -s -- --domain example.com --acme-email ops@example.com
-          curl -fsSL https://raw.githubusercontent.com/benouarets-dev/opngw/main/install.sh | bash -s -- --update
-          \`\`\`"
+          curl -fsSL https://raw.githubusercontent.com/benouarets-dev/opngw/main/install.sh | bash -s -- --update --version $TAG
+          \`\`\`
+          Or from the platform console (updates of the installation)."
+          flags=()
+          if [ "$PRERELEASE" = true ]; then
+            flags=(--prerelease)
+            notes="Beta (prerelease): offered to installations on the beta channel only.
+
+          $notes"
+          fi
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" dist/* --clobber
           else
-            gh release create "$TAG" --title "opngw $VERSION" --notes "$notes" dist/*
+            gh release create "$TAG" --title "opngw $VERSION" --notes "$notes" "${flags[@]}" dist/*
           fi

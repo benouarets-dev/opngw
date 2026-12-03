@@ -220,6 +220,31 @@ curl -fsSL https://raw.githubusercontent.com/benouarets-dev/opngw/main/install.s
 Back up first (Section 6). Flags given together with `--update` (for example a new
 `--acme-email`) replace the stored setting.
 
+`--update` installs the newest release of the installation's **channel**: `final` (default) offers
+final releases (`vX.Y.Z`) only, `beta` prereleases (`vX.Y.Z-beta.N`) as well. `--channel beta` or
+`--channel final` changes it and is kept for later runs; `--version v0.1.11` installs exactly that
+release:
+
+```bash
+./install.sh --update --channel beta          # newest release including betas
+./install.sh --update --version v0.1.11       # exactly this release
+```
+
+#### From the platform console
+
+The installation also runs an **updater** container (ADR-0079). Platform administrators see the
+running version, the channel and the releases of the channel with their notes in the platform
+console, change the channel, and start an update to a newer release; the updater runs
+`install.sh --update --version …` on the host's Docker Engine and reports progress and the
+installer's log back. Updates never start on their own, and downgrades are not offered. The API is
+`GET`/`POST /api/v1/platform/updates` and `PUT /api/v1/platform/updates/channel` on the platform
+surface; `control.toml` enables it with `[updates]` (install.sh writes it).
+
+The updater leaves host-level parts alone (the `opngw-firewall` service, the AppArmor profile of
+BuildKit, a changed `opngw` network subnet); when a release changes them, its notes say so: run
+`./install.sh --update` on the host once. A job interrupted by a restart of the updater is
+reported as failed unless the requested version runs.
+
 ### Standard upgrade order
 
 1. **Verify the release artifacts** (SHA-256 sums, signature, and SBOM) before deploying:

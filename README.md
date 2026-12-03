@@ -149,6 +149,10 @@ The script fetches the repository into `~/opngw` (`OPNGW_DIR`) and runs from the
 curl -fsSL https://raw.githubusercontent.com/benouarets-dev/opngw/main/install.sh | bash -s -- --update
 ```
 
+Platform administrators can also update from the platform console (an updater container runs the
+installer). `--channel beta` offers prereleases as well, `--version v0.1.11` installs exactly one
+release.
+
 The consoles are then at `app.<domain>` (tenants) and `admin.<domain>` (operators); the installer
 prints the one-time setup token for the first administrator. The installer fetches the latest
 release and pulls its images (`ghcr.io/benouarets-dev/opngw/…`, amd64 and arm64); `--build`

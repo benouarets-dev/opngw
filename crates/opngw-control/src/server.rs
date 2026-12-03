@@ -156,6 +156,10 @@ pub async fn state(config: &ControlConfig) -> Result<States, StartError> {
         .map_err(StartError::Registry)?;
     let apps =
         Arc::new(crate::apps::Apps::new(store.clone(), &config.push).map_err(StartError::Push)?);
+    let updates = Arc::new(crate::updates::Updates::new(
+        config.updates.clone(),
+        store.clone(),
+    ));
     let make = |surface: Surface, origin: String, webauthn, setup_token| {
         Arc::new(AppState {
             config: store.clone(),
@@ -212,6 +216,7 @@ pub async fn state(config: &ControlConfig) -> Result<States, StartError> {
             registry: registry.clone(),
             registry_store: store.clone(),
             apps: Arc::clone(&apps),
+            updates: Arc::clone(&updates),
         })
     };
     Ok(States {

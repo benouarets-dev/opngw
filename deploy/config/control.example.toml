@@ -103,3 +103,10 @@ master_key = "data/pki-master.key"
 # enabled = true
 # endpoint = "https://exp.host/--/api/v2/push/send"
 # access_token_env = "OPNGW_PUSH_TOKEN"   # or access_token_file, if the service requires one
+
+# In-dashboard updates (ADR-0079): the platform console lists the releases of the chosen channel
+# (final or beta) and asks the updater container to install one. `dir` is the volume shared with
+# the updater (install.sh writes this section); without it updates are reported as not available.
+# [updates]
+# dir = "/var/lib/opngw/updates"
+# releases_url = "https://api.github.com/repos/benouarets-dev/opngw/releases"

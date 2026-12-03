@@ -14,21 +14,109 @@
 #     --domain example.com \
 #     --acme-email ops@example.com \
 #     --no-platform-letsencrypt                   # opt out of Let's Encrypt for platform console
+#   ./install.sh --update                         # newest release of the channel (final or beta)
+#   ./install.sh --update --version v0.1.11       # exactly this release
 
 set -euo pipefail
 
-# The release to install: OPNGW_REF, else the latest GitHub release (its images are published),
-# else main.
-release_ref() {
+RELEASES_API="https://api.github.com/repos/benouarets-dev/opngw/releases"
+
+# --version and --channel decide which release is fetched, before the options are read in full.
+INSTALL_VERSION="${INSTALL_VERSION:-}"
+CHANNEL_FLAG=""
+args=("$@")
+for ((i = 0; i < ${#args[@]}; i++)); do
+  case "${args[i]}" in
+    --version) INSTALL_VERSION="${args[i + 1]:-}" ;;
+    --channel) CHANNEL_FLAG="${args[i + 1]:-}" ;;
+  esac
+done
+if [[ -n "$INSTALL_VERSION" ]]; then
+  if [[ ! "$INSTALL_VERSION" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+    echo "Error: --version needs a release such as v0.1.11 or v0.2.0-beta.1." >&2
+    exit 1
+  fi
+  INSTALL_VERSION="v${INSTALL_VERSION#v}"
+fi
+
+# The highest version (semver order, a release above its prereleases) of the tags on standard input.
+semver_max() {
+  awk '
+    function cmp_ids(a, b,   na, nb, i, x, y, xn, yn) {
+      na = split(a, A, "."); nb = split(b, B, ".")
+      for (i = 1; i <= na && i <= nb; i++) {
+        x = A[i]; y = B[i]; xn = (x ~ /^[0-9]+$/); yn = (y ~ /^[0-9]+$/)
+        if (xn && yn) { if (x + 0 != y + 0) return (x + 0 < y + 0) ? -1 : 1 }
+        else if (xn) return -1
+        else if (yn) return 1
+        else if (x != y) return (x < y) ? -1 : 1
+      }
+      return (na < nb) ? -1 : (na > nb) ? 1 : 0
+    }
+    function cmp(a, b,   ca, cb, pa, pb, r) {
+      sub(/^v/, "", a); sub(/^v/, "", b)
+      ca = a; pa = ""; if (index(a, "-")) { ca = substr(a, 1, index(a, "-") - 1); pa = substr(a, index(a, "-") + 1) }
+      cb = b; pb = ""; if (index(b, "-")) { cb = substr(b, 1, index(b, "-") - 1); pb = substr(b, index(b, "-") + 1) }
+      r = cmp_ids(ca, cb)
+      if (r != 0) return r
+      if (pa == "" && pb == "") return 0
+      if (pa == "") return 1
+      if (pb == "") return -1
+      return cmp_ids(pa, pb)
+    }
+    /^v?[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$/ { if (best == "" || cmp($0, best) > 0) best = $0 }
+    END { if (best != "") print best }
+  '
+}
+
+# Tags of the published releases of a channel (GitHub releases API on standard input): `final`
+# final releases only, `beta` prereleases as well; drafts never.
+channel_tags() { # channel
+  # shellcheck disable=SC2020 # three characters, each to a newline
+  tr ',{}' '\n\n\n' | awk -v channel="$1" '
+    /^ *"tag_name": *"/ { tag = $0; sub(/^ *"tag_name": *"/, "", tag); sub(/".*/, "", tag); draft = 0 }
+    /^ *"draft": *true/ { draft = 1 }
+    /^ *"prerelease": *(true|false)/ {
+      if (tag != "" && !draft && (channel == "beta" || $0 ~ /false/)) print tag
+      tag = ""
+    }'
+}
+
+# The newest release of a channel.
+newest_release() { # channel
+  { curl -fsSL "${RELEASES_API}?per_page=50" 2>/dev/null || true; } | channel_tags "$1" | semver_max
+}
+
+# The release to install: --version, OPNGW_REF, else the newest release of the channel (its
+# images are published), else main.
+release_ref() { # channel
+  if [[ -n "$INSTALL_VERSION" ]]; then
+    echo "$INSTALL_VERSION"
+    return
+  fi
   if [[ -n "${OPNGW_REF:-}" ]]; then
     echo "$OPNGW_REF"
     return
   fi
   local latest
-  latest="$(curl -fsSL https://api.github.com/repos/benouarets-dev/opngw/releases/latest 2>/dev/null \
-    | sed -n 's/.*"tag_name": *"\([^"]*\)".*/\1/p' | head -n 1 || true)"
+  latest="$(newest_release "${1:-final}")"
   echo "${latest:-main}"
 }
+
+# The channel of an installation: --channel, RELEASE_CHANNEL, else the one kept in its .env.
+stored_channel() { # .env
+  local channel="${CHANNEL_FLAG:-${RELEASE_CHANNEL:-}}"
+  if [[ -z "$channel" && -f "$1" ]]; then
+    channel="$(sed -n 's/^RELEASE_CHANNEL=//p' "$1" | head -n 1)"
+  fi
+  echo "${channel:-final}"
+}
+
+# Only the release functions (tests: OPNGW_INSTALL_FUNCTIONS=1 source install.sh).
+if [[ -n "${OPNGW_INSTALL_FUNCTIONS:-}" ]]; then
+  # shellcheck disable=SC2317 # reached when the script is run instead of sourced
+  return 0 2>/dev/null || exit 0
+fi
 
 # Started without a checkout, e.g.
 #   curl -fsSL https://raw.githubusercontent.com/benouarets-dev/opngw/main/install.sh | bash -s -- --domain example.com
@@ -45,7 +133,7 @@ if [[ ! -f "${SELF_DIR}/docker-compose.yml" || ! -f "${SELF_DIR}/deploy/docker/D
       exit 1
     fi
   fi
-  OPNGW_REF="$(release_ref)"
+  OPNGW_REF="$(release_ref "$(stored_channel "${OPNGW_DIR}/.env")")"
   if [[ -d "${OPNGW_DIR}/.git" ]]; then
     echo "Updating ${OPNGW_DIR} (${OPNGW_REF})..."
     git -C "$OPNGW_DIR" fetch -q --depth 1 origin "$OPNGW_REF"
@@ -68,7 +156,7 @@ ENV_FILE="${ROOT_DIR}/.env"
 SETTINGS=(BASE_DOMAIN CONSOLE_DOMAIN PLATFORM_DOMAIN STORAGE_DOMAIN DATABASE_DOMAIN REGISTRY_DOMAIN SYNC_HOST
   ACME_EMAIL REGION CONSOLE_LETSENCRYPT PLATFORM_LETSENCRYPT CONSOLE_BIND PLATFORM_BIND SYNC_BIND
   EDGE_LISTENER_BIND BUILD_IMAGES OPNGW_SUBNET OPNGW_BRIDGE_ADDRESS
-  OPNGW_TENANT_SUBNETS OPNGW_ALLOW_REGISTRIES ACME_STAGING)
+  OPNGW_TENANT_SUBNETS OPNGW_ALLOW_REGISTRIES ACME_STAGING RELEASE_CHANNEL)
 if [[ -f "$ENV_FILE" ]]; then
   while IFS='=' read -r key value; do
     for setting in "${SETTINGS[@]}"; do
@@ -116,6 +204,10 @@ OPNGW_BRIDGE_ADDRESS="${OPNGW_BRIDGE_ADDRESS:-10.233.0.1}"
 OPNGW_TENANT_SUBNETS="${OPNGW_TENANT_SUBNETS:-10.234.0.0/16}"
 OPNGW_ALLOW_REGISTRIES="${OPNGW_ALLOW_REGISTRIES:-localhost:5000,docker.io/library}"
 ACME_STAGING="${ACME_STAGING:-false}"
+# Release channel of updates: final releases only, or prereleases (betas) as well (ADR-0079).
+RELEASE_CHANNEL="${CHANNEL_FLAG:-${RELEASE_CHANNEL:-final}}"
+# Set by the updater container: it recreates every service except itself (ADR-0079).
+OPNGW_UPDATER="${OPNGW_UPDATER:-}"
 
 usage() {
   cat <<'EOF'
@@ -148,8 +240,12 @@ Options:
   --allow-registries <list>       Image repositories the runner may pull from, comma separated
                                   (default: localhost:5000,docker.io/library)
   --non-interactive               Fail instead of prompting for missing required values
-  --update                        Update an installation: fetch the latest opngw, keep every
-                                  setting of the last run, rebuild and restart (no questions)
+  --update                        Update an installation: fetch the newest release of the
+                                  channel, keep every setting of the last run, pull (or
+                                  rebuild) and restart (no questions)
+  --version <tag>                 Install or update to exactly this release (e.g. v0.1.11)
+  --channel <final|beta>          Release channel of updates (kept for later runs; default:
+                                  final); beta also offers prereleases (vX.Y.Z-beta.N)
   -h, --help                      Show this help
 EOF
 }
@@ -180,10 +276,17 @@ while [[ $# -gt 0 ]]; do
     --allow-registries) OPNGW_ALLOW_REGISTRIES="$2"; shift 2 ;;
     --non-interactive) NON_INTERACTIVE="true"; shift ;;
     --update) UPDATE="true"; NON_INTERACTIVE="true"; shift ;;
+    --version) shift 2 ;;
+    --channel) RELEASE_CHANNEL="$2"; shift 2 ;;
     -h|--help) usage; exit 0 ;;
     *) echo "Unknown option: $1" >&2; usage >&2; exit 1 ;;
   esac
 done
+
+if [[ "$RELEASE_CHANNEL" != "final" && "$RELEASE_CHANNEL" != "beta" ]]; then
+  echo "Error: --channel must be final or beta." >&2
+  exit 1
+fi
 
 # The version of this checkout names the published images (scripts/publish.sh).
 if [[ "$BUILD_IMAGES" == "true" ]]; then
@@ -199,15 +302,16 @@ if [[ "$UPDATE" == "true" ]]; then
     echo "Error: no installation in ${ROOT_DIR} (.env is missing); run without --update first." >&2
     exit 1
   fi
-  # A checkout started directly: fetch the latest release and continue with its installer.
-  if [[ -z "${OPNGW_FETCHED:-}" && -d "${ROOT_DIR}/.git" ]]; then
-    OPNGW_REF="$(release_ref)"
-    echo "Updating ${ROOT_DIR} (${OPNGW_REF})..."
-    git -C "$ROOT_DIR" fetch -q --depth 1 origin "$OPNGW_REF"
-    git -C "$ROOT_DIR" checkout -q FETCH_HEAD
-    OPNGW_FETCHED=1 exec bash "${ROOT_DIR}/install.sh" "$@"
-  fi
   echo "Updating the installation for ${BASE_DOMAIN:-?} with the settings of the last run."
+fi
+# A checkout started directly with --update or --version: fetch the release (the newest of the
+# channel, or the one asked for) and continue with its installer.
+if [[ ( "$UPDATE" == "true" || -n "$INSTALL_VERSION" ) && -z "${OPNGW_FETCHED:-}" && -d "${ROOT_DIR}/.git" ]]; then
+  OPNGW_REF="$(release_ref "$RELEASE_CHANNEL")"
+  echo "Fetching opngw ${OPNGW_REF} (channel ${RELEASE_CHANNEL}) into ${ROOT_DIR}..."
+  git -C "$ROOT_DIR" fetch -q --depth 1 origin "$OPNGW_REF"
+  git -C "$ROOT_DIR" checkout -q FETCH_HEAD
+  OPNGW_FETCHED=1 exec bash "${ROOT_DIR}/install.sh" "$@"
 fi
 
 require_cmd() {
@@ -316,7 +420,9 @@ EXISTING_RUNNER_KEY=""
 EXISTING_STORAGE_KEY=""
 EXISTING_DATABASE_KEY=""
 EXISTING_REGISTRY_PASSWORD=""
+EXISTING_BUILDKIT_APPARMOR=""
 if [[ -f "$ENV_FILE" ]]; then
+  EXISTING_BUILDKIT_APPARMOR="$(grep -E '^BUILDKIT_APPARMOR=' "$ENV_FILE" | cut -d= -f2- || true)"
   EXISTING_RUNNER_KEY="$(grep -E '^OPNGW_RUNNER_KEY=' "$ENV_FILE" | cut -d= -f2- || true)"
   EXISTING_STORAGE_KEY="$(grep -E '^OPNGW_STORAGE_KEY=' "$ENV_FILE" | cut -d= -f2- || true)"
   EXISTING_DATABASE_KEY="$(grep -E '^OPNGW_DATABASE_KEY=' "$ENV_FILE" | cut -d= -f2- || true)"
@@ -371,6 +477,9 @@ cat >"$ENV_FILE" <<EOF
 OPNGW_REGISTRY=${OPNGW_REGISTRY}
 OPNGW_TAG=${OPNGW_TAG}
 BUILD_IMAGES=${BUILD_IMAGES}
+RELEASE_CHANNEL=${RELEASE_CHANNEL}
+# The updater container mounts the installation at this path (ADR-0079).
+OPNGW_INSTALL_DIR=${ROOT_DIR}
 
 BASE_DOMAIN=${BASE_DOMAIN}
 ACME_EMAIL=${ACME_EMAIL}
@@ -484,6 +593,11 @@ public_host = "${REGISTRY_DOMAIN}"
 upstream = "https://registry:5000"
 upstream_ca = "/etc/opngw/registry-ca.crt"
 upstream_password_env = "OPNGW_REGISTRY_PASSWORD"
+
+# Updates from the platform console (ADR-0079): requests go to the updater container through the
+# volume \`updates\`, which only the two share.
+[updates]
+dir = "/var/lib/opngw/updates"
 ${PLATFORM_ROUTES}
 # Local single-host gateway joins automatically.
 [[setup_key]]
@@ -611,7 +725,10 @@ as_owner 65532 "$RUNNER_DIR" "$RUNNER_DIR/registry-auth.json" "$RUNNER_DIR/build
 #    processes; a dedicated AppArmor profile allows it for the BuildKit container only instead of
 #    lifting the restriction for the whole host.
 BUILDKIT_APPARMOR="unconfined"
-if [[ "$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns 2>/dev/null || echo 0)" == "1" ]]; then
+if [[ -n "$OPNGW_UPDATER" ]]; then
+  # The updater cannot load host profiles; the one of the last run on the host stays.
+  BUILDKIT_APPARMOR="${EXISTING_BUILDKIT_APPARMOR:-unconfined}"
+elif [[ "$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns 2>/dev/null || echo 0)" == "1" ]]; then
   profile="$(cat <<'EOT'
 # opngw: rootless BuildKit may create user namespaces (installed by opngw install.sh).
 abi <abi/4.0>,
@@ -641,7 +758,11 @@ fi
 #    components, the internet and the gateway through public addresses; not other tenants, the
 #    platform's services, the host or private ranges. Applied after every start of Docker.
 root() { if [[ $EUID -eq 0 ]]; then "$@"; else sudo "$@"; fi; }
-if command -v iptables >/dev/null 2>&1 && command -v systemctl >/dev/null 2>&1; then
+if [[ -n "$OPNGW_UPDATER" ]]; then
+  # The updater has no access to the host's systemd; the firewall of the last run on the host
+  # stays in place (run ./install.sh --update on the host to renew it).
+  echo "Host firewall (opngw-firewall.service) left as installed on the host."
+elif command -v iptables >/dev/null 2>&1 && command -v systemctl >/dev/null 2>&1; then
   root install -m 755 "$ROOT_DIR/deploy/host/opngw-firewall.sh" /usr/local/sbin/opngw-firewall
   root install -m 644 "$ROOT_DIR/deploy/systemd/opngw-firewall.service" \
     /etc/systemd/system/opngw-firewall.service
@@ -667,7 +788,7 @@ cd "$ROOT_DIR"
 if [[ "$BUILD_IMAGES" == "true" ]]; then
   echo "Building opngw container images (control, gateway, runner, console, platform, login; the last four from their repositories on GitHub)..."
   # The storage and database nodes use the runner's (agent) image.
-  services=(control gateway runner console platform login)
+  services=(control gateway runner console platform login updater)
   mem_mib="$(awk '/MemTotal/ {print int($2 / 1024)}' /proc/meminfo 2>/dev/null || echo 0)"
   if [[ "$mem_mib" -gt 0 && "$mem_mib" -lt 8192 ]]; then
     # Building everything at once with full LTO needs more memory than small servers have (the
@@ -696,13 +817,24 @@ fi
 # installation created it without one.
 EXISTING_SUBNET="$(docker network inspect opngw --format '{{range .IPAM.Config}}{{.Subnet}}{{end}}' 2>/dev/null || true)"
 if [[ -n "$EXISTING_SUBNET" && "$EXISTING_SUBNET" != "$OPNGW_SUBNET" ]]; then
+  if [[ -n "$OPNGW_UPDATER" ]]; then
+    echo "Error: the opngw network needs the subnet ${OPNGW_SUBNET}, which stops every service." >&2
+    echo "       Run ./install.sh --update on the host once." >&2
+    exit 1
+  fi
   echo "Recreating the opngw network with subnet ${OPNGW_SUBNET}..."
   docker compose down
   docker network rm opngw >/dev/null
 fi
 
 echo "Starting opngw stack..."
-docker compose up -d --remove-orphans
+if [[ -n "$OPNGW_UPDATER" ]]; then
+  # The updater recreates itself last, after reporting the outcome (deploy/updater/updater.sh).
+  mapfile -t services < <(docker compose config --services | grep -vx updater)
+  docker compose up -d --remove-orphans "${services[@]}"
+else
+  docker compose up -d --remove-orphans
+fi
 
 echo "Waiting for gateway readiness..."
 READY="false"

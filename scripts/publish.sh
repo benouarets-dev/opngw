@@ -5,6 +5,9 @@
 # this script is the fallback.
 #
 #   scripts/publish.sh            # version from Cargo.toml; tags v<version> if it is not tagged
+#
+# A version X.Y.Z is a final release (images also tagged `latest`); X.Y.Z-beta.N (any prerelease
+# suffix) a beta: a GitHub prerelease, images also tagged `beta` (ADR-0079).
 #   OPNGW_PUBLISH_DRY_RUN=1 scripts/publish.sh   # build everything, push nothing
 #   OPNGW_PUBLISH_IMAGES_ONLY=1 scripts/publish.sh   # push the images of the release built last
 #
@@ -35,6 +38,14 @@ for tool in zig cargo-zigbuild protoc pnpm git docker gh; do require "$tool"; do
 
 version="$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)"
 tag="v${version}"
+if [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+  channel_tag=latest prerelease=()
+elif [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+-[0-9A-Za-z.-]+$ ]]; then
+  channel_tag=beta prerelease=(--prerelease)
+else
+  echo "version $version is neither X.Y.Z nor X.Y.Z-beta.N" >&2
+  exit 1
+fi
 if [[ "$DRY_RUN" != 1 ]]; then
   [[ -z "$(git status --porcelain --untracked-files=no)" ]] || { echo "commit your changes first" >&2; exit 1; }
   gh auth status 2>&1 | grep -q "write:packages" || {
@@ -137,7 +148,7 @@ image() { # name dockerfile context repository [args…]
     --label "org.opencontainers.image.source=$GITHUB/$source" \
     --label "org.opencontainers.image.licenses=AGPL-3.0-only" \
     --label "org.opencontainers.image.version=$version" \
-    -t "$REGISTRY/$name:$version" -t "$REGISTRY/$name:latest" ${push[@]+"${push[@]}"} "$context"
+    -t "$REGISTRY/$name:$version" -t "$REGISTRY/$name:$channel_tag" ${push[@]+"${push[@]}"} "$context"
 }
 if [[ "$DRY_RUN" != 1 ]]; then
   gh auth token | docker login ghcr.io -u "$(gh api user --jq .login)" --password-stdin >/dev/null
@@ -151,6 +162,8 @@ for app in console platform login; do
   image "$app" deploy/docker/web-release.Dockerfile "$WORK/stage/web/$app" "opngw-$app" \
     --build-arg "SOURCE_REPOSITORY=opngw-$app"
 done
+# The updater installs packages: the other platform builds under emulation.
+image updater deploy/updater/Dockerfile deploy/updater opngw
 
 if [[ "$IMAGES_ONLY" == 1 ]]; then
   step "Pushed the images of opngw $version"
@@ -164,14 +177,21 @@ fi
 step "GitHub release ${tag}"
 git rev-parse -q --verify "refs/tags/$tag" >/dev/null || git tag -a "$tag" -m "opngw $version"
 git push -q origin "$tag"
-notes="Images: \`${REGISTRY}/{control,gateway,edge,agent,console,platform,login}:${version}\` (linux/amd64, linux/arm64).
+notes="Images: \`${REGISTRY}/{control,gateway,edge,agent,console,platform,login,updater}:${version}\` (linux/amd64, linux/arm64).
 Built from opngw ${tag}, opngw-agent ${REF_agent}, opngw-console ${REF_console}, opngw-platform ${REF_platform}, opngw-login ${REF_login}.
 
 Install or update on a server:
 \`\`\`
 curl -fsSL https://raw.githubusercontent.com/benouarets-dev/opngw/main/install.sh | bash -s -- --domain example.com --acme-email ops@example.com
-curl -fsSL https://raw.githubusercontent.com/benouarets-dev/opngw/main/install.sh | bash -s -- --update
-\`\`\`"
+curl -fsSL https://raw.githubusercontent.com/benouarets-dev/opngw/main/install.sh | bash -s -- --update --version ${tag}
+\`\`\`
+Or from the platform console (updates of the installation)."
+if [[ ${#prerelease[@]} -gt 0 ]]; then
+  notes="Beta (prerelease): offered to installations on the beta channel only.
+
+$notes"
+fi
 gh release create "$tag" -R benouarets-dev/opngw --title "opngw $version" --notes "$notes" \
+  ${prerelease[@]+"${prerelease[@]}"} \
   "$WORK/dist"/*.tar.gz "$WORK/dist/SHA256SUMS-$version"
 step "Published opngw $version"

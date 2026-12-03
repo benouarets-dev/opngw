@@ -75,6 +75,27 @@ pub struct ControlConfig {
     /// Push notifications to the mobile app (ADR-0078).
     #[serde(default)]
     pub push: PushConfig,
+    /// In-dashboard updates through the updater container (ADR-0079); without it the platform
+    /// console reports updates as not available.
+    pub updates: Option<UpdatesConfig>,
+}
+
+/// In-dashboard updates (ADR-0079): the directory shared with the updater container and where
+/// releases are listed.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UpdatesConfig {
+    /// Directory shared with the updater: the control plane writes `request.json` there, the
+    /// updater `status.json` and `log.txt`.
+    pub dir: PathBuf,
+    /// The GitHub releases API of opngw (a list of releases, newest first).
+    #[serde(default = "default_releases_url")]
+    pub releases_url: Url,
+}
+
+fn default_releases_url() -> Url {
+    #[allow(clippy::expect_used)] // a constant URL
+    Url::parse("https://api.github.com/repos/benouarets-dev/opngw/releases").expect("valid URL")
 }
 
 /// Push notifications to the mobile app through the Expo push service (ADR-0078).
@@ -614,6 +635,14 @@ impl ControlConfig {
         if let Some(registry) = &self.registry {
             check_registry(registry, self)?;
         }
+        if let Some(updates) = &self.updates {
+            if !matches!(updates.releases_url.scheme(), "https" | "http") {
+                return invalid("updates.releases_url must be an http(s) URL");
+            }
+            if !updates.dir.is_absolute() {
+                return invalid("updates.dir must be an absolute path");
+            }
+        }
         if !matches!(self.push.endpoint.scheme(), "https" | "http") {
             return invalid("push.endpoint must be an http(s) URL");
         }
@@ -765,6 +794,32 @@ mod tests {
             config(l, "https://console.example.com").unwrap().origin(),
             "https://console.example.com"
         );
+    }
+
+    #[test]
+    fn updates_section_is_checked() {
+        let base = "public_origin = \"http://localhost:3000\"\nsigning_key = \"k.pk8\"\n[listener]\naddress = \"127.0.0.1:8080\"\n[database]\nurl = \"sqlite::memory:\"\n";
+        let config = ControlConfig::from_toml(&format!(
+            "{base}[updates]\ndir = \"/var/lib/opngw/updates\"\n"
+        ))
+        .unwrap();
+        let updates = config.updates.unwrap();
+        assert_eq!(updates.dir, PathBuf::from("/var/lib/opngw/updates"));
+        assert_eq!(
+            updates.releases_url.as_str(),
+            "https://api.github.com/repos/benouarets-dev/opngw/releases"
+        );
+        assert!(ControlConfig::from_toml(base).unwrap().updates.is_none());
+        for bad in [
+            "dir = \"updates\"",
+            "dir = \"/u\"\nreleases_url = \"ftp://example.com/releases\"",
+            "dir = \"/u\"\nchannel = \"beta\"",
+        ] {
+            assert!(
+                ControlConfig::from_toml(&format!("{base}[updates]\n{bad}\n")).is_err(),
+                "{bad}"
+            );
+        }
     }
 
     #[test]

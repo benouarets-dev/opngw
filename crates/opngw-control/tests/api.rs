@@ -31,6 +31,7 @@ mod apps;
 mod realms;
 mod registry;
 mod skills;
+mod updates;
 
 const ORIGIN: &str = "http://localhost:3000";
 
@@ -123,6 +124,21 @@ async fn harness_registry(
     backup_endpoint: Option<String>,
     registry: Option<opngw_control::config::RegistryConfig>,
 ) -> Harness {
+    harness_inner(setup_done, github, backup_endpoint, registry, None).await
+}
+
+/// Harness with in-dashboard updates (ADR-0079): `[updates]` and the running version.
+async fn harness_updates(config: opngw_control::config::UpdatesConfig, current: &str) -> Harness {
+    harness_inner(true, None, None, None, Some((config, current.to_owned()))).await
+}
+
+async fn harness_inner(
+    setup_done: bool,
+    github: Option<&str>,
+    backup_endpoint: Option<String>,
+    registry: Option<opngw_control::config::RegistryConfig>,
+    updates: Option<(opngw_control::config::UpdatesConfig, String)>,
+) -> Harness {
     let registry = registry.map(|c| opngw_control::registry::Registry::new(&c).unwrap());
     let store = Arc::new(SqliteStore::open("sqlite::memory:").await.unwrap());
     let admin = user("admin@example.com", true);
@@ -171,6 +187,12 @@ async fn harness_registry(
         )
         .unwrap(),
     );
+    let updates = Arc::new(match updates {
+        Some((config, current)) => {
+            opngw_control::updates::Updates::new(Some(config), store.clone()).with_current(&current)
+        }
+        None => opngw_control::updates::Updates::new(None, store.clone()),
+    });
     let state = |surface: Surface| {
         Arc::new(AppState {
             config: store.clone(),
@@ -243,6 +265,7 @@ async fn harness_registry(
             registry: registry.clone(),
             registry_store: store.clone(),
             apps: apps.clone(),
+            updates: updates.clone(),
         })
     };
     Harness {
