@@ -11,7 +11,7 @@ use serde::Deserialize;
 use utoipa::ToSchema;
 use uuid::Uuid;
 
-use super::config::{audit, tenant_scope};
+use super::config::{audit, deploy_draft, tenant_scope};
 use super::{ApiError, ApiResult, AppState, AppStateRef, Authed};
 use crate::clock;
 use crate::domain::Permission;
@@ -110,6 +110,13 @@ async fn writable(state: &AppState, authed: &Authed, tenant: Uuid) -> ApiResult<
     Ok(org)
 }
 
+/// Firewall changes have no draft of their own: every change goes live at once (ADR-0082).
+async fn go_live(state: &AppState, authed: &Authed, org: Uuid, tenant: Uuid) -> ApiResult<()> {
+    deploy_draft(state, authed, org, tenant, "firewall.apply")
+        .await
+        .map(|_| ())
+}
+
 /// Firewall rules of a tenant (draft), in order.
 #[utoipa::path(get, path = "/api/v1/tenants/{tenant}/firewall/rules", tag = "firewall",
     params(("tenant" = Uuid, Path)), responses((status = 200, body = Vec<Rule>)))]
@@ -152,6 +159,7 @@ pub async fn create_rule(
     )
     .after(&rule);
     state.config.save_rule(&rule, true, entry).await?;
+    go_live(&state, &authed, org, tenant).await?;
     Ok((StatusCode::CREATED, Json(rule)).into_response())
 }
 
@@ -184,6 +192,7 @@ pub async fn update_rule(
     .before(&current)
     .after(&rule);
     state.config.save_rule(&rule, false, entry).await?;
+    go_live(&state, &authed, org, tenant).await?;
     Ok(Json(rule))
 }
 
@@ -204,6 +213,7 @@ pub async fn delete_rule(
         format!("firewall_rule:{id}"),
     );
     state.config.delete_rule(tenant, id, entry).await?;
+    go_live(&state, &authed, org, tenant).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -265,6 +275,7 @@ pub async fn create_list(
     )
     .after(serde_json::json!({ "name": list.name, "items": list.items.len() }));
     state.config.save_rule_list(&list, true, entry).await?;
+    go_live(&state, &authed, org, tenant).await?;
     Ok((StatusCode::CREATED, Json(list)).into_response())
 }
 
@@ -295,6 +306,7 @@ pub async fn update_list(
     )
     .after(serde_json::json!({ "name": list.name, "items": list.items.len() }));
     state.config.save_rule_list(&list, false, entry).await?;
+    go_live(&state, &authed, org, tenant).await?;
     Ok(Json(list))
 }
 
@@ -318,6 +330,7 @@ pub async fn delete_list(
         format!("rule_list:{id}"),
     );
     state.config.delete_rule_list(tenant, id, entry).await?;
+    go_live(&state, &authed, org, tenant).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -436,6 +449,7 @@ pub async fn set_waf(
         .config
         .save_waf_settings(tenant, &settings, entry)
         .await?;
+    go_live(&state, &authed, org, tenant).await?;
     Ok(Json(settings))
 }
 

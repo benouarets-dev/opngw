@@ -4465,8 +4465,8 @@ async fn firewall_simulation_evaluates_draft_and_candidate_rules_against_samples
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
 
-    // 3. Draft a custom list + block rule, managed WAF block with exception, and route CRS block
-    //    WITHOUT deploying them yet.
+    // 3. A custom list + block rule and the managed WAF with an exception go live at once
+    //    (ADR-0082); the route's CRS block stays a draft.
     let (status, _) = call(
         &h.app,
         "POST",
@@ -4518,7 +4518,7 @@ async fn firewall_simulation_evaluates_draft_and_candidate_rules_against_samples
     .await;
     assert_eq!(status, StatusCode::NO_CONTENT);
 
-    // 4. Simulate the undeployed draft against supplied samples (incl. sensitive headers).
+    // 4. Simulate the draft against supplied samples (incl. sensitive headers).
     let samples = json!([
         {
             "id": "benign",
@@ -4583,11 +4583,12 @@ async fn firewall_simulation_evaluates_draft_and_candidate_rules_against_samples
     assert_eq!(sim["sample_source"], "supplied");
     assert_eq!(sim["partial_gateways"], 0);
     assert_eq!(sim["baseline"]["total"], 5);
-    assert_eq!(sim["baseline"]["blocked"], 0);
+    // The firewall rule and the WAF are already live; only the CRS block is new.
+    assert_eq!(sim["baseline"]["blocked"], 2, "{sim}");
     assert_eq!(sim["candidate"]["total"], 5);
     assert_eq!(sim["candidate"]["blocked"], 3, "{sim}");
     assert_eq!(sim["candidate"]["allowed"], 2, "{sim}");
-    assert_eq!(sim["diff"]["newly_blocked"], 3);
+    assert_eq!(sim["diff"]["newly_blocked"], 1);
     assert_eq!(sim["diff"]["newly_allowed"], 0);
 
     let outcome = |id: &str| {

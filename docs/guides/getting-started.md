@@ -34,9 +34,8 @@ Services that run outside opngw are put behind the gateway through the managemen
 Terraform provider or the declarative configuration (target pools, APIs and routes; ADR-0007,
 ADR-0033); the console no longer edits these building blocks.
 
-Firewall rules, lists and the managed WAF are drafts: when a tenant has undeployed changes, the
-sticky bottom banner lets you **Deploy** (a signed revision pushed to all nodes) or **Discard**.
-**Security → Firewall → History** shows the revisions and rolls back to an earlier one.
+Firewall rules, lists and the managed WAF go live as soon as they are saved; there are no drafts
+outside applications (ADR-0082). Applications have their own deployments, history and rollback.
 
 ## 3. Protecting APIs
 

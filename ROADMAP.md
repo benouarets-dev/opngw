@@ -541,8 +541,8 @@ DNS) and, for Kubernetes, M16.
     (overview, deployments, logs, variables & secrets, domains, settings); APIs and routes move
     under Hosting, and routes/APIs of applications are listed there as managed
   - [x] Applications are the only way to expose a service in the console (ADR-0082): the APIs,
-    Routes, Targets, Target pools and Rollout pages are gone; gateway revisions and rollback
-    live in the firewall's History tab
+    Routes, Targets, Target pools and Rollout pages are gone; firewall changes go live on save,
+    no drafts outside applications
   - [ ] OpenAPI document per `api` component (validation, versions, portal), route options
     (`timeout`, `retries`, `cors`, `max_body`, `websocket`) and replica overrides from the
     console and the app (ADR-0082)

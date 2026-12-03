@@ -20,10 +20,12 @@ pages without its own routes on them. An API in opngw is a component of an appli
 - **The console offers applications only.** The APIs, Routes, Targets, Target pools and Rollout
   pages and the gateway setup guide are removed. Routes of applications are shown with their
   application and component, as before.
-- **Revisions of the gateway configuration** that people still edit by hand — firewall rules,
-  lists and the managed WAF — move to the firewall's **History** tab: rollout state on the
-  gateway nodes, deploying the draft, rolling back to an earlier revision. The deploy banner for
-  drafts stays.
+- **No drafts outside applications.** Firewall rules, lists and the managed WAF go live on every
+  change (`config:write` deploys the tenant's draft right away, audit `firewall.apply`); a change
+  the gateways would reject answers `422` and is reported where it was made. The console drops
+  the deploy banner, the draft/deploy/discard actions and the revision history. Applications keep
+  their own deployments, rollbacks and history (ADR-0054). The management API keeps
+  `/deployments`, `/changes` and rollback for automation.
 - **The management API keeps the building blocks** (`/tenants/{t}/apis`, `/pools`, `/routes`,
   `/deployments`, OpenAPI import, the declarative configuration of ADR-0033), so the Terraform
   provider and existing automation keep working. They are not extended; removing them later

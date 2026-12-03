@@ -883,21 +883,24 @@ pub async fn deploy(
 ) -> ApiResult<Response> {
     let (org, scope) = tenant_scope(&state, &authed, tenant).await?;
     authed.require(Permission::ConfigDeploy, scope)?;
+    let deployment = deploy_draft(&state, &authed, org, tenant, "config.deploy").await?;
+    Ok((StatusCode::CREATED, Json(DeployResult { deployment })).into_response())
+}
+
+/// Validates, signs and pushes the tenant's draft. Firewall rules, lists and the managed WAF go
+/// live this way on every change (ADR-0082); the caller checks the permission.
+pub(super) async fn deploy_draft(
+    state: &AppState,
+    authed: &Authed,
+    org: Uuid,
+    tenant: Uuid,
+    action: &'static str,
+) -> ApiResult<Deployment> {
     let draft = state.config.draft(tenant).await?;
-    let directories = issuers(&state, tenant).await?;
+    let directories = issuers(state, tenant).await?;
     let routing = TenantRouting::from_draft(&draft, &directories)
         .map_err(|m| ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, "invalid", m))?;
-    let deployment = deploy_routing(
-        &state,
-        &authed,
-        org,
-        tenant,
-        &routing,
-        Some(&draft),
-        "config.deploy",
-    )
-    .await?;
-    Ok((StatusCode::CREATED, Json(DeployResult { deployment })).into_response())
+    deploy_routing(state, authed, org, tenant, &routing, Some(&draft), action).await
 }
 
 /// Deploys an earlier revision again (rollback); the draft stays unchanged.
