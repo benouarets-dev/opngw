@@ -1,9 +1,11 @@
-//! "Connect GitHub" (M18, ADR-0059): the platform creates one GitHub App from a manifest; tenants
-//! install it and bind the installation after GitHub confirms that the installing person can
-//! access it; pushes to a connected branch deploy.
+//! "Connect GitHub" (M18, ADR-0059, ADR-0084): the platform creates one GitHub App, owned by a
+//! GitHub organization, from a manifest. Organization owners and admins connect installations for
+//! every tenant of their organization; each person can connect their own installations for the
+//! tenants they work in. A connection needs GitHub's confirmation that the installing person can
+//! access the installation; pushes to a connected branch deploy.
 
 use axum::body::Bytes;
-use axum::extract::{DefaultBodyLimit, Path, State};
+use axum::extract::{DefaultBodyLimit, Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
@@ -11,12 +13,12 @@ use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 use uuid::Uuid;
 
-use super::config::{audit, tenant_scope};
+use super::config::tenant_scope;
 use super::{ApiError, ApiResult, AppStateRef, Authed};
 use crate::audit::AuditEntry;
 use crate::domain::{Permission, Scope};
 use crate::github::GitHub;
-use crate::store::{GitHubApp, GitHubInstallation, StoreError};
+use crate::store::{GitHubApp, GitHubInstallation, InstallationOwner, StoreError};
 
 /// Largest webhook payload accepted (GitHub sends at most 25 MB; pushes are far smaller).
 const MAX_WEBHOOK_BYTES: usize = 5 * 1024 * 1024;
@@ -28,15 +30,24 @@ pub(super) fn platform_routes() -> Router<AppStateRef> {
         .route("/platform/github/conversion", post(conversion))
 }
 
+/// Routes of the tenant console: the tenant's view, the organization's and the person's
+/// connections.
 pub(super) fn tenant_routes() -> Router<AppStateRef> {
     Router::new()
         .route("/tenants/{tenant}/github", get(connection))
-        .route("/tenants/{tenant}/github/installations", post(bind))
-        .route(
-            "/tenants/{tenant}/github/installations/{id}",
-            delete(unbind),
-        )
         .route("/tenants/{tenant}/github/repositories", get(repositories))
+        .route("/organizations/{org}/github", get(organization))
+        .route(
+            "/organizations/{org}/github/installations",
+            post(bind_organization),
+        )
+        .route(
+            "/organizations/{org}/github/installations/{id}",
+            delete(unbind_organization),
+        )
+        .route("/me/github", get(personal))
+        .route("/me/github/installations", post(bind_personal))
+        .route("/me/github/installations/{id}", delete(unbind_personal))
 }
 
 /// Webhook deliveries from GitHub (no session; the signature authenticates them).
@@ -128,24 +139,55 @@ pub async fn app(
     }))
 }
 
+/// The GitHub organization that will own the app.
+#[derive(Debug, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct GitHubManifestInput {
+    /// Login of the GitHub organization, e.g. `acme` (an organization owns the app, so it does
+    /// not depend on one person's account).
+    pub organization: String,
+}
+
 /// What the platform console posts to GitHub to create the app.
 #[derive(Debug, Serialize, ToSchema)]
 pub struct ManifestView {
-    /// Form action, e.g. `https://github.com/settings/apps/new`.
+    /// Form action, e.g. `https://github.com/organizations/acme/settings/apps/new`.
     pub url: String,
     /// The app manifest (JSON text for the form field `manifest`).
     pub manifest: String,
 }
 
-/// The manifest of the GitHub App for this installation: read access to contents, push events,
-/// webhook and setup pages on the tenant console.
+/// Whether `login` is a valid GitHub account login: 1 to 39 letters, digits or single hyphens,
+/// neither first nor last.
+#[must_use]
+pub fn valid_login(login: &str) -> bool {
+    (1..=39).contains(&login.len())
+        && login
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        && !login.starts_with('-')
+        && !login.ends_with('-')
+        && !login.contains("--")
+}
+
+/// The manifest of the GitHub App for this installation (read access to contents, push events,
+/// webhook and setup pages on the tenant console) and the form action that creates it under the
+/// given GitHub organization.
 #[utoipa::path(post, path = "/api/v1/platform/github/manifest", tag = "platform",
-    responses((status = 200, body = ManifestView)))]
+    request_body = GitHubManifestInput, responses((status = 200, body = ManifestView)))]
 pub async fn manifest(
     State(state): State<AppStateRef>,
     authed: Authed,
+    Json(input): Json<GitHubManifestInput>,
 ) -> ApiResult<Json<ManifestView>> {
     authed.require(Permission::PlatformManage, Scope::Platform)?;
+    let organization = input.organization.trim();
+    if !valid_login(organization) {
+        return Err(ApiError::bad_request(
+            "organization: a GitHub organization login (letters, digits and single hyphens, at \
+             most 39 characters)",
+        ));
+    }
     let tenant = state.tenant_origin.trim_end_matches('/');
     let platform = state.origin.trim_end_matches('/');
     let host = url::Url::parse(tenant)
@@ -170,7 +212,10 @@ pub async fn manifest(
         .as_ref()
         .map_or("https://github.com", |h| h.github_web.as_str());
     Ok(Json(ManifestView {
-        url: format!("{}/settings/apps/new", web.trim_end_matches('/')),
+        url: format!(
+            "{}/organizations/{organization}/settings/apps/new",
+            web.trim_end_matches('/')
+        ),
         manifest: manifest.to_string(),
     }))
 }
@@ -234,49 +279,56 @@ pub async fn delete_app(State(state): State<AppStateRef>, authed: Authed) -> Api
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// An installation of the app bound to the tenant.
+/// An installation connected to an organization or a person.
 #[derive(Debug, Serialize, ToSchema)]
 pub struct InstallationView {
     pub installation_id: i64,
+    /// GitHub account (user or organization) the app is installed on.
     pub account: String,
     pub created_at: String,
+    /// Application sources (in any tenant) that read through this installation.
+    pub sources: i64,
 }
 
-/// GitHub for a tenant: where to install the app, and the bound installations.
+/// The GitHub connections of an organization or of the signed-in person.
 #[derive(Debug, Serialize, ToSchema)]
-pub struct ConnectionView {
-    /// `None` while the platform has not created the app.
+pub struct OwnerConnectionView {
+    /// Where to install the app (with the owner as `state`); `None` while the platform has not
+    /// created the app.
     pub install_url: Option<String>,
     pub slug: Option<String>,
+    /// Whether the caller may connect and disconnect installations here.
+    pub can_manage: bool,
     pub installations: Vec<InstallationView>,
 }
 
-/// The tenant's GitHub connection.
-#[utoipa::path(get, path = "/api/v1/tenants/{tenant}/github", tag = "applications",
-    params(("tenant" = Uuid, Path)), responses((status = 200, body = ConnectionView)))]
-pub async fn connection(
-    State(state): State<AppStateRef>,
-    authed: Authed,
-    Path(tenant): Path<Uuid>,
-) -> ApiResult<Json<ConnectionView>> {
-    tenant_scope(&state, &authed, tenant).await?;
-    let app = state.github.github_app().await?;
-    let installations = state.github.github_installations(tenant).await?;
-    Ok(Json(ConnectionView {
-        // The tenant comes back as `state`, so the setup page knows where to bind.
-        install_url: app
-            .as_ref()
-            .map(|a| format!("{}/installations/new?state={tenant}", a.html_url)),
-        slug: app.map(|a| a.slug),
-        installations: installations
-            .into_iter()
-            .map(|i| InstallationView {
-                installation_id: i.installation_id,
-                account: i.account,
-                created_at: crate::clock::format(i.created_at),
-            })
-            .collect(),
-    }))
+/// Whose connection an installation usable in a tenant is.
+#[derive(Debug, Clone, Copy, Serialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum InstallationSource {
+    /// The tenant's organization.
+    Organization,
+    /// The signed-in person's own account.
+    Personal,
+}
+
+/// An installation usable in a tenant.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct TenantInstallationView {
+    pub installation_id: i64,
+    pub account: String,
+    pub source: InstallationSource,
+    pub created_at: String,
+}
+
+/// GitHub in a tenant: whether the app exists, and the installations the caller can use here
+/// (the organization's and their own).
+#[derive(Debug, Serialize, ToSchema)]
+pub struct ConnectionView {
+    /// Whether the platform has created the GitHub App.
+    pub configured: bool,
+    pub slug: Option<String>,
+    pub installations: Vec<TenantInstallationView>,
 }
 
 /// What GitHub's setup redirect brings back.
@@ -288,32 +340,73 @@ pub struct BindInput {
     pub code: String,
 }
 
-/// Binds an installation to the tenant, after GitHub confirms that the person who just
-/// installed it can access it (an installation id alone could be guessed).
-#[utoipa::path(post, path = "/api/v1/tenants/{tenant}/github/installations", tag = "applications",
-    params(("tenant" = Uuid, Path)), request_body = BindInput,
-    responses((status = 201, body = InstallationView)))]
-pub async fn bind(
-    State(state): State<AppStateRef>,
-    authed: Authed,
-    Path(tenant): Path<Uuid>,
-    Json(input): Json<BindInput>,
-) -> ApiResult<(StatusCode, Json<InstallationView>)> {
-    let (org, scope) = tenant_scope(&state, &authed, tenant).await?;
-    authed.require(Permission::ConfigWrite, scope)?;
-    let app = configured_app(&state).await?;
+/// Disconnecting an installation that sources still read through.
+#[derive(Debug, Default, Deserialize, utoipa::IntoParams)]
+#[into_params(parameter_in = Query)]
+pub struct UnbindQuery {
+    /// Disconnect even though application sources read through the installation (they lose it
+    /// and stop deploying on push).
+    #[serde(default)]
+    pub force: bool,
+}
+
+fn source_of(owner: InstallationOwner) -> InstallationSource {
+    match owner {
+        InstallationOwner::Organization(_) => InstallationSource::Organization,
+        InstallationOwner::User(_) => InstallationSource::Personal,
+    }
+}
+
+/// The installations of an owner with the number of sources reading through each.
+async fn owner_view(
+    state: &AppStateRef,
+    owner: InstallationOwner,
+    can_manage: bool,
+) -> ApiResult<OwnerConnectionView> {
+    let app = state.github.github_app().await?;
+    let mut installations = Vec::new();
+    for i in state.github.github_installations(owner).await? {
+        installations.push(InstallationView {
+            sources: state
+                .github
+                .github_installation_sources(i.installation_id)
+                .await?,
+            installation_id: i.installation_id,
+            account: i.account,
+            created_at: crate::clock::format(i.created_at),
+        });
+    }
+    // The owner comes back as `state`, so the setup page knows where to connect.
+    let target = match owner {
+        InstallationOwner::Organization(org) => format!("organization:{org}"),
+        InstallationOwner::User(_) => "user".to_owned(),
+    };
+    Ok(OwnerConnectionView {
+        install_url: app
+            .as_ref()
+            .map(|a| format!("{}/installations/new?state={target}", a.html_url)),
+        slug: app.map(|a| a.slug),
+        can_manage,
+        installations,
+    })
+}
+
+/// The account of an installation, after GitHub confirms that the person who just installed it
+/// can access it (an installation id alone could be guessed).
+async fn confirmed_account(state: &AppStateRef, input: &BindInput) -> ApiResult<String> {
+    let app = configured_app(state).await?;
     let secret = open(
-        vault(&state)?,
+        vault(state)?,
         "github-app:client-secret",
         &app.sealed_client_secret,
     )?;
-    let github = client(&state);
+    let github = client(state);
     let unreachable = |e: String| ApiError::new(StatusCode::BAD_GATEWAY, "github_unreachable", e);
     let user = github
         .user_token(&app.client_id, &secret, &input.code)
         .await
         .map_err(unreachable)?;
-    let account = github
+    github
         .user_installations(&user)
         .await
         .map_err(unreachable)?
@@ -326,23 +419,27 @@ pub async fn bind(
                 "installation_not_accessible",
                 "GitHub does not confirm that you can access this installation",
             )
-        })?;
+        })
+}
+
+/// Connects a confirmed installation to its owner.
+async fn bind(
+    state: &AppStateRef,
+    owner: InstallationOwner,
+    input: &BindInput,
+    entry: AuditEntry,
+) -> ApiResult<InstallationView> {
+    let account = confirmed_account(state, input).await?;
     let installation = GitHubInstallation {
         installation_id: input.installation_id,
-        tenant_id: tenant,
+        owner,
         account,
         created_at: crate::clock::now(),
     };
-    let entry = audit(
-        &authed,
-        org,
-        tenant,
-        "github.installation.bind",
-        "github".into(),
-    )
-    .after(serde_json::json!({
+    let entry = entry.after(serde_json::json!({
         "installation_id": installation.installation_id,
         "account": installation.account,
+        "scope": source_of(owner),
     }));
     match state
         .github
@@ -352,55 +449,246 @@ pub async fn bind(
         Err(StoreError::Conflict) => Err(ApiError::new(
             StatusCode::CONFLICT,
             "installation_taken",
-            "this installation is connected to another tenant",
+            "this installation is connected to another organization or person",
         )),
         other => other.map_err(ApiError::from),
     }?;
-    Ok((
-        StatusCode::CREATED,
-        Json(InstallationView {
-            installation_id: installation.installation_id,
-            account: installation.account,
-            created_at: crate::clock::format(installation.created_at),
-        }),
-    ))
+    Ok(InstallationView {
+        sources: state
+            .github
+            .github_installation_sources(installation.installation_id)
+            .await?,
+        installation_id: installation.installation_id,
+        account: installation.account,
+        created_at: crate::clock::format(installation.created_at),
+    })
 }
 
-/// Removes the binding (the app stays installed on GitHub).
-#[utoipa::path(delete, path = "/api/v1/tenants/{tenant}/github/installations/{id}",
-    tag = "applications", params(("tenant" = Uuid, Path), ("id" = i64, Path)),
-    responses((status = 204)))]
-pub async fn unbind(
-    State(state): State<AppStateRef>,
-    authed: Authed,
-    Path((tenant, id)): Path<(Uuid, i64)>,
+/// Disconnects an installation of the owner; refuses while sources read through it unless
+/// forced (they would stop building from it and stop deploying on push).
+async fn unbind(
+    state: &AppStateRef,
+    owner: InstallationOwner,
+    id: i64,
+    force: bool,
+    entry: AuditEntry,
 ) -> ApiResult<StatusCode> {
-    let (org, scope) = tenant_scope(&state, &authed, tenant).await?;
-    authed.require(Permission::ConfigWrite, scope)?;
-    let entry = audit(
-        &authed,
-        org,
-        tenant,
-        "github.installation.unbind",
-        "github".into(),
-    )
-    .before(serde_json::json!({ "installation_id": id }));
+    let installation = state
+        .github
+        .github_installation(id)
+        .await?
+        .filter(|i| i.owner == owner)
+        .ok_or_else(ApiError::not_found)?;
+    let sources = state.github.github_installation_sources(id).await?;
+    if sources > 0 && !force {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "installation_in_use",
+            format!(
+                "{sources} application source(s) read through this installation; connect them \
+                 differently first, or disconnect with force=true (they lose the installation \
+                 and stop deploying on push)"
+            ),
+        ));
+    }
+    let entry = entry.before(serde_json::json!({
+        "installation_id": id,
+        "account": installation.account,
+        "scope": source_of(owner),
+        "sources": sources,
+    }));
     state
         .github
-        .unbind_github_installation(id, Some(tenant), entry)
+        .unbind_github_installation(id, Some(owner), entry)
         .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// A repository with the installation that reads it.
+/// The organization, if the caller sees it (404 otherwise), and whether they manage it.
+async fn organization_scope(state: &AppStateRef, authed: &Authed, org: Uuid) -> ApiResult<bool> {
+    if !authed.actor.can(Permission::OrgRead, Scope::Org(org)) {
+        return Err(ApiError::not_found());
+    }
+    state
+        .store
+        .organization(org)
+        .await?
+        .ok_or_else(ApiError::not_found)?;
+    Ok(authed.actor.can(Permission::OrgManage, Scope::Org(org)))
+}
+
+fn personal_only(authed: &Authed) -> ApiResult<()> {
+    if authed.actor.grant.is_some() {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "personal GitHub connections are made by the person, not with a management token",
+        ));
+    }
+    Ok(())
+}
+
+/// GitHub in a tenant: whether the app exists and the installations the caller can use here.
+#[utoipa::path(get, path = "/api/v1/tenants/{tenant}/github", tag = "applications",
+    params(("tenant" = Uuid, Path)), responses((status = 200, body = ConnectionView)))]
+pub async fn connection(
+    State(state): State<AppStateRef>,
+    authed: Authed,
+    Path(tenant): Path<Uuid>,
+) -> ApiResult<Json<ConnectionView>> {
+    tenant_scope(&state, &authed, tenant).await?;
+    let app = state.github.github_app().await?;
+    let installations = state
+        .github
+        .tenant_github_installations(tenant, Some(authed.actor.user.id))
+        .await?;
+    Ok(Json(ConnectionView {
+        configured: app.is_some(),
+        slug: app.map(|a| a.slug),
+        installations: installations
+            .into_iter()
+            .map(|i| TenantInstallationView {
+                installation_id: i.installation_id,
+                account: i.account,
+                source: source_of(i.owner),
+                created_at: crate::clock::format(i.created_at),
+            })
+            .collect(),
+    }))
+}
+
+/// The organization's GitHub connections (members read them; owners and admins manage them).
+#[utoipa::path(get, path = "/api/v1/organizations/{org}/github", tag = "organizations",
+    params(("org" = Uuid, Path)), responses((status = 200, body = OwnerConnectionView)))]
+pub async fn organization(
+    State(state): State<AppStateRef>,
+    authed: Authed,
+    Path(org): Path<Uuid>,
+) -> ApiResult<Json<OwnerConnectionView>> {
+    let can_manage = organization_scope(&state, &authed, org).await?;
+    Ok(Json(
+        owner_view(&state, InstallationOwner::Organization(org), can_manage).await?,
+    ))
+}
+
+/// Connects an installation to the organization: every tenant of it can use its repositories.
+/// Owners and admins only.
+#[utoipa::path(post, path = "/api/v1/organizations/{org}/github/installations",
+    tag = "organizations", params(("org" = Uuid, Path)), request_body = BindInput,
+    responses((status = 201, body = InstallationView)))]
+pub async fn bind_organization(
+    State(state): State<AppStateRef>,
+    authed: Authed,
+    Path(org): Path<Uuid>,
+    Json(input): Json<BindInput>,
+) -> ApiResult<(StatusCode, Json<InstallationView>)> {
+    organization_scope(&state, &authed, org).await?;
+    authed.require(Permission::OrgManage, Scope::Org(org))?;
+    let entry = AuditEntry::new(
+        Some(authed.actor.user.id),
+        "github.installation.bind",
+        "github",
+    )
+    .org(org);
+    let view = bind(&state, InstallationOwner::Organization(org), &input, entry).await?;
+    Ok((StatusCode::CREATED, Json(view)))
+}
+
+/// Disconnects an installation from the organization (the app stays installed on GitHub).
+/// Refused with 409 while application sources read through it, unless `force=true`.
+#[utoipa::path(delete, path = "/api/v1/organizations/{org}/github/installations/{id}",
+    tag = "organizations", params(("org" = Uuid, Path), ("id" = i64, Path), UnbindQuery),
+    responses((status = 204), (status = 409, body = super::ErrorBody)))]
+pub async fn unbind_organization(
+    State(state): State<AppStateRef>,
+    authed: Authed,
+    Path((org, id)): Path<(Uuid, i64)>,
+    Query(query): Query<UnbindQuery>,
+) -> ApiResult<StatusCode> {
+    organization_scope(&state, &authed, org).await?;
+    authed.require(Permission::OrgManage, Scope::Org(org))?;
+    let entry = AuditEntry::new(
+        Some(authed.actor.user.id),
+        "github.installation.unbind",
+        "github",
+    )
+    .org(org);
+    unbind(
+        &state,
+        InstallationOwner::Organization(org),
+        id,
+        query.force,
+        entry,
+    )
+    .await
+}
+
+/// The signed-in person's own GitHub connections (usable in every tenant they work in).
+#[utoipa::path(get, path = "/api/v1/me/github", tag = "account",
+    responses((status = 200, body = OwnerConnectionView)))]
+pub async fn personal(
+    State(state): State<AppStateRef>,
+    authed: Authed,
+) -> ApiResult<Json<OwnerConnectionView>> {
+    let owner = InstallationOwner::User(authed.actor.user.id);
+    Ok(Json(
+        owner_view(&state, owner, authed.actor.grant.is_none()).await?,
+    ))
+}
+
+/// Connects an installation to the signed-in person.
+#[utoipa::path(post, path = "/api/v1/me/github/installations", tag = "account",
+    request_body = BindInput, responses((status = 201, body = InstallationView)))]
+pub async fn bind_personal(
+    State(state): State<AppStateRef>,
+    authed: Authed,
+    Json(input): Json<BindInput>,
+) -> ApiResult<(StatusCode, Json<InstallationView>)> {
+    personal_only(&authed)?;
+    let user = authed.actor.user.id;
+    let entry = AuditEntry::new(Some(user), "github.installation.bind", "github");
+    let view = bind(&state, InstallationOwner::User(user), &input, entry).await?;
+    Ok((StatusCode::CREATED, Json(view)))
+}
+
+/// Disconnects one of the person's installations (the app stays installed on GitHub). Refused
+/// with 409 while application sources read through it, unless `force=true`.
+#[utoipa::path(delete, path = "/api/v1/me/github/installations/{id}", tag = "account",
+    params(("id" = i64, Path), UnbindQuery),
+    responses((status = 204), (status = 409, body = super::ErrorBody)))]
+pub async fn unbind_personal(
+    State(state): State<AppStateRef>,
+    authed: Authed,
+    Path(id): Path<i64>,
+    Query(query): Query<UnbindQuery>,
+) -> ApiResult<StatusCode> {
+    personal_only(&authed)?;
+    let user = authed.actor.user.id;
+    let entry = AuditEntry::new(Some(user), "github.installation.unbind", "github");
+    unbind(
+        &state,
+        InstallationOwner::User(user),
+        id,
+        query.force,
+        entry,
+    )
+    .await
+}
+
+/// A repository with the installation that reads it and whose connection that is.
 #[derive(Debug, Serialize, ToSchema)]
 pub struct RepositoryView {
     pub installation_id: i64,
+    /// The organization's connection or the caller's own.
+    pub source: InstallationSource,
+    /// GitHub account of the installation.
+    pub account: String,
     #[serde(flatten)]
     pub repository: crate::github::InstalledRepository,
 }
 
-/// Repositories of the tenant's installations (for the repository picker).
+/// Repositories for the repository picker: those of the organization's installations and of the
+/// caller's own, each tagged with its source.
 #[utoipa::path(get, path = "/api/v1/tenants/{tenant}/github/repositories", tag = "applications",
     params(("tenant" = Uuid, Path)), responses((status = 200, body = [RepositoryView])))]
 pub async fn repositories(
@@ -410,7 +698,11 @@ pub async fn repositories(
 ) -> ApiResult<Json<Vec<RepositoryView>>> {
     tenant_scope(&state, &authed, tenant).await?;
     let mut list = Vec::new();
-    for installation in state.github.github_installations(tenant).await? {
+    for installation in state
+        .github
+        .tenant_github_installations(tenant, Some(authed.actor.user.id))
+        .await?
+    {
         let id = installation.installation_id;
         let token = installation_token(&state, id)
             .await
@@ -419,18 +711,25 @@ pub async fn repositories(
             .installation_repositories(&token)
             .await
             .map_err(|e| ApiError::new(StatusCode::BAD_GATEWAY, "github_unreachable", e))?;
+        let source = source_of(installation.owner);
         list.extend(repositories.into_iter().map(|repository| RepositoryView {
             installation_id: id,
+            source,
+            account: installation.account.clone(),
             repository,
         }));
     }
-    list.sort_by(|a, b| a.repository.full_name.cmp(&b.repository.full_name));
+    // The organization's first, then the caller's own, each by name.
+    let personal = |r: &RepositoryView| matches!(r.source, InstallationSource::Personal);
+    list.sort_by(|a, b| {
+        (personal(a), &a.repository.full_name).cmp(&(personal(b), &b.repository.full_name))
+    });
     Ok(Json(list))
 }
 
 /// A push or installation event from GitHub. Pushes to the branch of a source with automatic
 /// deployment start a deployment of the matching environment; a deleted installation is
-/// unbound. Answers 401 for a missing or wrong signature.
+/// disconnected from its organization or person. Answers 401 for a missing or wrong signature.
 pub async fn webhook(
     State(state): State<AppStateRef>,
     headers: HeaderMap,
@@ -485,8 +784,16 @@ pub async fn webhook(
         }
         "installation" if event["action"] == "deleted" => {
             if let Some(id) = event["installation"]["id"].as_i64() {
-                let entry = AuditEntry::new(None, "github.installation.unbind", "github")
+                let mut entry = AuditEntry::new(None, "github.installation.unbind", "github")
                     .after(serde_json::json!({ "installation_id": id, "by": "github" }));
+                // The organization's log records it when its connection goes.
+                if let Some(GitHubInstallation {
+                    owner: InstallationOwner::Organization(org),
+                    ..
+                }) = state.github.github_installation(id).await?
+                {
+                    entry = entry.org(org);
+                }
                 match state
                     .github
                     .unbind_github_installation(id, None, entry)

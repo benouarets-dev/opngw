@@ -431,11 +431,15 @@ fn checked_source(input: &SourceInput) -> ApiResult<()> {
     Ok(())
 }
 
-/// The installation of a source must belong to the tenant; automatic deployment needs one.
+/// The installation of a source must be usable in the tenant (its organization's, or a personal
+/// one of someone who works in it, ADR-0084); a personal installation is connected only by its
+/// own person, unless the source already reads through it. Automatic deployment needs one.
 async fn checked_installation(
     state: &AppStateRef,
+    authed: &Authed,
     tenant: Uuid,
     input: &SourceInput,
+    current: Option<i64>,
 ) -> ApiResult<Option<i64>> {
     let Some(id) = input.installation_id else {
         if input.auto_deploy {
@@ -445,10 +449,22 @@ async fn checked_installation(
         }
         return Ok(None);
     };
-    match state.github.github_installation(id).await? {
-        Some(installation) if installation.tenant_id == tenant => Ok(Some(id)),
+    let usable = state
+        .github
+        .tenant_github_installations(tenant, None)
+        .await?
+        .into_iter()
+        .find(|i| i.installation_id == id);
+    match usable.map(|i| i.owner) {
+        Some(crate::store::InstallationOwner::Organization(_)) => Ok(Some(id)),
+        Some(crate::store::InstallationOwner::User(user))
+            if user == authed.actor.user.id || current == Some(id) =>
+        {
+            Ok(Some(id))
+        }
         _ => Err(ApiError::bad_request(
-            "installation_id is not a GitHub installation of this tenant",
+            "installation_id is not a GitHub installation of this tenant's organization or of \
+             your account",
         )),
     }
 }
@@ -1463,12 +1479,16 @@ pub async fn set_source(
     authed.require(Permission::ConfigWrite, scope)?;
     application(&state, tenant, id).await?;
     checked_source(&input)?;
-    let installation_id = checked_installation(&state, tenant, &input).await?;
-    let current = state
-        .hosting
-        .app_source(id)
-        .await?
-        .and_then(|s| s.sealed_token);
+    let current = state.hosting.app_source(id).await?;
+    let installation_id = checked_installation(
+        &state,
+        &authed,
+        tenant,
+        &input,
+        current.as_ref().and_then(|s| s.installation_id),
+    )
+    .await?;
+    let current = current.and_then(|s| s.sealed_token);
     let source = crate::store::AppSource {
         application_id: id,
         repository: input.repository.trim_end_matches('/').to_owned(),
@@ -1532,6 +1552,22 @@ async fn synced(
     let Some(source) = state.hosting.app_source(app.id).await? else {
         return Ok(app);
     };
+    // A personal installation counts only while its person works in the tenant (ADR-0084).
+    if let Some(id) = source.installation_id
+        && !state
+            .github
+            .tenant_github_installations(app.tenant_id, None)
+            .await?
+            .iter()
+            .any(|i| i.installation_id == id)
+    {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "installation_unavailable",
+            "the GitHub installation of this source is no longer available to this tenant; \
+             connect the repository again",
+        ));
+    }
     let token = match (&source.sealed_token, source.installation_id) {
         (Some(sealed), None) => {
             let vault = state
@@ -1643,7 +1679,7 @@ pub async fn import(
     let (org, scope) = tenant_scope(&state, &authed, tenant).await?;
     authed.require(Permission::ConfigWrite, scope)?;
     checked_source(&input)?;
-    let installation_id = checked_installation(&state, tenant, &input).await?;
+    let installation_id = checked_installation(&state, &authed, tenant, &input, None).await?;
     let (text, manifest) = read_manifest(&state, &input, installation_id).await?;
     let path = input.path.trim_matches('/');
     let token = input.token.as_deref().filter(|t| !t.is_empty());

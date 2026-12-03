@@ -159,7 +159,7 @@ pub const TABLES: &[TableSpec] = &[
     t("application_variables", APPLICATION),
     TableSpec {
         sealed: &[("sealed_token", "application-source:{application_id}")],
-        // Installations are bound again on the target (the binding needs proof of access).
+        // Installations belong to organizations and persons; the target connects its own.
         reset: &[("installation_id", ""), ("auto_deploy", "0")],
         ..t("application_sources", APPLICATION)
     },
@@ -205,10 +205,6 @@ pub const EXCLUDED: &[(&str, &str)] = &[
     (
         "public_certificates",
         "issued again for the hosts the tenant deploys",
-    ),
-    (
-        "github_installations",
-        "bound again on the target (the binding needs proof of access)",
     ),
     ("tenant_memberships", "accounts of the installation"),
     ("invitations", "accounts of the installation"),

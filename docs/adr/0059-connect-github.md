@@ -1,6 +1,7 @@
 # ADR-0059: Connect GitHub
 
-- **Status:** accepted
+- **Status:** accepted; superseded in part by [ADR-0084](0084-github-connections-of-organizations-and-persons.md)
+  (installations belong to organizations or persons, the app to a GitHub organization)
 - **Date:** 2026-12-01
 - **Context:** M18 one-click hosting; builds on ADR-0058 (builds from repositories)
 

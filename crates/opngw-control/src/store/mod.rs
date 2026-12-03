@@ -73,7 +73,7 @@ pub use acme::{
 };
 pub use acme_server::{AcmeServerStore, EabKey, Identifier, ServerAccount, ServerOrder};
 pub use config::{ConfigStore, SnapshotBuilder};
-pub use github::{GitHubApp, GitHubInstallation, GitHubStore};
+pub use github::{GitHubApp, GitHubInstallation, GitHubStore, InstallationOwner};
 pub use hosting::{
     AppBuild, AppDeployment, AppSecret, AppSource, BuildSpec, DeploymentStatus, HostingStore,
 };

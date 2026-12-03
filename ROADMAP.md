@@ -457,6 +457,8 @@ DNS) and, for Kubernetes, M16.
   - [x] GitHub App from the manifest flow, installations bound per tenant after OAuth proof,
     repository picker, installation tokens for manifests and builds, signed push webhooks with
     automatic deployment (ADR-0059)
+  - [x] Connections per organization (all its tenants) and per person (their tenants), repository
+    picker grouped by source, app created under a GitHub organization (ADR-0084)
   - [ ] Pull-request webhooks for preview environments
 - [x] `opngw.yaml` schema (versioned, validated with positions): services, build or image, ports,
   replicas, resources, health checks, volumes, environment, secret references; one file can
