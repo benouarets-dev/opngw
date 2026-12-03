@@ -18,7 +18,7 @@
 | [M7 – API versioning & traffic management](#m7--api-versioning--traffic-management) | 🟢 done (13/13) |
 | [M8 – Logging, audit & GDPR](#m8--logging-audit--gdpr) | 🟢 done (9/9) |
 | [M9 – Enterprise identity](#m9--enterprise-identity) | 🟢 done (10/10) |
-| [M10 – Hardening & release 1.0](#m10--hardening--release-10) | 🟡 in progress (8/11) |
+| [M10 – Hardening & release 1.0](#m10--hardening--release-10) | 🟡 in progress (9/11) |
 | [M11 – Advanced WAF & API protection](#m11--advanced-waf--api-protection) | 🟢 done |
 | [M12 – Bot management & DDoS](#m12--bot-management--ddos) | 🟢 done |
 | [M13 – Edge delivery & programmability](#m13--edge-delivery--programmability) | 🟢 done |
@@ -224,9 +224,9 @@ Legend: ⚪ not started · 🟡 in progress · 🟢 done
 - [x] Complete operations and user documentation (`docs/guides/operations.md`, `docs/guides/getting-started.md`)
 - [x] Agent skills with starters, checked against the code (ADR-0044; `npx skills`, `pnpm dlx skills`,
       `uvx`); publishing to PyPI comes with the release
-- [ ] In-dashboard updates with release channels `final` and `beta` (ADR-0079): prereleases
+- [x] In-dashboard updates with release channels `final` and `beta` (ADR-0079): prereleases
       `vX.Y.Z-beta.N`, `install.sh --version/--channel`, updater container, platform API
-      `/platform/updates` — done; the platform console page is open
+      `/platform/updates` and the platform console's Updates page
 - [ ] **Outcome:** release 1.0
 
 ## M11 – Advanced WAF & API protection
