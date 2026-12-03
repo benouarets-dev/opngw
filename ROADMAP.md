@@ -238,7 +238,7 @@ accounts, a cluster) and are verified once those are available.
 - [x] Load and chaos tests (node, region and control plane failure; `crates/opngw-gateway/tests/sync.rs`)
 - [x] Backup/restore tests, upgrade path (`SqliteStore::backup`, `opngw-control --backup`, `crates/opngw-control/tests/backup_restore.rs`)
 - [x] Reproducible signed releases (D11; `scripts/release.sh`, deterministic `scripts/package.sh`, CycloneDX SBOM, `scripts/images.sh`)
-- [x] Complete operations and user documentation (`docs/guides/operations.md`, `docs/guides/getting-started.md`)
+- [x] Complete operations and user documentation ([operators](https://developers.opngw.com/operators), [get-started](https://developers.opngw.com/get-started))
 - [x] Agent skills with starters, checked against the code (ADR-0044; `npx skills`, `pnpm dlx skills`,
       `uvx`); publishing to PyPI comes with the release
 - [x] In-dashboard updates with release channels `final` and `beta` (ADR-0079): prereleases
@@ -479,7 +479,7 @@ DNS) and, for Kubernetes, M16.
   declare several independently built components from one repository, with explicit build
   contexts, dependencies, routes, internal names, and environment-specific settings.
   (`opngw_core::manifest`, ADR-0052, offline `opngw app validate`,
-  [guide](docs/guides/application-manifest.md))
+  [guide](https://developers.opngw.com/developers/applications/manifest))
 - [ ] Application creation asks for **API**, **Application**, **Workflow**, or **Import from
   `opngw.yaml`**. Repository detection may suggest a preset, but a checked-in manifest takes
   precedence; a monorepo can mix all three component types in one application/deployment.
@@ -524,15 +524,15 @@ DNS) and, for Kubernetes, M16.
   single-host setups and native `containerd` (gRPC + CNI, per-tenant namespaces, optional
   gVisor/`runsc` sandboxing and `runwasi` shims) for hardened multi-tenant production runners
   - [x] Role `runner`, runner API with signed assignments and container reports, `opngw-agent run`
-    with the Docker Engine backend (ADR-0053, [guide](docs/guides/runners.md))
+    with the Docker Engine backend (ADR-0053, [guide](https://developers.opngw.com/operators/runners))
   - [ ] containerd backend, gVisor, runwasi
 - [x] Image registry per organization: `docker push`/`pull` of `registry.<domain>/<org>/…` with
   token authentication (management tokens with `registry:pull`/`registry:push`, OAuth2 refresh
   tokens, device login via `opngw registry login`), rights from organization and tenant roles,
   console API for repositories, tags and deletion, own images deployable by digest (ADR-0077,
-  [guide](docs/guides/registry.md))
+  [guide](https://developers.opngw.com/developers/registry))
 - [x] Developer CLI in the style of Vercel's: one `opngw` binary, sign-in through the browser,
-  management tokens only for CI/CD (ADR-0089, [guide](docs/guides/cli.md))
+  management tokens only for CI/CD (ADR-0089, [guide](https://developers.opngw.com/developers/cli))
   - [x] `opngw login|logout|whoami|switch` (device login approved in the console, login token as
     bearer with the person's rights), `opngw registry setup|repos|tags|delete` and the docker
     credential helper `docker-credential-opngw`
@@ -542,7 +542,7 @@ DNS) and, for Kubernetes, M16.
   and security events of all tenants, deploy and redeploy, notifications
   - [x] Sign-in through the console with PKCE (app sessions as bearer tokens, listed and ended in
     the console), push notifications for failed deployments, expiring certificates and security
-    events through the Expo push service (ADR-0078, [guide](docs/guides/mobile-app.md))
+    events through the Expo push service (ADR-0078, [guide](https://developers.opngw.com/administrators/mobile-app))
   - [x] Applications, deployments, traffic and security events of all tenants, deploy and
     redeploy (`opngw-app`)
   - [ ] App published in the App Store and Google Play (needs: App Store and Google Play
@@ -580,7 +580,7 @@ DNS) and, for Kubernetes, M16.
   - [ ] Previews per pull request with own hostnames (manifest `pull_requests: true` exists;
     no `pull_request` webhook handling yet)
 - [x] Rolling updates gated by health checks, rollback by image digest, deploy history in the audit log
-  (release step, drain, `opngw app deploy --wait`, [guide](docs/guides/deployments.md))
+  (release step, drain, `opngw app deploy --wait`, [guide](https://developers.opngw.com/developers/applications/deployments))
 - [ ] Build and runtime logs and metrics streamed to the console
 - [ ] Console: "Applications" (connect repository, builds, environments, logs, secrets, rollback)
   - [x] Deployments with status and containers, deploy with image digests, rollback, secrets

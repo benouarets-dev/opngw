@@ -29,14 +29,14 @@ flowchart LR
 - **API versioning:** multiple versions in parallel, the default path points to the latest stable version,
   older ones via `/v2/…` or the `Api-Version` header; deprecated versions send `Deprecation`/`Sunset` headers
   and answer `410 Gone` from their sunset on; usage per version shows which API keys still call them
-  ([guide](docs/guides/api-versions.md))
+  ([guide](https://developers.opngw.com/developers/apis/versions))
 - **Authentication** via OAuth/OIDC directory or API key
 - **Signed identity header** (JWS, EdDSA) for your targets – see
-  [docs/guides/identity-header.md](docs/guides/identity-header.md) for verification in Rust, Node.js
+  [the identity header guide](https://developers.opngw.com/developers/identity-header) for verification in Rust, Node.js
   and Python
 - **Own PKI and automatic certificates:** own CA (offline root), mTLS to targets, public certificates
   via ACME, internal ACME server for targets – see
-  [docs/guides/certificates.md](docs/guides/certificates.md) for every request flow
+  [the certificates guide](https://developers.opngw.com/administrators/certificates) for every request flow
 - **Planned: one-click infrastructure** – deploy gateways and edges on Proxmox VE, Hetzner Cloud or
   Docker hosts (local socket or remote agent) from the console, with an internal DNS zone served by the control plane (milestone M15)
 - **Two consoles:** a public tenant console and a private platform console for operators (only via
@@ -44,10 +44,10 @@ flowchart LR
 - **Runs where you run it:** single binary as a system service or standalone Docker (focus);
   Kubernetes via Helm chart later; behind `opngw-edge` or any external load balancer (PROXY protocol)
 - **Console SSO** with SAML 2.0 and OpenID Connect (platform and tenant level, enforceable), verified
-  domains, roles by group, SCIM 2.0 ([SAML guide](docs/guides/saml.md), [SCIM guide](docs/guides/scim.md))
+  domains, roles by group, SCIM 2.0 ([SAML guide](https://developers.opngw.com/administrators/saml), [SCIM guide](https://developers.opngw.com/administrators/scim))
 - **Built-in user directories** for applications (organizations, roles, permissions, groups, typed
   profile attributes, passkeys, passwords, TOTP, recovery codes, directory-wide MFA, external OIDC
-  federation, hosted branded sign-in pages, real-time dashboards; [user directories guide](docs/guides/user-directories.md))
+  federation, hosted branded sign-in pages, real-time dashboards; [user directories guide](https://developers.opngw.com/administrators/user-directories))
 - **Planned:** enterprise SSO for your customers' applications (M20)
 - **Planned: application hosting** – connect a GitHub repository, describe it in an `opngw.yaml` and
   let opngw build and run it on Docker or Kubernetes deployment nodes, with services reaching each
@@ -55,7 +55,7 @@ flowchart LR
 - **Image registry per organization:** `docker push registry.<domain>/<organization>/…` with a
   browser login (`opngw registry setup`: opngw becomes the docker credential helper) or a management
   token in pipelines, rights from the organization's
-  roles, images deployable by digest ([guide](docs/guides/registry.md))
+  roles, images deployable by digest ([guide](https://developers.opngw.com/developers/registry))
 - **Planned: data services** – own S3-compatible object storage and SQLite databases for your
   applications, or bind Supabase, a self-hosted database or any S3 instead (milestone M19)
 - **Web Application Firewall:** managed rulesets (SQLi, XSS, command injection, path traversal, SSRF,
@@ -71,7 +71,7 @@ flowchart LR
 - **OpenAPI import**: one document becomes API, version, route and request validation
 - **Declarative configuration**: `opngw config apply` makes a tenant match a YAML file in Git, with
   dry run and deploy; personal API tokens limited to one tenant and to scopes
-  ([guide](docs/guides/declarative-configuration.md))
+  ([guide](https://developers.opngw.com/developers/declarative-configuration))
 - **Audit and traffic logging** with automatic retention periods
 
 ### Edge platform
@@ -106,9 +106,14 @@ access and optional DNS. The mapping of every capability to a milestone is in
 
 ## Documentation
 
-- [Getting started & user guide](docs/guides/getting-started.md) — configuring pools, APIs, routes, WAF, versions, CLI, and privacy
-- [Operations guide](docs/guides/operations.md) — deployment, hardening, monitoring, online backup & restore, upgrades, rollback, and incident recovery
-- [Topic guides](docs/guides/getting-started.md#7-topic-guides) — PKI & ACME, identity header verification, SAML, SCIM, user directories, log exports, and compliance
+The documentation is at [developers.opngw.com](https://developers.opngw.com), built from
+[opngw-docs](https://github.com/benouarets-dev/opngw-docs) ([docs/README.md](docs/README.md)):
+
+- [Get started](https://developers.opngw.com/get-started) — what opngw is, quick start with the CLI, concepts and architecture
+- [Developers](https://developers.opngw.com/developers) — applications and `opngw.yaml`, data services, APIs, CLI, SDK
+- [Administrators](https://developers.opngw.com/administrators) — tenants, sign-in, SSO, firewall, certificates, audit
+- [Operators](https://developers.opngw.com/operators) — installation, nodes, backups, updates, security
+- [Reference](https://developers.opngw.com/reference) — manifest schema, CLI commands, management API, error codes, limits
 
 ## Components
 
@@ -159,7 +164,7 @@ prints the one-time setup token for the first administrator. The installer fetch
 release and pulls its images (`ghcr.io/benouarets-dev/opngw/…`, amd64 and arm64); `--build`
 builds them from source instead, which needs several GB of memory. `./install.sh --help` lists
 every option,
-the [operations guide](docs/guides/operations.md) covers hardening, backups and upgrades.
+the [operator documentation](https://developers.opngw.com/operators) covers hardening, backups and upgrades.
 
 ## Quick start
 
@@ -247,7 +252,7 @@ described in [SECURITY.md](SECURITY.md).
 ## License
 
 Starters and code examples for applications (in [opngw-skills](https://github.com/benouarets-dev/opngw-skills) and code blocks in
-`docs/guides/`) are under the [MIT license](https://github.com/benouarets-dev/opngw-skills/blob/main/opngw-app/assets/LICENSE), so your applications keep
+the documentation) are under the [MIT license](https://github.com/benouarets-dev/opngw-skills/blob/main/opngw-app/assets/LICENSE), so your applications keep
 their own license. Everything else:
 
 [AGPL-3.0-only](LICENSE). You may use opngw freely, including commercially. Modifications must be

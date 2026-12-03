@@ -65,7 +65,7 @@ like) and secrets; switching to an external provider is one line.
    vectors and the official SDK behaviour).~~ Done: ADR-0060, `crates/opngw-storage`, checked
    with boto3 and the AWS CLI (`cargo run -p opngw-storage --example dev_server`).
 2. ~~Node role `storage`, control-plane buckets and access keys, stream to the storage node.~~
-   Done: ADR-0061, `opngw-agent storage`, guide `docs/guides/storage.md`.
+   Done: ADR-0061, `opngw-agent storage`, guide [developers/storage](https://developers.opngw.com/developers/storage).
 3. ~~Installation (storage service, internal endpoint, gateway platform route) and console.~~
    Done: ADR-0062, `install.sh` storage node on `s3.<domain>`, console Storage section.
 4. ~~`opngw.yaml` bindings for buckets.~~ Done: ADR-0063, `resources: { <name>: { kind: bucket } }`.

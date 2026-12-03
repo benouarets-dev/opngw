@@ -542,7 +542,7 @@ stateDiagram-v2
   hash chain, exportable. Signed checkpoints and JSON Lines export, verified offline with
   `opngw audit verify` (ADR-0037).
 - Export: OTLP, syslog (RFC 5424), webhooks; metrics for Prometheus. Destinations per tenant,
-  delivered by the control plane (ADR-0040, guide `docs/guides/log-export.md`).
+  delivered by the control plane (ADR-0040, guide [administrators/log-export](https://developers.opngw.com/administrators/log-export)).
 
 ### 5.11 User Directory (customer identity, M17)
 
@@ -1030,7 +1030,7 @@ Status: ✅ done, 🟡 in progress, ⚪ planned, ➖ not planned.
 
 ### Developer experience
 - **P1** Declarative configuration (YAML) + `opngw config apply` (GitOps) – ADR-0033, management API
-  tokens ADR-0034, [guide](docs/guides/declarative-configuration.md)
+  tokens ADR-0034, [guide](https://developers.opngw.com/developers/declarative-configuration)
 - **P1** OpenAPI import → routes, versions and validation schema
 - **P2** Terraform/OpenTofu provider
 - **P2** Developer portal per tenant (API docs, self-service API keys)

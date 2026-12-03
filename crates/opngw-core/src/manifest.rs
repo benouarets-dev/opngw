@@ -1116,7 +1116,7 @@ pub fn starter(name: &str, kind: ComponentKind, preset: Option<Preset>) -> Resul
         }
     };
     Ok(format!(
-        "# Application manifest (docs/guides/application-manifest.md)\nversion: {FORMAT}\nname: {name}\ncomponents:\n  {component}:\n    kind: {}\n{source}{rest}",
+        "# Application manifest (https://developers.opngw.com/developers/applications/manifest)\nversion: {FORMAT}\nname: {name}\ncomponents:\n  {component}:\n    kind: {}\n{source}{rest}",
         kind.as_str()
     ))
 }

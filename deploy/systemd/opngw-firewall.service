@@ -1,6 +1,6 @@
 [Unit]
 Description=opngw network isolation of hosted applications
-Documentation=https://github.com/benouarets-dev/opngw/blob/main/docs/guides/runners.md
+Documentation=https://developers.opngw.com/operators/runners
 After=docker.service
 PartOf=docker.service
 
