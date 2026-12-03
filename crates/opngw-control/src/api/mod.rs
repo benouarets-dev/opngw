@@ -1118,7 +1118,8 @@ pub fn router(state: AppStateRef) -> Router {
     if platform {
         api = api
             .merge(platform_routes())
-            .merge(github::platform_routes());
+            .merge(github::platform_routes())
+            .merge(apps::routes());
     } else {
         // Tenant members see their organizations; creating them is a platform task.
         api = api
@@ -1150,9 +1151,10 @@ pub fn router(state: AppStateRef) -> Router {
         router = router.merge(github::webhook_router());
         // Optional unauthenticated self-hosted developer portal pages.
         router = router.merge(portal::public_router());
-        // The app redeems its sign-in code without a credential and without an `Origin`.
-        router = router.merge(Router::new().nest("/api/v1", apps::public_routes()));
     }
+    // The app redeems its sign-in code without a credential and without an `Origin`, on the surface
+    // whose console approved it (ADR-0078).
+    router = router.merge(Router::new().nest("/api/v1", apps::public_routes()));
     router
         .layer(DefaultBodyLimit::max(64 * 1024))
         .with_state(state)

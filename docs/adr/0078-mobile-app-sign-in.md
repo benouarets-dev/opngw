@@ -30,8 +30,16 @@
   (`Actor` without a token grant), like a browser session. The account's credentials stay with
   browser sessions: management tokens, passkeys, recovery codes, sessions, app sign-ins, registry
   logins and device approvals, the data export, erasing the account and the tenants' identity
-  providers answer `403 app_scope`. The platform surface does not accept app sessions. Bearer
-  requests skip the origin check (no ambient credential).
+  providers answer `403 app_scope`. Bearer requests skip the origin check (no ambient
+  credential).
+- **Platform surface** (migration 0084 `app_logins.surface`). The platform console offers the same
+  `/app/authorize` page, so the app can also connect to it for the platform's updates (ADR-0079).
+  An app session, like a browser session (ADR-0017), is valid only on the surface whose console
+  approved it: a code approved on one surface is not redeemable on the other, and the session
+  answers `401` there. On the platform surface it acts as the platform admin for reading `/me`,
+  `/platform/updates` (with everything below it) and `DELETE /app/session` only; everything else
+  answers `403 app_scope`. Each console lists only its own app sign-ins; platform app sessions
+  receive no notifications.
 - **Signing out.** `DELETE /api/v1/app/session` ends the calling app session;
   `GET /api/v1/me/app-logins` and `DELETE /api/v1/me/app-logins/{id}` list and end them from the
   console (Settings → Sessions).

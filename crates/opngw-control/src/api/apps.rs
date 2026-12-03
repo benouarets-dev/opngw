@@ -1,7 +1,8 @@
 //! Sign-in of the mobile app (ADR-0078): the console approves a sign-in for a signed-in person and
 //! hands the app a one-time code, which the app redeems with its PKCE verifier for an app session
-//! (`opngw_app_…`, a bearer token). App sessions act as their owner on the tenant surface, except
-//! for the account's credentials, which stay with browser sessions.
+//! (`opngw_app_…`, a bearer token). App sessions act as their owner on the surface whose console
+//! approved them (ADR-0017): on the tenant surface with everything but the account's credentials,
+//! which stay with browser sessions; on the platform surface only for the platform's updates.
 
 use axum::Json;
 use axum::Router;
@@ -130,17 +131,28 @@ const SESSION_ONLY: [&str; 10] = [
     "/token",
 ];
 
-/// Paths an app session may not use: the account's credentials and sessions, the approval of
-/// other sign-ins, and the tenants' identity providers.
-fn reachable(method: &Method, path: &str) -> bool {
+/// Paths an app session on the platform surface may use: the own account (read), signing out,
+/// and the platform's updates (ADR-0079), with everything below them.
+const PLATFORM_REACHABLE: [&str; 2] = ["/app/session", "/platform/updates"];
+
+fn under(path: &str, prefix: &str) -> bool {
+    path.strip_prefix(prefix)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+}
+
+/// Paths an app session may use. On the tenant surface everything but the account's credentials
+/// and sessions, the approval of other sign-ins, and the tenants' identity providers; on the
+/// platform surface only [`PLATFORM_REACHABLE`] and reading `/me`.
+fn reachable(surface: Surface, method: &Method, path: &str) -> bool {
     let path = path
         .strip_prefix("/api/v1")
         .or_else(|| path.strip_prefix("/api"))
         .unwrap_or(path);
-    if SESSION_ONLY.iter().any(|prefix| {
-        path.strip_prefix(prefix)
-            .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
-    }) {
+    if surface == Surface::Platform {
+        return (path == "/me" && method == Method::GET)
+            || PLATFORM_REACHABLE.iter().any(|prefix| under(path, prefix));
+    }
+    if SESSION_ONLY.iter().any(|prefix| under(path, prefix)) {
         return false;
     }
     if path == "/me" && method == Method::DELETE {
@@ -159,9 +171,6 @@ pub(super) async fn authenticate(
     path: &str,
     secret: &str,
 ) -> ApiResult<Authed> {
-    if state.surface != Surface::Tenant {
-        return Err(ApiError::unauthorized());
-    }
     let token_hash = hash_token(secret);
     let login = state
         .apps
@@ -170,14 +179,19 @@ pub(super) async fn authenticate(
         .await?
         .ok_or_else(ApiError::unauthorized)?;
     let now = clock::now();
-    if login.expires_at <= now {
+    // Valid only on the surface whose console approved it, like a browser session.
+    if login.expires_at <= now || login.surface != state.surface {
         return Err(ApiError::unauthorized());
     }
-    if !reachable(method, path) {
+    if !reachable(state.surface, method, path) {
         return Err(ApiError::new(
             StatusCode::FORBIDDEN,
             "app_scope",
-            "the app cannot change the account's credentials; use the console",
+            if state.surface == Surface::Platform {
+                "the app manages only the platform's updates; use the platform console"
+            } else {
+                "the app cannot change the account's credentials; use the console"
+            },
         ));
     }
     if login
@@ -197,7 +211,7 @@ pub(super) async fn authenticate(
         .ok_or_else(ApiError::unauthorized)?;
     Ok(Authed {
         actor: Actor {
-            platform: false,
+            platform: state.surface == Surface::Platform,
             user,
             orgs,
             tenants,
@@ -241,7 +255,12 @@ pub async fn authorize(
     let code = state
         .apps
         .codes
-        .issue(authed.actor.user.id, challenge.to_owned(), name)
+        .issue(
+            authed.actor.user.id,
+            state.surface,
+            challenge.to_owned(),
+            name,
+        )
         .ok_or_else(|| ApiError::unavailable("too many sign-ins in progress; try again later"))?;
     Ok(Json(AppAuthorizeAnswer {
         code,
@@ -268,12 +287,20 @@ pub async fn token(
                 grant_error("invalid_grant", "the code verifier does not match")
             }
         })?;
+    // A code approved in the platform console is not redeemable at the tenant API, and vice versa.
+    if approved.surface != state.surface {
+        return Err(grant_error(
+            "invalid_grant",
+            "the code is unknown, used or expired",
+        ));
+    }
     let secret = format!("{PREFIX}{}", Token::generate().secret);
     let now = clock::now();
     let login = AppLogin {
         id: Uuid::now_v7(),
         token_hash: hash_token(&secret),
         user_id: approved.user,
+        surface: approved.surface,
         label: approved.label,
         created_at: now,
         last_used_at: None,
@@ -296,7 +323,7 @@ pub async fn token(
     .into_response())
 }
 
-/// The own app sessions (unexpired), newest first.
+/// The own app sessions (unexpired) of this surface, newest first.
 #[utoipa::path(get, path = "/api/v1/me/app-logins", tag = "account",
     responses((status = 200, body = Vec<AppLoginView>)))]
 pub async fn list(
@@ -310,7 +337,7 @@ pub async fn list(
         .app_logins(authed.actor.user.id)
         .await?
         .into_iter()
-        .filter(|l| l.expires_at > now)
+        .filter(|l| l.expires_at > now && l.surface == state.surface)
         .map(|l| AppLoginView {
             current: authed.app_login == Some(l.id),
             id: l.id,
@@ -430,9 +457,9 @@ mod tests {
             "/api/v1/tenants/t1/idp/scim/tokens",
             "/api/me/export",
         ] {
-            assert!(!reachable(&get, path), "{path}");
+            assert!(!reachable(Surface::Tenant, &get, path), "{path}");
         }
-        assert!(!reachable(&Method::DELETE, "/api/v1/me"));
+        assert!(!reachable(Surface::Tenant, &Method::DELETE, "/api/v1/me"));
         for path in [
             "/api/v1/me",
             "/api/v1/organizations",
@@ -442,7 +469,39 @@ mod tests {
             "/api/v1/app/session",
             "/api/v1/tokens-like",
         ] {
-            assert!(reachable(&get, path), "{path}");
+            assert!(reachable(Surface::Tenant, &get, path), "{path}");
+        }
+    }
+
+    #[test]
+    fn the_platform_app_reaches_only_the_updates() {
+        let get = Method::GET;
+        for (method, path) in [
+            (&get, "/api/v1/me"),
+            (&get, "/api/v1/platform/updates"),
+            (&Method::POST, "/api/v1/platform/updates"),
+            (&Method::PUT, "/api/v1/platform/updates/channel"),
+            (&Method::DELETE, "/api/v1/app/session"),
+        ] {
+            assert!(reachable(Surface::Platform, method, path), "{path}");
+        }
+        for (method, path) in [
+            (&Method::DELETE, "/api/v1/me"),
+            (&Method::PATCH, "/api/v1/me"),
+            (&get, "/api/v1/platform/admins"),
+            (&Method::POST, "/api/v1/platform/super-admin"),
+            (&get, "/api/v1/platform/secrets"),
+            (&get, "/api/v1/platform/idp"),
+            (&get, "/api/v1/platform/updates-like"),
+            (&get, "/api/v1/organizations"),
+            (&get, "/api/v1/me/tokens"),
+            (&get, "/api/v1/me/app-logins"),
+            (&Method::PUT, "/api/v1/app/push"),
+        ] {
+            assert!(
+                !reachable(Surface::Platform, method, path),
+                "{method} {path}"
+            );
         }
     }
 }

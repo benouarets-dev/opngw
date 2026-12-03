@@ -10,6 +10,7 @@ use super::sqlite::{append_audit, opt_ts, ts, uuid};
 use super::{SqliteStore, StoreError, StoreResult};
 use crate::audit::AuditEntry;
 use crate::clock;
+use crate::domain::Surface;
 
 /// App sign-ins kept per user; a new one replaces the least recently used beyond this.
 pub const MAX_APP_LOGINS: i64 = 20;
@@ -23,6 +24,8 @@ pub struct AppLogin {
     pub token_hash: Vec<u8>,
     /// Owner; the app acts with the owner's current rights.
     pub user_id: Uuid,
+    /// The surface whose console approved the sign-in; the session is valid only there.
+    pub surface: Surface,
     /// Device name the app sent, e.g. `Anna's iPhone`.
     pub label: String,
     /// Creation time.
@@ -89,6 +92,7 @@ struct LoginRow {
     id: String,
     token_hash: Vec<u8>,
     user_id: String,
+    surface: String,
     label: String,
     created_at: String,
     last_used_at: Option<String>,
@@ -107,6 +111,9 @@ impl LoginRow {
             id: uuid(&self.id)?,
             token_hash: self.token_hash,
             user_id: uuid(&self.user_id)?,
+            surface: Surface::parse(&self.surface).ok_or_else(|| {
+                StoreError::Corrupt(format!("app login surface {:?}", self.surface))
+            })?,
             label: self.label,
             created_at: ts(&self.created_at)?,
             last_used_at: opt_ts(self.last_used_at.as_deref())?,
@@ -119,7 +126,7 @@ impl LoginRow {
 
 macro_rules! columns {
     () => {
-        "id, token_hash, user_id, label, created_at, last_used_at, expires_at, push_token, \
+        "id, token_hash, user_id, surface, label, created_at, last_used_at, expires_at, push_token, \
          push_events"
     };
 }
@@ -129,12 +136,13 @@ impl AppLoginStore for SqliteStore {
     async fn create_app_login(&self, login: &AppLogin, audit: AuditEntry) -> StoreResult<()> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         sqlx::query(
-            "INSERT INTO app_logins (id, token_hash, user_id, label, created_at, expires_at) \
-             VALUES (?, ?, ?, ?, ?, ?)",
+            "INSERT INTO app_logins (id, token_hash, user_id, surface, label, created_at, \
+             expires_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(login.id.to_string())
         .bind(&login.token_hash)
         .bind(login.user_id.to_string())
+        .bind(login.surface.as_str())
         .bind(&login.label)
         .bind(clock::format(login.created_at))
         .bind(clock::format(login.expires_at))
@@ -239,7 +247,7 @@ impl AppLoginStore for SqliteStore {
     async fn push_targets(&self, tenant: Uuid) -> StoreResult<Vec<PushTarget>> {
         let rows: Vec<(String, String, String)> = sqlx::query_as(
             "SELECT a.id, a.push_token, a.push_events FROM app_logins a \
-             WHERE a.push_token IS NOT NULL AND a.expires_at > ? AND ( \
+             WHERE a.push_token IS NOT NULL AND a.surface = 'tenant' AND a.expires_at > ? AND ( \
                a.user_id IN (SELECT user_id FROM tenant_memberships WHERE tenant_id = ?) \
                OR a.user_id IN (SELECT m.user_id FROM org_memberships m \
                  JOIN tenants t ON t.organization_id = m.organization_id \

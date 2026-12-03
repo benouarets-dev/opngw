@@ -15,13 +15,17 @@ fn challenge(verifier: &str) -> String {
 
 /// `POST /api/v1/app/token` as the app sends it: no cookie, no `Origin`.
 async fn redeem(h: &Harness, code: &str, verifier: &str) -> (StatusCode, Value) {
+    redeem_at(&h.tenant_app, code, verifier).await
+}
+
+async fn redeem_at(app: &Router, code: &str, verifier: &str) -> (StatusCode, Value) {
     let request = Request::post("/api/v1/app/token")
         .header(header::CONTENT_TYPE, "application/json")
         .body(Body::from(
             json!({ "code": code, "code_verifier": verifier }).to_string(),
         ))
         .unwrap();
-    let response = h.tenant_app.clone().oneshot(request).await.unwrap();
+    let response = app.clone().oneshot(request).await.unwrap();
     let status = response.status();
     let bytes = response.into_body().collect().await.unwrap().to_bytes();
     (
@@ -31,8 +35,12 @@ async fn redeem(h: &Harness, code: &str, verifier: &str) -> (StatusCode, Value) 
 }
 
 async fn approve(h: &Harness, session: &str) -> String {
+    approve_at(&h.tenant_app, session).await
+}
+
+async fn approve_at(app: &Router, session: &str) -> String {
     let (status, body) = call(
-        &h.tenant_app,
+        app,
         "POST",
         "/api/v1/me/app-logins/authorize",
         Some(session),
@@ -131,6 +139,72 @@ async fn the_app_signs_in_with_a_code_and_its_verifier() {
     let (status, _) = bearer(&h.tenant_app, "DELETE", "/api/v1/app/session", &token, None).await;
     assert_eq!(status, StatusCode::NO_CONTENT);
     let (status, _) = bearer(&h.tenant_app, "GET", "/api/v1/me", &token, None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn the_platform_console_signs_the_app_in_for_updates_only() {
+    let h = harness(true).await;
+
+    // A code of the platform console is not redeemable at the tenant API (and is used up).
+    let code = approve_at(&h.app, &h.admin).await;
+    let (status, body) = redeem_at(&h.tenant_app, &code, VERIFIER).await;
+    assert_eq!(
+        (status, body["error"].as_str()),
+        (StatusCode::BAD_REQUEST, Some("invalid_grant"))
+    );
+    let (status, _) = redeem_at(&h.app, &code, VERIFIER).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    // Nor the other way round.
+    let tenant = tenant_session(&h.store, admin(&h).await).await;
+    let code = approve(&h, &tenant).await;
+    let (status, _) = redeem_at(&h.app, &code, VERIFIER).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    let code = approve_at(&h.app, &h.admin).await;
+    let (status, body) = redeem_at(&h.app, &code, VERIFIER).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let token = body["token"].as_str().unwrap().to_owned();
+
+    // The platform app session acts as the platform admin, for the updates only.
+    let (status, me) = bearer(&h.app, "GET", "/api/v1/me", &token, None).await;
+    assert_eq!(status, StatusCode::OK, "{me}");
+    let (status, body) = bearer(&h.app, "GET", "/api/v1/platform/updates", &token, None).await;
+    assert!(
+        status != StatusCode::UNAUTHORIZED && status != StatusCode::FORBIDDEN,
+        "{status} {body}"
+    );
+    for (method, path) in [
+        ("GET", "/api/v1/platform/admins"),
+        ("GET", "/api/v1/platform/secrets"),
+        ("GET", "/api/v1/organizations"),
+        ("GET", "/api/v1/me/app-logins"),
+        ("PUT", "/api/v1/app/push"),
+        ("DELETE", "/api/v1/me"),
+    ] {
+        let (status, body) = bearer(&h.app, method, path, &token, None).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{method} {path}: {body}");
+    }
+    // It is valid only on the platform surface.
+    let (status, _) = bearer(&h.tenant_app, "GET", "/api/v1/me", &token, None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    // Each console lists the sign-ins it approved.
+    let (_, logins) = call(&h.app, "GET", "/api/v1/me/app-logins", Some(&h.admin), None).await;
+    assert_eq!(logins.as_array().unwrap().len(), 1, "{logins}");
+    let (_, logins) = call(
+        &h.tenant_app,
+        "GET",
+        "/api/v1/me/app-logins",
+        Some(&tenant),
+        None,
+    )
+    .await;
+    assert_eq!(logins.as_array().unwrap().len(), 0, "{logins}");
+
+    let (status, _) = bearer(&h.app, "DELETE", "/api/v1/app/session", &token, None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, _) = bearer(&h.app, "GET", "/api/v1/me", &token, None).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
 }
 

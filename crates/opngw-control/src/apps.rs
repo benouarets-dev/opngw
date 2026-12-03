@@ -24,6 +24,7 @@ use crate::api::AppState;
 use crate::auth::{Token, hash_token};
 use crate::clock;
 use crate::config::PushConfig;
+use crate::domain::Surface;
 use crate::store::AppLoginStore;
 
 /// How long a sign-in code may be redeemed.
@@ -42,6 +43,7 @@ pub const EVENTS: [&str; 3] = [
 #[derive(Debug)]
 struct Pending {
     user: Uuid,
+    surface: Surface,
     challenge: String,
     label: String,
     expires_at: OffsetDateTime,
@@ -52,6 +54,8 @@ struct Pending {
 pub struct Approved {
     /// The person who approved it.
     pub user: Uuid,
+    /// The surface whose console approved it; the app session is valid only there.
+    pub surface: Surface,
     /// Device name.
     pub label: String,
 }
@@ -74,7 +78,13 @@ pub struct Codes {
 impl Codes {
     /// Hands out a code for an approved sign-in; `None` while too many are pending.
     #[allow(clippy::missing_panics_doc)]
-    pub fn issue(&self, user: Uuid, challenge: String, label: String) -> Option<String> {
+    pub fn issue(
+        &self,
+        user: Uuid,
+        surface: Surface,
+        challenge: String,
+        label: String,
+    ) -> Option<String> {
         let now = clock::now();
         #[allow(clippy::unwrap_used)] // a poisoned lock means a panic elsewhere already
         let mut pending = self.pending.lock().unwrap();
@@ -87,6 +97,7 @@ impl Codes {
             code.hash,
             Pending {
                 user,
+                surface,
                 challenge,
                 label,
                 expires_at: now + CODE_TTL,
@@ -114,6 +125,7 @@ impl Codes {
         }
         Ok(Approved {
             user: pending.user,
+            surface: pending.surface,
             label: pending.label,
         })
     }
@@ -437,7 +449,7 @@ mod tests {
         let codes = Codes::default();
         let user = Uuid::now_v7();
         let code = codes
-            .issue(user, challenge("verifier"), "Phone".into())
+            .issue(user, Surface::Tenant, challenge("verifier"), "Phone".into())
             .unwrap();
         assert_eq!(
             codes.redeem(&code, "other").unwrap_err(),
@@ -449,7 +461,7 @@ mod tests {
             RedeemError::UnknownCode
         );
         let code = codes
-            .issue(user, challenge("verifier"), "Phone".into())
+            .issue(user, Surface::Tenant, challenge("verifier"), "Phone".into())
             .unwrap();
         let approved = codes.redeem(&code, "verifier").unwrap();
         assert_eq!((approved.user, approved.label.as_str()), (user, "Phone"));
