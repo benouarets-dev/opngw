@@ -431,6 +431,11 @@ pub(crate) fn workload_id(application: Uuid, environment: &str, component: &str)
     label(&[&short(application), environment, component])
 }
 
+/// The private network of an application environment (its workloads' `network`).
+pub(crate) fn network_label(application: Uuid, environment: &str) -> String {
+    label(&[&short(application), environment])
+}
+
 fn label(parts: &[&str]) -> String {
     let joined = parts.join("-");
     if joined.len() <= 63 {
@@ -594,7 +599,7 @@ pub fn workloads(
         )]);
     };
     let app = short(application);
-    let network = label(&[&app, environment]);
+    let network = network_label(application, environment);
     let mut problems = Vec::new();
     let mut releases = Vec::new();
     let mut services = Vec::new();
@@ -637,6 +642,24 @@ pub fn workloads(
             }) {
                 Ok(expanded) => *value = expanded,
                 Err(e) => problems.push(format!("components.{}.env.{key}: {e}", component.name)),
+            }
+        }
+        // The SDK endpoint of the bindings (ADR-0083) and, for PostgreSQL, the application
+        // role's password as `OPNGW_BINDING_<NAME>_PASSWORD`; runners pass these `OPNGW_`
+        // variables.
+        if let Some(description) = bindings_description(manifest, variables) {
+            vars.insert(
+                "OPNGW_BINDINGS_URL".to_owned(),
+                "http://opngw-bindings".to_owned(),
+            );
+            vars.insert("OPNGW_BINDINGS".to_owned(), description);
+            for (name, spec) in &manifest.resources {
+                if spec.kind == opngw_core::manifest::ResourceKind::Postgres
+                    && (spec.is_binding() || spec.runs_postgres())
+                {
+                    refs.entry(binding_password_variable(name))
+                        .or_insert_with(|| format!("{name}-password"));
+                }
             }
         }
         let mut revision = String::new();
@@ -739,6 +762,52 @@ pub fn workloads(
     } else {
         Err(problems)
     }
+}
+
+/// The variable that carries a PostgreSQL binding's application password (ADR-0083):
+/// `OPNGW_BINDING_<NAME>_PASSWORD`, the name in upper case with `-` as `_`.
+#[must_use]
+pub fn binding_password_variable(name: &str) -> String {
+    format!(
+        "OPNGW_BINDING_{}_PASSWORD",
+        name.to_ascii_uppercase().replace('-', "_")
+    )
+}
+
+/// `{"<name>": {"kind": …}}` of the manifest's bindings and PostgreSQL instances (ADR-0083),
+/// PostgreSQL with `host`, `port`, `database` and `user` of the application role; none without
+/// either.
+fn bindings_description(
+    manifest: &Manifest,
+    variables: &BTreeMap<String, String>,
+) -> Option<String> {
+    let map: serde_json::Map<String, serde_json::Value> = manifest
+        .resources
+        .iter()
+        .filter(|(_, spec)| spec.is_binding() || spec.runs_postgres())
+        .map(|(name, spec)| {
+            let value = match spec.kind {
+                opngw_core::manifest::ResourceKind::Bucket => {
+                    serde_json::json!({ "kind": "bucket" })
+                }
+                opngw_core::manifest::ResourceKind::Sqlite => {
+                    serde_json::json!({ "kind": "sqlite" })
+                }
+                _ => {
+                    let value = |suffix: &str| variables.get(&format!("{name}-{suffix}")).cloned();
+                    serde_json::json!({
+                        "kind": "postgres",
+                        "host": value("host").unwrap_or_else(|| name.clone()),
+                        "port": value("port").and_then(|p| p.parse::<u16>().ok()).unwrap_or(5432),
+                        "database": value("database"),
+                        "user": value("user"),
+                    })
+                }
+            };
+            (name.clone(), value)
+        })
+        .collect();
+    (!map.is_empty()).then(|| serde_json::Value::Object(map).to_string())
 }
 
 /// What the reported containers say about a set of workloads.
@@ -1801,6 +1870,53 @@ environments:
         )
         .unwrap_err();
         assert!(missing[0].contains("HOST"), "{missing:?}");
+    }
+
+    #[test]
+    fn bindings_are_described_for_the_sdk() {
+        let manifest = opngw_core::manifest::parse(&format!(
+            "version: 1\nname: s\nresources:\n  files: {{ kind: bucket }}\n  main-db: {{ kind: postgres, database: shop }}\ncomponents:\n  api:\n    kind: worker\n    image: x{}\n",
+            digest('a')
+        ))
+        .unwrap();
+        let images = images(&manifest, &BTreeMap::new()).unwrap();
+        let variables = BTreeMap::from([
+            ("main-db-host".to_owned(), "main-db".to_owned()),
+            ("main-db-port".to_owned(), "5432".to_owned()),
+            ("main-db-database".to_owned(), "shop".to_owned()),
+            ("main-db-user".to_owned(), "shop_app".to_owned()),
+        ]);
+        let secrets = BTreeMap::from([("main-db-password".to_owned(), crate::clock::now())]);
+        let (_, services) = workloads(
+            Uuid::now_v7(),
+            Uuid::now_v7(),
+            &manifest,
+            "production",
+            &images,
+            &secrets,
+            &variables,
+        )
+        .unwrap();
+        let env = &services[0].env;
+        assert_eq!(env["OPNGW_BINDINGS_URL"], "http://opngw-bindings");
+        let described: serde_json::Value = serde_json::from_str(&env["OPNGW_BINDINGS"]).unwrap();
+        assert_eq!(
+            described,
+            serde_json::json!({
+                "files": { "kind": "bucket" },
+                "main-db": {
+                    "kind": "postgres",
+                    "host": "main-db",
+                    "port": 5432,
+                    "database": "shop",
+                    "user": "shop_app",
+                },
+            })
+        );
+        assert_eq!(
+            services[0].secrets["OPNGW_BINDING_MAIN_DB_PASSWORD"],
+            "main-db-password"
+        );
     }
 
     #[test]

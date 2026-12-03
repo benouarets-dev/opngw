@@ -74,7 +74,9 @@ Like workerd's binding layer, one process serves every environment of a host.
   control plane over a new runner call `Bindings` (a stream like `Watch`, separate from the signed
   assignment so older runners are unaffected) and writes them, with the identities, to a file in
   a volume only the runner and the proxy share; the proxy reloads it when it changes. The control
-  plane sends a binding set only for environments assigned to that runner.
+  plane sends a binding set only for environments assigned to that runner. Each binding carries
+  the environment's credential the SDK endpoint uses: the bucket's name and access key, the
+  SQLite database id and token, the PostgreSQL database with both roles and passwords.
 - **Mutual TLS beyond the environment.** For every binding connection the proxy opens a TLS 1.3
   connection to the gateways' bindings listener (`[hosting.bindings] address`, e.g. `gateway:7443`, in
   the platform network only; never published on the host). It presents the **environment's
@@ -126,31 +128,61 @@ environment, like `env.CACHE`, `env.FILES` and Hyperdrive in Workers; native dri
 through the names above.
 
 - **Endpoint:** `http://opngw-bindings` (the shared proxy, `Host: opngw-bindings`), HTTP/1.1 and
-  HTTP/2 with prior knowledge, inside the environment's network only. Components receive
-  `OPNGW_BINDINGS_URL=http://opngw-bindings` and
-  `OPNGW_BINDINGS={"<name>":{"kind":"bucket"|"sqlite"|"postgres"},…}` (runners from agent 0.1.5
-  on pass these two `OPNGW_` variables through).
+  HTTP/2 with prior knowledge, inside the environment's network only.
+- **Environment of every component** (runners from agent 0.1.5 on pass these `OPNGW_`
+  variables through):
+  - `OPNGW_BINDINGS_URL=http://opngw-bindings`;
+  - `OPNGW_BINDINGS={"<name>": {"kind": "bucket" | "sqlite" | "postgres"}, …}`; PostgreSQL
+    entries (bindings and the environment's own instances) also carry the application role's
+    `host`, `port`, `database` and `user`;
+  - `OPNGW_BINDING_<NAME>_PASSWORD` for each PostgreSQL entry (the name in upper case, `-` as
+    `_`; a secret reference to `<r>-password`), so the SDK builds the connection string without
+    a call, like Hyperdrive's `connectionString`.
 - **Contract** (JSON in UTF-8; additions within v1 are backwards compatible, anything else is
   `/v2`; the proxy uses the environment's credentials itself, the SDK sends none):
-  - `GET /v1/bindings` → `{"version": 1, "bindings": {"<name>": {"kind": "…"}}}`.
+  - `GET /v1/bindings` → `{"version": 1, "bindings": {"<name>": {…}}}` with the entries of
+    `OPNGW_BINDINGS` for the bindings the proxy serves (an own PostgreSQL instance is not a
+    binding: it is only in `OPNGW_BINDINGS`).
   - **SQLite** (D1-like): `POST /v1/sqlite/{name}/query` with `{"sql", "params"}` or
     `{"batch": [{"sql", "params"}, …]}` (one transaction) → `{"results": [{"columns": […],
-    "rows": [[…]], "meta": {"changes", "last_row_id", "duration_ms"}}]}`; parameters and values
-    as in ADR-0064 (`null`, booleans as 0/1, numbers, strings, `{"blob": "<base64>"}`). The SDK
-    builds `prepare(sql).bind(…).all() / first() / run()` and `batch()` on it.
-  - **Buckets** (R2-like), the key is the rest of the path (percent-encoded):
-    `GET /v1/buckets/{name}/objects/{key}` (streamed body, `content-type`, `content-length`,
-    `etag`, `last-modified`; `Range` → `206`), `HEAD` (headers only), `PUT` (streamed body ≤ 5 GiB,
-    `content-type`) → `{"key", "size", "etag"}`, `DELETE` → `204` (also for a missing object),
-    `GET /v1/buckets/{name}/objects?prefix=&delimiter=&cursor=&limit=` (1–1000) →
-    `{"objects": [{"key", "size", "etag", "uploaded"}], "prefixes": […], "truncated",
-    "cursor"}`.
+    "rows": [[…]], "meta": {"changes", "last_row_id", "duration_ms"}}]}`. Parameters: `null`,
+    JSON booleans (stored as 0/1), numbers (integers exact up to 64 bits), strings,
+    `{"blob": "<base64>"}`. Values as in ADR-0064, except that **integers outside ±(2^53 − 1)**
+    (in rows and `last_row_id`) are decimal strings, as in the database editor. SQL errors are
+    `400 sql` (ADR-0064's code; the editor's `sql_error` is its own API); the query API's other
+    errors pass through with their status and code (`denied`, `timeout`, `too_large`, `full`).
+  - **Buckets** (R2-like). The key is the rest of the path after `/objects/`: `/` stays a
+    separator, each segment is percent-encoded (the proxy decodes the whole rest, so `%2F` is a
+    `/` as well), at most 1024 bytes.
+    - `GET /v1/buckets/{name}/objects/{key}`: the body streamed with `content-type`,
+      `content-length`, `etag` (quoted), `last-modified`, `cache-control`, `content-encoding`,
+      `content-disposition`, `content-language`; `Range` → `206` with `content-range`, an
+      unsatisfiable range → `416 range_not_satisfiable` with `content-range: bytes */<size>`;
+      `if-match` / `if-none-match` → `412 precondition_failed` / `304`.
+    - `HEAD`: the same headers without a body.
+    - `PUT` (≤ 5 GiB) with `content-type` and the other headers above → `{"key", "size",
+      "etag"}`; with `content-length` the body is streamed in one request, without it (chunked)
+      the proxy stores it in parts of 8 MiB (a multipart upload) when it is longer.
+    - `DELETE` → `204`, also for a missing object.
+    - **Custom metadata:** `x-opngw-meta-<name>` request headers on `PUT` are stored (S3's
+      `x-amz-meta-<name>`, at most 2 KiB together) and returned on `GET` and `HEAD`.
+    - `GET /v1/buckets/{name}/objects?prefix=&delimiter=&cursor=&limit=` (limit 1–1000, default
+      1000) → `{"objects": [{"key", "size", "etag", "uploaded"}], "prefixes": […],
+      "truncated", "cursor"}`; `uploaded` is ISO 8601 in UTC with milliseconds
+      (`2026-12-03T10:00:00.000Z`), `cursor` is always present: the next page's cursor while
+      `truncated`, else `null`. Entity tags in JSON carry no quotes (R2's `etag`; the header is
+      the quoted `httpEtag`).
   - **PostgreSQL** (Hyperdrive-like): `GET /v1/postgres/{name}?role=app|owner` →
     `{"connection_string", "host", "port", "database", "user", "password"}` for the native
-    driver; the connection goes through the pooling proxy.
-  - **Errors:** `{"error": {"code", "message"}}` — `400 invalid`, `404 not_found` (binding or
-    object), `409 wrong_kind`, `413 too_large`, `502 unavailable`, `504 timeout`; errors of the
-    SQLite query API pass through with their status and code (ADR-0064).
+    driver; the connection goes through the pooling proxy. Standalone databases only (an own
+    instance is described in the environment, see above).
+  - **Errors:** `{"error": {"code", "message"}}`; the code is also in the header
+    `x-opngw-error`, which is all a `HEAD` answer carries. Codes: `400 invalid`,
+    `404 binding_not_found` (no binding of that name in the environment),
+    `404 object_not_found`, `404 unknown_call`, `405 method_not_allowed`, `409 wrong_kind`,
+    `412 precondition_failed`, `413 too_large`, `416 range_not_satisfiable`,
+    `502 unavailable` (the data service is not reachable or refused the environment's
+    credential — redeploying the environment renews it), `504 timeout`; SQLite's codes as above.
   - No WebSockets; HTTP/2 streams carry large objects in both directions.
 
 ### Nothing public

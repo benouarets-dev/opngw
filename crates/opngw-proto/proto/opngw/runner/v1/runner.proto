@@ -34,6 +34,56 @@ service Runner {
   rpc PostgresJobs(PostgresJobsRequest) returns (stream PostgresJob);
   // Result of a PostgreSQL job.
   rpc PostgresJobResult(PostgresJobReport) returns (PostgresJobReportResponse);
+  // Bindings of the environments assigned to this runner (ADR-0083), for its bindings proxy:
+  // streams the complete set now, whenever it changes and when identities are renewed. Keys and
+  // passwords travel only over this call.
+  rpc Bindings(BindingsRequest) returns (stream BindingSet);
+}
+
+message BindingsRequest {}
+
+message BindingSet {
+  // The gateways' bindings listener ("host:port").
+  string gateway = 1;
+  // Infrastructure CA (PEM): the gateways' node identities chain to it.
+  string ca_pem = 2;
+  repeated BindingEnvironment environments = 3;
+}
+
+// One application environment with bindings.
+message BindingEnvironment {
+  string tenant = 1;
+  string application = 2;
+  string environment = 3;
+  // The environment's network as in its workloads (the runner's Docker network is
+  // "opngw-<network>").
+  string network = 4;
+  // The environment's identity: certificate chain and PKCS#8 key (PEM),
+  // spiffe://opngw/environment/<application>/<environment>.
+  string cert_pem = 5;
+  string key_pem = 6;
+  repeated Binding bindings = 7;
+}
+
+message Binding {
+  // Resource name; the binding's name in the environment's network.
+  string name = 1;
+  // "bucket", "sqlite" or "postgres".
+  string kind = 2;
+  // PostgreSQL: database, roles and passwords (the SDK endpoint hands them out; the proxy will
+  // authenticate clients and pool server connections with them).
+  string database = 3;
+  string user = 4;
+  string password = 5;
+  string owner_user = 6;
+  string owner_password = 7;
+  // Bucket: its name and the environment's access key for it (the proxy signs the SDK's calls).
+  string bucket = 8;
+  string access_key_id = 9;
+  string secret_access_key = 10;
+  // SQLite: the database id and the environment's token (the proxy sends the SDK's queries).
+  string database_id = 11;
+  string token = 12;
 }
 
 message PostgresJobsRequest {}

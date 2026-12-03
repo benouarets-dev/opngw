@@ -8,10 +8,11 @@ use opngw_core::NodeRole;
 use opngw_core::workload::Assignment;
 use opngw_proto::runner::runner_server::Runner;
 use opngw_proto::runner::{
-    BackupTargetRequest, BackupTargetResponse, BuildJob, BuildReport, BuildReportResponse,
-    BuildsRequest, LogAnswer, LogLine, LogQuery, PostgresJob, PostgresJobReport,
-    PostgresJobReportResponse, PostgresJobsRequest, RunnerReport, RunnerReportResponse,
-    SecretsRequest, SecretsResponse, SignedAssignment, WatchRequest,
+    BackupTargetRequest, BackupTargetResponse, Binding, BindingEnvironment, BindingSet,
+    BindingsRequest, BuildJob, BuildReport, BuildReportResponse, BuildsRequest, LogAnswer, LogLine,
+    LogQuery, PostgresJob, PostgresJobReport, PostgresJobReportResponse, PostgresJobsRequest,
+    RunnerReport, RunnerReportResponse, SecretsRequest, SecretsResponse, SignedAssignment,
+    WatchRequest,
 };
 use tokio::sync::{mpsc, watch};
 use tokio_stream::wrappers::ReceiverStream;
@@ -186,6 +187,166 @@ pub struct RunnerService {
     github: Option<(Arc<dyn crate::store::GitHubStore>, crate::github::GitHub)>,
     backup: Option<crate::databases::BackupTarget>,
     postgres: Option<Arc<dyn crate::store::DatabaseStore>>,
+    bindings: Option<Arc<Bindings>>,
+}
+
+/// What the runners' bindings proxies need (ADR-0083): where the gateways' bindings listener is,
+/// and the PKI that issues the environments' identities.
+#[derive(Debug)]
+pub struct Bindings {
+    pub gateway: String,
+    pub pki: Arc<dyn crate::store::PkiStore>,
+    pub vault: Arc<opngw_pki::vault::Vault>,
+    /// Where the environments' bucket keys and SQLite tokens are (the SDK endpoint signs with
+    /// them); without these the set carries PostgreSQL credentials only.
+    secrets: Option<(
+        Arc<dyn crate::store::HostingStore>,
+        Arc<dyn crate::store::StorageStore>,
+    )>,
+    /// Identities issued by this control-plane instance, by application and environment:
+    /// certificate chain, key (PEM) and expiry.
+    identities: std::sync::Mutex<Identities>,
+}
+
+/// Issued identities by application and environment: certificate chain, key (PEM) and expiry.
+type Identities = std::collections::HashMap<(Uuid, String), (String, String, time::OffsetDateTime)>;
+
+/// Validity of an environment's identity.
+const IDENTITY_DAYS: i64 = 90;
+/// An identity is renewed when less than this is left.
+const IDENTITY_RENEW: time::Duration = time::Duration::days(30);
+/// The binding set is sent again at least this often (renewed identities).
+const BINDINGS_REFRESH: Duration = Duration::from_hours(6);
+
+impl Bindings {
+    #[must_use]
+    pub fn new(
+        gateway: String,
+        pki: Arc<dyn crate::store::PkiStore>,
+        vault: Arc<opngw_pki::vault::Vault>,
+    ) -> Self {
+        Self {
+            gateway,
+            pki,
+            vault,
+            secrets: None,
+            identities: std::sync::Mutex::default(),
+        }
+    }
+
+    /// The stores of the environments' secrets and bucket keys.
+    #[must_use]
+    pub fn with_secrets(
+        mut self,
+        hosting: Arc<dyn crate::store::HostingStore>,
+        storage: Arc<dyn crate::store::StorageStore>,
+    ) -> Self {
+        self.secrets = Some((hosting, storage));
+        self
+    }
+
+    /// An environment secret in clear text; `None` when it is not set.
+    async fn secret(
+        &self,
+        hosting: &dyn crate::store::HostingStore,
+        (application, environment, name): (Uuid, &str, &str),
+    ) -> Result<Option<String>, String> {
+        let Some((sealed, _)) = hosting
+            .app_secret_value(application, environment, name)
+            .await
+            .map_err(|e| e.to_string())?
+        else {
+            return Ok(None);
+        };
+        let value =
+            crate::hosting::open_secret(&self.vault, application, environment, name, &sealed)
+                .map_err(|e| e.to_string())?;
+        String::from_utf8(value)
+            .map(Some)
+            .map_err(|_| format!("secret {name} is not text"))
+    }
+
+    /// The binding set a runner receives (also for tests and diagnostics).
+    ///
+    /// # Errors
+    ///
+    /// The store, the PKI or the vault failed.
+    pub async fn set_for(
+        &self,
+        store: &dyn crate::store::DatabaseStore,
+        node: Uuid,
+    ) -> Result<BindingSet, String> {
+        binding_set(self, store, node).await.map(|(set, _)| set)
+    }
+
+    /// The identity of an environment, issued or renewed when needed; and the CA (PEM).
+    async fn identity(
+        &self,
+        application: Uuid,
+        environment: &str,
+    ) -> Result<(String, String, String), String> {
+        let ca = crate::ca::load(self.pki.as_ref(), Some(&self.vault), "infra")
+            .await
+            .map_err(|e| e.to_string())?;
+        let ca_pem = opngw_pki::export::pem(&ca.cert);
+        let key = (application, environment.to_owned());
+        let now = crate::clock::now();
+        if let Some((chain, pem, not_after)) = self
+            .identities
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&key)
+            && *not_after - now > IDENTITY_RENEW
+        {
+            return Ok((chain.clone(), pem.clone(), ca_pem));
+        }
+        let uri = format!(
+            "{}{application}/{environment}",
+            opngw_core::snapshot::ENVIRONMENT_IDENTITY
+        );
+        let leaf = opngw_pki::LeafRequest {
+            profile: opngw_pki::Profile::Client,
+            // At most 64 characters; the URI names the environment exactly.
+            common_name: format!("opngw environment {environment}")
+                .chars()
+                .take(64)
+                .collect(),
+            subject_alt_names: vec![uri.clone()],
+            validity_days: IDENTITY_DAYS,
+            key: opngw_pki::KeySource::Generate(opngw_pki::KeyAlgorithm::EcdsaP256),
+        };
+        let issued = ca
+            .issue(&leaf, &opngw_pki::Revocation::default())
+            .map_err(|e| e.to_string())?;
+        let record = crate::store::StoredCert {
+            serial: issued.serial.clone(),
+            ca_id: "infra".into(),
+            tenant_id: None,
+            profile: "client".into(),
+            common_name: leaf.common_name.clone(),
+            names: vec![uri],
+            cert_der: issued.cert.to_vec(),
+            not_after: issued.not_after,
+            created_at: now,
+            created_by: None,
+            revoked_at: None,
+        };
+        self.pki
+            .add_certificate(&record, None)
+            .await
+            .map_err(|e| e.to_string())?;
+        let chain = format!(
+            "{}{}",
+            opngw_pki::export::pem(&issued.cert),
+            opngw_pki::export::pem(&issued.chain[0])
+        );
+        let pem = opngw_pki::export::key_pem(issued.key.as_deref().unwrap_or_default());
+        self.identities
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(key, (chain.clone(), pem.clone(), issued.not_after));
+        Ok((chain, pem, ca_pem))
+    }
 }
 
 impl RunnerService {
@@ -217,7 +378,16 @@ impl RunnerService {
             github: None,
             backup: None,
             postgres: None,
+            bindings: None,
         }
+    }
+
+    /// Hands runners the bindings of their environments (ADR-0083); needs the PostgreSQL store
+    /// (`with_postgres_jobs`) as well.
+    #[must_use]
+    pub fn with_bindings(mut self, bindings: Option<Bindings>) -> Self {
+        self.bindings = bindings.map(Arc::new);
+        self
     }
 
     /// Hands runners the exports and imports of the PostgreSQL instances they run (ADR-0080).
@@ -290,6 +460,159 @@ async fn signed(
         signature: signer.sign_message(&bytes),
         assignment: bytes,
     })
+}
+
+/// One binding with the environment's credential for it (bucket key, SQLite token, PostgreSQL
+/// roles); without the stores of secrets only PostgreSQL's.
+async fn credentials(
+    bindings: &Bindings,
+    store: &dyn crate::store::DatabaseStore,
+    (tenant, application, environment): (Uuid, Uuid, &str),
+    b: &crate::store::EnvironmentBinding,
+) -> Result<Binding, String> {
+    let mut binding = Binding {
+        name: b.name.clone(),
+        kind: b.kind.clone(),
+        ..Binding::default()
+    };
+    if let Some((hosting, storage)) = &bindings.secrets {
+        let scope = (application, environment);
+        match binding.kind.as_str() {
+            "bucket" => {
+                let secret = format!("{}-{}", binding.name, opngw_core::manifest::BUCKET_SECRET);
+                if let Some(bucket) = storage
+                    .app_bucket(scope.0, scope.1, &binding.name)
+                    .await
+                    .map_err(|e| e.to_string())?
+                {
+                    binding.bucket = bucket.bucket;
+                    binding.access_key_id = bucket.key_id.unwrap_or_default();
+                }
+                binding.secret_access_key = bindings
+                    .secret(hosting.as_ref(), (scope.0, scope.1, &secret))
+                    .await?
+                    .unwrap_or_default();
+            }
+            "sqlite" => {
+                let secret = format!("{}-{}", binding.name, opngw_core::manifest::SQLITE_SECRET);
+                binding.database_id.clone_from(&b.target);
+                binding.token = bindings
+                    .secret(hosting.as_ref(), (scope.0, scope.1, &secret))
+                    .await?
+                    .unwrap_or_default();
+            }
+            _ => {}
+        }
+    }
+    if binding.kind == "postgres"
+        && let Ok(id) = b.target.parse::<Uuid>()
+        && let Some(instance) = store
+            .postgres_instance(tenant, id)
+            .await
+            .map_err(|e| e.to_string())?
+    {
+        let passwords = crate::postgres::open_passwords(&bindings.vault, &instance)?;
+        let (database, owner, user) = opngw_core::manifest::postgres_names(&instance.name);
+        binding.database = database;
+        binding.user = user;
+        binding.password = passwords
+            .get("PG_APP_PASSWORD")
+            .cloned()
+            .unwrap_or_default();
+        binding.owner_user = owner;
+        binding.owner_password = passwords
+            .get("PG_OWNER_PASSWORD")
+            .cloned()
+            .unwrap_or_default();
+    }
+    Ok(binding)
+}
+
+/// The bindings of a runner's environments; the digest leaves out the identities, which are
+/// renewed on their own schedule.
+async fn binding_set(
+    bindings: &Bindings,
+    store: &dyn crate::store::DatabaseStore,
+    node: Uuid,
+) -> Result<(BindingSet, String), String> {
+    let environments = store
+        .runner_bindings(node)
+        .await
+        .map_err(|e| e.to_string())?;
+    let mut out = Vec::new();
+    let mut digest = String::new();
+    let mut ca = String::new();
+    for env in environments {
+        let (cert_pem, key_pem, ca_pem) =
+            bindings.identity(env.application, &env.environment).await?;
+        ca = ca_pem;
+        let mut list = Vec::new();
+        for b in &env.bindings {
+            let binding = credentials(
+                bindings,
+                store,
+                (env.tenant, env.application, &env.environment),
+                b,
+            )
+            .await?;
+            {
+                use std::fmt::Write;
+                let _ = write!(
+                    digest,
+                    "{}/{}/{}:{}:{}:{};",
+                    env.application,
+                    env.environment,
+                    binding.name,
+                    binding.kind,
+                    binding.database,
+                    ring::digest::digest(
+                        &ring::digest::SHA256,
+                        format!(
+                            "{}{}{}{}{}{}",
+                            binding.password,
+                            binding.owner_password,
+                            binding.bucket,
+                            binding.access_key_id,
+                            binding.secret_access_key,
+                            binding.token
+                        )
+                        .as_bytes()
+                    )
+                    .as_ref()
+                    .iter()
+                    .take(8)
+                    .fold(String::new(), |mut h, b| {
+                        let _ = write!(h, "{b:02x}");
+                        h
+                    })
+                );
+            }
+            list.push(binding);
+        }
+        out.push(BindingEnvironment {
+            tenant: env.tenant.to_string(),
+            application: env.application.to_string(),
+            network: crate::hosting::network_label(env.application, &env.environment),
+            environment: env.environment,
+            cert_pem,
+            key_pem,
+            bindings: list,
+        });
+    }
+    if ca.is_empty() {
+        // No environment yet; the CA still lets the proxy check gateways once one arrives.
+        ca = crate::ca::load(bindings.pki.as_ref(), Some(&bindings.vault), "infra")
+            .await
+            .map_or_else(|_| String::new(), |ca| opngw_pki::export::pem(&ca.cert));
+    }
+    Ok((
+        BindingSet {
+            gateway: bindings.gateway.clone(),
+            ca_pem: ca,
+            environments: out,
+        },
+        digest,
+    ))
 }
 
 fn container(
@@ -395,6 +718,51 @@ impl Runner for RunnerService {
     type BuildsStream = ReceiverStream<Result<BuildJob, Status>>;
     type LogsStream = ReceiverStream<Result<LogQuery, Status>>;
     type PostgresJobsStream = ReceiverStream<Result<PostgresJob, Status>>;
+    type BindingsStream = ReceiverStream<Result<BindingSet, Status>>;
+
+    async fn bindings(
+        &self,
+        request: Request<BindingsRequest>,
+    ) -> Result<Response<Self::BindingsStream>, Status> {
+        let node = self.authenticate(&request).await?;
+        let (Some(bindings), Some(store)) = (self.bindings.clone(), self.postgres.clone()) else {
+            return Err(Status::failed_precondition(
+                "bindings are not configured ([hosting.bindings])",
+            ));
+        };
+        tracing::info!(node = %node.name, "runner takes bindings");
+        let mut changed = self.hub.changed.subscribe();
+        let (tx, rx) = mpsc::channel(2);
+        tokio::spawn(async move {
+            let mut sent: Option<(String, std::time::Instant)> = None;
+            loop {
+                match binding_set(&bindings, store.as_ref(), node.id).await {
+                    Ok((next, digest)) => {
+                        let due = sent.as_ref().is_none_or(|(last, at)| {
+                            *last != digest || at.elapsed() > BINDINGS_REFRESH
+                        });
+                        if due {
+                            if tx.send(Ok(next)).await.is_err() {
+                                return;
+                            }
+                            sent = Some((digest, std::time::Instant::now()));
+                        }
+                    }
+                    Err(error) => {
+                        tracing::error!(error, "cannot build the binding set");
+                        let _ = tx.send(Err(Status::internal("internal error"))).await;
+                        return;
+                    }
+                }
+                tokio::select! {
+                    result = changed.changed() => if result.is_err() { return },
+                    () = tokio::time::sleep(POLL) => {}
+                    () = tx.closed() => return,
+                }
+            }
+        });
+        Ok(Response::new(ReceiverStream::new(rx)))
+    }
 
     async fn postgres_jobs(
         &self,

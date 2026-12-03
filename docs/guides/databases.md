@@ -22,8 +22,10 @@ restore can be undone); queries fail for a moment while it runs.
 
 ## With `install.sh`
 
-The single-host installation runs a database node (`database` service) that joins by itself; the
-gateway serves its query API on `https://db.<domain>` (`--database-domain`). Create databases and
+The single-host installation runs a database node (`database` service) that joins by itself;
+applications reach their databases through their bindings (ADR-0083). With
+`install.sh --public-database` the gateway also serves its query API on `https://db.<domain>`
+(`--database-domain`) for tools outside the installation. Create databases and
 tokens in the tenant console under **Hosting → Databases**, or declare them in `opngw.yaml`
 ([manifest guide](application-manifest.md#6-sqlite-databases)).
 

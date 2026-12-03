@@ -10,11 +10,13 @@ the control plane owns buckets and access keys and hands them to the node.
 
 ## With `install.sh`
 
-The single-host installation runs a storage node (`storage` service) that joins by itself and
-serves the S3 API through the gateway on `https://s3.<domain>` (`--storage-domain` to change it;
-the name needs a DNS record pointing at the server, the certificate comes from opngw's ACME
-client). Inside the `opngw` network it is `http://storage:9000`. `install.sh` also sets
-`[hosting] storage_endpoint`, the endpoint applications receive.
+The single-host installation runs a storage node (`storage` service) that joins by itself. Inside
+the `opngw` network it is `http://storage:9000`; applications reach their buckets through their
+bindings (`http://<resource>` in the environment's network, ADR-0083), not through a public
+address. With `install.sh --public-storage` the gateway also serves the S3 API on
+`https://s3.<domain>` (`--storage-domain` to change it; the name needs a DNS record pointing at
+the server, the certificate comes from opngw's ACME client), for tools outside the installation;
+`--update` drops it unless the flag is given again.
 
 The platform route allows bodies up to 5.5 GiB (a 5 GiB part plus the framing of signed chunks)
 and five minutes to the response; SDKs switch to multipart uploads for large files on their own.

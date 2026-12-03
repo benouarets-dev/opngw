@@ -400,9 +400,16 @@ fn san_type(value: &str, profile: Profile) -> Result<SanType, PkiError> {
         return Ok(SanType::IpAddress(ip));
     }
     if value.starts_with("spiffe://") {
-        if profile != Profile::Node {
+        let allowed = match profile {
+            Profile::Node => true,
+            // An application environment's identity towards the gateways' bindings listener
+            // (ADR-0083): a client certificate of the infrastructure CA.
+            Profile::Client => value.starts_with("spiffe://opngw/environment/"),
+            Profile::Server => false,
+        };
+        if !allowed {
             return Err(PkiError::Invalid(
-                "URI names are reserved for node certificates".into(),
+                "URI names are reserved for node and environment certificates".into(),
             ));
         }
         let uri = value
@@ -639,6 +646,27 @@ mod tests {
                 .issue(
                     &generate(Profile::Server, "s", &["bad name"]),
                     &Revocation::default()
+                )
+                .is_err()
+        );
+        // Environment identities are client certificates; node URIs are not.
+        assert!(
+            tenant
+                .issue(
+                    &generate(
+                        Profile::Client,
+                        "e",
+                        &["spiffe://opngw/environment/a/production"]
+                    ),
+                    &Revocation::default(),
+                )
+                .is_ok()
+        );
+        assert!(
+            tenant
+                .issue(
+                    &generate(Profile::Client, "c", &["spiffe://opngw/node/1"]),
+                    &Revocation::default(),
                 )
                 .is_err()
         );

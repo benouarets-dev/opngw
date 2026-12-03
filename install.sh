@@ -198,6 +198,10 @@ OPNGW_TAG="${OPNGW_TAG:-}"
 BUILD_IMAGES="${BUILD_IMAGES:-false}"
 NON_INTERACTIVE="${NON_INTERACTIVE:-false}"
 UPDATE="${UPDATE:-false}"
+# Object storage and SQLite are reached through bindings inside the installation (ADR-0083);
+# these publish them as platform routes as well, for tools outside it. Not kept for --update.
+PUBLIC_STORAGE="false"
+PUBLIC_DATABASE="false"
 INSTALL_DOCKER="${INSTALL_DOCKER:-false}"
 OPNGW_SUBNET="${OPNGW_SUBNET:-10.233.0.0/24}"
 OPNGW_BRIDGE_ADDRESS="${OPNGW_BRIDGE_ADDRESS:-10.233.0.1}"
@@ -219,6 +223,10 @@ Options:
   --platform-domain <fqdn>        Platform console (admin) domain (default: admin.<domain>)
   --storage-domain <fqdn>         S3 endpoint of the object storage (default: s3.<domain>)
   --database-domain <fqdn>        Query API of the SQLite databases (default: db.<domain>)
+  --public-storage                Publish the object storage on the storage domain (for tools
+                                  outside the installation; applications use bindings); give it
+                                  again with --update to keep it
+  --public-database               Publish the SQLite query API on the database domain (likewise)
   --registry-domain <fqdn>        Image registry of the organizations (default: registry.<domain>)
   --sync-host <host-or-ip>        External hostname or IP for external nodes to reach Sync (:8444)
   --acme-email <email>            Email for Let's Encrypt (required when ACME/LE is enabled)
@@ -257,6 +265,8 @@ while [[ $# -gt 0 ]]; do
     --platform-domain) PLATFORM_DOMAIN="$2"; shift 2 ;;
     --storage-domain) STORAGE_DOMAIN="$2"; shift 2 ;;
     --database-domain) DATABASE_DOMAIN="$2"; shift 2 ;;
+    --public-storage) PUBLIC_STORAGE="true"; shift ;;
+    --public-database) PUBLIC_DATABASE="true"; shift ;;
     --registry-domain) REGISTRY_DOMAIN="$2"; shift 2 ;;
     --sync-host) SYNC_HOST="$2"; shift 2 ;;
     --acme-email) ACME_EMAIL="$2"; shift 2 ;;
@@ -454,10 +464,16 @@ fi
 if [[ "$PLATFORM_LETSENCRYPT" == "true" ]]; then
   PLATFORM_ROUTES+=$'\n[[platform_route]]\n'"host = \"${PLATFORM_DOMAIN}\""$'\nupstream = ["control:3001"]\n'
 fi
-# Object storage: uploads up to 5 GiB per request plus the framing of signed chunks (ADR-0062).
-PLATFORM_ROUTES+=$'\n[[platform_route]]\n'"host = \"${STORAGE_DOMAIN}\""$'\nupstream = ["storage:9000"]\nmax_body_bytes = 5905580032\ntimeout_ms = 300000\n'
-# SQLite query API: requests up to 4 MiB, 30 s per request on the node (ADR-0066).
-PLATFORM_ROUTES+=$'\n[[platform_route]]\n'"host = \"${DATABASE_DOMAIN}\""$'\nupstream = ["database:9100"]\ntimeout_ms = 60000\n'
+# Object storage, only with --public-storage: uploads up to 5 GiB per request plus the framing of
+# signed chunks (ADR-0062). Applications reach it through their bindings (ADR-0083).
+if [[ "$PUBLIC_STORAGE" == "true" ]]; then
+  PLATFORM_ROUTES+=$'\n[[platform_route]]\n'"host = \"${STORAGE_DOMAIN}\""$'\nupstream = ["storage:9000"]\nmax_body_bytes = 5905580032\ntimeout_ms = 300000\n'
+fi
+# SQLite query API, only with --public-database: requests up to 4 MiB, 30 s per request on the
+# node (ADR-0066).
+if [[ "$PUBLIC_DATABASE" == "true" ]]; then
+  PLATFORM_ROUTES+=$'\n[[platform_route]]\n'"host = \"${DATABASE_DOMAIN}\""$'\nupstream = ["database:9100"]\ntimeout_ms = 60000\n'
+fi
 # Organizations' registry: image layers up to 10 GiB per request, 5 minutes to the answer (ADR-0077).
 PLATFORM_ROUTES+=$'\n[[platform_route]]\n'"host = \"${REGISTRY_DOMAIN}\""$'\nupstream = ["control:5080"]\nmax_body_bytes = 10737418240\ntimeout_ms = 300000\n'
 
@@ -577,13 +593,19 @@ upstream = ["control:3002"]
 [hosting]
 build_registry = "registry:5000"
 pull_registry = "localhost:5000"
-storage_endpoint = "https://${STORAGE_DOMAIN}"
-database_endpoint = "https://${DATABASE_DOMAIN}"
 # Database nodes ship every commit to the local object storage (ADR-0067).
 backup_endpoint = "http://storage:9000"
 # Bytes each tenant may keep in buckets (objects and unfinished uploads), e.g. 100 GiB:
 # storage_quota_bytes = 107374182400
 postgres_images = { ${POSTGRES_IMAGES} }
+
+# Bindings (ADR-0083): applications reach buckets, SQLite and standalone PostgreSQL only through
+# the bindings proxy in their network, which goes over mutual TLS to the gateway's bindings
+# listener; nothing of it is published on the host.
+[hosting.bindings]
+address = "gateway:7443"
+storage = "storage:9000"
+database = "database:9100"
 
 # Image registries of the organizations (ADR-0077): docker push/pull ${REGISTRY_DOMAIN}/<org>/…,
 # signed in with a management token or \`opngw registry login\`; forwarded to the internal registry.
@@ -649,6 +671,8 @@ address = "0.0.0.0:8443"
 http_address = "0.0.0.0:8080"
 edge_address = "0.0.0.0:8445"
 edge_advertise = "${SYNC_HOST}:8445"
+# Bindings of the applications (ADR-0083): mutual TLS, inside the \`opngw\` network only.
+bindings_address = "0.0.0.0:7443"
 
 [admin]
 address = "0.0.0.0:9090"
@@ -870,8 +894,16 @@ echo " Platform console: ${PLATFORM_ORIGIN} (served by the gateway: ${PLATFORM_L
 if [[ "$PLATFORM_LETSENCRYPT" == "false" ]]; then
   echo "   -> Opted out of Let's Encrypt. Point NetBird Reverse Proxy to http://${PLATFORM_BIND}"
 fi
-echo " Object storage:   https://${STORAGE_DOMAIN} (S3, path-style; buckets and keys in the console)"
-echo " SQLite databases: https://${DATABASE_DOMAIN} (query API; databases and tokens in the console)"
+if [[ "$PUBLIC_STORAGE" == "true" ]]; then
+  echo " Object storage:   https://${STORAGE_DOMAIN} (S3, path-style; buckets and keys in the console)"
+else
+  echo " Object storage:   applications only, through bindings (public with --public-storage)"
+fi
+if [[ "$PUBLIC_DATABASE" == "true" ]]; then
+  echo " SQLite databases: https://${DATABASE_DOMAIN} (query API; databases and tokens in the console)"
+else
+  echo " SQLite databases: applications only, through bindings (public with --public-database)"
+fi
 echo " Image registry:   ${REGISTRY_DOMAIN} (docker push ${REGISTRY_DOMAIN}/<organization>/<image>;"
 echo "                   sign in with: opngw registry login ${REGISTRY_DOMAIN})"
 echo ""

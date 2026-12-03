@@ -639,6 +639,42 @@ async fn standalone_databases_are_created_reached_and_removed() {
         assert_eq!(routes[0].application, app_id);
         assert_eq!(routes[0].name, "db");
         assert_eq!(routes[0].targets, ["10.1.2.3:40000"]);
+        // The runner's bindings proxy gets the environment with its identity and the database's
+        // roles (ADR-0083).
+        let (status, pki) = call(&h.app, "POST", "/api/v1/pki/setup", Some(&h.admin), None).await;
+        assert!(status.is_success(), "{pki}");
+        let bindings = opngw_control::runner::Bindings::new(
+            "gateway:7443".into(),
+            h.store.clone(),
+            std::sync::Arc::new(opngw_pki::vault::Vault::from_key(&[9; 32]).unwrap()),
+        );
+        let set = bindings.set_for(h.store.as_ref(), node).await.unwrap();
+        assert_eq!(set.gateway, "gateway:7443");
+        assert!(set.ca_pem.contains("BEGIN CERTIFICATE"));
+        assert_eq!(set.environments.len(), 1);
+        let env = &set.environments[0];
+        assert_eq!(env.environment, "production");
+        assert!(env.key_pem.contains("PRIVATE KEY"));
+        let (_, cert) = x509_parser::pem::parse_x509_pem(env.cert_pem.as_bytes()).unwrap();
+        let cert = cert.parse_x509().unwrap();
+        let san = format!(
+            "{:?}",
+            cert.subject_alternative_name().unwrap().unwrap().value
+        );
+        assert!(
+            san.contains(&format!("spiffe://opngw/environment/{app_id}/production")),
+            "{san}"
+        );
+        assert_eq!(env.bindings[0].name, "db");
+        assert_eq!(env.bindings[0].database, "shop");
+        assert_eq!(env.bindings[0].user, "shop_app");
+        assert_eq!(
+            env.bindings[0].password,
+            connection["password"].as_str().unwrap()
+        );
+        // The identity is reused while it is fresh.
+        let again = bindings.set_for(h.store.as_ref(), node).await.unwrap();
+        assert_eq!(again.environments[0].cert_pem, env.cert_pem);
         let (_, read) = call(&h.app, "GET", &one, Some(&h.admin), None).await;
         assert_eq!(read["bindings"][0]["environment"], "production", "{read}");
         assert_eq!(read["bindings"][0]["resource"], "db");
@@ -653,6 +689,50 @@ async fn standalone_databases_are_created_reached_and_removed() {
         .await;
         assert_eq!(status, StatusCode::CONFLICT, "{error}");
         assert_eq!(error["error"], "in_use");
+        // SQLite bindings carry the database id and the environment's token for the SDK endpoint.
+        let vault = opngw_pki::vault::Vault::from_key(&[9; 32]).unwrap();
+        let sealed = opngw_control::hosting::seal_secret(
+            &vault,
+            app_id,
+            "production",
+            "cache-token",
+            b"tok",
+        )
+        .unwrap();
+        opngw_control::store::HostingStore::set_app_secret(
+            h.store.as_ref(),
+            app_id,
+            "production",
+            "cache-token",
+            &sealed,
+            opngw_control::audit::AuditEntry::new(None, "application.secret.generate", "test"),
+        )
+        .await
+        .unwrap();
+        let database = Uuid::now_v7().to_string();
+        h.store
+            .set_environment_bindings(
+                (h.tenant, app_id, "production"),
+                &[EnvironmentBinding {
+                    name: "cache".into(),
+                    kind: "sqlite".into(),
+                    target: database.clone(),
+                    address: Some("database:9100".into()),
+                }],
+            )
+            .await
+            .unwrap();
+        let without = bindings.set_for(h.store.as_ref(), node).await.unwrap();
+        assert_eq!(without.environments[0].bindings[0].token, "");
+        let bindings = bindings.with_secrets(h.store.clone(), h.store.clone());
+        let set = bindings.set_for(h.store.as_ref(), node).await.unwrap();
+        let cache = &set.environments[0].bindings[0];
+        assert_eq!(
+            (cache.name.as_str(), cache.kind.as_str()),
+            ("cache", "sqlite")
+        );
+        assert_eq!(cache.database_id, database);
+        assert_eq!(cache.token, "tok");
         h.store
             .set_environment_bindings((h.tenant, app_id, "production"), &[])
             .await

@@ -598,6 +598,16 @@ pub async fn issue(
             "node certificates are issued to nodes only",
         ));
     }
+    // URI names identify nodes and application environments; opngw issues those itself.
+    if input
+        .names
+        .iter()
+        .any(|n| n.trim().starts_with("spiffe://"))
+    {
+        return Err(ApiError::bad_request(
+            "URI names are issued to nodes and environments only",
+        ));
+    }
     let ca = authority(&state, TENANT_CA).await?;
     let request = LeafRequest {
         profile: input.profile,

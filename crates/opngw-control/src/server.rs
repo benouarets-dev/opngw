@@ -378,7 +378,18 @@ fn sync_service(state: &Arc<AppState>) -> SyncService {
         )
         .with_secrets(Arc::clone(&state.hosting), state.vault.clone())
         .with_backup(backup_target(state))
-        .with_postgres_jobs(Arc::clone(&state.databases)),
+        .with_postgres_jobs(Arc::clone(&state.databases))
+        .with_bindings(
+            state
+                .hosting_config
+                .as_ref()
+                .and_then(|h| h.bindings.as_ref())
+                .zip(state.vault.clone())
+                .map(|(b, vault)| {
+                    crate::runner::Bindings::new(b.address.clone(), Arc::clone(&state.pki), vault)
+                        .with_secrets(Arc::clone(&state.hosting), Arc::clone(&state.storage))
+                }),
+        ),
     )
     .with_storage(
         crate::storage::StorageService::new(
