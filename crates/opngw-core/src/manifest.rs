@@ -526,6 +526,7 @@ pub fn postgres_component(
         depends_on: Vec::new(),
         routes: Vec::new(),
         workflow: None,
+        scale_to_zero: None,
     }
 }
 
@@ -768,6 +769,29 @@ pub struct Component {
     pub routes: Vec<Route>,
     /// How a workflow is invoked.
     pub workflow: Option<Workflow>,
+    /// Whether the component sleeps when its environment scales to zero (ADR-0085): `None`
+    /// decides by the component (routed and stateless), `Some(false)` never, `Some(true)` also
+    /// with volumes or without routes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scale_to_zero: Option<bool>,
+}
+
+impl Component {
+    /// Whether the component sleeps in an environment with scale to zero (ADR-0085).
+    #[must_use]
+    pub fn sleeps(&self) -> bool {
+        if self.postgres || self.kind == ComponentKind::Workflow {
+            return false;
+        }
+        match self.scale_to_zero {
+            Some(choice) => choice,
+            None => {
+                matches!(self.kind, ComponentKind::Api | ComponentKind::Application)
+                    && !self.routes.is_empty()
+                    && self.volumes.is_empty()
+            }
+        }
+    }
 }
 
 /// A one-off step of a rollout, e.g. database migrations.
@@ -875,7 +899,20 @@ pub struct Environment {
     pub pull_requests: bool,
     /// Settings that differ in this environment, by component.
     pub overrides: BTreeMap<String, Override>,
+    /// Stop the sleeping components after an idle period (ADR-0085); `None`: always running.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scale_to_zero: Option<ScaleToZero>,
 }
+
+/// Scale to zero of an environment (ADR-0085).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScaleToZero {
+    /// Seconds without a request before the sleeping components stop.
+    pub idle_seconds: u64,
+}
+
+/// Default idle period of `scale_to_zero` (15 minutes).
+pub const DEFAULT_IDLE_SECONDS: u64 = 900;
 
 /// Settings of a component that differ in one environment.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1076,6 +1113,7 @@ struct RawComponent {
     #[serde(default)]
     routes: Vec<Spanned<RawRoute>>,
     workflow: Option<Spanned<RawWorkflow>>,
+    scale_to_zero: Option<Spanned<bool>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1149,6 +1187,13 @@ struct RawEnvironment {
     pull_requests: bool,
     #[serde(default)]
     components: BTreeMap<String, Spanned<RawOverride>>,
+    scale_to_zero: Option<Spanned<RawScaleToZero>>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawScaleToZero {
+    idle: Option<Spanned<String>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -2025,6 +2070,16 @@ impl Check {
             }
             (None, false) => None,
         };
+        let scale_to_zero = raw.scale_to_zero.map(|choice| {
+            if workflow && choice.value {
+                self.at(
+                    &choice.referenced,
+                    format!("{path}.scale_to_zero"),
+                    "workflows run per invocation; they never sleep",
+                );
+            }
+            choice.value
+        });
 
         Component {
             name,
@@ -2046,6 +2101,7 @@ impl Check {
             workflow: workflow_settings,
             command: Vec::new(),
             postgres: false,
+            scale_to_zero,
         }
     }
 
@@ -2598,6 +2654,7 @@ impl Check {
                 branch: None,
                 pull_requests: false,
                 overrides: BTreeMap::new(),
+                scale_to_zero: None,
             }];
         }
         let mut default_branch = None;
@@ -2661,11 +2718,32 @@ impl Check {
                         (component, settings)
                     })
                     .collect();
+                let scale_to_zero = environment.scale_to_zero.map(|raw| {
+                    let scale_path = format!("{path}.scale_to_zero");
+                    let idle_seconds = self.duration(
+                        raw.value.idle.as_ref(),
+                        &format!("{scale_path}.idle"),
+                        DEFAULT_IDLE_SECONDS,
+                        60..=86_400,
+                    );
+                    if !components
+                        .iter()
+                        .any(|c| c.sleeps() && !c.routes.is_empty())
+                    {
+                        self.at(
+                            &raw.referenced,
+                            scale_path,
+                            "no routed component sleeps, so nothing could wake this environment",
+                        );
+                    }
+                    ScaleToZero { idle_seconds }
+                });
                 Environment {
                     name,
                     branch: environment.branch.map(|b| b.value),
                     pull_requests: environment.pull_requests,
                     overrides,
+                    scale_to_zero,
                 }
             })
             .collect()

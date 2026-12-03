@@ -148,7 +148,7 @@ fn reports_syntax_errors_with_positions() {
     assert_eq!(
         problems(&component("    kind: api\n    prt: 80\n")),
         [
-            "6:5: unknown field `prt`, expected one of kind, preset, build, image, start, release, port, protocol, replicas, resources, health, volumes, env, secrets, depends_on, routes, workflow"
+            "6:5: unknown field `prt`, expected one of kind, preset, build, image, start, release, port, protocol, replicas, resources, health, volumes, env, secrets, depends_on, routes, workflow, scale_to_zero"
         ]
     );
     let unknown_kind = problems(&component("    kind: job\n"));
@@ -1104,4 +1104,122 @@ fn bindings_share_the_component_names() {
         "    kind: worker\n    image: ghcr.io/acme/api:1\n  opngw-bindings:\n    kind: worker\n    image: ghcr.io/acme/api:1\n",
     ));
     assert!(found.iter().any(|p| p.contains("reserved")), "{found:#?}");
+}
+
+#[test]
+fn scale_to_zero_is_per_environment_and_picks_the_sleeping_components() {
+    let manifest = parse(
+        "
+version: 1
+name: shop
+components:
+  web:
+    kind: application
+    image: web
+    port: 3000
+    routes:
+      - { host: shop.example.com, access: { public: true } }
+  api:
+    kind: api
+    image: api
+    port: 8080
+    routes:
+      - { host: shop.example.com, prefix: /api, access: { public: true } }
+    volumes:
+      - { name: uploads, path: /data }
+  files:
+    kind: api
+    image: files
+    port: 8080
+    scale_to_zero: true
+    volumes:
+      - { name: data, path: /data }
+  admin:
+    kind: application
+    image: admin
+    port: 3000
+    scale_to_zero: false
+    routes:
+      - { host: admin.example.com, access: { public: true } }
+  queue:
+    kind: worker
+    image: queue
+environments:
+  production: {}
+  preview:
+    pull_requests: true
+    scale_to_zero: { idle: 10m }
+  staging:
+    branch: develop
+    scale_to_zero: {}
+",
+    )
+    .expect("valid");
+    let env = |name: &str| {
+        manifest
+            .environments
+            .iter()
+            .find(|e| e.name == name)
+            .expect("environment")
+    };
+    assert_eq!(env("production").scale_to_zero, None);
+    assert_eq!(
+        env("preview").scale_to_zero,
+        Some(ScaleToZero { idle_seconds: 600 })
+    );
+    assert_eq!(
+        env("staging").scale_to_zero,
+        Some(ScaleToZero {
+            idle_seconds: DEFAULT_IDLE_SECONDS
+        })
+    );
+    let sleeping: Vec<&str> = manifest
+        .components
+        .iter()
+        .filter(|c| c.sleeps())
+        .map(|c| c.name.as_str())
+        .collect();
+    // web: routed and stateless; files: explicit; api has volumes, admin opted out, queue is a
+    // worker without routes.
+    assert_eq!(sleeping, ["files", "web"]);
+}
+
+#[test]
+fn checks_scale_to_zero() {
+    let routed = "version: 1\nname: shop\ncomponents:\n  web:\n    kind: api\n    image: x\n    port: 1\n    routes:\n      - { host: a.example.com, access: { public: true } }\n";
+    for (yaml, expected) in [
+        (
+            format!("{routed}environments:\n  a:\n    scale_to_zero: {{ idle: 30s }}\n"),
+            "environments.a.scale_to_zero.idle: duration",
+        ),
+        (
+            format!("{routed}environments:\n  a:\n    scale_to_zero: {{ idle: 2d }}\n"),
+            "environments.a.scale_to_zero.idle: duration",
+        ),
+        (
+            format!("{routed}environments:\n  a:\n    scale_to_zero: {{ after: 5m }}\n"),
+            "unknown field",
+        ),
+        (
+            format!(
+                "{}environments:\n  a:\n    scale_to_zero: {{}}\n",
+                routed.replace("    port: 1\n", "    port: 1\n    scale_to_zero: false\n")
+            ),
+            "nothing could wake this environment",
+        ),
+        (
+            "version: 1\nname: shop\ncomponents:\n  w:\n    kind: worker\n    image: x\nenvironments:\n  a:\n    scale_to_zero: {}\n".to_owned(),
+            "nothing could wake this environment",
+        ),
+        (
+            "version: 1\nname: shop\ncomponents:\n  n:\n    kind: workflow\n    preset: python\n    scale_to_zero: true\n    workflow: { entry: n.py, api: true }\n".to_owned(),
+            "components.n.scale_to_zero: workflows run per invocation",
+        ),
+    ] {
+        let found = problems(&yaml);
+        assert!(
+            found.iter().any(|p| p.contains(expected)),
+            "{yaml}: {found:?}"
+        );
+    }
 }

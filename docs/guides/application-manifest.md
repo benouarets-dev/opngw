@@ -88,6 +88,7 @@ environments:
 | `env`, `secrets` | variables | same | `OPNGW_` is reserved |
 | `depends_on` | component names | same | no cycles |
 | `routes` | `host`, `prefix`, `access`, `rate_limits` | – | the normal route model |
+| `scale_to_zero` | `true` / `false` | – | see [Scale to zero](#scale-to-zero) |
 | `workflow` | – | `entry`, `schedules`, `events`, `api`, `retries`, `timeout` | at least one trigger |
 
 A `worker` runs continuously without a public route: a queue consumer without a port, or with
@@ -134,6 +135,36 @@ Without an `environments` section the application has `production`, deployed fro
 branch. Each environment deploys either a `branch`, the default branch (one environment without
 `branch`) or pull request previews (`pull_requests: true`, one environment). `components` changes
 `replicas`, `resources`, `env` and `secrets` of single components there.
+
+### Scale to zero
+
+`scale_to_zero` lets an environment stop its containers while nobody calls it (ADR-0085). It is
+off unless an environment turns it on:
+
+> Status: the manifest accepts and checks `scale_to_zero`; stopping and waking are being built
+> (ROADMAP M23).
+
+```yaml
+environments:
+  preview:
+    pull_requests: true
+    scale_to_zero: { idle: 15m }   # idle: 1m–24h, default 15m
+```
+
+- After `idle` without a request to any of its sleeping components, the environment stops them;
+  the next request waits while they start again (a cold start of a few seconds) and then goes
+  through. If they aren't ready within 30 s the gateway answers `503` with `Retry-After: 5`.
+- Sleeping components: by default every `api` and `application` with routes and without volumes.
+  `scale_to_zero: true` on a component adds it even with volumes (the volumes are kept) or without
+  routes (an internal service that wakes with the environment); `scale_to_zero: false` keeps it
+  running. PostgreSQL instances, buckets and SQLite databases never sleep.
+- All sleeping components of the environment stop and start together, so they can keep calling
+  each other by name. A component with an in-process scheduler or a queue consumer should keep
+  `scale_to_zero: false`: nothing runs in a sleeping container.
+- A container starts fresh after a sleep: files written inside it (outside volumes) and its earlier
+  logs are gone, as after a deployment. Deploying always starts every component.
+- An environment with `scale_to_zero` needs at least one routed component that sleeps;
+  `scale_to_zero: true` isn't allowed on workflows.
 
 ## 4. Generated secrets and asked settings
 
