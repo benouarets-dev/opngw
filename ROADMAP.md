@@ -30,11 +30,11 @@
 | [M19 – Data services](#m19--data-services) | 🟡 in progress (4/12) |
 | [M20 – Enterprise SSO for applications](#m20--enterprise-sso-for-applications) | ⚪ not started |
 | [M21 – Usage & billing](#m21--usage--billing) | ⚪ not started |
-| [M22 – Managed DNS & outbound mail](#m22--managed-dns--outbound-mail) | ⚪ not started |
+| [M22 – Managed DNS & Email Sending](#m22--managed-dns--email-sending) | ⚪ not started |
 | [M23 – Bindings & runtime](#m23--bindings--runtime) | 🟡 in progress (0/9) |
 | [M24 – KV & Queues](#m24--kv--queues) | ⚪ not started |
 | [M25 – Durable Objects & Workflows](#m25--durable-objects--workflows) | ⚪ not started |
-| [M26 – Email routing](#m26--email-routing) | ⚪ not started |
+| [M26 – Email Routing](#m26--email-routing) | ⚪ not started |
 | [M27 – Realtime & TURN](#m27--realtime--turn) | ⚪ not started |
 | [M28 – Browser Run](#m28--browser-run) | ⚪ not started |
 | [M29 – Global network](#m29--global-network) | ⚪ not started |
@@ -667,9 +667,10 @@ the platform console.
 - [ ] **Outcome:** an operator sells plans; tenants see their usage and pay via Mollie or Stripe
   without card data touching opngw
 
-## M22 – Managed DNS & outbound mail
+## M22 – Managed DNS & Email Sending
 
-Outbound mail for applications hosted on or connected to opngw. Builds on M15's DNS-provider
+The sending half of the Email Service, after Cloudflare Email Sending ([PLATFORM.md](PLATFORM.md)):
+outbound mail for applications hosted on or connected to opngw. Builds on M15's DNS-provider
 record API and internal DNS, M17's existing outbound SMTP client, and M18's application identities.
 This milestone adds a mail submission service; the existing SMTP client alone is not that service.
 
@@ -696,8 +697,21 @@ This milestone adds a mail submission service; the existing SMTP client alone is
 - [ ] Console: sending domains, DNS plan and verification, manual/automatic mode, SMTP/API
   credentials, delivery events and a test-send flow. Distinguish public domain-authentication
   records from the internal `smtp.opngw` service record.
-- [ ] **Outcome:** an application can send authenticated mail through opngw using an SDK/API or
-  private SMTP submission while an existing Exchange or other mail setup continues unchanged.
+- [ ] An `email` binding (`kind: email`, `env.mail.send()` in `@opngw/sdk`), like Cloudflare's
+  `send_email` binding: transactional mail to any recipient, or restricted per binding to allowed
+  senders and allowed or fixed destination addresses; HTML, text, attachments and custom headers.
+- [ ] Suppression list per tenant: hard bounces, complaints and unsubscribes are suppressed
+  automatically (with a reason and the time), visible and removable in the console; sends to a
+  suppressed address fail fast with a clear status instead of hurting the domain's reputation.
+- [ ] Delivery events (queued, delivered, deferred, bounced, complained, suppressed) per message,
+  as an activity log with search, metrics per domain (sent, delivered, bounce and complaint rates)
+  and optional signed webhooks to the application.
+- [ ] Domain onboarding as one flow, like Cloudflare's: add the domain, the DNS plan (DKIM, SPF,
+  DMARC, return path) is applied automatically through a configured provider or shown for manual
+  entry, then verified; a domain used for sending and routing shares one verification.
+- [ ] **Outcome:** an application can send authenticated mail through opngw using the binding, the
+  SDK/API or private SMTP submission, with bounces and complaints handled, while an existing
+  Exchange or other mail setup continues unchanged.
 
 ## M23 – Bindings & runtime
 
@@ -737,14 +751,23 @@ through bindings, a common SDK and more load per node.
 - [ ] **Outcome:** stateful and long-running logic (chat rooms, collaboration, checkouts) without
   an extra database or job system
 
-## M26 – Email routing
+## M26 – Email Routing
 
-Builds on M22 (sending).
+The receiving half of the Email Service, after Cloudflare Email Routing; builds on M22 (sending,
+domain onboarding and verification).
 
-- [ ] Inbound mail on edge nodes for verified domains: MX records, rules per address, forwarding
-  to verified destinations
-- [ ] An `email()` handler in applications (parse, reply, forward, reject), spam and size limits
-- [ ] **Outcome:** an application receives and processes mail for its domain without its own MTA
+- [ ] Inbound mail on edge nodes for verified domains: MX records applied or shown through the same
+  DNS plan as M22, TLS, SPF/DKIM/DMARC checks of incoming mail, spam and size limits (25 MiB)
+- [ ] Routing rules per address: custom addresses, a catch-all, subaddressing (`user+tag@`), and per
+  rule the action forward, drop or send to an application
+- [ ] Destination addresses: forwarding only to addresses that confirmed a verification mail; SRS
+  rewriting so forwarded mail passes SPF at the destination
+- [ ] An `email()` handler in applications (Email Workers): the parsed message, `forward()` to a
+  verified destination, `reply()` through M22's sending, `setReject()` with a reason
+- [ ] Activity log and metrics of routed mail (received, forwarded, dropped, rejected, handled by an
+  application) in the console, without storing message bodies
+- [ ] **Outcome:** an application receives and processes mail for its domain without its own MTA,
+  and people get mail at the domain forwarded to their own inboxes
 
 ## M27 – Realtime & TURN
 
