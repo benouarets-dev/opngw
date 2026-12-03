@@ -775,8 +775,7 @@ through bindings, a common SDK and more load per node.
 
 - [x] Bindings (ADR-0083): one bindings proxy per runner, native protocols and an RPC endpoint per
   environment, mTLS to the data services, PostgreSQL pooling, standalone PostgreSQL by reference,
-  no public data endpoints (the proxy on real environment networks of a full install still needs a
-  Docker check, see HANDOFF)
+  no public data endpoints (checked on a real Docker host with `scripts/e2e-devhost.sh`)
 - [x] Isolation of PostgreSQL instances (own network, limits, hardening) and SQLite databases
 - [x] Database editor for SQLite and PostgreSQL in the console (read-only by default, audited)
 - [x] `@opngw/sdk` for TypeScript (`env.<binding>`), in its own repository `opngw-sdk` with its
