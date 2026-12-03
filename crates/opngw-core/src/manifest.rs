@@ -16,7 +16,9 @@ use serde_saphyr::{Location, Spanned};
 
 use crate::auth::RouteAccess;
 use crate::config::{normalize_host, normalize_prefix};
+use crate::firewall::WafMode;
 use crate::ratelimit::RateLimit;
+use crate::transform::CorsConfig;
 
 /// Version of the manifest format.
 pub const FORMAT: u32 = 1;
@@ -32,6 +34,8 @@ pub const MAX_REPLICAS: u32 = 100;
 pub const MAX_WORKFLOW_SECONDS: u64 = 86_400;
 /// Most retries of a workflow run.
 pub const MAX_RETRIES: u32 = 10;
+/// Longest route timeout (the gateway's limit, ADR-0029).
+pub const MAX_ROUTE_TIMEOUT_SECONDS: u64 = 300;
 
 /// A problem in a manifest, with its position (1-based; `0` when unknown).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -532,6 +536,7 @@ pub fn postgres_component(
         routes: Vec::new(),
         workflow: None,
         scale_to_zero: None,
+        openapi: None,
     }
 }
 
@@ -782,6 +787,9 @@ pub struct Component {
     /// How an isolate runs (`kind: isolate` only, ADR-0086).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub isolate: Option<Isolate>,
+    /// The API's OpenAPI document (`kind: api` only, ADR-0082).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub openapi: Option<OpenApi>,
 }
 
 /// Settings of an isolate component (ADR-0086).
@@ -898,6 +906,33 @@ pub struct Route {
     pub access: RouteAccess,
     /// Rate limits.
     pub rate_limits: Vec<RateLimit>,
+    /// Time to the response head in seconds, retries included; `None`: the gateway's limit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_seconds: Option<u64>,
+    /// Additional attempts after a failed one (requests without a body only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retries: Option<u32>,
+    /// Cross-origin resource sharing, answered by the gateway.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cors: Option<CorsConfig>,
+    /// Largest request body in bytes (never more than the gateway's own limit).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_body_bytes: Option<u64>,
+    /// Forward WebSocket upgrades.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub websocket: bool,
+}
+
+/// The OpenAPI document of an `api` component (ADR-0082): the gateway validates requests
+/// against it and the management API serves it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OpenApi {
+    /// Path of the YAML or JSON document, relative to the build context (for components with an
+    /// image: to the directory of `opngw.yaml`).
+    pub path: String,
+    /// What the gateway does with a request the document does not allow: `block` answers 400,
+    /// `monitor` records it, `off` only serves the document.
+    pub validation: WafMode,
 }
 
 /// How a workflow is invoked.
@@ -999,6 +1034,21 @@ pub fn parse(text: &str) -> Result<Manifest, Vec<Diagnostic>> {
         check.issues.sort_by_key(|d| (d.line, d.column));
         Err(check.issues)
     }
+}
+
+/// Largest OpenAPI document of a component (the gateway's limit).
+pub const MAX_OPENAPI_BYTES: usize = 2 * 1024 * 1024;
+
+/// Reads an OpenAPI document written in YAML or JSON as JSON (ADR-0082).
+///
+/// # Errors
+///
+/// A message when the document is too large or not YAML/JSON.
+pub fn document_json(text: &str) -> Result<serde_json::Value, String> {
+    if text.len() > MAX_OPENAPI_BYTES {
+        return Err("the document is larger than 2 MiB".to_owned());
+    }
+    serde_saphyr::from_str::<serde_json::Value>(text).map_err(|e| e.to_string())
 }
 
 /// A starter manifest for a new application with one component of `kind`, as the creation wizard
@@ -1156,6 +1206,22 @@ struct RawComponent {
     workflow: Option<Spanned<RawWorkflow>>,
     scale_to_zero: Option<Spanned<bool>>,
     isolate: Option<Spanned<RawIsolate>>,
+    openapi: Option<Spanned<RawOpenApi>>,
+}
+
+/// `openapi: ./openapi.yaml` or `openapi: { path: …, validation: monitor }`.
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum RawOpenApi {
+    Path(String),
+    Settings(RawOpenApiSettings),
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawOpenApiSettings {
+    path: String,
+    validation: Option<WafMode>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1214,6 +1280,12 @@ struct RawRoute {
     prefix: Option<Spanned<String>>,
     access: Spanned<RouteAccess>,
     rate_limits: Option<Spanned<Vec<RateLimit>>>,
+    timeout: Option<Spanned<String>>,
+    retries: Option<Spanned<u64>>,
+    cors: Option<Spanned<CorsConfig>>,
+    max_body: Option<Spanned<String>>,
+    #[serde(default)]
+    websocket: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -2169,6 +2241,42 @@ impl Check {
             }
             None => None,
         };
+        let openapi = raw.openapi.and_then(|openapi| {
+            let openapi_path = format!("{path}.openapi");
+            if kind != ComponentKind::Api {
+                self.at(
+                    &openapi.referenced,
+                    &openapi_path,
+                    format!(
+                        "only api components have an OpenAPI document, not a {}",
+                        kind.as_str()
+                    ),
+                );
+                return None;
+            }
+            let (file, validation) = match openapi.value {
+                RawOpenApi::Path(file) => (file, None),
+                RawOpenApi::Settings(settings) => (settings.path, settings.validation),
+            };
+            let file = file.trim_start_matches("./").to_owned();
+            let yaml = std::path::Path::new(&file).extension().is_some_and(|e| {
+                ["yaml", "yml", "json"]
+                    .iter()
+                    .any(|x| e.eq_ignore_ascii_case(x))
+            });
+            if file.is_empty() || !is_relative_path(&file) || !yaml {
+                self.at(
+                    &openapi.referenced,
+                    &openapi_path,
+                    "a relative path to a .yaml, .yml or .json file inside the repository",
+                );
+                return None;
+            }
+            Some(OpenApi {
+                path: file,
+                validation: validation.unwrap_or(WafMode::Block),
+            })
+        });
         let scale_to_zero = raw.scale_to_zero.map(|choice| {
             if workflow && choice.value {
                 self.at(
@@ -2202,6 +2310,7 @@ impl Check {
             postgres: false,
             scale_to_zero,
             isolate: isolate_settings,
+            openapi,
         }
     }
 
@@ -2733,6 +2842,8 @@ impl Check {
             }
             limits.value
         });
+        let (timeout_seconds, retries, cors, max_body_bytes) =
+            self.route_options((raw.timeout, raw.retries, raw.cors, raw.max_body), path);
         if let (Some(host), Some(prefix)) = (&normalized, &prefix)
             && let Some(other) = self
                 .routes
@@ -2749,7 +2860,64 @@ impl Check {
             prefix: prefix?,
             access,
             rate_limits,
+            timeout_seconds,
+            retries,
+            cors,
+            max_body_bytes,
+            websocket: raw.websocket,
         })
+    }
+
+    /// `timeout`, `retries`, `cors` and `max_body` of a route (ADR-0082).
+    #[allow(clippy::type_complexity)]
+    fn route_options(
+        &mut self,
+        (timeout, retries, cors, max_body): (
+            Option<Spanned<String>>,
+            Option<Spanned<u64>>,
+            Option<Spanned<CorsConfig>>,
+            Option<Spanned<String>>,
+        ),
+        path: &str,
+    ) -> (Option<u64>, Option<u32>, Option<CorsConfig>, Option<u64>) {
+        let timeout_seconds = timeout.as_ref().map(|timeout| {
+            self.duration(
+                Some(timeout),
+                &format!("{path}.timeout"),
+                30,
+                1..=MAX_ROUTE_TIMEOUT_SECONDS,
+            )
+        });
+        let retries = retries.and_then(|retries| {
+            if (1..=5).contains(&retries.value) {
+                u32::try_from(retries.value).ok()
+            } else {
+                self.at(
+                    &retries.referenced,
+                    format!("{path}.retries"),
+                    "additional attempts: 1–5",
+                );
+                None
+            }
+        });
+        let cors = cors.map(|cors| {
+            if let Err(message) = crate::transform::validate_cors(&cors.value) {
+                self.at(&cors.referenced, format!("{path}.cors"), message);
+            }
+            cors.value
+        });
+        let max_body_bytes = max_body.and_then(|size| {
+            let bytes = parse_size(&size.value).filter(|b| (1 << 10..=1 << 30).contains(b));
+            if bytes.is_none() {
+                self.at(
+                    &size.referenced,
+                    format!("{path}.max_body"),
+                    "size as \"512Ki\", \"10Mi\" or \"1Gi\" (1Ki–1Gi)",
+                );
+            }
+            bytes
+        });
+        (timeout_seconds, retries, cors, max_body_bytes)
     }
 
     fn workflow(&mut self, raw: RawWorkflow, path: &str) -> Workflow {

@@ -1470,6 +1470,8 @@ fn add_applications(snapshot: &mut RoutingSnapshot, input: &SnapshotInput) {
             continue;
         }
         snapshot.pools.extend(app.pools.iter().cloned());
+        // OpenAPI validation of `api` components (ADR-0082).
+        snapshot.schemas.extend(app.schemas.iter().cloned());
         snapshot
             .routes
             .extend(app.routes.iter().cloned().map(|mut r| {

@@ -293,6 +293,28 @@ pub trait HostingStore: Send + Sync + std::fmt::Debug {
         status: DeploymentStatus,
         message: Option<&str>,
     ) -> StoreResult<bool>;
+    /// Stores the OpenAPI documents (JSON) of a deployment's `api` components (ADR-0082).
+    async fn set_deployment_openapi(
+        &self,
+        deployment: Uuid,
+        documents: &BTreeMap<String, String>,
+    ) -> StoreResult<()>;
+    /// The OpenAPI documents (JSON) of a deployment, by component.
+    async fn deployment_openapi(&self, deployment: Uuid) -> StoreResult<BTreeMap<String, String>>;
+    /// Replicas set per environment and component without a commit (ADR-0082).
+    async fn replica_overrides(&self, application: Uuid)
+    -> StoreResult<Vec<(String, String, u32)>>;
+    /// Sets (`Some`) or removes (`None`) a replica override.
+    async fn set_replica_override(
+        &self,
+        application: Uuid,
+        environment: &str,
+        component: &str,
+        replicas: Option<u32>,
+        audit: AuditEntry,
+    ) -> StoreResult<()>;
+    /// Replaces the services of a deployment (a replica change of the live version).
+    async fn set_deployment_services(&self, id: Uuid, services: &[Workload]) -> StoreResult<bool>;
 }
 
 #[derive(FromRow)]
@@ -998,5 +1020,105 @@ impl HostingStore for SqliteStore {
         }
         tx.commit().await?;
         Ok(changed)
+    }
+
+    async fn set_deployment_openapi(
+        &self,
+        deployment: Uuid,
+        documents: &BTreeMap<String, String>,
+    ) -> StoreResult<()> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        for (component, document) in documents {
+            sqlx::query(
+                "INSERT INTO application_openapi (deployment_id, component, document) \
+                 VALUES (?, ?, ?) ON CONFLICT (deployment_id, component) \
+                 DO UPDATE SET document = excluded.document",
+            )
+            .bind(deployment.to_string())
+            .bind(component)
+            .bind(document)
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn deployment_openapi(&self, deployment: Uuid) -> StoreResult<BTreeMap<String, String>> {
+        let rows: Vec<(String, String)> = sqlx::query_as(
+            "SELECT component, document FROM application_openapi WHERE deployment_id = ?",
+        )
+        .bind(deployment.to_string())
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows.into_iter().collect())
+    }
+
+    async fn replica_overrides(
+        &self,
+        application: Uuid,
+    ) -> StoreResult<Vec<(String, String, u32)>> {
+        let rows: Vec<(String, String, i64)> = sqlx::query_as(
+            "SELECT environment, component, replicas FROM application_replicas \
+             WHERE application_id = ? ORDER BY environment, component",
+        )
+        .bind(application.to_string())
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .map(|(e, c, r)| (e, c, u32::try_from(r).unwrap_or(0)))
+            .collect())
+    }
+
+    async fn set_replica_override(
+        &self,
+        application: Uuid,
+        environment: &str,
+        component: &str,
+        replicas: Option<u32>,
+        audit: AuditEntry,
+    ) -> StoreResult<()> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        if let Some(replicas) = replicas {
+            sqlx::query(
+                "INSERT INTO application_replicas (application_id, environment, component, \
+                 replicas, updated_at) VALUES (?, ?, ?, ?, ?) \
+                 ON CONFLICT (application_id, environment, component) \
+                 DO UPDATE SET replicas = excluded.replicas, updated_at = excluded.updated_at",
+            )
+            .bind(application.to_string())
+            .bind(environment)
+            .bind(component)
+            .bind(i64::from(replicas))
+            .bind(clock::format(clock::now()))
+            .execute(&mut *tx)
+            .await?;
+        } else {
+            sqlx::query(
+                "DELETE FROM application_replicas \
+                 WHERE application_id = ? AND environment = ? AND component = ?",
+            )
+            .bind(application.to_string())
+            .bind(environment)
+            .bind(component)
+            .execute(&mut *tx)
+            .await?;
+        }
+        append_audit(&mut tx, audit).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn set_deployment_services(&self, id: Uuid, services: &[Workload]) -> StoreResult<bool> {
+        let result = sqlx::query(
+            "UPDATE application_deployments SET services = ?, updated_at = ? WHERE id = ?",
+        )
+        .bind(text(&services)?)
+        .bind(clock::format(clock::now()))
+        .bind(id.to_string())
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected() > 0)
     }
 }

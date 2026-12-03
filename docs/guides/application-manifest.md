@@ -87,7 +87,8 @@ environments:
 | `volumes` | `name`, `path`, `size` | same | absolute paths, each once |
 | `env`, `secrets` | variables | same | `OPNGW_` is reserved |
 | `depends_on` | component names | same | no cycles |
-| `routes` | `host`, `prefix`, `access`, `rate_limits` | – | the normal route model |
+| `routes` | `host`, `prefix`, `access`, `rate_limits`, `timeout`, `retries`, `cors`, `max_body`, `websocket` | – | the normal route model; see [Route options](#route-options-and-openapi) |
+| `openapi` | `kind: api` only | – | path of the OpenAPI document; see [OpenAPI](#route-options-and-openapi) |
 | `scale_to_zero` | `true` / `false` | – | see [Scale to zero](#scale-to-zero) |
 | `workflow` | – | `entry`, `schedules`, `events`, `api`, `retries`, `timeout` | at least one trigger |
 | `isolate` | – | – | `kind: isolate` only: `main`, `compatibility_date`, `compatibility_flags` |
@@ -173,6 +174,38 @@ user directories (sign-in pages, issuer of `kind: oidc`) get theirs the same way
 Routes are default-deny like hand-made routes: choose `access: { public: true }` or
 `api_key`, `oauth`, `mtls` or `zero_trust`. WAF, rate limits and the identity header apply as usual.
 `oauth` and `zero_trust` name the tenant's user directory by name (or id). A route whose
+### Route options and OpenAPI
+
+Routes take the options the gateway offers per route (ADR-0082); without them the gateway's
+defaults apply:
+
+```yaml
+components:
+  api:
+    kind: api
+    openapi: ./openapi.yaml          # or { path: spec/api.json, validation: monitor }
+    routes:
+      - host: shop.example.com
+        prefix: /api
+        access: { api_key: {} }
+        timeout: 60s                 # 1s–300s, retries included; default: the gateway's limit
+        retries: 2                   # 1–5 more attempts, requests without a body only
+        max_body: 20Mi               # 1Ki–1Gi, never above the gateway's own limit
+        websocket: true              # forward WebSocket upgrades
+        cors:
+          origins: ["https://shop.example.com"]
+          credentials: true          # methods, headers, expose_headers, max_age_seconds as on routes
+```
+
+- `openapi` names a YAML or JSON OpenAPI 3 document relative to the component's build context (for
+  a component with an `image`: to the directory of `opngw.yaml`). Every deployment reads it from
+  the repository at the deployed branch; a missing or invalid document refuses the deployment, and
+  so does an application without a connected repository.
+- `validation`: `block` (default) answers requests the document does not allow with `400`,
+  `monitor` only records them as security events, `off` keeps the document without checking.
+- The document as an environment runs it:
+  `GET /api/v1/tenants/{tenant}/applications/{id}/environments/{environment}/openapi/{component}`.
+
 directory the tenant does not have stays offline (the control log names it); the other
 applications and tenants are not affected.
 
@@ -180,6 +213,14 @@ applications and tenants are not affected.
 
 Without an `environments` section the application has `production`, deployed from the default
 branch. Each environment deploys either a `branch`, the default branch (one environment without
+Replicas can also be changed without a commit, from the console, the app or the API (ADR-0082):
+`PUT /api/v1/tenants/{tenant}/applications/{id}/replicas` with
+`{ "environment": "production", "component": "api", "replicas": 4 }` changes the live version right
+away (a sleeping environment takes it when it wakes) and wins over `opngw.yaml` in later
+deployments; `"replicas": null` hands the decision back to the manifest. `GET …/replicas` lists
+the manifest's value, the override and what runs, per environment and component. It needs
+`config:deploy` and is audited as `application.replicas.set`.
+
 `branch`) or pull request previews (`pull_requests: true`, one environment). `components` changes
 `replicas`, `resources`, `env` and `secrets` of single components there.
 

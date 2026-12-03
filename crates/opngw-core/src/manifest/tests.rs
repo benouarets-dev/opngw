@@ -148,7 +148,7 @@ fn reports_syntax_errors_with_positions() {
     assert_eq!(
         problems(&component("    kind: api\n    prt: 80\n")),
         [
-            "6:5: unknown field `prt`, expected one of kind, preset, build, image, start, release, port, protocol, replicas, resources, health, volumes, env, secrets, depends_on, routes, workflow, scale_to_zero, isolate"
+            "6:5: unknown field `prt`, expected one of kind, preset, build, image, start, release, port, protocol, replicas, resources, health, volumes, env, secrets, depends_on, routes, workflow, scale_to_zero, isolate, openapi"
         ]
     );
     let unknown_kind = problems(&component("    kind: job\n"));
@@ -1382,4 +1382,102 @@ fn compatibility_dates_are_calendar_days_up_to_today() {
     assert!(compatibility_date("2021-11-03"));
     assert_eq!(civil_date(0), "1970-01-01");
     assert_eq!(civil_date(20_788), "2026-12-01");
+}
+
+#[test]
+fn routes_take_options_and_apis_an_openapi_document() {
+    let yaml = SHOP
+        .replace(
+            "        rate_limits:\n          - { key: ip, requests: 100, window_seconds: 60 }\n",
+            "        rate_limits:\n          - { key: ip, requests: 100, window_seconds: 60 }\n        timeout: 45s\n        retries: 2\n        max_body: 20Mi\n        websocket: true\n        cors: { origins: [\"https://shop.example.com\"], credentials: true }\n",
+        )
+        .replace(
+            "    port: 8080\n    protocol: grpc\n",
+            "    port: 8080\n    protocol: grpc\n    openapi: ./openapi.yaml\n",
+        );
+    let manifest = parse(&yaml).unwrap();
+    let api = manifest
+        .components
+        .iter()
+        .find(|c| c.name == "api")
+        .unwrap();
+    let route = &api.routes[0];
+    assert_eq!(route.timeout_seconds, Some(45));
+    assert_eq!(route.retries, Some(2));
+    assert_eq!(route.max_body_bytes, Some(20 << 20));
+    assert!(route.websocket);
+    assert!(route.cors.as_ref().unwrap().credentials);
+    let openapi = api.openapi.as_ref().unwrap();
+    assert_eq!(openapi.path, "openapi.yaml");
+    assert_eq!(openapi.validation, WafMode::Block);
+    // Without options a route keeps the gateway's defaults.
+    let web = manifest
+        .components
+        .iter()
+        .find(|c| c.name == "web")
+        .unwrap();
+    assert_eq!(web.routes[0].timeout_seconds, None);
+    assert!(!web.routes[0].websocket);
+
+    let monitored = SHOP.replace(
+        "    port: 8080\n    protocol: grpc\n",
+        "    port: 8080\n    protocol: grpc\n    openapi: { path: spec/api.json, validation: monitor }\n",
+    );
+    let manifest = parse(&monitored).unwrap();
+    let api = manifest
+        .components
+        .iter()
+        .find(|c| c.name == "api")
+        .unwrap();
+    assert_eq!(api.openapi.as_ref().unwrap().validation, WafMode::Monitor);
+
+    for (from, to, path) in [
+        (
+            "        access: { api_key: {} }\n",
+            "        access: { api_key: {} }\n        timeout: 10m\n",
+            "routes[0].timeout",
+        ),
+        (
+            "        access: { api_key: {} }\n",
+            "        access: { api_key: {} }\n        retries: 9\n",
+            "routes[0].retries",
+        ),
+        (
+            "        access: { api_key: {} }\n",
+            "        access: { api_key: {} }\n        max_body: 5Gi\n",
+            "routes[0].max_body",
+        ),
+        (
+            "        access: { api_key: {} }\n",
+            "        access: { api_key: {} }\n        cors: { origins: [\"*\"], credentials: true }\n",
+            "routes[0].cors",
+        ),
+        (
+            "    port: 8080\n    protocol: grpc\n",
+            "    port: 8080\n    protocol: grpc\n    openapi: ../outside.yaml\n",
+            "components.api.openapi",
+        ),
+        (
+            "    port: 8080\n    protocol: grpc\n",
+            "    port: 8080\n    protocol: grpc\n    openapi: api.txt\n",
+            "components.api.openapi",
+        ),
+        (
+            "    preset: nextjs\n",
+            "    preset: nextjs\n    openapi: openapi.yaml\n",
+            "components.web.openapi",
+        ),
+    ] {
+        let found = problems(&SHOP.replace(from, to));
+        assert!(found.iter().any(|p| p.contains(path)), "{to}: {found:?}");
+    }
+}
+
+#[test]
+fn openapi_documents_read_as_json() {
+    let json =
+        document_json("openapi: 3.0.3\ninfo: { title: x, version: '1' }\npaths: {}\n").unwrap();
+    assert_eq!(json["openapi"], "3.0.3");
+    assert_eq!(document_json("{\"a\": 1}").unwrap()["a"], 1);
+    assert!(document_json(&"x".repeat(MAX_OPENAPI_BYTES + 1)).is_err());
 }

@@ -45,3 +45,23 @@ pages without its own routes on them. An API in opngw is a component of an appli
   or the declarative configuration until applications can describe an external upstream.
 - Upstream TLS, HTTP/2 upstreams, circuit breakers and slow start stay reachable through the API
   only; applications get them when a component needs them.
+
+## Addendum (2026-12-03): the manifest part
+
+- `openapi:` on an `api` component is a path relative to its build context (or to the directory of
+  `opngw.yaml` for an image), as a string or `{ path, validation }` with `block` (default),
+  `monitor` or `off`. Each deployment reads the document from the repository at the deployed
+  reference, checks it like an uploaded one (it compiles, has operations, at most 2 MiB) and stores
+  its JSON with the deployment (`application_openapi`); the routing of the environment carries one
+  schema per component (the pool name as id) that its routes reference. The management API serves
+  it per environment. API versions with a lifecycle and developer portal entries from it are not
+  part of this step.
+- Routes take `timeout` (1s–300s), `retries` (1–5 additional attempts; the gateway's default
+  statuses 502/503/504), `cors` (the route model's CORS settings), `max_body` (1Ki–1Gi) and
+  `websocket`. They map one to one onto the gateway route; nothing else of the route model is
+  added.
+- Replica overrides without a commit are stored per application, environment and component
+  (`application_replicas`, exported with the tenant). Setting one rewrites the replicas of the live
+  version's services and assigns them to its runner, unless the environment sleeps; every later
+  deployment applies the overrides after building its workloads. Removing one restores the live
+  manifest's value.

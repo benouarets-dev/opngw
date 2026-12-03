@@ -1071,7 +1071,86 @@ fn routing(
                 "tenant": d.tenant_id.to_string(),
             });
             match serde_json::from_value::<RouteConfig>(config) {
-                Ok(route) => routing.routes.push(route),
+                Ok(mut config) => {
+                    route_options(&mut config, route);
+/// The options of a manifest route on its gateway route (ADR-0082): timeout, retries, CORS,
+/// body limit and WebSocket upgrades.
+fn route_options(config: &mut RouteConfig, route: &opngw_core::manifest::Route) {
+    config.timeout_ms = route.timeout_seconds.map(|s| s * 1000);
+    config.retries = route
+        .retries
+        .map(|attempts| opngw_core::config::RetryConfig {
+            attempts,
+            per_try_timeout_ms: None,
+            on: vec![502, 503, 504],
+        });
+    config.cors.clone_from(&route.cors);
+    config.max_body_bytes = route.max_body_bytes;
+    config.websockets = route.websocket;
+}
+
+/// Request validation of the routed `api` components that name an OpenAPI document (ADR-0082):
+/// one schema per component (its pool name as id), referenced by the component's routes.
+fn with_openapi(
+    routing: &mut TenantRouting,
+    d: &AppDeployment,
+    documents: &BTreeMap<String, String>,
+) {
+    let Ok(manifest) = opngw_core::manifest::parse(&d.manifest) else {
+        return;
+    };
+    for component in &manifest.components {
+        let Some(openapi) = &component.openapi else {
+            continue;
+        };
+        if openapi.validation == opngw_core::firewall::WafMode::Off {
+            continue;
+        }
+        let Some(document) = documents
+            .get(&component.name)
+            .and_then(|text| serde_json::from_str(text).ok())
+        else {
+            continue;
+        };
+        let pool = pool_name(d.application_id, &d.environment, &component.name);
+        let mut used = false;
+        for route in routing.routes.iter_mut().filter(|r| r.pool == pool) {
+            route.schema = Some(pool.clone());
+            used = true;
+        }
+        if used {
+            routing.schemas.push(opngw_core::firewall::SchemaConfig {
+                id: pool,
+                tenant: Some(d.tenant_id.to_string()),
+                mode: openapi.validation,
+                document,
+            });
+        }
+    }
+}
+
+/// Applies the replicas set without a commit (ADR-0082) to the services of an environment.
+pub(crate) async fn apply_replicas(
+    state: &AppState,
+    application: Uuid,
+    environment: &str,
+    services: &mut [Workload],
+) -> Result<(), String> {
+    let overrides = state
+        .hosting
+        .replica_overrides(application)
+        .await
+        .map_err(|e| e.to_string())?;
+    for (_, component, replicas) in overrides.iter().filter(|(e, _, _)| e == environment) {
+        for w in services.iter_mut().filter(|w| &w.component == component) {
+            w.replicas = *replicas;
+        }
+    }
+    Ok(())
+}
+
+                    routing.routes.push(config);
+                }
                 Err(err) => tracing::error!(error = %err, "cannot build an application route"),
             }
         }
@@ -1127,8 +1206,14 @@ async fn sync_routing(state: &AppState, published: &mut Option<String>) -> Resul
             .map_err(|e| format!("{e:?}"))?;
         let scale = scaled.iter().find(|s| {
             s.config.application == d.application_id && s.config.environment == d.environment
+            with_openapi(&mut routing, &d, &documents);
         });
-        if let Some(routing) =
+        let documents = state
+            .hosting
+            .deployment_openapi(d.id)
+            .await
+            .map_err(|e| e.to_string())?;
+        if let Some(mut routing) =
             routing(&d, &containers, &directories, scale).filter(|r| !r.routes.is_empty())
         {
             let text = serde_json::to_string(&routing).map_err(|e| e.to_string())?;
@@ -1564,6 +1649,7 @@ async fn built(
         .collect();
     let (releases, services) = workloads(
         d.tenant_id,
+    apply_replicas(state, d.application_id, &d.environment, &mut services).await?;
         d.application_id,
         &manifest,
         &d.environment,
@@ -1838,6 +1924,90 @@ environments:
     fn state(w: &Workload, replica: u32, state: &str) -> ContainerState {
         ContainerState {
             node_id: Uuid::nil(),
+    #[test]
+    fn route_options_and_openapi_reach_the_gateway() {
+        let text = MANDUO
+            .replace(
+                "        prefix: /v1\n        access: { public: true }\n",
+                "        prefix: /v1\n        access: { public: true }\n        timeout: 90s\n        retries: 3\n        max_body: 1Mi\n        websocket: true\n        cors: { origins: [\"https://manduo.example.com\"] }\n",
+            )
+            .replace(
+                "    health: { path: /healthz }\n",
+                "    health: { path: /healthz }\n    openapi: { path: openapi.yaml, validation: monitor }\n",
+            );
+        let manifest = opngw_core::manifest::parse(&text).unwrap();
+        let requested = BTreeMap::from([
+            (
+                "api".to_owned(),
+                format!("ghcr.io/acme/manduo{}", digest('a')),
+            ),
+            (
+                "web".to_owned(),
+                format!("ghcr.io/acme/manduo-web{}", digest('b')),
+            ),
+        ]);
+        let images = images(&manifest, &requested).unwrap();
+        let (tenant, app) = (Uuid::now_v7(), Uuid::now_v7());
+        let now = crate::clock::now();
+        let secrets = BTreeMap::from([
+            ("db-password".to_owned(), now),
+            ("database-url".to_owned(), now),
+        ]);
+        let (releases, services) = workloads(
+            tenant,
+            app,
+            &manifest,
+            "production",
+            &images,
+            &secrets,
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        let api = services.iter().find(|w| w.component == "api").unwrap();
+        let containers = [ContainerState {
+            address: Some("10.0.0.5:32768".into()),
+            ..state(api, 0, "healthy")
+        }];
+        let deployment = AppDeployment {
+            id: Uuid::now_v7(),
+            tenant_id: tenant,
+            application_id: app,
+            environment: "production".into(),
+            manifest: text,
+            images,
+            releases,
+            services: services.clone(),
+            node_id: Uuid::nil(),
+            status: DeploymentStatus::Succeeded,
+            message: None,
+            created_by: None,
+            created_at: now,
+            updated_at: now,
+        };
+        let mut routing = routing(&deployment, &containers, &[], None).unwrap();
+        let route = &routing.routes[0];
+        assert_eq!(route.timeout_ms, Some(90_000));
+        assert_eq!(route.retries.as_ref().map(|r| r.attempts), Some(3));
+        assert_eq!(route.max_body_bytes, Some(1 << 20));
+        assert!(route.websockets);
+        assert!(route.cors.is_some());
+        let document = r#"{"openapi":"3.0.3","info":{"title":"x","version":"1"},"paths":{"/v1/a":{"get":{"responses":{"200":{"description":"ok"}}}}}}"#;
+        with_openapi(
+            &mut routing,
+            &deployment,
+            &BTreeMap::from([("api".to_owned(), document.to_owned())]),
+        );
+        let pool = pool_name(app, "production", "api");
+        assert_eq!(routing.routes[0].schema.as_deref(), Some(pool.as_str()));
+        assert_eq!(routing.schemas.len(), 1);
+        assert_eq!(
+            routing.schemas[0].mode,
+            opngw_core::firewall::WafMode::Monitor
+        );
+        // The whole routing still passes the gateway's checks.
+        opngw_core::config::validate_routing(&routing.pools, &mut routing.routes).unwrap();
+    }
+
             workload_id: w.id.clone(),
             replica,
             state: state.into(),

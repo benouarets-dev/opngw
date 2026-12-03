@@ -157,6 +157,7 @@ pub const TABLES: &[TableSpec] = &[
         ..t("application_secrets", APPLICATION)
     },
     t("application_variables", APPLICATION),
+    t("application_replicas", APPLICATION),
     TableSpec {
         sealed: &[("sealed_token", "application-source:{application_id}")],
         // Installations belong to organizations and persons; the target connects its own.

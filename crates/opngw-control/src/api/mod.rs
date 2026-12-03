@@ -5,6 +5,7 @@ mod account;
 mod acme;
 mod applications;
 mod apps;
+mod environments;
 mod github;
 mod hosting;
 pub(crate) use config::republish;
@@ -517,6 +518,7 @@ async fn require_api_version(request: Request, next: Next) -> Response {
         hosting::inputs,
         hosting::set_variable, hosting::delete_variable,
         hosting::source, hosting::set_source, hosting::delete_source, hosting::import,
+        environments::replicas, environments::set_replicas, environments::openapi,
         hosting::logs, hosting::scale, hosting::managed_routes, hosting::set_sign_in, github::app, github::manifest, github::conversion, github::delete_app,
         github::connection, github::repositories, github::organization,
         github::bind_organization, github::unbind_organization, github::personal,
@@ -1129,6 +1131,7 @@ pub fn router(state: AppStateRef) -> Router {
         .merge(realm_federation::routes())
         .merge(applications::routes())
         .merge(hosting::routes())
+        .merge(environments::routes())
         .merge(postgres::routes())
         .merge(storage::routes())
         .merge(databases::routes())
