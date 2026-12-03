@@ -25,8 +25,19 @@ use crate::store::PostgresJob;
 
 pub(super) fn routes() -> Router<AppStateRef> {
     Router::new()
-        .route("/tenants/{tenant}/postgres", get(list))
-        .route("/tenants/{tenant}/postgres/{instance}", get(read))
+        .route("/tenants/{tenant}/postgres", get(list).post(create))
+        .route(
+            "/tenants/{tenant}/postgres/{instance}",
+            get(read).patch(update).delete(remove),
+        )
+        .route(
+            "/tenants/{tenant}/postgres/{instance}/connection",
+            post(connection),
+        )
+        .route(
+            "/tenants/{tenant}/postgres/{instance}/restore",
+            post(restore),
+        )
         .route("/tenants/{tenant}/postgres/{instance}/jobs", get(jobs))
         .route("/tenants/{tenant}/postgres/{instance}/jobs/{job}", get(job))
         .route(
@@ -59,15 +70,35 @@ pub struct PostgresBackupsView {
     pub oldest_restorable_at: Option<String>,
 }
 
+/// How clients reach a standalone database (ADR-0081).
+#[derive(Debug, Serialize, ToSchema)]
+pub struct PostgresEndpointView {
+    /// Public host on the gateways' PostgreSQL listener; null without `[hosting]
+    /// postgres_domain` (not reachable from outside then).
+    pub host: Option<String>,
+    pub port: u16,
+    /// Client networks allowed; empty: any.
+    pub allow: Vec<String>,
+    pub created_at: String,
+}
+
 /// A managed PostgreSQL instance.
 #[derive(Debug, Serialize, ToSchema)]
 pub struct PostgresInstanceView {
-    /// Instance id (its workload id); stable per application, environment and resource.
+    /// Instance id (its workload id): stable per application, environment and resource, or per
+    /// standalone database (`pg-…`).
     pub id: String,
-    pub application: PostgresApplicationRef,
-    pub environment: String,
-    /// Resource name in the manifest; an import needs it as confirmation.
+    /// `application` (a resource of an application environment) or `standalone`.
+    pub kind: &'static str,
+    /// The application's resource name, or the standalone database's name; an import needs it as
+    /// confirmation.
     pub resource: String,
+    /// The declaring application (null for standalone databases).
+    pub application: Option<PostgresApplicationRef>,
+    /// The application environment (null for standalone databases).
+    pub environment: Option<String>,
+    /// Standalone databases only.
+    pub endpoint: Option<PostgresEndpointView>,
     /// Major version.
     pub version: String,
     pub database: String,
@@ -76,7 +107,8 @@ pub struct PostgresInstanceView {
     pub user: String,
     /// `default` or `explicit` (ADR-0068).
     pub grants: &'static str,
-    /// Whether the environment has a live deployment (only then exports and imports run).
+    /// Whether the instance is meant to run: the environment has a live deployment, or it is a
+    /// standalone database (only then exports and imports run).
     pub deployed: bool,
     /// State of the container as its runner reported it; null when there is none.
     pub state: Option<String>,
@@ -170,35 +202,61 @@ async fn views(
         .into_iter()
         .map(|j| ((j.workload_id.clone(), j.kind.clone()), j))
         .collect();
-    // Container states of replica 0 by workload, per application.
-    let mut containers: BTreeMap<Uuid, BTreeMap<String, String>> = BTreeMap::new();
+    let port = state
+        .hosting_config
+        .as_ref()
+        .map_or(5432, |h| h.postgres_port);
+    // Container states of replica 0 by workload, per application or standalone database.
+    let mut containers: BTreeMap<Option<Uuid>, BTreeMap<String, String>> = BTreeMap::new();
     let mut out = Vec::new();
     for instance in instances {
-        if let std::collections::btree_map::Entry::Vacant(entry) =
-            containers.entry(instance.application_id)
-        {
-            let states = state
-                .runners
-                .application_containers(instance.application_id)
-                .await?
-                .into_iter()
-                .filter(|c| c.replica == 0)
-                .map(|c| (c.workload_id, c.state))
-                .collect();
-            entry.insert(states);
+        let application = instance.application().map(|(id, ..)| id);
+        if let std::collections::btree_map::Entry::Vacant(entry) = containers.entry(application) {
+            let list = match application {
+                Some(id) => state.runners.application_containers(id).await?,
+                None => state.runners.standalone_containers(tenant).await?,
+            };
+            entry.insert(
+                list.into_iter()
+                    .filter(|c| c.replica == 0)
+                    .map(|c| (c.workload_id, c.state))
+                    .collect(),
+            );
         }
-        let deployed = state
-            .hosting
-            .live_app_deployment(instance.application_id, &instance.environment)
-            .await?
-            .is_some();
+        let deployed = match instance.application() {
+            Some((id, _, environment)) => state
+                .hosting
+                .live_app_deployment(id, environment)
+                .await?
+                .is_some(),
+            None => true,
+        };
         let backups =
             crate::postgres::instance_backups(bucket.as_ref(), &instance.workload_id).await;
         let (owner_user, user) = instance.roles();
+        let endpoint = instance.standalone().map(|s| PostgresEndpointView {
+            host: s.host.clone(),
+            port,
+            allow: s.allow.clone(),
+            created_at: crate::clock::format(s.created_at),
+        });
         out.push(PostgresInstanceView {
+            kind: if application.is_some() {
+                "application"
+            } else {
+                "standalone"
+            },
+            application: instance
+                .application()
+                .map(|(id, name, _)| PostgresApplicationRef {
+                    id,
+                    name: name.to_owned(),
+                }),
+            environment: instance.application().map(|(.., e)| e.to_owned()),
+            endpoint,
             deployed,
             state: containers
-                .get(&instance.application_id)
+                .get(&application)
                 .and_then(|c| c.get(&instance.workload_id))
                 .cloned(),
             last_export: latest
@@ -208,11 +266,6 @@ async fn views(
                 .remove(&(instance.workload_id.clone(), "import".to_owned()))
                 .map(job_view),
             id: instance.workload_id,
-            application: PostgresApplicationRef {
-                id: instance.application_id,
-                name: instance.application,
-            },
-            environment: instance.environment,
             resource: instance.resource,
             version: instance.version,
             database: instance.database,
@@ -231,6 +284,15 @@ async fn views(
     Ok(out)
 }
 
+/// Sort and search key: application name (empty for standalone databases), environment,
+/// resource.
+fn key(i: &Instance) -> (String, String, String) {
+    i.application().map_or_else(
+        || (String::new(), String::new(), i.resource.clone()),
+        |(_, name, environment)| (name.to_owned(), environment.to_owned(), i.resource.clone()),
+    )
+}
+
 /// The tenant's instance of this id.
 async fn instance(state: &AppStateRef, tenant: Uuid, id: &str) -> ApiResult<Instance> {
     crate::postgres::tenant_instances(state, tenant)
@@ -240,8 +302,9 @@ async fn instance(state: &AppStateRef, tenant: Uuid, id: &str) -> ApiResult<Inst
         .ok_or_else(ApiError::not_found)
 }
 
-/// The managed PostgreSQL instances of the tenant's applications: one per environment and
-/// PostgreSQL resource. `q` matches the application, environment or resource name.
+/// The tenant's managed PostgreSQL instances: its standalone databases (first) and one per
+/// environment and PostgreSQL resource of its applications. `q` matches the application,
+/// environment, resource or database name.
 #[utoipa::path(get, path = "/api/v1/tenants/{tenant}/postgres", tag = "databases",
     params(("tenant" = Uuid, Path), PageQuery),
     responses((status = 200, body = PostgresInstancePage)))]
@@ -258,19 +321,14 @@ pub async fn list(
         .await?
         .into_iter()
         .filter(|i| {
+            let (application, environment, resource) = key(i);
             needle.is_empty()
-                || [&i.application, &i.environment, &i.resource]
+                || [application, environment, resource]
                     .iter()
                     .any(|n| n.to_lowercase().contains(&needle))
         })
         .collect();
-    all.sort_by(|a, b| {
-        (&a.application, &a.environment, &a.resource).cmp(&(
-            &b.application,
-            &b.environment,
-            &b.resource,
-        ))
-    });
+    all.sort_by_key(key);
     let total = i64::try_from(all.len()).unwrap_or(i64::MAX);
     let page: Vec<Instance> = all
         .into_iter()
@@ -380,12 +438,15 @@ async fn ready(
                 "PostgreSQL backups are not configured ([hosting] backup_endpoint)",
             )
         })?;
-    if state
-        .hosting
-        .live_app_deployment(instance.application_id, &instance.environment)
-        .await?
-        .is_none()
-    {
+    let deployed = match instance.application() {
+        Some((id, _, environment)) => state
+            .hosting
+            .live_app_deployment(id, environment)
+            .await?
+            .is_some(),
+        None => true,
+    };
+    if !deployed {
         return Err(ApiError::new(
             StatusCode::CONFLICT,
             "not_deployed",
@@ -402,6 +463,41 @@ async fn ready(
     Ok(bucket)
 }
 
+/// The audit entry of an action on an instance's data: `application.postgres.<action>` on the
+/// application, or `postgres.<action>` on a standalone database.
+fn job_audit(
+    authed: &Authed,
+    (org, tenant): (Uuid, Uuid),
+    instance: &Instance,
+    action: &str,
+    after: serde_json::Value,
+) -> crate::audit::AuditEntry {
+    let (name, subject, mut details) = match instance.application() {
+        Some((id, _, environment)) => (
+            match action {
+                "export" => "application.postgres.export",
+                "import" => "application.postgres.import",
+                _ => "application.postgres.export.download",
+            },
+            format!("application:{id}"),
+            serde_json::json!({ "environment": environment, "resource": instance.resource }),
+        ),
+        None => (
+            match action {
+                "export" => "postgres.export",
+                "import" => "postgres.import",
+                _ => "postgres.export.download",
+            },
+            format!("postgres:{}", instance.workload_id),
+            serde_json::json!({ "name": instance.resource }),
+        ),
+    };
+    if let (Some(details), serde_json::Value::Object(more)) = (details.as_object_mut(), after) {
+        details.extend(more);
+    }
+    audit(authed, org, tenant, name, subject).after(details)
+}
+
 fn new_job(
     authed: &Authed,
     tenant: Uuid,
@@ -413,11 +509,9 @@ fn new_job(
         id: Uuid::new_v4(),
         tenant_id: tenant,
         workload_id: instance.workload_id.clone(),
-        application: Some((
-            instance.application_id,
-            instance.environment.clone(),
-            instance.resource.clone(),
-        )),
+        application: instance
+            .application()
+            .map(|(id, _, environment)| (id, environment.to_owned(), instance.resource.clone())),
         kind: kind.to_owned(),
         format: format.to_owned(),
         status: "pending".to_owned(),
@@ -455,18 +549,13 @@ pub async fn export(
     let found = instance(&state, tenant, &id).await?;
     ready(&state, tenant, &found).await?;
     let job = new_job(&authed, tenant, &found, "export", "custom");
-    let entry = audit(
+    let entry = job_audit(
         &authed,
-        org,
-        tenant,
-        "application.postgres.export",
-        format!("application:{}", found.application_id),
-    )
-    .after(serde_json::json!({
-        "environment": found.environment,
-        "resource": found.resource,
-        "job": job.id,
-    }));
+        (org, tenant),
+        &found,
+        "export",
+        serde_json::json!({ "job": job.id }),
+    );
     state
         .databases
         .create_postgres_job(&job, entry)
@@ -614,22 +703,33 @@ pub async fn download(
                 .map_or_else(|| "database".to_owned(), |a| a.name);
             format!("{app}-{environment}-{resource}")
         }
-        None => job.workload_id.clone(),
+        // A standalone database, by name while it exists.
+        None => state
+            .databases
+            .postgres_instance_by_workload(&job.workload_id)
+            .await?
+            .map_or_else(|| job.workload_id.clone(), |i| i.name),
     };
     let filename = format!(
         "{name}-{}.dump",
         compact(job.finished_at.unwrap_or(job.created_at))
     );
-    let entry = audit(
-        &authed,
-        org,
-        tenant,
-        "application.postgres.export.download",
-        job.application.as_ref().map_or_else(
-            || format!("postgres:{id}"),
-            |(a, ..)| format!("application:{a}"),
+    let entry = match &job.application {
+        Some((application, ..)) => audit(
+            &authed,
+            org,
+            tenant,
+            "application.postgres.export.download",
+            format!("application:{application}"),
         ),
-    )
+        None => audit(
+            &authed,
+            org,
+            tenant,
+            "postgres.export.download",
+            format!("postgres:{id}"),
+        ),
+    }
     .after(serde_json::json!({ "instance": id, "job": job.id }));
     state.store.record_audit(entry).await?;
     attachment(file, &filename).await
@@ -716,21 +816,18 @@ pub async fn import(
         .put_file(&job.key(), &file.0)
         .await
         .map_err(|e| ApiError::internal(&e))?;
-    let entry = audit(
+    let entry = job_audit(
         &authed,
-        org,
-        tenant,
-        "application.postgres.import",
-        format!("application:{}", found.application_id),
-    )
-    .after(serde_json::json!({
-        "environment": found.environment,
-        "resource": found.resource,
-        "job": job.id,
-        "format": format,
-        "bytes": written,
-        "file_name": job.file_name,
-    }));
+        (org, tenant),
+        &found,
+        "import",
+        serde_json::json!({
+            "job": job.id,
+            "format": format,
+            "bytes": written,
+            "file_name": job.file_name,
+        }),
+    );
     if let Err(err) = state.databases.create_postgres_job(&job, entry).await {
         let _ = bucket.delete(vec![job.key()]).await;
         return Err(match err {
@@ -740,4 +837,500 @@ pub async fn import(
     }
     state.runner_hub.notify();
     Ok((StatusCode::CREATED, Json(job_view(job))))
+}
+
+/// A new standalone database (ADR-0081).
+#[derive(Debug, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PostgresCreateInput {
+    /// 1–40 lowercase letters, digits and `-`, starting with a letter; unique in the tenant. The
+    /// database is named after it (`-` becomes `_`), the roles `<name>_owner` and `<name>_app`.
+    pub name: String,
+    /// `16`, `17` or `18` (default `18`).
+    #[serde(default)]
+    pub version: Option<String>,
+    /// `default` (the application role may use everything the owner creates) or `explicit`.
+    #[serde(default)]
+    pub grants: Option<String>,
+    /// `default` or `bypass-rls` (the owner bypasses row-level security).
+    #[serde(default)]
+    pub owner: Option<String>,
+    /// Client networks (CIDR) allowed through the gateway; empty or missing: any.
+    #[serde(default)]
+    pub allow: Vec<String>,
+}
+
+/// Changes of a standalone database.
+#[derive(Debug, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PostgresUpdateInput {
+    /// Client networks (CIDR) allowed through the gateway; empty: any.
+    pub allow: Vec<String>,
+}
+
+/// Confirmation of a removal.
+#[derive(Debug, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PostgresDeleteInput {
+    /// The database's name.
+    pub confirm: String,
+}
+
+/// A point in time to restore a standalone database to.
+#[derive(Debug, Deserialize, ToSchema)]
+#[schema(as = PostgresStandaloneRestoreInput)]
+#[serde(deny_unknown_fields)]
+pub struct PostgresRestoreInput {
+    /// RFC 3339; within the last seven days (the backups kept).
+    pub at: String,
+}
+
+/// How to connect to a standalone database, with its passwords.
+#[derive(Serialize, ToSchema)]
+pub struct PostgresConnectionView {
+    /// Null without a public host.
+    pub host: Option<String>,
+    pub port: u16,
+    pub database: String,
+    /// Owner role (migrations, schema changes).
+    pub owner_user: String,
+    pub owner_password: String,
+    /// Application role (row-level security applies to it).
+    pub user: String,
+    pub password: String,
+    /// `postgres://…?sslmode=verify-full` URLs; null without a public host.
+    pub owner_url: Option<String>,
+    pub url: Option<String>,
+}
+
+impl std::fmt::Debug for PostgresConnectionView {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PostgresConnectionView")
+            .field("host", &self.host)
+            .finish_non_exhaustive()
+    }
+}
+
+fn invalid(message: impl Into<String>) -> ApiError {
+    ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, "invalid", message)
+}
+
+fn networks(allow: &[String]) -> ApiResult<Vec<String>> {
+    if allow.len() > 64 {
+        return Err(invalid("at most 64 networks"));
+    }
+    allow
+        .iter()
+        .map(|n| {
+            n.trim()
+                .parse::<opngw_core::net::Network>()
+                .map(|n| n.to_string())
+                .map_err(|_| invalid(format!("{n:?} is not a network (CIDR)")))
+        })
+        .collect()
+}
+
+/// An approved runner with the fewest workloads.
+async fn least_loaded_runner(state: &AppStateRef) -> ApiResult<Uuid> {
+    let mut best: Option<(usize, Uuid)> = None;
+    for node in state.config.nodes().await? {
+        if node.role != opngw_core::NodeRole::Runner || !node.approved {
+            continue;
+        }
+        let load = state.runners.assignment(node.id).await?.1.len();
+        if best.is_none_or(|(least, _)| load < least) {
+            best = Some((load, node.id));
+        }
+    }
+    best.map(|(_, id)| id).ok_or_else(|| {
+        ApiError::new(
+            StatusCode::CONFLICT,
+            "no_runner",
+            "no approved runner node; join one with a runner setup key",
+        )
+    })
+}
+
+/// The tenant's standalone database of this id; application instances are changed through their
+/// manifest.
+async fn standalone(
+    state: &AppStateRef,
+    tenant: Uuid,
+    id: &str,
+) -> ApiResult<crate::store::PostgresInstance> {
+    let instance = instance(state, tenant, id).await?;
+    instance.standalone().cloned().ok_or_else(|| {
+        ApiError::new(
+            StatusCode::CONFLICT,
+            "application_resource",
+            "this database belongs to an application; change it in its manifest",
+        )
+    })
+}
+
+/// The public host of a new standalone database; none without `[hosting] postgres_domain`.
+async fn public_host(
+    state: &AppStateRef,
+    (org, tenant): (Uuid, Uuid),
+    name: &str,
+) -> ApiResult<Option<String>> {
+    let Some(domain) = state
+        .hosting_config
+        .as_ref()
+        .and_then(|h| h.postgres_domain.as_ref())
+    else {
+        return Ok(None);
+    };
+    let t = state
+        .store
+        .tenant(tenant)
+        .await?
+        .ok_or_else(ApiError::not_found)?;
+    let o = state
+        .store
+        .organization(org)
+        .await?
+        .ok_or_else(ApiError::not_found)?;
+    Ok(Some(crate::postgres::standalone_host(
+        name, &t.slug, &o.slug, domain,
+    )))
+}
+
+/// The checked options of a new standalone database.
+fn options(
+    input: PostgresCreateInput,
+) -> ApiResult<(
+    String,
+    String,
+    opngw_core::manifest::Grants,
+    opngw_core::manifest::Owner,
+    Vec<String>,
+)> {
+    use opngw_core::manifest::{Grants, Owner, POSTGRES_DEFAULT, POSTGRES_VERSIONS};
+
+    let name = input.name.trim().to_owned();
+    if !crate::postgres::valid_name(&name) {
+        return Err(invalid(
+            "a name has 1–40 lowercase letters, digits and hyphens, starts with a letter and is \
+             not postgres, template0, template1 or opngw…",
+        ));
+    }
+    let version = input.version.unwrap_or_else(|| POSTGRES_DEFAULT.to_owned());
+    if !POSTGRES_VERSIONS.contains(&version.as_str()) {
+        return Err(invalid("version is 16, 17 or 18"));
+    }
+    let grants = match input.grants.as_deref() {
+        None | Some("default") => Grants::Default,
+        Some("explicit") => Grants::Explicit,
+        Some(_) => return Err(invalid("grants is default or explicit")),
+    };
+    let owner = match input.owner.as_deref() {
+        None | Some("default") => Owner::Default,
+        Some("bypass-rls") => Owner::BypassRls,
+        Some(_) => return Err(invalid("owner is default or bypass-rls")),
+    };
+    let allow = networks(&input.allow)?;
+    Ok((name, version, grants, owner, allow))
+}
+
+/// Creates a standalone PostgreSQL database: it is placed on the runner with the fewest
+/// workloads right away and reachable through the gateways' PostgreSQL listener once it runs
+/// (`endpoint.host`, TLS only). Backups, point-in-time restore, export and import work as for
+/// application databases.
+#[utoipa::path(post, path = "/api/v1/tenants/{tenant}/postgres", tag = "databases",
+    request_body = PostgresCreateInput, params(("tenant" = Uuid, Path)),
+    responses((status = 201, body = PostgresInstanceView)))]
+pub async fn create(
+    State(state): State<AppStateRef>,
+    authed: Authed,
+    Path(tenant): Path<Uuid>,
+    Json(input): Json<PostgresCreateInput>,
+) -> ApiResult<(StatusCode, Json<PostgresInstanceView>)> {
+    use opngw_core::manifest::{Grants, Owner};
+
+    let (org, scope) = tenant_scope(&state, &authed, tenant).await?;
+    authed.require(Permission::ConfigWrite, scope)?;
+    let (name, version, grants, owner, allow) = options(input)?;
+    let hosting = state.hosting_config.as_ref().ok_or_else(|| {
+        ApiError::new(
+            StatusCode::CONFLICT,
+            "not_configured",
+            "hosting is not configured ([hosting])",
+        )
+    })?;
+    let image = hosting.postgres_images.get(&version).ok_or_else(|| {
+        ApiError::new(
+            StatusCode::CONFLICT,
+            "not_configured",
+            format!("PostgreSQL {version} is not configured ([hosting] postgres_images)"),
+        )
+    })?;
+    let vault = state.vault.as_deref().ok_or_else(|| {
+        ApiError::new(
+            StatusCode::CONFLICT,
+            "not_configured",
+            "the vault is not configured",
+        )
+    })?;
+    let host = public_host(&state, (org, tenant), &name).await?;
+    let node = least_loaded_runner(&state).await?;
+    let id = Uuid::new_v4();
+    let spec =
+        crate::postgres::standalone_workload((id, tenant), &name, &version, (grants, owner), image);
+    let sealed = crate::postgres::seal_passwords(vault, id, &crate::postgres::new_passwords())
+        .map_err(|e| ApiError::internal(&e))?;
+    let created = crate::store::PostgresInstance {
+        id,
+        tenant_id: tenant,
+        name: name.clone(),
+        version: version.clone(),
+        grants: if grants == Grants::Explicit {
+            "explicit"
+        } else {
+            "default"
+        }
+        .to_owned(),
+        owner: if owner == Owner::BypassRls {
+            "bypass-rls"
+        } else {
+            "default"
+        }
+        .to_owned(),
+        allow,
+        host,
+        workload_id: spec.id.clone(),
+        node_id: node,
+        spec,
+        sealed_secrets: sealed,
+        created_by: Some(authed.actor.user.id),
+        created_at: crate::clock::now(),
+    };
+    let entry = audit(
+        &authed,
+        org,
+        tenant,
+        "postgres.create",
+        format!("postgres:{}", created.workload_id),
+    )
+    .after(serde_json::json!({
+        "name": created.name,
+        "version": created.version,
+        "grants": created.grants,
+        "owner": created.owner,
+        "allow": created.allow,
+        "host": created.host,
+        "node": node,
+    }));
+    state
+        .databases
+        .create_postgres_instance(&created, entry)
+        .await
+        .map_err(|e| match e {
+            crate::store::StoreError::Conflict => ApiError::new(
+                StatusCode::CONFLICT,
+                "conflict",
+                "the tenant has a PostgreSQL database of this name",
+            ),
+            e => e.into(),
+        })?;
+    state.runner_hub.notify();
+    let view = views(
+        &state,
+        tenant,
+        vec![crate::postgres::standalone_instance(&created)],
+    )
+    .await?
+    .pop()
+    .ok_or_else(ApiError::not_found)?;
+    Ok((StatusCode::CREATED, Json(view)))
+}
+
+/// Changes the networks allowed to reach a standalone database.
+#[utoipa::path(patch, path = "/api/v1/tenants/{tenant}/postgres/{instance}", tag = "databases",
+    request_body = PostgresUpdateInput,
+    params(("tenant" = Uuid, Path), ("instance" = String, Path)),
+    responses((status = 200, body = PostgresInstanceView)))]
+pub async fn update(
+    State(state): State<AppStateRef>,
+    authed: Authed,
+    Path((tenant, id)): Path<(Uuid, String)>,
+    Json(input): Json<PostgresUpdateInput>,
+) -> ApiResult<Json<PostgresInstanceView>> {
+    let (org, scope) = tenant_scope(&state, &authed, tenant).await?;
+    authed.require(Permission::ConfigWrite, scope)?;
+    let mut found = standalone(&state, tenant, &id).await?;
+    let before = found.allow.clone();
+    found.allow = networks(&input.allow)?;
+    let entry = audit(
+        &authed,
+        org,
+        tenant,
+        "postgres.update",
+        format!("postgres:{id}"),
+    )
+    .before(serde_json::json!({ "allow": before }))
+    .after(serde_json::json!({ "allow": found.allow }));
+    state
+        .databases
+        .update_postgres_instance(&found, entry)
+        .await?;
+    state.runner_hub.notify();
+    let view = views(
+        &state,
+        tenant,
+        vec![crate::postgres::standalone_instance(&found)],
+    )
+    .await?
+    .pop()
+    .ok_or_else(ApiError::not_found)?;
+    Ok(Json(view))
+}
+
+/// Removes a standalone database: its runner stops it. The body confirms with its name. Backups
+/// stay for their seven days; the data volume stays on the runner.
+#[utoipa::path(delete, path = "/api/v1/tenants/{tenant}/postgres/{instance}", tag = "databases",
+    request_body = PostgresDeleteInput,
+    params(("tenant" = Uuid, Path), ("instance" = String, Path)),
+    responses((status = 204)))]
+pub async fn remove(
+    State(state): State<AppStateRef>,
+    authed: Authed,
+    Path((tenant, id)): Path<(Uuid, String)>,
+    Json(input): Json<PostgresDeleteInput>,
+) -> ApiResult<StatusCode> {
+    let (org, scope) = tenant_scope(&state, &authed, tenant).await?;
+    authed.require(Permission::ConfigWrite, scope)?;
+    let found = standalone(&state, tenant, &id).await?;
+    if input.confirm.trim() != found.name {
+        return Err(ApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "confirmation_required",
+            "confirm with the database's name",
+        ));
+    }
+    let entry = audit(
+        &authed,
+        org,
+        tenant,
+        "postgres.delete",
+        format!("postgres:{id}"),
+    )
+    .before(serde_json::json!({ "name": found.name, "host": found.host }));
+    state
+        .databases
+        .delete_postgres_instance(tenant, found.id, entry)
+        .await?;
+    state.runner_hub.notify();
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// The host, roles and passwords of a standalone database, with `sslmode=verify-full` URLs.
+/// Audited; needs `config:deploy`.
+#[utoipa::path(post, path = "/api/v1/tenants/{tenant}/postgres/{instance}/connection",
+    tag = "databases", params(("tenant" = Uuid, Path), ("instance" = String, Path)),
+    responses((status = 200, body = PostgresConnectionView)))]
+pub async fn connection(
+    State(state): State<AppStateRef>,
+    authed: Authed,
+    Path((tenant, id)): Path<(Uuid, String)>,
+) -> ApiResult<Json<PostgresConnectionView>> {
+    let (org, scope) = tenant_scope(&state, &authed, tenant).await?;
+    authed.require(Permission::ConfigDeploy, scope)?;
+    let found = standalone(&state, tenant, &id).await?;
+    let vault = state.vault.as_deref().ok_or_else(|| {
+        ApiError::new(
+            StatusCode::CONFLICT,
+            "not_configured",
+            "the vault is not configured",
+        )
+    })?;
+    let passwords =
+        crate::postgres::open_passwords(vault, &found).map_err(|e| ApiError::internal(&e))?;
+    let port = state
+        .hosting_config
+        .as_ref()
+        .map_or(5432, |h| h.postgres_port);
+    let (database, owner_user, user) = opngw_core::manifest::postgres_names(&found.name);
+    let password = |v: &str| passwords.get(v).cloned().unwrap_or_default();
+    let (owner_password, app_password) =
+        (password("PG_OWNER_PASSWORD"), password("PG_APP_PASSWORD"));
+    let url = |role: &str, secret: &str| {
+        found.host.as_ref().map(|host| {
+            format!("postgres://{role}:{secret}@{host}:{port}/{database}?sslmode=verify-full")
+        })
+    };
+    let entry = audit(
+        &authed,
+        org,
+        tenant,
+        "postgres.connection.reveal",
+        format!("postgres:{id}"),
+    );
+    state.store.record_audit(entry).await?;
+    Ok(Json(PostgresConnectionView {
+        owner_url: url(&owner_user, &owner_password),
+        url: url(&user, &app_password),
+        host: found.host.clone(),
+        port,
+        database,
+        owner_user,
+        owner_password,
+        user,
+        password: app_password,
+    }))
+}
+
+/// Restores a standalone database to a point in time (ADR-0070): the runner stops it, rebuilds
+/// its data from the backups and starts it again. Every change after that time is lost.
+#[utoipa::path(post, path = "/api/v1/tenants/{tenant}/postgres/{instance}/restore",
+    tag = "databases", request_body = PostgresRestoreInput,
+    params(("tenant" = Uuid, Path), ("instance" = String, Path)),
+    responses((status = 202, body = PostgresInstanceView)))]
+pub async fn restore(
+    State(state): State<AppStateRef>,
+    authed: Authed,
+    Path((tenant, id)): Path<(Uuid, String)>,
+    Json(input): Json<PostgresRestoreInput>,
+) -> ApiResult<(StatusCode, Json<PostgresInstanceView>)> {
+    let (org, scope) = tenant_scope(&state, &authed, tenant).await?;
+    authed.require(Permission::ConfigDeploy, scope)?;
+    let mut found = standalone(&state, tenant, &id).await?;
+    let at = time::OffsetDateTime::parse(
+        input.at.trim(),
+        &time::format_description::well_known::Rfc3339,
+    )
+    .map_err(|_| ApiError::bad_request("at is an RFC 3339 time"))?;
+    let now = crate::clock::now();
+    if at > now || at < now - time::Duration::days(7) {
+        return Err(ApiError::bad_request(
+            "PostgreSQL can be restored to a time within the last seven days",
+        ));
+    }
+    let at_ms = u64::try_from(at.unix_timestamp_nanos() / 1_000_000).unwrap_or(0);
+    found.spec.postgres_restore = Some(opngw_core::workload::PostgresRestore {
+        id: Uuid::new_v4().to_string(),
+        at_ms,
+    });
+    let entry = audit(
+        &authed,
+        org,
+        tenant,
+        "postgres.restore",
+        format!("postgres:{id}"),
+    )
+    .after(serde_json::json!({ "at": crate::clock::format(at) }));
+    state
+        .databases
+        .update_postgres_instance(&found, entry)
+        .await?;
+    state.runner_hub.notify();
+    let view = views(
+        &state,
+        tenant,
+        vec![crate::postgres::standalone_instance(&found)],
+    )
+    .await?
+    .pop()
+    .ok_or_else(ApiError::not_found)?;
+    Ok((StatusCode::ACCEPTED, Json(view)))
 }

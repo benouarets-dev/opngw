@@ -63,6 +63,24 @@ pub struct RoutingSnapshot {
     /// Authoritative DNS zones with optional `DNSSEC` keys and health-based records (M14).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub dns_zones: Vec<crate::dns::DnsZoneConfig>,
+    /// Standalone PostgreSQL databases reachable through the gateways' PostgreSQL listener, by
+    /// host (ADR-0081). Left out while empty, so older gateways accept snapshots without them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub postgres_routes: Vec<PostgresRoute>,
+}
+
+/// A PostgreSQL database behind the gateways' PostgreSQL listener: TLS ends at the gateway (the
+/// certificate is chosen by SNI = `host`), the connection is then passed on to a target.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PostgresRoute {
+    /// Public host name (lowercase).
+    pub host: String,
+    /// `host:port` of the instance on its runner.
+    pub targets: Vec<String>,
+    /// Client networks allowed to connect; empty: any.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allow: Vec<crate::net::Network>,
 }
 
 /// Consumer mTLS trust configuration of one tenant (or static gateway when `tenant` is empty).
@@ -246,6 +264,7 @@ mod tests {
             regional_retention: Vec::new(),
             client_trust: Vec::new(),
             dns_zones: Vec::new(),
+            postgres_routes: Vec::new(),
         };
         let bytes = snapshot.to_json().unwrap();
         assert_eq!(RoutingSnapshot::from_json(&bytes).unwrap(), snapshot);

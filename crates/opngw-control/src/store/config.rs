@@ -556,8 +556,10 @@ async fn snapshot_input(tx: &mut Transaction<'_, Sqlite>) -> StoreResult<Snapsho
                 .map_err(|e| StoreError::Corrupt(format!("application routing: {e}")))
         })
         .collect::<StoreResult<_>>()?;
+    let postgres_routes = super::postgres_instances::routes(tx).await?;
     Ok(SnapshotInput {
         applications,
+        postgres_routes,
         realms,
         regional_retention,
         tenant_regions: tenant_regions.into_iter().collect(),

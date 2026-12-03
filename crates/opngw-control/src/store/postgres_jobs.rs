@@ -277,7 +277,8 @@ impl PostgresJobStore for SqliteStore {
             "SELECT ",
             columns!(),
             " FROM postgres_jobs WHERE (status = 'pending' AND workload_id IN \
-             (SELECT id FROM runner_workloads WHERE node_id = ?1)) \
+             (SELECT id FROM runner_workloads WHERE node_id = ?1 \
+             UNION SELECT workload_id FROM postgres_instances WHERE node_id = ?1)) \
              OR (?2 AND status = 'running' AND node_id = ?1) ORDER BY created_at, id"
         ))
         .bind(node.to_string())

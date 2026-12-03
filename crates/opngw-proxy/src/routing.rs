@@ -119,6 +119,8 @@ pub struct Routing {
     dns_zones: ArcSwap<crate::dns::DnsZones>,
     /// Lock-free index of active target pools by name (used by health-based DNS records, M14).
     pool_index: ArcSwap<HashMap<String, Arc<Pool>>>,
+    /// Standalone PostgreSQL databases by host (ADR-0081).
+    postgres: Arc<crate::postgres::Routes>,
     /// Edge node: only certificates and node trust apply, no routes or target pools.
     edge: bool,
 }
@@ -156,6 +158,7 @@ impl Routing {
             edge_cache: ArcSwap::from_pointee(crate::cache::EdgeCachePolicies::default()),
             identity_keys: ArcSwap::from_pointee(Vec::new()),
             dns_zones: ArcSwap::from_pointee(crate::dns::DnsZones::default()),
+            postgres: Arc::default(),
             pool_index: ArcSwap::from_pointee(HashMap::new()),
             edge: false,
         }
@@ -360,6 +363,12 @@ impl Routing {
         &self.listener
     }
 
+    /// Standalone PostgreSQL databases of the snapshot in effect (ADR-0081).
+    #[must_use]
+    pub fn postgres(&self) -> &Arc<crate::postgres::Routes> {
+        &self.postgres
+    }
+
     /// Client certificate trust store for API consumer mTLS (M11).
     #[must_use]
     pub fn consumer_clients(&self) -> Arc<crate::mtls::ConsumerClients> {
@@ -441,6 +450,7 @@ impl Routing {
                 .map_or_else(|| Arc::new(Pool::new(name, &[])), |p| Arc::clone(p))
         })?;
         self.apply_node_parts(snapshot);
+        self.postgres.set(&snapshot.postgres_routes);
 
         let (stop, stop_rx) = watch::channel(false);
         for (config, pool) in pools.iter().zip(&new_pools) {
@@ -601,6 +611,7 @@ mod tests {
             regional_retention: Vec::new(),
             client_trust: Vec::new(),
             dns_zones: Vec::new(),
+            postgres_routes: Vec::new(),
         }
     }
 

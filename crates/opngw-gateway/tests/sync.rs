@@ -190,6 +190,8 @@ async fn control_inner(
                     "c".repeat(64)
                 ),
             )]),
+            postgres_domain: None,
+            postgres_port: 5432,
             github_api: github_api.into(),
             github_web: github_api.into(),
         }),

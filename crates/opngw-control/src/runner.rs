@@ -675,6 +675,36 @@ impl Runner for RunnerService {
 }
 
 impl RunnerService {
+    /// The passwords of a standalone PostgreSQL database (ADR-0081).
+    async fn standalone_secrets(
+        &self,
+        node: &Node,
+        vault: &opngw_pki::vault::Vault,
+        workload: &opngw_core::workload::Workload,
+    ) -> Result<std::collections::HashMap<String, String>, Status> {
+        let internal = |err: &dyn std::fmt::Display| {
+            tracing::error!(error = %err, "cannot read the passwords of a PostgreSQL database");
+            Status::internal("internal error")
+        };
+        let store = self
+            .postgres
+            .as_ref()
+            .ok_or_else(|| Status::failed_precondition("PostgreSQL is not configured"))?;
+        let instance = store
+            .postgres_instance_by_workload(&workload.id)
+            .await
+            .map_err(|e| internal(&e))?
+            .ok_or_else(|| Status::not_found("no such workload on this runner"))?;
+        let passwords =
+            crate::postgres::open_passwords(vault, &instance).map_err(|e| internal(&e))?;
+        let values: std::collections::HashMap<String, String> = passwords
+            .into_iter()
+            .filter(|(variable, _)| workload.secrets.contains_key(variable))
+            .collect();
+        tracing::info!(node = %node.name, workload = workload.id, count = values.len(), "secrets handed out");
+        Ok(values)
+    }
+
     async fn runners_builds(
         &self,
         node: Uuid,
@@ -708,6 +738,9 @@ impl RunnerService {
             .await
             .map_err(|e| internal(&e))?
             .ok_or_else(|| Status::not_found("no such workload on this runner"))?;
+        if workload.application.is_empty() {
+            return self.standalone_secrets(node, vault, &workload).await;
+        }
         let application: Uuid = workload
             .application
             .parse()

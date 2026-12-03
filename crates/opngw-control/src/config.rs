@@ -247,12 +247,24 @@ pub struct HostingConfig {
     /// `kind: postgres` need their version here.
     #[serde(default)]
     pub postgres_images: std::collections::BTreeMap<String, String>,
+    /// Domain of standalone PostgreSQL databases (ADR-0081): each is reachable as
+    /// `<name>.<tenant slug>.<org slug>.<domain>` on the gateways' PostgreSQL listener (a
+    /// wildcard DNS record points there); without it they have no public host.
+    #[serde(default)]
+    pub postgres_domain: Option<String>,
+    /// Port of the gateways' PostgreSQL listener, as clients use it.
+    #[serde(default = "default_postgres_port")]
+    pub postgres_port: u16,
     /// GitHub REST API (only changed for tests).
     #[serde(default = "default_github_api")]
     pub github_api: String,
     /// GitHub web address for OAuth and app creation (only changed for tests).
     #[serde(default = "default_github_web")]
     pub github_web: String,
+}
+
+const fn default_postgres_port() -> u16 {
+    5432
 }
 
 fn default_github_web() -> String {

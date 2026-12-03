@@ -406,3 +406,242 @@ async fn instances_are_exported_and_imported() {
         assert!(text.contains(&format!("\"{action}\"")), "{action}: {text}");
     }
 }
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)] // one scenario
+async fn standalone_databases_are_created_reached_and_removed() {
+    use opngw_control::store::{ContainerState, PostgresInstanceStore as _};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let h = harness_full(true, None, Some(endpoint.clone())).await;
+    storage_node(h.store.clone(), listener).await;
+    let base = format!("/api/v1/tenants/{}/postgres", h.tenant);
+
+    // A runner is needed to place it.
+    let (status, error) = call(
+        &h.app,
+        "POST",
+        &base,
+        Some(&h.admin),
+        Some(json!({ "name": "shop" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{error}");
+    assert_eq!(error["error"], "no_runner");
+    let (_, runner) = call(
+        &h.app,
+        "POST",
+        "/api/v1/nodes",
+        Some(&h.admin),
+        Some(json!({ "name": "runner-1", "role": "runner" })),
+    )
+    .await;
+    let node = Uuid::parse_str(runner["node"]["id"].as_str().unwrap()).unwrap();
+    h.store
+        .approve_node(node, AuditEntry::new(None, "test", "t"))
+        .await
+        .unwrap();
+
+    for (input, code) in [
+        (json!({ "name": "Shop" }), "invalid"),
+        (json!({ "name": "postgres" }), "invalid"),
+        (json!({ "name": "shop", "version": "15" }), "invalid"),
+        (json!({ "name": "shop", "allow": ["nope"] }), "invalid"),
+        (json!({ "name": "shop", "version": "17" }), "not_configured"),
+    ] {
+        let (_, error) = call(&h.app, "POST", &base, Some(&h.admin), Some(input.clone())).await;
+        assert_eq!(error["error"], code, "{input}: {error}");
+    }
+    let (status, created) = call(
+        &h.app,
+        "POST",
+        &base,
+        Some(&h.admin),
+        Some(json!({ "name": "shop", "owner": "bypass-rls", "allow": ["10.0.0.0/8"] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    assert_eq!(created["kind"], "standalone");
+    assert_eq!(created["application"], Value::Null);
+    assert_eq!(created["environment"], Value::Null);
+    assert_eq!(created["resource"], "shop");
+    assert_eq!(created["version"], "18");
+    assert_eq!(created["database"], "shop");
+    assert_eq!(created["owner_user"], "shop_owner");
+    assert_eq!(created["deployed"], true);
+    assert_eq!(
+        created["endpoint"]["host"],
+        "shop.default.acme.db.example.test"
+    );
+    assert_eq!(created["endpoint"]["port"], 5432);
+    assert_eq!(created["endpoint"]["allow"], json!(["10.0.0.0/8"]));
+    let id = created["id"].as_str().unwrap().to_owned();
+    assert!(id.starts_with("pg-"), "{id}");
+    let (status, _) = call(
+        &h.app,
+        "POST",
+        &base,
+        Some(&h.admin),
+        Some(json!({ "name": "shop" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+
+    // The runner gets the generated component as a workload of its own.
+    let (_, workloads) = h.store.assignment(node).await.unwrap();
+    let workload = workloads.iter().find(|w| w.id == id).unwrap();
+    assert!(workload.postgres_backup && workload.publish);
+    assert_eq!(workload.port, Some(5432));
+    assert!(workload.image.ends_with(&"e".repeat(64)));
+    assert!(workload.command[2].contains("CREATE ROLE shop_owner"));
+    assert!(workload.command[2].contains("ALTER ROLE shop_owner BYPASSRLS"));
+    assert_eq!(
+        workload.secrets.keys().collect::<Vec<_>>(),
+        ["PG_APP_PASSWORD", "PG_OWNER_PASSWORD", "POSTGRES_PASSWORD"]
+    );
+
+    // The gateways route it once its container runs.
+    assert_eq!(h.store.postgres_routes().await.unwrap().len(), 0);
+    let (version, _) = h.store.assignment(node).await.unwrap();
+    h.store
+        .report_containers(
+            node,
+            version,
+            None,
+            &[ContainerState {
+                node_id: node,
+                workload_id: id.clone(),
+                replica: 0,
+                state: "running".into(),
+                fingerprint: workload.fingerprint(),
+                address: Some("10.1.2.3:40000".into()),
+                exit_code: None,
+                message: None,
+                updated_at: clock::now(),
+            }],
+        )
+        .await
+        .unwrap();
+    let routes = h.store.postgres_routes().await.unwrap();
+    assert_eq!(routes.len(), 1);
+    assert_eq!(routes[0].host, "shop.default.acme.db.example.test");
+    assert_eq!(routes[0].targets, ["10.1.2.3:40000"]);
+    assert_eq!(routes[0].allow.len(), 1);
+    let one = format!("{base}/{id}");
+    let (_, read) = call(&h.app, "GET", &one, Some(&h.admin), None).await;
+    assert_eq!(read["state"], "running", "{read}");
+    let (_, listed) = call(&h.app, "GET", &base, Some(&h.admin), None).await;
+    assert_eq!(listed["instances"][0]["id"], id.as_str(), "{listed}");
+
+    // Connection details with the passwords, audited.
+    let (status, connection) = call(
+        &h.app,
+        "POST",
+        &format!("{one}/connection"),
+        Some(&h.admin),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{connection}");
+    assert_eq!(connection["user"], "shop_app");
+    assert_eq!(connection["password"].as_str().unwrap().len(), 32);
+    assert_ne!(connection["password"], connection["owner_password"]);
+    assert_eq!(
+        connection["url"],
+        format!(
+            "postgres://shop_app:{}@shop.default.acme.db.example.test:5432/shop?sslmode=verify-full",
+            connection["password"].as_str().unwrap()
+        )
+    );
+
+    // Exports work as for application databases.
+    let (status, export) = call(
+        &h.app,
+        "POST",
+        &format!("{one}/exports"),
+        Some(&h.admin),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{export}");
+    let claimed = h.store.claim_postgres_jobs(node, false).await.unwrap();
+    assert_eq!(claimed.len(), 1);
+    assert!(
+        claimed[0]
+            .script
+            .contains("pg_dump -U postgres -d shop -Fc")
+    );
+
+    // Allow list, restore.
+    let (status, updated) = call(
+        &h.app,
+        "PATCH",
+        &one,
+        Some(&h.admin),
+        Some(json!({ "allow": [] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{updated}");
+    assert_eq!(updated["endpoint"]["allow"], json!([]));
+    let at = clock::format(clock::now() - time::Duration::minutes(5));
+    let (status, _) = call(
+        &h.app,
+        "POST",
+        &format!("{one}/restore"),
+        Some(&h.admin),
+        Some(json!({ "at": at })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    let (_, workloads) = h.store.assignment(node).await.unwrap();
+    assert!(
+        workloads
+            .iter()
+            .any(|w| w.id == id && w.postgres_restore.is_some())
+    );
+
+    // Removal needs the name.
+    let (status, _) = call(
+        &h.app,
+        "DELETE",
+        &one,
+        Some(&h.admin),
+        Some(json!({ "confirm": "nope" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    let (status, _) = call(
+        &h.app,
+        "DELETE",
+        &one,
+        Some(&h.admin),
+        Some(json!({ "confirm": "shop" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (_, workloads) = h.store.assignment(node).await.unwrap();
+    assert!(workloads.iter().all(|w| w.id != id));
+    let (status, _) = call(&h.app, "GET", &one, Some(&h.admin), None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    let (_, audit) = call(
+        &h.app,
+        "GET",
+        &format!("/api/v1/tenants/{}/audit", h.tenant),
+        Some(&h.admin),
+        None,
+    )
+    .await;
+    let text = audit.to_string();
+    for action in [
+        "postgres.create",
+        "postgres.connection.reveal",
+        "postgres.export",
+        "postgres.update",
+        "postgres.restore",
+        "postgres.delete",
+    ] {
+        assert!(text.contains(&format!("\"{action}\"")), "{action}: {text}");
+    }
+}

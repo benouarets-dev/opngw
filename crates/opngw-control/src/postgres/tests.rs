@@ -28,7 +28,11 @@ fn instances_come_from_environments_and_resources() {
     let first = &instances[0];
     assert_eq!(
         first.workload_id,
-        crate::hosting::workload_id(first.application_id, &first.environment, "db")
+        crate::hosting::workload_id(
+            first.application().map_or(Uuid::nil(), |(id, ..)| id),
+            first.application().map_or("", |(.., e)| e),
+            "db"
+        )
     );
     assert_eq!(first.roles(), ("shop_owner".into(), "shop_app".into()));
 }
@@ -253,9 +257,12 @@ mod docker {
         );
         let instance = Instance {
             workload_id: "w".into(),
-            application_id: Uuid::nil(),
-            application: "shop".into(),
-            environment: "production".into(),
+            source: Source::Application {
+                id: Uuid::nil(),
+                name: "shop".into(),
+                environment: "production".into(),
+            },
+            role_base: "shop".into(),
             resource: "db".into(),
             version: "18".into(),
             grants: Grants::Default,
@@ -443,4 +450,171 @@ mod docker {
         let _ = docker(&["rm", "-f", NAME]);
         let _ = docker(&["volume", "rm", NAME]);
     }
+}
+
+/// Against a real Docker Engine (`OPNGW_TEST_DOCKER=1` and `psql` on the path, skipped
+/// otherwise): the workload of a standalone database starts like the runner starts it, its roles
+/// log in with their passwords over TCP (as the gateway passes connections on), and an export and
+/// an import replace its data.
+#[test]
+#[allow(clippy::too_many_lines)] // one end-to-end scenario
+fn standalone_workloads_run_and_take_imports() {
+    if std::env::var("OPNGW_TEST_DOCKER").as_deref() != Ok("1") {
+        return;
+    }
+    let name = "opngw-pg-standalone-test";
+    let docker = |args: &[&str]| {
+        let out = std::process::Command::new("docker")
+            .args(args)
+            .output()
+            .unwrap_or_else(|e| panic!("{e}"));
+        (
+            out.status.success(),
+            String::from_utf8_lossy(&out.stdout).trim().to_owned(),
+            String::from_utf8_lossy(&out.stderr).trim().to_owned(),
+        )
+    };
+    let id = Uuid::from_u128(0x1234);
+    let workload = standalone_workload(
+        (id, Uuid::from_u128(1)),
+        "orders-db",
+        "18",
+        (Grants::Default, opngw_core::manifest::Owner::BypassRls),
+        "postgres:18-alpine",
+    );
+    let passwords = new_passwords();
+    let _ = docker(&["rm", "-f", name]);
+    let _ = docker(&["volume", "rm", name]);
+    let mut args: Vec<String> = [
+        "run",
+        "-d",
+        "--name",
+        name,
+        "--init",
+        "-p",
+        "127.0.0.1::5432",
+    ]
+    .iter()
+    .map(|s| (*s).to_owned())
+    .collect();
+    for (key, value) in workload.env.iter().chain(passwords.iter()) {
+        args.push("-e".into());
+        args.push(format!("{key}={value}"));
+    }
+    args.extend([
+        "-v".into(),
+        format!("{name}:{}", workload.volumes[0].path),
+        workload.image.clone(),
+    ]);
+    args.extend(workload.command.iter().cloned());
+    let (ok, _, err) = docker(&args.iter().map(String::as_str).collect::<Vec<_>>());
+    assert!(ok, "{err}");
+    let (_, port, _) = docker(&["port", name, "5432/tcp"]);
+    let port = port.rsplit(':').next().unwrap_or_default().to_owned();
+    let psql = |role: &str, password: &str, sql: &str| {
+        let out = std::process::Command::new("psql")
+            .env("PGPASSWORD", password)
+            .args([
+                "-h",
+                "127.0.0.1",
+                "-p",
+                &port,
+                "-U",
+                role,
+                "-d",
+                "orders_db",
+                "-X",
+                "-q",
+                "-v",
+                "ON_ERROR_STOP=1",
+                "-Atc",
+                sql,
+            ])
+            .output()
+            .unwrap_or_else(|e| panic!("{e}"));
+        if out.status.success() {
+            Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
+        } else {
+            Err(String::from_utf8_lossy(&out.stderr).into_owned())
+        }
+    };
+    let owner = passwords["PG_OWNER_PASSWORD"].clone();
+    let app = passwords["PG_APP_PASSWORD"].clone();
+    let mut ready = false;
+    for _ in 0..120 {
+        if psql(
+            "orders_db_owner",
+            &owner,
+            "SELECT rolbypassrls FROM pg_roles WHERE rolname = current_user",
+        )
+        .is_ok_and(|v| v == "t")
+        {
+            ready = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    }
+    assert!(ready, "{}", docker(&["logs", name]).2);
+    psql(
+        "orders_db_owner",
+        &owner,
+        "CREATE TABLE o (id int); INSERT INTO o SELECT generate_series(1, 10)",
+    )
+    .unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(
+        psql("orders_db_app", &app, "SELECT count(*) FROM o").as_deref(),
+        Ok("10")
+    );
+    assert!(psql("orders_db_app", "wrong", "SELECT 1").is_err());
+    assert!(psql("orders_db_app", &app, "CREATE TABLE x (y int)").is_err());
+
+    let instance = standalone_instance(&PostgresInstance {
+        id,
+        tenant_id: Uuid::from_u128(1),
+        name: "orders-db".into(),
+        version: "18".into(),
+        grants: "default".into(),
+        owner: "bypass-rls".into(),
+        allow: Vec::new(),
+        host: None,
+        workload_id: workload.id.clone(),
+        node_id: Uuid::nil(),
+        spec: workload.clone(),
+        sealed_secrets: Vec::new(),
+        created_by: None,
+        created_at: crate::clock::now(),
+    });
+    let run = |script: &str| {
+        let out = std::process::Command::new("docker")
+            .args(["exec", "-u", "postgres", name, "sh", "-c", script])
+            .output()
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        out.stdout
+    };
+    let dump = run(&export_script(&instance));
+    psql("orders_db_owner", &owner, "DELETE FROM o").unwrap_or_else(|e| panic!("{e}"));
+    let dir = std::env::temp_dir().join(format!("opngw-pg-standalone-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{e}"));
+    std::fs::write(dir.join("input"), &dump).unwrap_or_else(|e| panic!("{e}"));
+    let (ok, _, err) = docker(&["exec", name, "mkdir", "-p", "/var/lib/postgresql/opngw-job"]);
+    assert!(ok, "{err}");
+    let (ok, _, err) = docker(&[
+        "cp",
+        &dir.join("input").to_string_lossy(),
+        &format!("{name}:{JOB_INPUT}"),
+    ]);
+    assert!(ok, "{err}");
+    run(&import_script(&instance, "custom"));
+    assert_eq!(
+        psql("orders_db_app", &app, "SELECT count(*) FROM o").as_deref(),
+        Ok("10")
+    );
+    let _ = std::fs::remove_dir_all(dir);
+    let _ = docker(&["rm", "-f", name]);
+    let _ = docker(&["volume", "rm", name]);
 }

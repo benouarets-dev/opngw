@@ -214,7 +214,15 @@ async fn harness_inner(
                         database_endpoint: None,
                         backup_endpoint: backup_endpoint.clone(),
                         storage_quota_bytes: None,
-                        postgres_images: std::collections::BTreeMap::new(),
+                        postgres_images: std::collections::BTreeMap::from([(
+                            "18".to_owned(),
+                            format!(
+                                "docker.io/library/postgres:18-alpine@sha256:{}",
+                                "e".repeat(64)
+                            ),
+                        )]),
+                        postgres_domain: Some("db.example.test".into()),
+                        postgres_port: 5432,
                         github_api: url.into(),
                         github_web: url.into(),
                     }

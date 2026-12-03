@@ -336,6 +336,10 @@ pub struct ListenerConfig {
     /// `edge_address`; by default the control plane combines the port with the address the node
     /// connects from.
     pub edge_advertise: Option<String>,
+    /// PostgreSQL listener (e.g. `0.0.0.0:5432`) for standalone databases (ADR-0081): TLS only,
+    /// with PostgreSQL's `SSLRequest` or direct TLS (ALPN `postgresql`), routed by SNI.
+    #[serde(default)]
+    pub postgres_address: Option<String>,
     /// Load balancers in HTTP mode in front of the gateway: from these networks the client address
     /// is taken from `X-Forwarded-For` (the rightmost address outside these networks).
     #[serde(default)]

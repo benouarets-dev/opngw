@@ -53,6 +53,8 @@ pub trait RunnerStore: Send + Sync + std::fmt::Debug {
     ) -> StoreResult<()>;
     /// Reported containers of an application's workloads, by workload and replica.
     async fn application_containers(&self, application: Uuid) -> StoreResult<Vec<ContainerState>>;
+    /// The reported containers of a tenant's standalone PostgreSQL databases (ADR-0081).
+    async fn standalone_containers(&self, tenant: Uuid) -> StoreResult<Vec<ContainerState>>;
 }
 
 #[derive(FromRow)]
@@ -99,11 +101,14 @@ impl RunnerStore for SqliteStore {
         .fetch_optional(&self.pool)
         .await?;
         let current = version(current.ok_or(StoreError::NotFound)?)?;
-        let specs: Vec<String> =
-            sqlx::query_scalar("SELECT spec FROM runner_workloads WHERE node_id = ? ORDER BY id")
-                .bind(node.to_string())
-                .fetch_all(&self.pool)
-                .await?;
+        // Workloads of application deployments and standalone PostgreSQL instances (ADR-0081).
+        let specs: Vec<String> = sqlx::query_scalar(
+            "SELECT spec FROM runner_workloads WHERE node_id = ?1 \
+             UNION ALL SELECT spec FROM postgres_instances WHERE node_id = ?1",
+        )
+        .bind(node.to_string())
+        .fetch_all(&self.pool)
+        .await?;
         let workloads = specs
             .iter()
             .map(|spec| {
@@ -164,12 +169,14 @@ impl RunnerStore for SqliteStore {
     }
 
     async fn assigned_workload(&self, node: Uuid, id: &str) -> StoreResult<Option<Workload>> {
-        let spec: Option<String> =
-            sqlx::query_scalar("SELECT spec FROM runner_workloads WHERE node_id = ? AND id = ?")
-                .bind(node.to_string())
-                .bind(id)
-                .fetch_optional(&self.pool)
-                .await?;
+        let spec: Option<String> = sqlx::query_scalar(
+            "SELECT spec FROM runner_workloads WHERE node_id = ?1 AND id = ?2 \
+             UNION ALL SELECT spec FROM postgres_instances WHERE node_id = ?1 AND workload_id = ?2",
+        )
+        .bind(node.to_string())
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await?;
         spec.map(|spec| {
             serde_json::from_str(&spec).map_err(|e| StoreError::Corrupt(format!("workload: {e}")))
         })
@@ -230,6 +237,19 @@ impl RunnerStore for SqliteStore {
              WHERE w.application_id = ? ORDER BY c.workload_id, c.replica",
         )
         .bind(application.to_string())
+        .fetch_all(&self.pool)
+        .await?;
+        rows.into_iter().map(ContainerRow::into_state).collect()
+    }
+
+    async fn standalone_containers(&self, tenant: Uuid) -> StoreResult<Vec<ContainerState>> {
+        let rows: Vec<ContainerRow> = sqlx::query_as(
+            "SELECT c.node_id, c.workload_id, c.replica, c.state, c.fingerprint, c.address, \
+             c.exit_code, c.message, c.updated_at FROM runner_containers c \
+             JOIN postgres_instances w ON w.workload_id = c.workload_id AND w.node_id = c.node_id \
+             WHERE w.tenant_id = ? ORDER BY c.workload_id, c.replica",
+        )
+        .bind(tenant.to_string())
         .fetch_all(&self.pool)
         .await?;
         rows.into_iter().map(ContainerRow::into_state).collect()

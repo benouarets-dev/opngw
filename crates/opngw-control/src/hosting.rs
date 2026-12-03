@@ -1040,9 +1040,15 @@ async fn sync_routing(state: &AppState, published: &mut Option<String>) -> Resul
             .await
             .map_err(|e| e.to_string())?;
     }
-    let digest = format!("{rows:?}");
+    // Standalone PostgreSQL databases appear once their container runs (ADR-0081).
+    let postgres = state
+        .databases
+        .postgres_routes()
+        .await
+        .map_err(|e| e.to_string())?;
+    let digest = format!("{rows:?}{postgres:?}");
     if published.as_ref() != Some(&digest) {
-        if published.is_some() || !rows.is_empty() {
+        if published.is_some() || !rows.is_empty() || !postgres.is_empty() {
             let version = crate::api::republish(state, None)
                 .await
                 .map_err(|e| format!("cannot publish the configuration: {}", e.message()))?;
@@ -1076,10 +1082,8 @@ pub fn certificate_covers(hosts: &[String], host: &str) -> bool {
 /// a wildcard (only when the tenant has exactly one; otherwise the certificate has to be requested
 /// by hand). `asked` remembers hosts already handled, so certificates are only read when the set
 /// of hosts changes.
-async fn ensure_certificates(
-    state: &AppState,
-    asked: &mut BTreeSet<(Uuid, String)>,
-) -> Result<(), String> {
+/// Tenant and host of every route of a live application.
+async fn application_hosts(state: &AppState) -> Result<BTreeSet<(Uuid, String)>, String> {
     let mut wanted = BTreeSet::new();
     for d in state
         .hosting
@@ -1099,6 +1103,14 @@ async fn ensure_certificates(
             }
         }
     }
+    Ok(wanted)
+}
+
+async fn ensure_certificates(
+    state: &AppState,
+    asked: &mut BTreeSet<(Uuid, String)>,
+) -> Result<(), String> {
+    let mut wanted = application_hosts(state).await?;
     // The proven sign-in domains of those tenants: an application's sign-in (`kind: oidc`) reads
     // the issuer's discovery over HTTPS.
     let tenants: BTreeSet<Uuid> = wanted.iter().map(|(tenant, _)| *tenant).collect();
@@ -1114,6 +1126,15 @@ async fn ensure_certificates(
             }
         }
     }
+    // Hosts of standalone PostgreSQL databases (ADR-0081): the gateways' PostgreSQL listener
+    // serves the same certificates by SNI.
+    wanted.extend(
+        state
+            .databases
+            .postgres_hosts()
+            .await
+            .map_err(|e| e.to_string())?,
+    );
     let new: Vec<(Uuid, String)> = wanted.difference(asked).cloned().collect();
     if new.is_empty() {
         return Ok(());

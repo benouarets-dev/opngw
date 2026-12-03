@@ -427,8 +427,10 @@ pub fn postgres_setup(database: &str, application: &str, grants: Grants) -> Stri
 
 /// The worker component that runs a PostgreSQL resource: the official image of the version
 /// (pinned by the control plane at deployment), data in a volume, and an init script that creates
-/// the owner and application roles on the first start.
-fn postgres_component(
+/// the owner and application roles on the first start. Standalone databases (ADR-0081) use it with
+/// their own name as `application`.
+#[must_use]
+pub fn postgres_component(
     application: &str,
     name: &str,
     version: &str,

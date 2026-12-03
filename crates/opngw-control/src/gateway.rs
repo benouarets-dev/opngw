@@ -719,6 +719,8 @@ pub struct SnapshotInput {
     pub dns_zones: Vec<SnapshotDnsZone>,
     /// Pools and routes of live hosted application environments (M18, ADR-0054).
     pub applications: Vec<TenantRouting>,
+    /// Standalone PostgreSQL databases with a running instance (ADR-0081).
+    pub postgres_routes: Vec<opngw_core::snapshot::PostgresRoute>,
 }
 
 /// Public `DNSSEC` metadata of an authoritative DNS zone (never contains the private key).
@@ -1522,6 +1524,7 @@ pub fn merge(
         regional_retention: input.regional_retention.clone(),
         client_trust: input.client_trust.clone(),
         dns_zones: input.dns_zones.iter().map(|z| z.config.clone()).collect(),
+        postgres_routes: input.postgres_routes.clone(),
     };
     add_platform_routes(&mut snapshot, login)?;
     add_applications(&mut snapshot, input);

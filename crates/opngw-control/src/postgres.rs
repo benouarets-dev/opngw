@@ -15,7 +15,7 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 
 use crate::api::AppState;
-use crate::store::{Application, PostgresJob, StoreError};
+use crate::store::{Application, PostgresInstance, PostgresJob, StoreError};
 
 /// Where the runner puts a job's input file in the instance's container (on its volume).
 pub const JOB_INPUT: &str = "/var/lib/postgresql/opngw-job/input";
@@ -27,28 +27,64 @@ const QUEUE_TIMEOUT: Duration = Duration::from_mins(15);
 /// A running job without a result after this time fails (the runner gives a command six hours).
 const RUN_TIMEOUT: Duration = Duration::from_hours(8);
 
-/// A PostgreSQL instance an application environment declares.
+/// Where an instance comes from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Source {
+    /// A `kind: postgres` resource of an application environment (ADR-0068).
+    Application {
+        id: Uuid,
+        name: String,
+        environment: String,
+    },
+    /// A standalone database (ADR-0081).
+    Standalone(Box<PostgresInstance>),
+}
+
+/// A managed PostgreSQL instance.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Instance {
-    /// Workload id: stable per application, environment and resource; key prefix of its backups.
+    /// Workload id: stable per instance; key prefix of its backups.
     pub workload_id: String,
-    pub application_id: Uuid,
-    pub application: String,
-    pub environment: String,
+    pub source: Source,
+    /// The resource name, or the standalone database's name (an import is confirmed with it).
     pub resource: String,
     /// Major version.
     pub version: String,
     pub grants: Grants,
     /// Database name.
     pub database: String,
+    /// What the role names derive from: the application's name, or the database's.
+    pub role_base: String,
 }
 
 impl Instance {
     /// The owner and application role.
     #[must_use]
     pub fn roles(&self) -> (String, String) {
-        let (_, owner, app) = postgres_names(&self.application);
+        let (_, owner, app) = postgres_names(&self.role_base);
         (owner, app)
+    }
+
+    /// The application and environment of an application's instance.
+    #[must_use]
+    pub fn application(&self) -> Option<(Uuid, &str, &str)> {
+        match &self.source {
+            Source::Application {
+                id,
+                name,
+                environment,
+            } => Some((*id, name, environment)),
+            Source::Standalone(_) => None,
+        }
+    }
+
+    /// The standalone database.
+    #[must_use]
+    pub fn standalone(&self) -> Option<&PostgresInstance> {
+        match &self.source {
+            Source::Standalone(instance) => Some(instance),
+            Source::Application { .. } => None,
+        }
     }
 }
 
@@ -64,9 +100,11 @@ pub fn application_instances(app: &Application) -> Vec<Instance> {
         for (resource, spec) in manifest.resources.iter().filter(|(_, s)| s.runs_postgres()) {
             out.push(Instance {
                 workload_id: crate::hosting::workload_id(app.id, &environment.name, resource),
-                application_id: app.id,
-                application: manifest.name.clone(),
-                environment: environment.name.clone(),
+                source: Source::Application {
+                    id: app.id,
+                    name: manifest.name.clone(),
+                    environment: environment.name.clone(),
+                },
                 resource: resource.clone(),
                 version: spec
                     .version
@@ -74,20 +112,45 @@ pub fn application_instances(app: &Application) -> Vec<Instance> {
                     .unwrap_or_else(|| opngw_core::manifest::POSTGRES_DEFAULT.to_owned()),
                 grants: spec.grants,
                 database: postgres_names(&manifest.name).0,
+                role_base: manifest.name.clone(),
             });
         }
     }
     out
 }
 
-/// Every PostgreSQL instance of a tenant's applications, by application name, environment and
-/// resource.
+/// A standalone database as an instance.
+#[must_use]
+pub fn standalone_instance(instance: &PostgresInstance) -> Instance {
+    Instance {
+        workload_id: instance.workload_id.clone(),
+        resource: instance.name.clone(),
+        version: instance.version.clone(),
+        grants: if instance.grants == "explicit" {
+            Grants::Explicit
+        } else {
+            Grants::Default
+        },
+        database: postgres_names(&instance.name).0,
+        role_base: instance.name.clone(),
+        source: Source::Standalone(Box::new(instance.clone())),
+    }
+}
+
+/// Every PostgreSQL instance of a tenant: its standalone databases and those of its
+/// applications.
 ///
 /// # Errors
 ///
 /// The store failed.
 pub async fn tenant_instances(state: &AppState, tenant: Uuid) -> Result<Vec<Instance>, StoreError> {
-    let mut out = Vec::new();
+    let mut out: Vec<Instance> = state
+        .databases
+        .postgres_instances(tenant)
+        .await?
+        .iter()
+        .map(standalone_instance)
+        .collect();
     let mut offset = 0;
     loop {
         let (apps, total) = state
@@ -101,6 +164,137 @@ pub async fn tenant_instances(state: &AppState, tenant: Uuid) -> Result<Vec<Inst
         }
     }
     Ok(out)
+}
+
+/// Whether `name` can name a standalone database: a DNS label of lowercase letters, digits and
+/// `-` (1–40 characters, starting with a letter) that is not one of PostgreSQL's own databases or
+/// those of imports.
+#[must_use]
+pub fn valid_name(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    (1..=40).contains(&bytes.len())
+        && bytes[0].is_ascii_lowercase()
+        && !name.ends_with('-')
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
+        && !matches!(name, "postgres" | "template0" | "template1")
+        && !name.starts_with("opngw")
+}
+
+/// Workload id of a standalone database.
+#[must_use]
+pub fn standalone_workload_id(id: Uuid) -> String {
+    let hex = id.simple().to_string();
+    format!("pg-{}", &hex[hex.len() - 12..])
+}
+
+/// The workload of a standalone database: the generated component of ADR-0068 with the
+/// database's name in place of the application's, its own network and volume, the port published
+/// on the runner's private address for the gateways, WAL archiving and base backups.
+#[must_use]
+pub fn standalone_workload(
+    (id, tenant): (Uuid, Uuid),
+    name: &str,
+    version: &str,
+    (grants, owner): (Grants, opngw_core::manifest::Owner),
+    image: &str,
+) -> opngw_core::workload::Workload {
+    let component =
+        opngw_core::manifest::postgres_component(name, "postgres", version, (grants, owner));
+    let workload_id = standalone_workload_id(id);
+    opngw_core::workload::Workload {
+        tenant: tenant.to_string(),
+        application: String::new(),
+        environment: String::new(),
+        component: component.name.clone(),
+        kind: opngw_core::workload::WorkloadKind::Service,
+        image: image.to_owned(),
+        command: component.command,
+        env: component.env,
+        secrets: component.secrets,
+        secret_revision: String::new(),
+        port: component.port,
+        publish: true,
+        replicas: 1,
+        cpu_millis: None,
+        memory_bytes: None,
+        volumes: component
+            .volumes
+            .iter()
+            .map(|v| opngw_core::workload::Mount {
+                name: format!("{workload_id}-{}", v.name),
+                path: v.path.clone(),
+            })
+            .collect(),
+        health: None,
+        network: workload_id.clone(),
+        postgres_backup: true,
+        postgres_restore: None,
+        id: workload_id,
+    }
+}
+
+/// Passwords of a standalone database by container variable (superuser, owner, application
+/// role), sealed together.
+pub type Passwords = std::collections::BTreeMap<String, String>;
+
+fn passwords_context(id: Uuid) -> String {
+    format!("postgres-instance:{id}")
+}
+
+/// New passwords for the variables the generated component reads.
+#[must_use]
+pub fn new_passwords() -> Passwords {
+    ["POSTGRES_PASSWORD", "PG_OWNER_PASSWORD", "PG_APP_PASSWORD"]
+        .into_iter()
+        .map(|v| {
+            (
+                v.to_owned(),
+                crate::hosting::generate_value(opngw_core::manifest::Generate::Password, 32),
+            )
+        })
+        .collect()
+}
+
+/// Seals the passwords of a standalone database.
+///
+/// # Errors
+///
+/// The vault failed.
+pub fn seal_passwords(
+    vault: &opngw_pki::vault::Vault,
+    id: Uuid,
+    passwords: &Passwords,
+) -> Result<Vec<u8>, String> {
+    let json = serde_json::to_vec(passwords).map_err(|e| e.to_string())?;
+    vault
+        .seal(&passwords_context(id), &json)
+        .map_err(|e| e.to_string())
+}
+
+/// Opens the passwords of a standalone database.
+///
+/// # Errors
+///
+/// The vault failed or the sealed data is not the passwords.
+pub fn open_passwords(
+    vault: &opngw_pki::vault::Vault,
+    instance: &PostgresInstance,
+) -> Result<Passwords, String> {
+    let json = vault
+        .open(&passwords_context(instance.id), &instance.sealed_secrets)
+        .map_err(|e| e.to_string())?;
+    serde_json::from_slice(&json).map_err(|e| e.to_string())
+}
+
+/// Public host of a standalone database: `<name>.<tenant slug>.<org slug>.<domain>`.
+#[must_use]
+pub fn standalone_host(name: &str, tenant_slug: &str, org_slug: &str, domain: &str) -> String {
+    format!(
+        "{name}.{tenant_slug}.{org_slug}.{}",
+        domain.trim_matches('.').to_ascii_lowercase()
+    )
 }
 
 /// Whether a key of the PostgreSQL backup bucket is a job's file, not a backup.
@@ -146,7 +340,7 @@ pub fn export_script(instance: &Instance) -> String {
 pub fn import_script(instance: &Instance, format: &str) -> String {
     let database = &instance.database;
     let (owner, _) = instance.roles();
-    let setup = postgres_setup("opngw_import", &instance.application, instance.grants);
+    let setup = postgres_setup("opngw_import", &instance.role_base, instance.grants);
     let acl = if instance.grants == Grants::Explicit {
         ""
     } else {

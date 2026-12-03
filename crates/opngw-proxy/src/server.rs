@@ -74,6 +74,7 @@ pub struct Server {
     dns: Option<crate::dns::DnsListener>,
     http: Option<TcpListener>,
     edge: Option<TcpListener>,
+    postgres: Option<TcpListener>,
     admin: TcpListener,
     tls: Arc<rustls::ServerConfig>,
     gateway: Arc<Gateway>,
@@ -209,6 +210,10 @@ impl Server {
             },
             edge,
             edge_advertise,
+            postgres: match &config.listener.postgres_address {
+                Some(address) => Some(bind(address).await?),
+                None => None,
+            },
             admin: bind(&config.admin.address).await?,
             tls,
             gateway,
@@ -272,6 +277,12 @@ impl Server {
         self.edge.as_ref().and_then(|l| l.local_addr().ok())
     }
 
+    /// Address of the PostgreSQL listener, if configured (ADR-0081).
+    #[must_use]
+    pub fn postgres_addr(&self) -> Option<SocketAddr> {
+        self.postgres.as_ref().and_then(|l| l.local_addr().ok())
+    }
+
     /// Address of the admin listener.
     ///
     /// # Errors
@@ -308,6 +319,15 @@ impl Server {
             &stop_rx,
         );
 
+        let mut background = background;
+        if let Some(listener) = self.postgres {
+            background.push(tokio::spawn(crate::postgres::run(
+                listener,
+                Arc::clone(self.routing.postgres()),
+                Arc::clone(self.routing.listener()),
+                stop_rx.clone(),
+            )));
+        }
         let acceptor = TlsAcceptor::from(Arc::clone(&self.tls));
         let graceful = GracefulShutdown::new();
         let connections = Arc::new(Semaphore::new(self.limits.max_connections));
@@ -527,6 +547,7 @@ fn file_snapshot(config: &GatewayConfig) -> Result<RoutingSnapshot, ServerError>
         regional_retention: Vec::new(),
         client_trust,
         dns_zones: Vec::new(),
+        postgres_routes: Vec::new(),
     })
 }
 

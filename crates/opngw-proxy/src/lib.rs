@@ -27,6 +27,7 @@ pub mod metrics;
 pub mod mtls;
 pub mod nodeid;
 pub mod pool;
+pub mod postgres;
 pub mod proxy;
 pub mod quota;
 pub mod ratelimit;
