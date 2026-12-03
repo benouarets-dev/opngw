@@ -279,9 +279,20 @@ project quotas), and a process per tenant on the database node.
 
 ### Resource cost
 
-Measured on the development host (Colima VM, Docker 29, arm64); see the numbers below.
+Measured on 2026-12-03:
 
-<!-- resource-cost -->
+- **Bindings proxy** (one per runner host; release build of `opngw-agent`, macOS arm64): binary
+  11.7 MB (the agent image the runner already uses), 4.7 MiB resident when idle with one
+  environment, about 42 MiB with 1000 open SDK connections (≈ 38 KiB each). The allocator keeps
+  that memory after the connections close. Server connections of the PostgreSQL pool count
+  against the same budget, at most ten per environment, binding and role.
+- **Hardened PostgreSQL 18 instance** (`postgres:18-alpine`, read-only image, five
+  capabilities, tmpfs for `/var/run/postgresql`, `/tmp` and `/docker-entrypoint-initdb.d`; Docker
+  29 on Debian 13, x86_64, inside an LXC container): 22.4 MiB resident and no measurable CPU when
+  idle after the first start; the image is 123 MB. The end-to-end test of the editor (agent,
+  `OPNGW_TEST_DOCKER_SOCKET`) starts it with the runner's container configuration and runs its
+  statements through `nc` on the container's loopback.
+- Per environment nothing runs besides its own components: the proxy only joins its network.
 
 ### Compatible with what comes next
 
