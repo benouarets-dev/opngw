@@ -85,7 +85,7 @@ services:
     image: ${OPNGW_REGISTRY:-opngw}/console:${OPNGW_TAG:-local}
     build:
       # Built from a tagged release of its own repository.
-      context: https://github.com/benouarets-dev/opngw-console.git#${OPNGW_CONSOLE_REF:-v0.1.6}
+      context: https://github.com/benouarets-dev/opngw-console.git#${OPNGW_CONSOLE_REF:-v0.1.7}
     read_only: true
     restart: unless-stopped
     depends_on: [control]
@@ -100,7 +100,7 @@ services:
     image: ${OPNGW_REGISTRY:-opngw}/platform:${OPNGW_TAG:-local}
     build:
       # Built from a tagged release of its own repository.
-      context: https://github.com/benouarets-dev/opngw-platform.git#${OPNGW_PLATFORM_REF:-v0.1.2}
+      context: https://github.com/benouarets-dev/opngw-platform.git#${OPNGW_PLATFORM_REF:-v0.1.3}
     read_only: true
     restart: unless-stopped
     depends_on: [control]
@@ -116,7 +116,7 @@ services:
     image: ${OPNGW_REGISTRY:-opngw}/login:${OPNGW_TAG:-local}
     build:
       # Built from a tagged release of its own repository.
-      context: https://github.com/benouarets-dev/opngw-login.git#${OPNGW_LOGIN_REF:-v0.1.0}
+      context: https://github.com/benouarets-dev/opngw-login.git#${OPNGW_LOGIN_REF:-v0.1.1}
     read_only: true
     restart: unless-stopped
     depends_on: [control]
