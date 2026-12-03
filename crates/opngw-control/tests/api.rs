@@ -7950,6 +7950,37 @@ async fn github_app_installations_and_push_deployments() {
     let (_, page) = call(&h.app, "GET", &deployments, Some(&h.admin), None).await;
     assert_eq!(page["total"], 2, "{page}");
 
+    // A redeploy reads opngw.yaml again as well (ADR-0054).
+    *served.lock().unwrap() =
+        manifest.replace("port: 3000", "port: 3000\n    env: { MODE: redeployed }");
+    let earlier = page["deployments"][0]["id"].as_str().unwrap().to_owned();
+    let (status, redeployed) = call(
+        &h.app,
+        "POST",
+        &format!("{deployments}/{earlier}/redeploy"),
+        Some(&h.admin),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{redeployed}");
+    let (_, stored) = call(
+        &h.app,
+        "GET",
+        &format!("{tenant}/applications/{app_id}"),
+        Some(&h.admin),
+        None,
+    )
+    .await;
+    assert!(
+        stored["manifest"]
+            .as_str()
+            .unwrap()
+            .contains("MODE: redeployed"),
+        "{stored}"
+    );
+    let (_, page) = call(&h.app, "GET", &deployments, Some(&h.admin), None).await;
+    assert_eq!(page["total"], 3, "{page}");
+
     // Uninstalling the app on GitHub unbinds it and stops automatic deployments.
     let deleted = json!({ "action": "deleted", "installation": { "id": 7 } }).to_string();
     assert_eq!(

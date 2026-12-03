@@ -93,8 +93,9 @@ store logs. API: `GET …/applications/{id}/logs?component=api&environment=produ
 
 ## 5. Roll back
 
-**Deploy again** on an earlier deployment (console) or `POST …/deployments/{id}/redeploy` deploys
-its manifest and images once more.
+**Deploy again** on an earlier deployment (console, app) or `POST …/deployments/{id}/redeploy`
+deploys its images once more. Like every deployment it uses the current `opngw.yaml`: read again
+from the connected repository's branch, else the one stored with the application.
 
 ## 6. API
 

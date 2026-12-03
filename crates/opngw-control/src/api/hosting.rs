@@ -140,7 +140,8 @@ pub async fn restore_postgres(
         authed: &authed,
         org,
     };
-    let deployment = start(&state, &deployer, &app, &earlier.manifest, input).await?;
+    let app = synced(&state, &deployer, app).await?;
+    let deployment = start(&state, &deployer, &app, &app.manifest, input).await?;
     Ok((StatusCode::CREATED, Json(view(deployment))))
 }
 
@@ -1038,7 +1039,8 @@ pub async fn deploy(
     Ok((StatusCode::CREATED, Json(view(deployment))))
 }
 
-/// Deploys the manifest and images of an earlier deployment again (rollback).
+/// Deploys the images of an earlier deployment again (redeploy, rollback) with the current
+/// `opngw.yaml`: read again from the connected repository, else the stored one (ADR-0054).
 #[utoipa::path(post,
     path = "/api/v1/tenants/{tenant}/applications/{id}/deployments/{deployment}/redeploy",
     tag = "applications",
@@ -1051,7 +1053,6 @@ pub async fn redeploy(
 ) -> ApiResult<(StatusCode, Json<DeploymentView>)> {
     let (org, scope) = tenant_scope(&state, &authed, tenant).await?;
     authed.require(Permission::ConfigDeploy, scope)?;
-    let app = application(&state, tenant, id).await?;
     let earlier = state
         .hosting
         .app_deployment(id, deployment)
@@ -1065,7 +1066,8 @@ pub async fn redeploy(
         authed: &authed,
         org,
     };
-    let deployment = start(&state, &deployer, &app, &earlier.manifest, input).await?;
+    let app = synced(&state, &deployer, application(&state, tenant, id).await?).await?;
+    let deployment = start(&state, &deployer, &app, &app.manifest, input).await?;
     Ok((StatusCode::CREATED, Json(view(deployment))))
 }
 

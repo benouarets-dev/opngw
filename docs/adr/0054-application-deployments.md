@@ -18,8 +18,10 @@ new targets, and fall back cleanly when anything fails. The first production app
   pinned by digest; components built from source need one in the request, components with a
   pinned `image` in the manifest may omit it. Workflows cannot be deployed yet and are refused.
   The deployment stores the manifest as deployed, the images and the workloads built from them
-  (`application_deployments`), so a rollback is a new deployment of an earlier one
-  (`…/deployments/{id}/redeploy`). Starting a deployment supersedes an unfinished one of the
+  (`application_deployments`), so a rollback is a new deployment of an earlier one's images
+  (`…/deployments/{id}/redeploy`). Every deployment — new, redeploy, rollback, push, PostgreSQL
+  restore — uses the current `opngw.yaml`: read again from the connected repository (a changed one
+  is stored and audited first), else the stored one. Starting a deployment supersedes an unfinished one of the
   same environment. Creating needs `config:deploy`; audit action `application.deploy`.
 - **Workloads from the manifest:** one service per component (replicas, resources, variables and
   secret references with the environment's overrides; `start` split at spaces, no shell), a
