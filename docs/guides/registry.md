@@ -34,37 +34,65 @@ you may not use and one that does not exist look the same.
 
 ## Sign in
 
-### In a browser: `opngw registry login`
+You never type a password or token: the docker CLI signs in through the browser. Tokens are only
+for pipelines (see [In a pipeline](#in-a-pipeline)).
+
+### Once per machine: `opngw registry setup`
+
+Install the `opngw` command line tool ([guide](cli.md)), then:
+
+```sh
+opngw registry setup registry.example.com
+docker push registry.example.com/acme/shop/api:1.4
+```
+
+`setup` makes opngw the docker CLI's credential helper for the registry
+(`credHelpers["registry.example.com"] = "opngw"` in `~/.docker/config.json`, other content kept)
+and links `docker-credential-opngw` to the `opngw` binary. The link is placed next to `opngw`, or in
+`~/.local/bin` if that directory is not writable; `setup` tells you if the directory is not on your
+`PATH`. `--bin-dir` chooses another directory and `--docker-config` (or `DOCKER_CONFIG`) another
+docker configuration.
+
+The first `docker push` or `docker pull` opens the browser on the tenant console's `/device`
+page, which shows the code, the asking client (`docker`) and what it may do: push and pull with
+your rights, nothing else. After you approve, the helper keeps a revocable login in opngw's
+configuration (`~/.config/opngw/config.json`, mode 0600) and hands it to the docker CLI as its
+identity token. Without a terminal (in a pipeline) the helper never waits for a browser; it
+reports that it has no credentials.
+
+`docker logout registry.example.com` ends the login and forgets it.
+
+### Without the helper: `opngw registry login`
 
 ```sh
 opngw registry login registry.example.com
 ```
 
-The command prints an address and a code (`ABCD-EFGH`) and opens the browser on the tenant
-console, where you confirm the code. It then stores a revocable login (a refresh token) where the
-docker CLI looks for credentials: in your credential helper (`credsStore` or
-`credHelpers` in `~/.docker/config.json`), else as `identitytoken` in `~/.docker/config.json`. No
-password is kept. `--no-browser` only prints the address; `--docker-config` (or `DOCKER_CONFIG`)
-names another docker configuration directory.
+The command prints an address and a code (`ABCD-EFGH`) and opens the browser on the same console
+page. It then stores the login where the docker CLI looks for credentials: in opngw's
+configuration when opngw is the helper, in another credential helper (`credsStore` or
+`credHelpers`), else as `identitytoken` in `~/.docker/config.json`. No password is kept.
+`--no-browser` only prints the address.
 
 ```sh
 opngw registry logout registry.example.com    # ends the login and removes it
 ```
 
-### With a management token: `docker login`
+### Your logins
 
-Create a management token in the tenant console (API tokens) with the scope `registry:push` or
-`registry:pull`, then:
+Your logins are listed under Account › Sessions in the tenant console, where you can end them
+(`GET /api/v1/me/registry-logins`, `DELETE /api/v1/me/registry-logins/{id}`). Each shows its client
+and whether it reaches only the registry (`docker`, `opngw registry login`) or also the
+management API (`opngw login`, ADR-0089). A login lasts 90 days after its last use. A user keeps
+at most 50, and a new one replaces the least recently used.
+
+### From the command line
 
 ```sh
-printf %s "$OPNGW_TOKEN" | docker login registry.example.com -u ada@example.com --password-stdin
+opngw registry repos                         # repositories of your tenant's organization
+opngw registry tags shop/api                 # tags with digest, size and creation time
+opngw registry delete shop/api@1.4           # by tag or by digest (sha256:…); asks first
 ```
-
-The user name is not checked. `docker login` exchanges the token for a login of its own and keeps
-only that (the token's limits stay with it, and revoking the token ends the login).
-
-Your logins are listed in the account settings of the tenant console, where you can end them (`GET /api/v1/me/registry-logins`, `DELETE /api/v1/me/registry-logins/{id}`). A login lasts
-90 days after its last use; a user keeps at most 50, a new one replaces the least recently used.
 
 ## Push and pull
 
@@ -84,8 +112,16 @@ organization.
 
 ## In a pipeline
 
-Use a management token of a person (or a dedicated account) with `registry:push` and a short
-expiry, kept as a secret of the pipeline:
+Pipelines use a management token, never a browser login. Create one in the tenant console
+(Settings › API tokens) with the scope `registry:push` or `registry:pull` and a short expiry, and
+keep it as a secret of the pipeline:
+
+```sh
+printf %s "$OPNGW_TOKEN" | docker login registry.example.com -u ci --password-stdin
+```
+
+The user name is not checked. `docker login` exchanges the token for a login of its own and keeps
+only that. The token's limits stay with it, and revoking the token ends the login.
 
 ```yaml
 # GitHub Actions
@@ -98,9 +134,10 @@ expiry, kept as a secret of the pipeline:
     docker push registry.example.com/acme/shop/api:${GITHUB_SHA}
 ```
 
-Every `docker login` creates a login; old ones make room on their own. Clients that send the
-token as basic password to `GET /token` (for example containerd or BuildKit with a configured
-password) create none.
+Every `docker login` creates a login, and old ones make room on their own. Clients that send the
+token as basic password to `GET /token` create none; containerd or BuildKit with a configured
+password are examples. With `OPNGW_TOKEN` set, `opngw registry repos|tags|delete` work too, for
+the token's organization.
 
 ## Deploy your images
 
@@ -132,5 +169,5 @@ token_seconds = 300                         # lifetime of access tokens (60–36
 
 Endpoints on the registry host: `GET /token` (basic auth), `POST /token` (OAuth2 grants
 `password`, `refresh_token`, `urn:ietf:params:oauth:grant-type:device_code`), `POST /device`
-(RFC 8628), `POST /revoke` (RFC 7009) and `/v2/`. The console's endpoints are in the management
+(RFC 8628; approved at `<console>/device`), `POST /revoke` (RFC 7009) and `/v2/`. The console's endpoints are in the management
 API under the tag `registry` (`/api/openapi.json`).

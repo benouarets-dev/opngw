@@ -7,7 +7,6 @@
 //! minutes, and the docker CLI asks for a new one whenever the registry answers 401.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::sync::Mutex;
 
 use axum::Json;
 use axum::extract::{RawQuery, State};
@@ -18,31 +17,22 @@ use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use ring::hmac;
 use ring::rand::SystemRandom;
 use serde::{Deserialize, Serialize};
-use time::{Duration, OffsetDateTime};
+use time::Duration;
 use uuid::Uuid;
 
 use super::Registry;
 use crate::api::{ApiError, AppStateRef, tokens};
-use crate::audit::AuditEntry;
-use crate::auth::{Token, hash_token};
+use crate::auth::hash_token;
+use crate::cli_login::{
+    self, DEVICE_INTERVAL, DEVICE_MINUTES, LOGIN_DAYS, LoginAccess, PREFIX as REFRESH_PREFIX, Poll,
+    label,
+};
 use crate::clock;
 use crate::domain::{Actor, Organization, TokenScope};
-use crate::store::{ManagementToken, RegistryLogin};
+use crate::store::ManagementToken;
 
-/// Prefix of refresh tokens (lets secret scanners recognize them).
-pub const REFRESH_PREFIX: &str = "opngw_rt_";
-/// A login lasts this long after its last use.
-const LOGIN_DAYS: i64 = 90;
-/// Lifetime of a device login request.
-const DEVICE_MINUTES: i64 = 10;
-/// Seconds a device waits between polls.
-const DEVICE_INTERVAL: i64 = 5;
-/// Pending device logins at most (the endpoint needs no authentication).
-const MAX_DEVICES: usize = 1000;
 /// The device code grant (RFC 8628).
-const DEVICE_GRANT: &str = "urn:ietf:params:oauth:grant-type:device_code";
-/// Symbols of user codes: no look-alikes (no I, O, 0, 1); 32 symbols keep `% 32` unbiased.
-const USER_CODE_ALPHABET: &[u8; 32] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+pub(crate) const DEVICE_GRANT: &str = "urn:ietf:params:oauth:grant-type:device_code";
 
 /// What a token allows on one repository.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -109,200 +99,6 @@ impl Registry {
     /// The claims of a valid access token for this registry.
     pub(super) fn verify(&self, token: &str) -> Option<Claims> {
         self.tokens.verify(token, &self.public_host)
-    }
-}
-
-// ----------------------------------------------------------------------------- device logins
-
-/// State of a device login.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, utoipa::ToSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum DeviceStatus {
-    /// Waiting for someone signed in to approve or deny it.
-    Pending,
-    /// Approved; the device collects its tokens with its next poll.
-    Approved,
-    /// Denied.
-    Denied,
-}
-
-/// A device login as the console shows it.
-#[derive(Debug, Clone)]
-pub struct Device {
-    /// `ABCD-EFGH`.
-    pub user_code: String,
-    /// The client that asks, e.g. `opngw cli`.
-    pub client: String,
-    /// Start.
-    pub created_at: OffsetDateTime,
-    /// End of the request.
-    pub expires_at: OffsetDateTime,
-    /// State.
-    pub status: DeviceStatus,
-}
-
-#[derive(Debug)]
-struct Pending {
-    device: Device,
-    /// Who approved it.
-    user: Option<Uuid>,
-    /// Seconds between polls.
-    interval: i64,
-    last_poll: Option<OffsetDateTime>,
-}
-
-/// Pending device logins by the hash of their device code.
-#[derive(Debug, Default)]
-pub(super) struct Devices {
-    pending: Mutex<HashMap<Vec<u8>, Pending>>,
-}
-
-/// What a poll of a device finds.
-enum Poll {
-    Pending,
-    SlowDown,
-    Denied,
-    Expired,
-    Approved { user: Uuid, client: String },
-}
-
-/// Removes the separators of a user code a person typed and capitalizes it.
-fn normalize_user_code(code: &str) -> String {
-    code.chars()
-        .filter(char::is_ascii_alphanumeric)
-        .map(|c| c.to_ascii_uppercase())
-        .collect()
-}
-
-fn user_code() -> String {
-    let bytes = Token::generate().hash;
-    let chars: String = bytes[..8]
-        .iter()
-        .map(|b| char::from(USER_CODE_ALPHABET[usize::from(*b) % 32]))
-        .collect();
-    format!("{}-{}", &chars[..4], &chars[4..])
-}
-
-impl Devices {
-    fn start(&self, client: String) -> Option<(String, Device)> {
-        let mut pending = self
-            .pending
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let now = clock::now();
-        pending.retain(|_, p| p.device.expires_at > now);
-        if pending.len() >= MAX_DEVICES {
-            return None;
-        }
-        let code = Token::generate();
-        let device = Device {
-            user_code: user_code(),
-            client,
-            created_at: now,
-            expires_at: now + Duration::minutes(DEVICE_MINUTES),
-            status: DeviceStatus::Pending,
-        };
-        pending.insert(
-            code.hash,
-            Pending {
-                device: device.clone(),
-                user: None,
-                interval: DEVICE_INTERVAL,
-                last_poll: None,
-            },
-        );
-        Some((code.secret, device))
-    }
-
-    fn find(&self, user_code: &str) -> Option<Device> {
-        let wanted = normalize_user_code(user_code);
-        let pending = self
-            .pending
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let now = clock::now();
-        pending
-            .values()
-            .find(|p| {
-                normalize_user_code(&p.device.user_code) == wanted && p.device.expires_at > now
-            })
-            .map(|p| p.device.clone())
-    }
-
-    fn decide(&self, user_code: &str, user: Uuid, approve: bool) -> bool {
-        let wanted = normalize_user_code(user_code);
-        let mut pending = self
-            .pending
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let now = clock::now();
-        let Some(p) = pending.values_mut().find(|p| {
-            normalize_user_code(&p.device.user_code) == wanted
-                && p.device.expires_at > now
-                && p.device.status == DeviceStatus::Pending
-        }) else {
-            return false;
-        };
-        if approve {
-            p.device.status = DeviceStatus::Approved;
-            p.user = Some(user);
-        } else {
-            p.device.status = DeviceStatus::Denied;
-        }
-        true
-    }
-
-    fn poll(&self, device_code: &str) -> Poll {
-        let hash = hash_token(device_code);
-        let mut pending = self
-            .pending
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let now = clock::now();
-        let Some(p) = pending.get_mut(&hash) else {
-            return Poll::Expired;
-        };
-        if p.device.expires_at <= now {
-            pending.remove(&hash);
-            return Poll::Expired;
-        }
-        match (p.device.status, p.user) {
-            (DeviceStatus::Approved, Some(user)) => {
-                let client = p.device.client.clone();
-                pending.remove(&hash);
-                Poll::Approved { user, client }
-            }
-            (DeviceStatus::Denied, _) => {
-                pending.remove(&hash);
-                Poll::Denied
-            }
-            _ => {
-                let early = p
-                    .last_poll
-                    .is_some_and(|at| now - at < Duration::seconds(p.interval));
-                p.last_poll = Some(now);
-                if early {
-                    p.interval += 5;
-                    Poll::SlowDown
-                } else {
-                    Poll::Pending
-                }
-            }
-        }
-    }
-}
-
-impl Registry {
-    /// A pending, unexpired device login by its user code (separators and case do not matter).
-    #[must_use]
-    pub fn device(&self, user_code: &str) -> Option<Device> {
-        self.devices.find(user_code)
-    }
-
-    /// Approves (for `user`) or denies a pending device login; `false` if there is none.
-    #[must_use]
-    pub fn decide_device(&self, user_code: &str, user: Uuid, approve: bool) -> bool {
-        self.devices.decide(user_code, user, approve)
     }
 }
 
@@ -467,7 +263,7 @@ struct TokenAnswer {
     refresh_token: Option<String>,
 }
 
-fn no_store(mut response: Response) -> Response {
+pub(crate) fn no_store(mut response: Response) -> Response {
     let headers = response.headers_mut();
     headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     headers.insert(header::PRAGMA, HeaderValue::from_static("no-cache"));
@@ -475,7 +271,7 @@ fn no_store(mut response: Response) -> Response {
 }
 
 /// An `OAuth2` error (RFC 6749 §5.2, RFC 8628 §3.5).
-fn oauth_error(status: StatusCode, error: &'static str, description: &str) -> Response {
+pub(crate) fn oauth_error(status: StatusCode, error: &'static str, description: &str) -> Response {
     no_store(
         (
             status,
@@ -506,11 +302,11 @@ fn registry(state: &AppStateRef) -> Result<&Registry, ApiError> {
 }
 
 /// Parameters of a query string or form body (a key may repeat).
-fn params(text: &[u8]) -> Vec<(String, String)> {
+pub(crate) fn params(text: &[u8]) -> Vec<(String, String)> {
     url::form_urlencoded::parse(text).into_owned().collect()
 }
 
-fn param<'a>(params: &'a [(String, String)], key: &str) -> Option<&'a str> {
+pub(crate) fn param<'a>(params: &'a [(String, String)], key: &str) -> Option<&'a str> {
     params
         .iter()
         .find(|(k, _)| k == key)
@@ -526,56 +322,16 @@ fn scopes(params: &[(String, String)]) -> Vec<String> {
         .collect()
 }
 
-/// A client label: printable, at most 100 characters.
-fn label(client: Option<&str>, fallback: &str) -> String {
-    let label: String = client
-        .unwrap_or(fallback)
-        .chars()
-        .filter(|c| !c.is_control())
-        .take(100)
-        .collect();
-    if label.trim().is_empty() {
-        fallback.to_owned()
-    } else {
-        label.trim().to_owned()
-    }
-}
-
-/// Stores a new login of the actor (limited like `token`, if given) and returns its secret.
+/// Stores a new registry login of the actor (limited like `token`, if given).
 async fn login(
     state: &AppStateRef,
     actor: &Actor,
     token: Option<&ManagementToken>,
     client: String,
     via: &'static str,
+    access: LoginAccess,
 ) -> Result<String, ApiError> {
-    let secret = format!("{REFRESH_PREFIX}{}", Token::generate().secret);
-    let now = clock::now();
-    let login = RegistryLogin {
-        id: Uuid::now_v7(),
-        token_hash: hash_token(&secret),
-        user_id: actor.user.id,
-        management_token_id: token.map(|t| t.id),
-        label: client,
-        created_at: now,
-        last_used_at: None,
-        expires_at: now + Duration::days(LOGIN_DAYS),
-    };
-    let mut entry = AuditEntry::new(
-        Some(actor.user.id),
-        "registry.login",
-        format!("registry-login:{}", login.id),
-    )
-    .after(serde_json::json!({ "label": login.label, "via": via,
-        "management_token": login.management_token_id }));
-    if let Some(grant) = &actor.grant {
-        entry = entry.org(grant.org).tenant(grant.tenant);
-    }
-    state
-        .registry_store
-        .create_registry_login(&login, entry)
-        .await?;
-    Ok(secret)
+    cli_login::create(state, actor, token, client, via, access).await
 }
 
 /// Issues an access token for the granted scopes.
@@ -647,7 +403,16 @@ pub(super) async fn token_get(
     let refresh = match (&identity.via, param(&params, "offline_token")) {
         (Via::Token(token), Some("true")) => {
             let client = label(param(&params, "client_id"), "docker");
-            match login(&state, &identity.actor, Some(token), client, "password").await {
+            match login(
+                &state,
+                &identity.actor,
+                Some(token),
+                client,
+                "password",
+                LoginAccess::Registry,
+            )
+            .await
+            {
                 Ok(secret) => Some(secret),
                 Err(e) => return e.into_response(),
             }
@@ -689,6 +454,7 @@ pub(super) async fn token_post(State(state): State<AppStateRef>, body: bytes::By
                         Some(token),
                         label(client, "docker"),
                         "password",
+                        LoginAccess::Registry,
                     )
                     .await
                     {
@@ -746,8 +512,12 @@ async fn device_token(
     code: &str,
     scopes: &[String],
 ) -> Response {
-    let (user, client) = match registry.devices.poll(code) {
-        Poll::Approved { user, client } => (user, client),
+    let (user, client, access) = match state.apps.devices.poll(code) {
+        Poll::Approved {
+            user,
+            client,
+            access,
+        } => (user, client, access),
         Poll::Pending => {
             return oauth_error(
                 StatusCode::BAD_REQUEST,
@@ -784,7 +554,7 @@ async fn device_token(
         Ok(None) => return invalid_credentials(),
         Err(e) => return ApiError::from(e).into_response(),
     };
-    let refresh = match login(state, &actor, None, client, "device").await {
+    let refresh = match login(state, &actor, None, client, "device", access).await {
         Ok(secret) => secret,
         Err(e) => return e.into_response(),
     };
@@ -801,22 +571,32 @@ struct DeviceAuthorization {
     interval: i64,
 }
 
-/// `POST /device` (RFC 8628): starts a login a signed-in person approves in the console.
+/// `POST /device` (RFC 8628): starts a registry login a signed-in person approves in the console
+/// (the same page as the command line tool's logins, ADR-0089).
 pub(super) async fn device(State(state): State<AppStateRef>, body: bytes::Bytes) -> Response {
-    let registry = match registry(&state) {
-        Ok(registry) => registry,
-        Err(e) => return e.into_response(),
-    };
-    let params = params(&body);
-    let client = label(param(&params, "client_id"), "device");
-    let Some((device_code, device)) = registry.devices.start(client) else {
+    if let Err(e) = registry(&state) {
+        return e.into_response();
+    }
+    start_device(&state, &body, LoginAccess::Registry, "device")
+}
+
+/// Starts a device login (form `client_id`) and answers with its codes (RFC 8628 §3.2).
+pub(crate) fn start_device(
+    state: &AppStateRef,
+    body: &[u8],
+    access: LoginAccess,
+    fallback: &str,
+) -> Response {
+    let params = params(body);
+    let client = label(param(&params, "client_id"), fallback);
+    let Some((device_code, device)) = state.apps.devices.start(client, access) else {
         return oauth_error(
             StatusCode::SERVICE_UNAVAILABLE,
             "temporarily_unavailable",
             "too many pending logins; try again later",
         );
     };
-    let verification_uri = format!("{}/registry/device", state.tenant_origin);
+    let verification_uri = format!("{}/device", state.tenant_origin);
     no_store(
         Json(DeviceAuthorization {
             device_code,
@@ -833,24 +613,8 @@ pub(super) async fn device(State(state): State<AppStateRef>, body: bytes::Bytes)
 /// `POST /revoke` (RFC 7009, form `token=opngw_rt_…`): ends a login. Always 200.
 pub(super) async fn revoke(State(state): State<AppStateRef>, body: bytes::Bytes) -> Response {
     let params = params(&body);
-    if let Some(token) = param(&params, "token").filter(|t| t.starts_with(REFRESH_PREFIX))
-        && let Ok(Some(login)) = state
-            .registry_store
-            .registry_login(&hash_token(token))
-            .await
-    {
-        let entry = AuditEntry::new(
-            Some(login.user_id),
-            "registry.logout",
-            format!("registry-login:{}", login.id),
-        );
-        if let Err(e) = state
-            .registry_store
-            .delete_registry_login(login.user_id, login.id, entry)
-            .await
-        {
-            tracing::warn!(error = %e, "registry logout failed");
-        }
+    if let Some(token) = param(&params, "token") {
+        cli_login::revoke(&state, token).await;
     }
     no_store(StatusCode::OK.into_response())
 }
@@ -898,29 +662,5 @@ mod tests {
                 .verify(&format!("{payload}.{tag}"), "registry.example.com")
                 .is_none()
         );
-    }
-
-    #[test]
-    fn device_logins_wait_for_a_decision() {
-        let devices = Devices::default();
-        let (code, device) = devices.start("opngw cli".into()).unwrap();
-        assert_eq!(device.user_code.len(), 9);
-        assert!(matches!(devices.poll(&code), Poll::Pending));
-        assert!(matches!(devices.poll(&code), Poll::SlowDown));
-        let typed = device.user_code.to_lowercase().replace('-', " ");
-        assert_eq!(devices.find(&typed).unwrap().client, "opngw cli");
-        let user = Uuid::now_v7();
-        assert!(devices.decide(&typed, user, true));
-        assert!(!devices.decide(&typed, user, false), "decided once");
-        assert!(matches!(devices.poll(&code), Poll::Approved { user: u, .. } if u == user));
-        assert!(
-            matches!(devices.poll(&code), Poll::Expired),
-            "collected once"
-        );
-        assert!(matches!(devices.poll("unknown"), Poll::Expired));
-
-        let (code, device) = devices.start("docker".into()).unwrap();
-        assert!(devices.decide(&device.user_code, user, false));
-        assert!(matches!(devices.poll(&code), Poll::Denied));
     }
 }

@@ -1,5 +1,5 @@
-//! The organizations' registry in the console (ADR-0077): repositories, tags and deletion, device
-//! logins of the command line tool, and the own registry logins.
+//! The organizations' registry in the console (ADR-0077): repositories, tags and deletion, the
+//! older paths of device approvals (ADR-0089: `/device/{code}`), and the own logins.
 
 use std::sync::Arc;
 
@@ -12,11 +12,13 @@ use serde::{Deserialize, Serialize};
 use utoipa::{IntoParams, ToSchema};
 use uuid::Uuid;
 
+use super::cli_login::{DeviceView, decide};
 use super::realms::PageQuery;
 use super::{ApiError, ApiResult, AppStateRef, Authed};
 use crate::audit::AuditEntry;
+use crate::cli_login::LoginAccess;
 use crate::domain::{Organization, RegistryRights};
-use crate::registry::{DeviceStatus, Registry, UpstreamError};
+use crate::registry::{Registry, UpstreamError};
 
 /// Whether the installation has a registry.
 #[derive(Debug, Serialize, ToSchema)]
@@ -98,28 +100,15 @@ pub struct ManifestQuery {
     pub digest: String,
 }
 
-/// A device login waiting for a decision.
-#[derive(Debug, Serialize, ToSchema)]
-pub struct DeviceView {
-    /// `ABCD-EFGH`.
-    pub user_code: String,
-    /// The asking client, e.g. `opngw cli`.
-    pub client: String,
-    /// Start (RFC 3339).
-    pub created_at: String,
-    /// End of the request (RFC 3339).
-    pub expires_at: String,
-    /// `pending`, `approved` or `denied`.
-    pub status: DeviceStatus,
-}
-
-/// A login at the registry (a refresh token the docker CLI keeps).
+/// A login of the command line tool or the docker CLI (ADR-0077, ADR-0089).
 #[derive(Debug, Serialize, ToSchema)]
 pub struct RegistryLoginView {
     /// Id.
     pub id: Uuid,
     /// Client, e.g. `docker` or `opngw cli`.
     pub label: String,
+    /// `account` (the management API as the person and the registry) or `registry`.
+    pub access: LoginAccess,
     /// The management token it was made with (its limits apply); `null` for device logins.
     pub management_token_id: Option<Uuid>,
     /// Creation (RFC 3339).
@@ -356,28 +345,19 @@ pub async fn delete_manifest(
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// A pending device login by its user code (from `opngw registry login`).
+/// A pending device login by its user code (kept for clients older than `/device/{code}`).
 #[utoipa::path(get, path = "/api/v1/registry/device/{code}", tag = "registry",
     params(("code" = String, Path, description = "User code, e.g. ABCD-EFGH")),
     responses((status = 200, body = DeviceView), (status = 404, body = super::ErrorBody)))]
 pub async fn device(
-    State(state): State<AppStateRef>,
-    _authed: Authed,
-    Path(code): Path<String>,
+    state: State<AppStateRef>,
+    authed: Authed,
+    code: Path<String>,
 ) -> ApiResult<Json<DeviceView>> {
-    let device = configured(&state)?
-        .device(&code)
-        .ok_or_else(ApiError::not_found)?;
-    Ok(Json(DeviceView {
-        user_code: device.user_code,
-        client: device.client,
-        created_at: crate::clock::format(device.created_at),
-        expires_at: crate::clock::format(device.expires_at),
-        status: device.status,
-    }))
+    super::cli_login::device(state, authed, code).await
 }
 
-/// Approves a device login: the device gets a registry login of the signed-in person.
+/// Approves a device login (kept for clients older than `/device/{code}/approve`).
 #[utoipa::path(post, path = "/api/v1/registry/device/{code}/approve", tag = "registry",
     params(("code" = String, Path)),
     responses((status = 204), (status = 404, body = super::ErrorBody)))]
@@ -389,7 +369,7 @@ pub async fn approve(
     decide(&state, &authed, &code, true)
 }
 
-/// Denies a device login.
+/// Denies a device login (kept for clients older than `/device/{code}/deny`).
 #[utoipa::path(post, path = "/api/v1/registry/device/{code}/deny", tag = "registry",
     params(("code" = String, Path)),
     responses((status = 204), (status = 404, body = super::ErrorBody)))]
@@ -399,23 +379,6 @@ pub async fn deny(
     Path(code): Path<String>,
 ) -> ApiResult<StatusCode> {
     decide(&state, &authed, &code, false)
-}
-
-fn decide(
-    state: &AppStateRef,
-    authed: &Authed,
-    code: &str,
-    approve: bool,
-) -> ApiResult<StatusCode> {
-    // Only a person in a session decides; a management token cannot hand out logins.
-    if authed.actor.grant.is_some() {
-        return Err(ApiError::forbidden());
-    }
-    if configured(state)?.decide_device(code, authed.actor.user.id, approve) {
-        Ok(StatusCode::NO_CONTENT)
-    } else {
-        Err(ApiError::not_found())
-    }
 }
 
 /// The own registry logins (unexpired), newest first.
@@ -434,6 +397,7 @@ pub async fn logins(
         .filter(|l| l.expires_at > now)
         .map(|l| RegistryLoginView {
             id: l.id,
+            access: LoginAccess::of(&l),
             label: l.label,
             management_token_id: l.management_token_id,
             created_at: crate::clock::format(l.created_at),
@@ -444,7 +408,8 @@ pub async fn logins(
     Ok(Json(logins))
 }
 
-/// Ends one of the own registry logins; the docker CLI then needs to log in again.
+/// Ends one of the own logins of the command line tool or the docker CLI; the client then needs to
+/// sign in again.
 #[utoipa::path(delete, path = "/api/v1/me/registry-logins/{id}", tag = "account",
     params(("id" = Uuid, Path)), responses((status = 204), (status = 404, body = super::ErrorBody)))]
 pub async fn revoke_login(
@@ -452,15 +417,13 @@ pub async fn revoke_login(
     authed: Authed,
     Path(id): Path<Uuid>,
 ) -> ApiResult<StatusCode> {
-    let user = authed.actor.user.id;
-    let entry = AuditEntry::new(
-        Some(user),
-        "registry.logout",
-        format!("registry-login:{id}"),
-    );
-    state
+    let login = state
         .registry_store
-        .delete_registry_login(user, id, entry)
-        .await?;
+        .registry_logins(authed.actor.user.id)
+        .await?
+        .into_iter()
+        .find(|l| l.id == id)
+        .ok_or_else(ApiError::not_found)?;
+    crate::cli_login::end(&state, &login).await?;
     Ok(StatusCode::NO_CONTENT)
 }

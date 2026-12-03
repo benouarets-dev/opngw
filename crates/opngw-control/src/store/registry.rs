@@ -1,5 +1,5 @@
-//! Persistence of the organization registries (ADR-0077): logins of the docker CLI (refresh
-//! tokens, stored hashed) and the audit records of pushes and deletions.
+//! Persistence of the organization registries (ADR-0077): logins of the docker CLI and the command
+//! line tool (ADR-0089; tokens stored hashed) and the audit records of pushes and deletions.
 
 use async_trait::async_trait;
 use sqlx::FromRow;
@@ -28,6 +28,9 @@ pub struct RegistryLogin {
     pub management_token_id: Option<Uuid>,
     /// Client, e.g. `docker` or `opngw cli`.
     pub label: String,
+    /// The login also reaches the management API as its owner (`opngw login`, ADR-0089);
+    /// otherwise only the registry.
+    pub api: bool,
     /// Creation time.
     pub created_at: OffsetDateTime,
     /// Last token exchange.
@@ -76,6 +79,7 @@ struct LoginRow {
     user_id: String,
     management_token_id: Option<String>,
     label: String,
+    api: bool,
     created_at: String,
     last_used_at: Option<String>,
     expires_at: String,
@@ -89,6 +93,7 @@ impl LoginRow {
             user_id: uuid(&self.user_id)?,
             management_token_id: opt_uuid(self.management_token_id.as_deref())?,
             label: self.label,
+            api: self.api,
             created_at: ts(&self.created_at)?,
             last_used_at: opt_ts(self.last_used_at.as_deref())?,
             expires_at: ts(&self.expires_at)?,
@@ -98,7 +103,8 @@ impl LoginRow {
 
 macro_rules! columns {
     () => {
-        "id, token_hash, user_id, management_token_id, label, created_at, last_used_at, expires_at"
+        "id, token_hash, user_id, management_token_id, label, api, created_at, last_used_at, \
+         expires_at"
     };
 }
 
@@ -122,13 +128,14 @@ impl RegistryStore for SqliteStore {
         sqlx::query(concat!(
             "INSERT INTO registry_logins (",
             columns!(),
-            ") VALUES (?, ?, ?, ?, ?, ?, NULL, ?)"
+            ") VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?)"
         ))
         .bind(login.id.to_string())
         .bind(&login.token_hash)
         .bind(login.user_id.to_string())
         .bind(login.management_token_id.map(|id| id.to_string()))
         .bind(&login.label)
+        .bind(login.api)
         .bind(clock::format(login.created_at))
         .bind(clock::format(login.expires_at))
         .execute(&mut *tx)
@@ -284,6 +291,7 @@ mod tests {
                 user_id: user.id,
                 management_token_id: None,
                 label: "docker".into(),
+                api: false,
                 created_at: now + time::Duration::seconds(n),
                 last_used_at: None,
                 expires_at: now + time::Duration::days(90),

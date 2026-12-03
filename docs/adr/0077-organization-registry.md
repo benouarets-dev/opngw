@@ -1,6 +1,7 @@
 # ADR-0077: Image registry per organization
 
-- **Status:** accepted
+- **Status:** accepted (amended by ADR-0089: device logins and their approval page are shared
+  with `opngw login`, `registry_logins.api`, the docker credential helper `docker-credential-opngw`)
 - **Date:** 2026-12-02
 - **Context:** the internal registry (ADR-0057) only serves builds and runners. People want to push
   and pull their own images with the plain docker CLI, limited to their organization, and deploy
@@ -52,17 +53,20 @@
   (RFC 7009) ends one with its secret; the console lists and ends them under the account.
 - **Device authorization** (RFC 8628): `POST /device` returns a `device_code`, a `user_code`
   (`ABCD-EFGH`, 40 bits, no look-alike characters), `verification_uri =
-  <public_origin>/registry/device` and `verification_uri_complete` with `?code=`, 10 minutes,
+  <public_origin>/device` (ADR-0089; formerly `/registry/device`, which redirects) and `verification_uri_complete` with `?code=`, 10 minutes,
   interval 5 s (polling faster answers `slow_down`). Pending logins live in memory (at most
-  1000); a person signed in to the tenant console approves or denies them — never a management
-  token.
+  1000, shared with the logins of `opngw login`, ADR-0089); a person signed in to the tenant
+  console approves or denies them — never a management token. Logins started here reach only the
+  registry.
 - **Audit:** `registry.login` (password with `offline`, device), `registry.logout`,
   `registry.push` (a tag pushed, with its digest; organization) and `registry.delete` (organization).
 - **Command line tool:** `opngw registry login <host>` runs the device flow (prints the address and
   code, opens the browser, polls) and stores the refresh token where the docker CLI looks:
   `docker-credential-<helper> store` with `{"ServerURL", "Username": "<token>", "Secret"}` when
   `credHelpers[host]` or `credsStore` is set, else `auths[host].identitytoken` in `config.json`
-  (other content kept, mode 0600). `opngw registry logout <host>` revokes and erases it.
+  (other content kept, mode 0600). `opngw registry logout <host>` revokes and erases it. With
+  ADR-0089, `opngw registry setup <host>` makes `opngw` itself the credential helper
+  (`credHelpers[host] = "opngw"`), which signs in through the browser on the first `docker push`.
 - **Deployments:** a manifest image or `--image` `<public_host>/<own-org-slug>/<path>@sha256:…`
   is deployed as `<pull_registry>/orgs/<org-id>/<path>@sha256:…`, so runners pull it from the
   internal registry with their existing login; an image of another organization's registry is

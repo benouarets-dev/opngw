@@ -53,7 +53,8 @@ flowchart LR
   let opngw build and run it on Docker or Kubernetes deployment nodes, with services reaching each
   other through the internal DNS zone (milestone M18)
 - **Image registry per organization:** `docker push registry.<domain>/<organization>/…` with a
-  management token or a browser login (`opngw registry login`), rights from the organization's
+  browser login (`opngw registry setup`: opngw becomes the docker credential helper) or a management
+  token in pipelines, rights from the organization's
   roles, images deployable by digest ([guide](docs/guides/registry.md))
 - **Planned: data services** – own S3-compatible object storage and SQLite databases for your
   applications, or bind Supabase, a self-hosted database or any S3 instead (milestone M19)

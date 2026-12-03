@@ -840,13 +840,10 @@ async fn registry_logins_refresh_and_end() {
     assert_eq!(answer.status, StatusCode::OK, "{}", answer.body);
     let device_code = answer.body["device_code"].as_str().unwrap().to_owned();
     let user_code = answer.body["user_code"].as_str().unwrap().to_owned();
-    assert_eq!(
-        answer.body["verification_uri"],
-        format!("{ORIGIN}/registry/device")
-    );
+    assert_eq!(answer.body["verification_uri"], format!("{ORIGIN}/device"));
     assert_eq!(
         answer.body["verification_uri_complete"],
-        format!("{ORIGIN}/registry/device?code={user_code}")
+        format!("{ORIGIN}/device?code={user_code}")
     );
     assert_eq!(answer.body["expires_in"], 600);
     assert_eq!(answer.body["interval"], 5);
@@ -863,6 +860,7 @@ async fn registry_logins_refresh_and_end() {
     assert_eq!(status, StatusCode::OK, "{view}");
     assert_eq!(view["user_code"], user_code);
     assert_eq!(view["client"], "opngw cli");
+    assert_eq!(view["access"], "registry");
     assert_eq!(view["status"], "pending");
     // A management token cannot approve logins.
     let (_, created) = token(&h, &owner, json!(["config:read"])).await;

@@ -1,4 +1,5 @@
-//! Client of the management API, authenticated with a management token (ADR-0034).
+//! Client of the management API, authenticated with a management token (ADR-0034) or the login
+//! token of `opngw login` (ADR-0089).
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -54,7 +55,7 @@ impl Client {
                 "the URL must start with https:// (or http://): {url:?}"
             )));
         }
-        if !token.starts_with("opngw_pat_") {
+        if !token.starts_with("opngw_pat_") && !token.starts_with("opngw_rt_") {
             return Err(Error::Usage(
                 "OPNGW_TOKEN must be a management token (opngw_pat_…)".into(),
             ));
@@ -66,7 +67,14 @@ impl Client {
         })
     }
 
-    /// Sends a request to `/api{path}?api-version=1` and decodes the JSON answer.
+    /// The server's address.
+    #[must_use]
+    pub fn base(&self) -> &str {
+        &self.base
+    }
+
+    /// Sends a request to `/api/v1{path}` and decodes the JSON answer. The console passes
+    /// `/api/v1/*` on to the control plane, so its address works as well as the API's.
     ///
     /// # Errors
     ///
@@ -87,7 +95,7 @@ impl Client {
             .map_err(|e| Error::Http(format!("unexpected answer from the server: {e}")))
     }
 
-    /// Fetches `/api{path}?api-version=1` as text (e.g. a JSON Lines export).
+    /// Fetches `/api/v1{path}` as text (e.g. a JSON Lines export).
     ///
     /// # Errors
     ///
@@ -109,10 +117,9 @@ impl Client {
             Some(b) => Bytes::from(serde_json::to_vec(b).map_err(|e| Error::Usage(e.to_string()))?),
             None => Bytes::new(),
         };
-        let separator = if path.contains('?') { '&' } else { '?' };
         let request = Request::builder()
             .method(method)
-            .uri(format!("{}/api{path}{separator}api-version=1", self.base))
+            .uri(format!("{}/api/v1{path}", self.base))
             .header(header::AUTHORIZATION, format!("Bearer {}", self.token))
             .header(header::ACCEPT, "application/json")
             .header(header::CONTENT_TYPE, "application/json")

@@ -34,6 +34,9 @@ pub struct TokenInfo {
     pub name: String,
     /// The only tenant the token works for.
     pub tenant_id: Uuid,
+    /// The tenant's organization (its registry, ADR-0077); only in `GET /token`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub organization_id: Option<Uuid>,
     /// `config:read`, `config:write`, `config:deploy`, `audit:read`, `people:read`,
     /// `people:manage`, `registry:pull`, `registry:push`.
     pub scopes: Vec<TokenScope>,
@@ -56,6 +59,7 @@ impl From<ManagementToken> for TokenInfo {
             id: t.id,
             name: t.name,
             tenant_id: t.tenant_id,
+            organization_id: None,
             scopes: t.scopes,
             created_at: t.created_at,
             expires_at: t.expires_at,
@@ -88,11 +92,20 @@ pub struct TokenCreated {
     pub secret: String,
 }
 
-/// Paths a token reaches: its tenant's endpoints except members and SSO, and `/token`.
-fn reachable(path: &str, tenant: Uuid) -> bool {
+/// Paths a token reaches: its tenant's endpoints except members and SSO, `/token`, and the
+/// registry of the tenant's organization (repositories, tags, deletion; the scopes decide).
+fn reachable(path: &str, tenant: Uuid, org: Uuid) -> bool {
     let path = path.strip_prefix("/api/v1").unwrap_or(path);
     if path == "/token" {
         return true;
+    }
+    if let Some(rest) = path
+        .strip_prefix("/organizations/")
+        .and_then(|rest| rest.strip_prefix(org.to_string().as_str()))
+    {
+        return rest
+            .strip_prefix("/registry/")
+            .is_some_and(|r| matches!(r, "repositories" | "tags" | "manifests"));
     }
     let tenant = tenant.to_string();
     match path
@@ -175,16 +188,17 @@ pub(super) async fn authenticate(
     let token = valid_token(state, secret)
         .await?
         .ok_or_else(ApiError::unauthorized)?;
-    if !reachable(path, token.tenant_id) {
+    let actor = token_actor(state, &token)
+        .await?
+        .ok_or_else(ApiError::unauthorized)?;
+    let org = actor.grant.as_ref().map_or_else(Uuid::nil, |g| g.org);
+    if !reachable(path, token.tenant_id, org) {
         return Err(ApiError::new(
             StatusCode::FORBIDDEN,
             "token_scope",
             "management tokens only reach the configuration of their tenant",
         ));
     }
-    let actor = token_actor(state, &token)
-        .await?
-        .ok_or_else(ApiError::unauthorized)?;
     Ok(Authed {
         actor,
         token_hash: token.token_hash,
@@ -321,7 +335,9 @@ pub async fn current(
         .into_iter()
         .find(|t| t.id == grant.token)
         .ok_or_else(ApiError::not_found)?;
-    Ok(Json(token.into()))
+    let mut info = TokenInfo::from(token);
+    info.organization_id = Some(grant.org);
+    Ok(Json(info))
 }
 
 #[cfg(test)]
@@ -332,7 +348,14 @@ mod tests {
     fn tokens_reach_their_tenant_only() {
         let tenant = Uuid::now_v7();
         let other = Uuid::now_v7();
+        let org = Uuid::now_v7();
         for (path, ok) in [
+            (format!("/organizations/{org}/registry/repositories"), true),
+            (format!("/api/v1/organizations/{org}/registry/tags"), true),
+            (format!("/organizations/{org}/registry/manifests"), true),
+            (format!("/organizations/{org}/members"), false),
+            (format!("/organizations/{org}"), false),
+            (format!("/organizations/{other}/registry/tags"), false),
             (format!("/api/v1/tenants/{tenant}/config"), true),
             (format!("/tenants/{tenant}/deployments"), true),
             (format!("/api/v1/tenants/{tenant}"), true),
@@ -345,7 +368,7 @@ mod tests {
             ("/api/v1/me".to_owned(), false),
             ("/api/v1/organizations".to_owned(), false),
         ] {
-            assert_eq!(reachable(&path, tenant), ok, "{path}");
+            assert_eq!(reachable(&path, tenant, org), ok, "{path}");
         }
     }
 }

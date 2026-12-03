@@ -26,7 +26,7 @@
 | [M15 – Infrastructure providers & internal DNS](#m15--infrastructure-providers--internal-dns) | 🟡 in progress |
 | [M16 – Kubernetes](#m16--kubernetes) | ⚪ not started |
 | [M17 – User directory](#m17--user-directory) | 🟢 done |
-| [M18 – Application hosting](#m18--application-hosting) | 🟡 in progress (7/24) |
+| [M18 – Application hosting](#m18--application-hosting) | 🟡 in progress (7/25) |
 | [M19 – Data services](#m19--data-services) | 🟡 in progress (4/12) |
 | [M20 – Enterprise SSO for applications](#m20--enterprise-sso-for-applications) | ⚪ not started |
 | [M21 – Usage & billing](#m21--usage--billing) | ⚪ not started |
@@ -511,6 +511,12 @@ DNS) and, for Kubernetes, M16.
   tokens, device login via `opngw registry login`), rights from organization and tenant roles,
   console API for repositories, tags and deletion, own images deployable by digest (ADR-0077,
   [guide](docs/guides/registry.md))
+- [ ] Developer CLI in the style of Vercel's: one `opngw` binary, sign-in through the browser,
+  management tokens only for CI/CD (ADR-0089, [guide](docs/guides/cli.md))
+  - [x] `opngw login|logout|whoami|switch` (device login approved in the console, login token as
+    bearer with the person's rights), `opngw registry setup|repos|tags|delete` and the docker
+    credential helper `docker-credential-opngw`
+  - [ ] `opngw link`, `deploy`, `logs` and `env`
 - [ ] Mobile app for iPhone, iPad and Android (`opngw-app`): applications, deployments, traffic
   and security events of all tenants, deploy and redeploy, notifications
   - [x] Sign-in through the console with PKCE (app sessions as bearer tokens, listed and ended in

@@ -15,7 +15,9 @@ use axum::Router;
 use axum::routing::{any, get, post};
 use uuid::Uuid;
 
-pub use auth::{Access, Device, DeviceStatus};
+pub use crate::cli_login::{Device, DeviceStatus};
+pub use auth::Access;
+pub(crate) use auth::{DEVICE_GRANT, no_store, oauth_error, param, params, start_device};
 pub use upstream::{Manifest, UpstreamError};
 
 use crate::api::AppStateRef;
@@ -26,8 +28,8 @@ const INTERNAL_PREFIX: &str = "orgs/";
 /// Longest repository name (distribution limit).
 const MAX_NAME: usize = 255;
 
-/// The registry proxy: configuration, the client of the internal registry, the key of the access
-/// tokens and pending device logins.
+/// The registry proxy: configuration, the client of the internal registry and the key of the
+/// access tokens (pending device logins are shared with the API: [`crate::apps::Apps::devices`]).
 pub struct Registry {
     /// Host the docker CLI uses, e.g. `registry.example.com`.
     pub public_host: String,
@@ -37,7 +39,6 @@ pub struct Registry {
     token_lifetime: time::Duration,
     upstream: upstream::Upstream,
     tokens: auth::Tokens,
-    devices: auth::Devices,
 }
 
 impl std::fmt::Debug for Registry {
@@ -62,7 +63,6 @@ impl Registry {
             token_lifetime: time::Duration::seconds(config.token_seconds),
             upstream: upstream::Upstream::new(config)?,
             tokens: auth::Tokens::generate()?,
-            devices: auth::Devices::default(),
         }))
     }
 }

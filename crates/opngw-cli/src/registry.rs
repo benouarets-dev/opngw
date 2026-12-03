@@ -1,33 +1,42 @@
-//! `opngw registry login|logout` (ADR-0077): signs the docker CLI in to an organization registry
-//! with a device login approved in the console, and keeps only a refresh token, where the docker
-//! CLI looks for it (a credential helper, else `identitytoken` in `config.json`).
+//! `opngw registry` (ADR-0077, ADR-0089): signs the docker CLI in to an organization registry with
+//! a device login approved in the console and keeps only a refresh token where the docker CLI looks
+//! for it (the `opngw` credential helper, another credential helper, else `identitytoken` in
+//! `config.json`); `setup` makes `opngw` the docker CLI's credential helper for a registry;
+//! `repos`, `tags` and `delete` use the management API like the console.
 
+use std::fmt::Write as _;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::Duration;
 
-use http::{Method, Request, StatusCode, header};
-use http_body_util::{BodyExt, Full, Limited};
-use hyper::body::Bytes;
+use http::Method;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
-use crate::client::http_client;
-use crate::{Error, write};
+use crate::profile::{Profile, RegistryEntry};
+use crate::{Client, Error, device, write};
 
 /// Name of this client in the list of registry logins.
 const CLIENT: &str = "opngw cli";
-/// Time one request may take.
-const TIMEOUT: Duration = Duration::from_secs(30);
 /// User name the docker credential helpers use for identity tokens.
-const IDENTITY_TOKEN: &str = "<token>";
+pub(crate) const IDENTITY_TOKEN: &str = "<token>";
+/// The credential helper this binary is (`docker-credential-opngw`).
+pub(crate) const HELPER: &str = "opngw";
+
+/// The configuration directories of the docker CLI and of `opngw`.
+#[derive(Debug, Clone)]
+pub(crate) struct Dirs {
+    /// `~/.docker` or `$DOCKER_CONFIG`.
+    pub docker: PathBuf,
+    /// `~/.config/opngw` or `$OPNGW_CONFIG_DIR`.
+    pub opngw: PathBuf,
+}
 
 /// Where the registry is: the base URL of its endpoints and the host the docker CLI knows it by.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Target {
-    base: String,
-    host: String,
+    pub(crate) base: String,
+    pub(crate) host: String,
 }
 
 impl Target {
@@ -49,168 +58,43 @@ impl Target {
     }
 }
 
-#[derive(Debug, Deserialize)]
-struct DeviceAuthorization {
-    device_code: String,
-    user_code: String,
-    verification_uri: String,
-    verification_uri_complete: Option<String>,
-    expires_in: u64,
-    interval: u64,
-}
-
-#[derive(Debug, Deserialize)]
-struct Tokens {
-    refresh_token: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-struct OAuthError {
-    error: String,
-    error_description: Option<String>,
-}
-
-/// Posts a form; returns the status and the body.
-async fn post(
-    base: &str,
-    path: &str,
-    form: &[(&str, &str)],
+/// Runs the device login against the registry (a login that reaches only the registry) and
+/// returns its token; instructions go to `out`.
+pub(crate) async fn device_login(
+    target: &Target,
+    client: &str,
+    browser: bool,
     ca_file: Option<&str>,
-) -> Result<(StatusCode, Bytes), Error> {
-    let http = http_client(ca_file)?;
-    let body = url::form_urlencoded::Serializer::new(String::new())
-        .extend_pairs(form)
-        .finish();
-    let request = Request::builder()
-        .method(Method::POST)
-        .uri(format!("{base}{path}"))
-        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
-        .header(header::ACCEPT, "application/json")
-        .header(
-            header::USER_AGENT,
-            format!("opngw-cli/{}", opngw_core::VERSION),
-        )
-        .body(Full::new(Bytes::from(body)))
-        .map_err(|e| Error::Usage(e.to_string()))?;
-    let exchange = async {
-        let response = http
-            .request(request)
-            .await
-            .map_err(|e| Error::Http(format!("{base}: {e}")))?;
-        let status = response.status();
-        let bytes = Limited::new(response.into_body(), 1024 * 1024)
-            .collect()
-            .await
-            .map_err(|e| Error::Http(e.to_string()))?
-            .to_bytes();
-        Ok::<_, Error>((status, bytes))
-    };
-    tokio::time::timeout(TIMEOUT, exchange)
-        .await
-        .map_err(|_| Error::Http(format!("{base}: no answer within 30 s")))?
-}
-
-fn json<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T, Error> {
-    serde_json::from_slice(bytes)
-        .map_err(|e| Error::Http(format!("unexpected answer from the registry: {e}")))
-}
-
-/// Opens `url` in the default browser; failing silently (the URL is printed anyway).
-fn open_browser(url: &str) {
-    let command = if cfg!(target_os = "macos") {
-        Some(("open", vec![url]))
-    } else if cfg!(target_os = "windows") {
-        Some(("cmd", vec!["/C", "start", "", url]))
-    } else if cfg!(unix) {
-        Some(("xdg-open", vec![url]))
-    } else {
-        None
-    };
-    if let Some((program, args)) = command {
-        let _ = Command::new(program)
-            .args(args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn();
-    }
+    out: &mut dyn Write,
+) -> Result<String, Error> {
+    let tokens = device::login(
+        device::Flow {
+            base: &target.base,
+            device: "/device",
+            token: "/token",
+            client,
+            extra: &[("service", &target.host)],
+            browser,
+            ca_file,
+        },
+        out,
+    )
+    .await?;
+    tokens
+        .refresh_token
+        .ok_or_else(|| Error::Http("the registry returned no refresh token".into()))
 }
 
 /// Runs the device login and stores the refresh token for the docker CLI.
 pub(crate) async fn login(
     target: &Target,
     browser: bool,
-    docker: &Path,
+    dirs: &Dirs,
     ca_file: Option<&str>,
     out: &mut dyn Write,
 ) -> Result<(), Error> {
-    let (status, body) = post(&target.base, "/device", &[("client_id", CLIENT)], ca_file).await?;
-    if !status.is_success() {
-        return Err(Error::Api(status, oauth_message(&body)));
-    }
-    let device: DeviceAuthorization = json(&body)?;
-    let url = device
-        .verification_uri_complete
-        .clone()
-        .unwrap_or_else(|| device.verification_uri.clone());
-    write(
-        out,
-        &format!(
-            "Open {url}\nand confirm the code {} (valid for {} minutes).\n",
-            device.user_code,
-            device.expires_in / 60
-        ),
-    )?;
-    let _ = out.flush();
-    if browser {
-        open_browser(&url);
-    }
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(device.expires_in);
-    let mut interval = device.interval.max(1);
-    let refresh = loop {
-        tokio::time::sleep(Duration::from_secs(interval)).await;
-        if tokio::time::Instant::now() > deadline {
-            return Err(Error::Invalid(
-                "the code expired; run the login again".into(),
-            ));
-        }
-        let (status, body) = post(
-            &target.base,
-            "/token",
-            &[
-                ("grant_type", "urn:ietf:params:oauth:grant-type:device_code"),
-                ("device_code", &device.device_code),
-                ("client_id", CLIENT),
-                ("service", &target.host),
-            ],
-            ca_file,
-        )
-        .await?;
-        if status.is_success() {
-            let tokens: Tokens = json(&body)?;
-            break tokens
-                .refresh_token
-                .ok_or_else(|| Error::Http("the registry returned no refresh token".into()))?;
-        }
-        let error: OAuthError = json(&body)?;
-        match error.error.as_str() {
-            "authorization_pending" => {}
-            "slow_down" => interval += 5,
-            "access_denied" => return Err(Error::Invalid("the login was denied".into())),
-            "expired_token" => {
-                return Err(Error::Invalid(
-                    "the code expired; run the login again".into(),
-                ));
-            }
-            _ => {
-                return Err(Error::Api(
-                    status,
-                    error.error_description.unwrap_or(error.error),
-                ));
-            }
-        }
-    };
-    store(docker, &target.host, &refresh)?;
+    let refresh = device_login(target, CLIENT, browser, ca_file, out).await?;
+    store(dirs, target, &refresh)?;
     write(
         out,
         &format!(
@@ -223,26 +107,20 @@ pub(crate) async fn login(
 /// Ends the login (revokes the refresh token) and removes it from the docker CLI.
 pub(crate) async fn logout(
     target: &Target,
-    docker: &Path,
+    dirs: &Dirs,
     ca_file: Option<&str>,
     out: &mut dyn Write,
 ) -> Result<(), Error> {
-    let Some(refresh) = stored(docker, &target.host)? else {
+    let Some(refresh) = stored(dirs, &target.host)? else {
         return write(out, &format!("Not logged in to {}.\n", target.host));
     };
-    let (status, _) = post(&target.base, "/revoke", &[("token", &refresh)], ca_file).await?;
+    let (status, _) =
+        device::post(&target.base, "/revoke", &[("token", &refresh)], ca_file).await?;
     if !status.is_success() {
         return Err(Error::Api(status, "the login could not be revoked".into()));
     }
-    erase(docker, &target.host)?;
+    erase(dirs, &target.host)?;
     write(out, &format!("Logged out of {}.\n", target.host))
-}
-
-fn oauth_message(body: &[u8]) -> String {
-    serde_json::from_slice::<OAuthError>(body).map_or_else(
-        |_| String::from_utf8_lossy(body).trim().to_owned(),
-        |e| e.error_description.unwrap_or(e.error),
-    )
 }
 
 // ----------------------------------------------------------------------------- docker config
@@ -337,29 +215,43 @@ fn run_helper(helper: &str, action: &str, input: &str) -> Result<String, Error> 
     }
 }
 
-/// Keeps the refresh token where the docker CLI reads credentials for `host`.
-pub(crate) fn store(dir: &Path, host: &str, refresh: &str) -> Result<(), Error> {
-    let mut config = read_config(dir)?;
-    if let Some(helper) = helper(&config, host) {
-        let input = json!({ "ServerURL": host, "Username": IDENTITY_TOKEN, "Secret": refresh });
-        run_helper(&helper, "store", &input.to_string())?;
-        return Ok(());
+/// Keeps the refresh token where the docker CLI reads credentials for the registry: in `opngw`'s
+/// own configuration when `opngw` is its credential helper, through another helper, else as
+/// `identitytoken` in `config.json`.
+pub(crate) fn store(dirs: &Dirs, target: &Target, refresh: &str) -> Result<(), Error> {
+    let mut config = read_config(&dirs.docker)?;
+    match helper(&config, &target.host).as_deref() {
+        Some(HELPER) => {
+            let mut profile = Profile::load(&dirs.opngw)?;
+            let entry = profile.registries.entry(target.host.clone()).or_default();
+            entry.url.clone_from(&target.base);
+            entry.token = Some(refresh.to_owned());
+            profile.save(&dirs.opngw)
+        }
+        Some(helper) => {
+            let input =
+                json!({ "ServerURL": target.host, "Username": IDENTITY_TOKEN, "Secret": refresh });
+            run_helper(helper, "store", &input.to_string())?;
+            Ok(())
+        }
+        None => {
+            let auths = config
+                .entry("auths")
+                .or_insert_with(|| Value::Object(Map::new()));
+            if !auths.is_object() {
+                *auths = Value::Object(Map::new());
+            }
+            if let Some(auths) = auths.as_object_mut() {
+                // No password is kept: only the identity token, which the docker CLI exchanges.
+                auths.insert(target.host.clone(), json!({ "identitytoken": refresh }));
+            }
+            write_config(&dirs.docker, &config)
+        }
     }
-    let auths = config
-        .entry("auths")
-        .or_insert_with(|| Value::Object(Map::new()));
-    if !auths.is_object() {
-        *auths = Value::Object(Map::new());
-    }
-    if let Some(auths) = auths.as_object_mut() {
-        // No password is kept: only the identity token, which the docker CLI exchanges.
-        auths.insert(host.to_owned(), json!({ "identitytoken": refresh }));
-    }
-    write_config(dir, &config)
 }
 
 /// The stored refresh token for `host`.
-pub(crate) fn stored(dir: &Path, host: &str) -> Result<Option<String>, Error> {
+pub(crate) fn stored(dirs: &Dirs, host: &str) -> Result<Option<String>, Error> {
     #[derive(Deserialize)]
     struct Credentials {
         #[serde(rename = "Username")]
@@ -367,34 +259,425 @@ pub(crate) fn stored(dir: &Path, host: &str) -> Result<Option<String>, Error> {
         #[serde(rename = "Secret")]
         secret: String,
     }
-    let config = read_config(dir)?;
-    if let Some(helper) = helper(&config, host) {
-        let Ok(text) = run_helper(&helper, "get", host) else {
-            return Ok(None);
-        };
-        let credentials: Credentials =
-            serde_json::from_str(&text).map_err(|e| Error::Document(e.to_string()))?;
-        return Ok((credentials.username == IDENTITY_TOKEN).then_some(credentials.secret));
+    let config = read_config(&dirs.docker)?;
+    match helper(&config, host).as_deref() {
+        Some(HELPER) => Ok(Profile::load(&dirs.opngw)?
+            .registries
+            .get(host)
+            .and_then(|r| r.token.clone())),
+        Some(helper) => {
+            let Ok(text) = run_helper(helper, "get", host) else {
+                return Ok(None);
+            };
+            let credentials: Credentials =
+                serde_json::from_str(&text).map_err(|e| Error::Document(e.to_string()))?;
+            Ok((credentials.username == IDENTITY_TOKEN).then_some(credentials.secret))
+        }
+        None => Ok(config
+            .get("auths")
+            .and_then(|a| a.get(host))
+            .and_then(|a| a.get("identitytoken"))
+            .and_then(Value::as_str)
+            .map(str::to_owned)),
     }
-    Ok(config
-        .get("auths")
-        .and_then(|a| a.get(host))
-        .and_then(|a| a.get("identitytoken"))
-        .and_then(Value::as_str)
-        .map(str::to_owned))
 }
 
 /// Removes the credentials for `host`.
-pub(crate) fn erase(dir: &Path, host: &str) -> Result<(), Error> {
-    let mut config = read_config(dir)?;
-    if let Some(helper) = helper(&config, host) {
-        run_helper(&helper, "erase", host)?;
-        return Ok(());
+pub(crate) fn erase(dirs: &Dirs, host: &str) -> Result<(), Error> {
+    let mut config = read_config(&dirs.docker)?;
+    match helper(&config, host).as_deref() {
+        Some(HELPER) => {
+            let mut profile = Profile::load(&dirs.opngw)?;
+            if let Some(entry) = profile.registries.get_mut(host) {
+                entry.token = None;
+            }
+            profile.save(&dirs.opngw)
+        }
+        Some(helper) => run_helper(helper, "erase", host).map(|_| ()),
+        None => {
+            if let Some(auths) = config.get_mut("auths").and_then(Value::as_object_mut) {
+                auths.remove(host);
+            }
+            write_config(&dirs.docker, &config)
+        }
     }
-    if let Some(auths) = config.get_mut("auths").and_then(Value::as_object_mut) {
-        auths.remove(host);
+}
+
+// ----------------------------------------------------------------------------- setup
+
+/// File name of the credential helper.
+fn helper_name() -> &'static str {
+    if cfg!(windows) {
+        "docker-credential-opngw.exe"
+    } else {
+        "docker-credential-opngw"
     }
-    write_config(dir, &config)
+}
+
+/// The directories of `$PATH`.
+fn path_dirs() -> Vec<PathBuf> {
+    std::env::var_os("PATH").map_or_else(Vec::new, |p| std::env::split_paths(&p).collect())
+}
+
+fn same_file(a: &Path, b: &Path) -> bool {
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
+}
+
+/// Links `docker-credential-opngw` to this binary in `dir` (a copy on Windows); an older link is
+/// replaced, any other file is left alone.
+fn link_helper(exe: &Path, dir: &Path) -> Result<PathBuf, std::io::Error> {
+    std::fs::create_dir_all(dir)?;
+    let link = dir.join(helper_name());
+    if let Ok(meta) = std::fs::symlink_metadata(&link) {
+        if same_file(&link, exe) {
+            return Ok(link);
+        }
+        if !meta.file_type().is_symlink() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                format!("{} exists and is not a link to opngw", link.display()),
+            ));
+        }
+        std::fs::remove_file(&link)?;
+    }
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(exe, &link)?;
+    #[cfg(not(unix))]
+    std::fs::copy(exe, &link)?;
+    Ok(link)
+}
+
+/// Makes `docker-credential-opngw` available: kept if one on `$PATH` already is this binary, else
+/// linked in `bin_dir`, next to this binary, or in `~/.local/bin`. Returns the link and whether its
+/// directory is on `$PATH`.
+fn install_helper(bin_dir: Option<&Path>) -> Result<(PathBuf, bool), Error> {
+    let exe = std::env::current_exe().map_err(|e| Error::Io("opngw".into(), e))?;
+    let on_path = |dir: &Path| path_dirs().iter().any(|p| same_file(p, dir));
+    if let Some(dir) = bin_dir {
+        let link = link_helper(&exe, dir).map_err(|e| Error::Io(dir.display().to_string(), e))?;
+        return Ok((link, on_path(dir)));
+    }
+    if let Some(found) = path_dirs()
+        .into_iter()
+        .map(|d| d.join(helper_name()))
+        .find(|p| p.exists())
+        && same_file(&found, &exe)
+    {
+        return Ok((found, true));
+    }
+    let mut candidates = Vec::new();
+    if let Some(dir) = exe.parent() {
+        candidates.push(dir.to_owned());
+    }
+    if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
+        candidates.push(PathBuf::from(home).join(".local").join("bin"));
+    }
+    let mut last = None;
+    for dir in candidates {
+        match link_helper(&exe, &dir) {
+            Ok(link) => return Ok((link, on_path(&dir))),
+            Err(e) => last = Some(Error::Io(dir.display().to_string(), e)),
+        }
+    }
+    Err(last.unwrap_or_else(|| Error::Usage("set HOME to install the credential helper".into())))
+}
+
+/// `opngw registry setup <host>`: makes `opngw` the docker CLI's credential helper for the
+/// registry, so `docker push` and `docker pull` sign in through the browser on first use.
+pub(crate) fn setup(
+    target: &Target,
+    dirs: &Dirs,
+    bin_dir: Option<&Path>,
+    out: &mut dyn Write,
+) -> Result<(), Error> {
+    let (link, on_path) = install_helper(bin_dir)?;
+    let mut config = read_config(&dirs.docker)?;
+    let helpers = config
+        .entry("credHelpers")
+        .or_insert_with(|| Value::Object(Map::new()));
+    if !helpers.is_object() {
+        *helpers = Value::Object(Map::new());
+    }
+    if let Some(helpers) = helpers.as_object_mut() {
+        helpers.insert(target.host.clone(), Value::String(HELPER.into()));
+    }
+    write_config(&dirs.docker, &config)?;
+    let mut profile = Profile::load(&dirs.opngw)?;
+    let entry = profile
+        .registries
+        .entry(target.host.clone())
+        .or_insert_with(RegistryEntry::default);
+    entry.url.clone_from(&target.base);
+    profile.save(&dirs.opngw)?;
+    let mut text = format!(
+        "Credential helper: {}\nThe docker CLI now asks opngw for {host}; the first push or pull \
+         opens the browser to confirm the login.\n",
+        link.display(),
+        host = target.host
+    );
+    if !on_path {
+        let dir = link.parent().unwrap_or(&link).display().to_string();
+        let _ = write!(
+            text,
+            "Note: {dir} is not on your PATH; add it so the docker CLI finds the helper:\n  \
+             export PATH=\"{dir}:$PATH\"\n"
+        );
+    }
+    let _ = writeln!(
+        text,
+        "Push with: docker push {}/<organization>/<image>:<tag>",
+        target.host
+    );
+    write(out, &text)
+}
+
+// ----------------------------------------------------------------------------- repositories
+
+#[derive(Debug, Deserialize)]
+struct RepositoryPage {
+    repositories: Vec<RepositoryView>,
+    total: i64,
+}
+
+#[derive(Debug, Deserialize)]
+struct RepositoryView {
+    path: String,
+    image: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct TagPage {
+    tags: Vec<TagView>,
+    total: i64,
+}
+
+#[derive(Debug, Deserialize)]
+struct TagView {
+    tag: String,
+    digest: Option<String>,
+    size: Option<u64>,
+    created: Option<String>,
+}
+
+/// Paging of a list command.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Page {
+    pub offset: i64,
+    pub limit: i64,
+}
+
+fn query(pairs: &[(&str, &str)]) -> String {
+    url::form_urlencoded::Serializer::new(String::new())
+        .extend_pairs(pairs)
+        .finish()
+}
+
+fn more(out: &mut dyn Write, page: Page, shown: usize, total: i64) -> Result<(), Error> {
+    let shown = i64::try_from(shown).unwrap_or(i64::MAX);
+    if page.offset + shown < total {
+        write(
+            out,
+            &format!(
+                "{shown} of {total}; next page: --offset {}\n",
+                page.offset + shown
+            ),
+        )?;
+    }
+    Ok(())
+}
+
+/// A repository path below the organization: `shop/api`, also accepted with the registry host and
+/// the organization's slug in front.
+pub(crate) fn repository_path(text: &str, org_slug: Option<&str>) -> String {
+    let mut path = text.trim().trim_matches('/');
+    if let Some((first, rest)) = path.split_once('/')
+        && (first.contains('.') || first.contains(':') || first == "localhost")
+    {
+        path = rest;
+    }
+    if let Some(slug) = org_slug
+        && let Some(rest) = path.strip_prefix(slug).and_then(|r| r.strip_prefix('/'))
+    {
+        path = rest;
+    }
+    path.to_owned()
+}
+
+/// `opngw registry repos`.
+pub(crate) async fn repos(
+    client: &Client,
+    org: &str,
+    search: &str,
+    page: Page,
+    out: &mut dyn Write,
+) -> Result<(), Error> {
+    let (offset, limit) = (page.offset.to_string(), page.limit.to_string());
+    let list: RepositoryPage = client
+        .call(
+            Method::GET,
+            &format!(
+                "/organizations/{org}/registry/repositories?{}",
+                query(&[("q", search), ("offset", &offset), ("limit", &limit)])
+            ),
+            None::<&()>,
+        )
+        .await?;
+    if list.repositories.is_empty() {
+        return write(out, "No repositories.\n");
+    }
+    let width = list
+        .repositories
+        .iter()
+        .map(|r| r.path.len())
+        .max()
+        .unwrap_or(0)
+        .max(10);
+    let mut text = format!("{:<width$}  IMAGE\n", "REPOSITORY");
+    for r in &list.repositories {
+        let _ = writeln!(text, "{:<width$}  {}", r.path, r.image);
+    }
+    write(out, &text)?;
+    more(out, page, list.repositories.len(), list.total)
+}
+
+async fn tag_page(
+    client: &Client,
+    org: &str,
+    repository: &str,
+    search: &str,
+    page: Page,
+) -> Result<TagPage, Error> {
+    let (offset, limit) = (page.offset.to_string(), page.limit.to_string());
+    client
+        .call(
+            Method::GET,
+            &format!(
+                "/organizations/{org}/registry/tags?{}",
+                query(&[
+                    ("repository", repository),
+                    ("q", search),
+                    ("offset", &offset),
+                    ("limit", &limit)
+                ])
+            ),
+            None::<&()>,
+        )
+        .await
+}
+
+fn size(bytes: Option<u64>) -> String {
+    #[allow(clippy::cast_precision_loss)] // shown with one decimal
+    match bytes {
+        None => "-".into(),
+        Some(b) if b < 1024 * 1024 => format!("{:.1} KB", b as f64 / 1024.0),
+        Some(b) if b < 1024 * 1024 * 1024 => format!("{:.1} MB", b as f64 / 1024.0 / 1024.0),
+        Some(b) => format!("{:.1} GB", b as f64 / 1024.0 / 1024.0 / 1024.0),
+    }
+}
+
+/// `opngw registry tags <repo>`.
+pub(crate) async fn tags(
+    client: &Client,
+    org: &str,
+    repository: &str,
+    page: Page,
+    out: &mut dyn Write,
+) -> Result<(), Error> {
+    let list = tag_page(client, org, repository, "", page).await?;
+    if list.tags.is_empty() {
+        return write(out, "No tags.\n");
+    }
+    let width = list
+        .tags
+        .iter()
+        .map(|t| t.tag.len())
+        .max()
+        .unwrap_or(0)
+        .max(3);
+    let mut text = format!(
+        "{:<width$}  {:<71}  {:>9}  CREATED\n",
+        "TAG", "DIGEST", "SIZE"
+    );
+    for t in &list.tags {
+        let _ = writeln!(
+            text,
+            "{:<width$}  {:<71}  {:>9}  {}",
+            t.tag,
+            t.digest.as_deref().unwrap_or("-"),
+            size(t.size),
+            t.created.as_deref().unwrap_or("-")
+        );
+    }
+    write(out, &text)?;
+    more(out, page, list.tags.len(), list.total)
+}
+
+/// Splits `<repo>@<digest|tag>` (also `<repo>:<tag>`).
+pub(crate) fn split_reference(text: &str) -> Result<(&str, &str), Error> {
+    let split = text
+        .rsplit_once('@')
+        .or_else(|| text.rsplit_once(':').filter(|(_, tag)| !tag.contains('/')));
+    match split {
+        Some((repo, reference)) if !repo.is_empty() && !reference.is_empty() => {
+            Ok((repo, reference))
+        }
+        _ => Err(Error::Usage(format!(
+            "{text:?}: use <repository>@<digest> or <repository>@<tag>"
+        ))),
+    }
+}
+
+/// The digest `reference` stands for: itself, or the manifest a tag points to.
+pub(crate) async fn resolve(
+    client: &Client,
+    org: &str,
+    repository: &str,
+    reference: &str,
+) -> Result<String, Error> {
+    if reference.starts_with("sha256:") {
+        return Ok(reference.to_owned());
+    }
+    let page = Page {
+        offset: 0,
+        limit: 100,
+    };
+    tag_page(client, org, repository, reference, page)
+        .await?
+        .tags
+        .into_iter()
+        .find(|t| t.tag == reference)
+        .and_then(|t| t.digest)
+        .ok_or_else(|| Error::Invalid(format!("{repository}: no tag {reference}")))
+}
+
+/// `opngw registry delete <repo>@<digest|tag>`: deletes the manifest and every tag pointing to it.
+pub(crate) async fn delete(
+    client: &Client,
+    org: &str,
+    repository: &str,
+    digest: &str,
+    out: &mut dyn Write,
+) -> Result<(), Error> {
+    client
+        .call::<()>(
+            Method::DELETE,
+            &format!(
+                "/organizations/{org}/registry/manifests?{}",
+                query(&[("repository", repository), ("digest", digest)])
+            ),
+            None::<&()>,
+        )
+        .await?;
+    write(
+        out,
+        &format!(
+            "Deleted {repository}@{digest} and every tag pointing to it; the space is freed by the \
+             registry's garbage collection.\n"
+        ),
+    )
 }
 
 #[cfg(test)]
@@ -431,7 +714,12 @@ mod tests {
             r#"{"auths":{"ghcr.io":{"auth":"eDp5"}},"psFormat":"table"}"#,
         )
         .unwrap();
-        store(&dir, "registry.example.com", "opngw_rt_x").unwrap();
+        let dirs = Dirs {
+            docker: dir.clone(),
+            opngw: dir.join("opngw"),
+        };
+        let target = Target::parse("registry.example.com").unwrap();
+        store(&dirs, &target, "opngw_rt_x").unwrap();
         let config = read_config(&dir).unwrap();
         assert_eq!(config["psFormat"], "table");
         assert_eq!(config["auths"]["ghcr.io"]["auth"], "eDp5");
@@ -449,11 +737,11 @@ mod tests {
             assert_eq!(mode & 0o777, 0o600);
         }
         assert_eq!(
-            stored(&dir, "registry.example.com").unwrap().as_deref(),
+            stored(&dirs, "registry.example.com").unwrap().as_deref(),
             Some("opngw_rt_x")
         );
-        erase(&dir, "registry.example.com").unwrap();
-        assert_eq!(stored(&dir, "registry.example.com").unwrap(), None);
+        erase(&dirs, "registry.example.com").unwrap();
+        assert_eq!(stored(&dirs, "registry.example.com").unwrap(), None);
         assert_eq!(
             read_config(&dir).unwrap()["auths"]["ghcr.io"]["auth"],
             "eDp5"
@@ -473,5 +761,79 @@ mod tests {
         );
         assert_eq!(helper(&config, "ghcr.io").as_deref(), Some("desktop"));
         assert_eq!(helper(&Map::new(), "ghcr.io"), None);
+    }
+
+    #[test]
+    fn setup_makes_opngw_the_helper_and_logins_go_to_its_configuration() {
+        let dir = std::env::temp_dir().join(format!("opngw-cli-setup-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("docker")).unwrap();
+        std::fs::write(
+            dir.join("docker/config.json"),
+            r#"{"credsStore":"desktop","credHelpers":{"gcr.io":"gcloud"}}"#,
+        )
+        .unwrap();
+        let dirs = Dirs {
+            docker: dir.join("docker"),
+            opngw: dir.join("opngw"),
+        };
+        let target = Target::parse("http://localhost:5080").unwrap();
+        let mut out = Vec::new();
+        setup(&target, &dirs, Some(&dir.join("bin")), &mut out).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("is not on your PATH"), "{text}");
+        let link = dir.join("bin").join(helper_name());
+        assert!(same_file(&link, &std::env::current_exe().unwrap()));
+        let config = read_config(&dirs.docker).unwrap();
+        assert_eq!(config["credsStore"], "desktop");
+        assert_eq!(config["credHelpers"]["gcr.io"], "gcloud");
+        assert_eq!(config["credHelpers"]["localhost:5080"], "opngw");
+        // Running it again keeps the link.
+        setup(&target, &dirs, Some(&dir.join("bin")), &mut Vec::new()).unwrap();
+
+        store(&dirs, &target, "opngw_rt_z").unwrap();
+        let profile = Profile::load(&dirs.opngw).unwrap();
+        assert_eq!(
+            profile.registries["localhost:5080"],
+            RegistryEntry {
+                url: "http://localhost:5080".into(),
+                token: Some("opngw_rt_z".into())
+            }
+        );
+        assert_eq!(
+            stored(&dirs, "localhost:5080").unwrap().as_deref(),
+            Some("opngw_rt_z")
+        );
+        erase(&dirs, "localhost:5080").unwrap();
+        assert_eq!(stored(&dirs, "localhost:5080").unwrap(), None);
+        // A foreign file is not replaced.
+        std::fs::remove_file(&link).unwrap();
+        std::fs::write(&link, "other").unwrap();
+        assert!(setup(&target, &dirs, Some(&dir.join("bin")), &mut Vec::new()).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn references_and_paths() {
+        assert_eq!(
+            split_reference("shop/api@sha256:abc").unwrap(),
+            ("shop/api", "sha256:abc")
+        );
+        assert_eq!(
+            split_reference("shop/api@1.0").unwrap(),
+            ("shop/api", "1.0")
+        );
+        assert_eq!(
+            split_reference("shop/api:1.0").unwrap(),
+            ("shop/api", "1.0")
+        );
+        assert!(split_reference("shop/api").is_err());
+        assert_eq!(repository_path("shop/api", Some("acme")), "shop/api");
+        assert_eq!(repository_path("acme/shop/api", Some("acme")), "shop/api");
+        assert_eq!(
+            repository_path("registry.example.com/acme/shop/api", Some("acme")),
+            "shop/api"
+        );
+        assert_eq!(repository_path("localhost:5080/acme/web", None), "acme/web");
     }
 }

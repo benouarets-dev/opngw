@@ -317,6 +317,9 @@ pub struct Apps {
     pub store: Arc<dyn AppLoginStore>,
     /// Pending sign-in codes.
     pub codes: Codes,
+    /// Pending device logins of the command line tool and the docker CLI (ADR-0089), shared by
+    /// the API and the registry listener.
+    pub devices: crate::cli_login::Devices,
     /// Push notifications.
     pub push: Arc<Push>,
 }
@@ -332,6 +335,7 @@ impl Apps {
             push: Arc::new(Push::new(push, Arc::clone(&store))?),
             store,
             codes: Codes::default(),
+            devices: crate::cli_login::Devices::default(),
         })
     }
 }

@@ -65,12 +65,12 @@ outside applications (ADR-0082). Applications have their own deployments, histor
 
 ## 5. GitOps and CLI
 
-Manage tenant configuration declaratively from Git using `opngw` (`opngw-cli`) and a scoped
-management token (`Settings → Security → API tokens`):
+Sign in to the `opngw` command line tool through the browser ([cli.md](cli.md)); pipelines use a
+scoped management token instead (`Settings → Security → API tokens`, `OPNGW_URL` and
+`OPNGW_TOKEN`):
 
 ```bash
-export OPNGW_URL="https://console.example.com"
-export OPNGW_TOKEN="opngw_pat_..."
+opngw login --server https://console.example.com
 
 opngw config export -o opngw.yaml
 opngw config apply -f opngw.yaml --dry-run
@@ -105,7 +105,8 @@ See [declarative-configuration.md](declarative-configuration.md).
 | [application-manifest.md](application-manifest.md) | Describing hosted applications in `opngw.yaml` and checking it with `opngw app validate` |
 | [deployments.md](deployments.md) | Secrets, deployments, rollback and routes of hosted applications |
 | [runners.md](runners.md) | Joining runner nodes and running hosted applications with `opngw-agent run` |
-| [registry.md](registry.md) | The organizations' image registry: `docker login`, `opngw registry login`, push, pull, deploy |
+| [cli.md](cli.md) | The `opngw` command line tool: browser login, tenants, management tokens in pipelines |
+| [registry.md](registry.md) | The organizations' image registry: browser sign-in with `opngw registry setup`, push, pull, deploy |
 | [log-export.md](log-export.md) | Exporting traffic and security logs to webhooks, syslog/TLS, and OTLP |
 | [saml.md](saml.md) | Configuring SAML 2.0 single sign-on for platform and tenant consoles |
 | [scim.md](scim.md) | Provisioning users and groups automatically with SCIM 2.0 |

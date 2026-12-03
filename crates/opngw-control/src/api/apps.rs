@@ -118,7 +118,7 @@ pub(super) fn public_routes() -> Router<AppStateRef> {
 }
 
 /// Paths that stay with browser sessions (with everything below them).
-const SESSION_ONLY: [&str; 10] = [
+const SESSION_ONLY: [&str; 11] = [
     "/me/tokens",
     "/me/passkeys",
     "/me/recovery-codes",
@@ -128,6 +128,7 @@ const SESSION_ONLY: [&str; 10] = [
     "/account",
     "/auth",
     "/registry/device",
+    "/device",
     "/token",
 ];
 
@@ -140,10 +141,10 @@ fn under(path: &str, prefix: &str) -> bool {
         .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
 }
 
-/// Paths an app session may use. On the tenant surface everything but the account's credentials
+/// Paths an app session (and a login of the command line tool, ADR-0089) may use. On the tenant surface everything but the account's credentials
 /// and sessions, the approval of other sign-ins, and the tenants' identity providers; on the
 /// platform surface only [`PLATFORM_REACHABLE`] and reading `/me`.
-fn reachable(surface: Surface, method: &Method, path: &str) -> bool {
+pub(super) fn reachable(surface: Surface, method: &Method, path: &str) -> bool {
     let path = path
         .strip_prefix("/api/v1")
         .or_else(|| path.strip_prefix("/api"))

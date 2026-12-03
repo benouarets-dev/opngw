@@ -9,6 +9,7 @@ mod github;
 mod hosting;
 pub(crate) use config::republish;
 mod cache;
+mod cli_login;
 pub(crate) mod config;
 mod databases;
 mod declarative;
@@ -328,6 +329,10 @@ impl FromRequestParts<AppStateRef> for Authed {
             if bearer.starts_with(apps::PREFIX) {
                 return apps::authenticate(state, &parts.method, parts.uri.path(), bearer).await;
             }
+            if bearer.starts_with(crate::cli_login::PREFIX) {
+                let path = parts.uri.path();
+                return cli_login::authenticate(state, &parts.method, path, bearer).await;
+            }
             return tokens::authenticate(state, parts.uri.path(), bearer).await;
         }
         let secret = parts
@@ -545,6 +550,8 @@ async fn require_api_version(request: Request, next: Next) -> Response {
         registry::info, registry::repositories, registry::tags, registry::delete_manifest,
         registry::device, registry::approve, registry::deny, registry::logins,
         registry::revoke_login,
+        cli_login::start, cli_login::token, cli_login::revoke, cli_login::device,
+        cli_login::approve, cli_login::deny,
         apps::authorize, apps::token, apps::list, apps::revoke, apps::sign_out, apps::set_push,
         apps::clear_push, updates::status, updates::set_channel, updates::request,
         updates::check,
@@ -1139,6 +1146,7 @@ pub fn router(state: AppStateRef) -> Router {
         api = api
             .route("/organizations", get(organizations::list))
             .merge(registry::routes())
+            .merge(cli_login::routes())
             .merge(apps::routes());
     }
     let mut router = Router::new()
@@ -1165,6 +1173,8 @@ pub fn router(state: AppStateRef) -> Router {
         router = router.merge(github::webhook_router());
         // Optional unauthenticated self-hosted developer portal pages.
         router = router.merge(portal::public_router());
+        // The command line tool's device login: no credential, no `Origin` (ADR-0089).
+        router = router.merge(Router::new().nest("/api/v1", cli_login::public_routes()));
     }
     // The app redeems its sign-in code without a credential and without an `Origin`, on the surface
     // whose console approved it (ADR-0078).

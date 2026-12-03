@@ -1,8 +1,18 @@
-//! opngw command-line tool (PLAN §3.1): declarative configuration of a tenant (ADR-0033) with a
-//! management token (ADR-0034).
+//! opngw command-line tool (PLAN §3.1, ADR-0089): one developer CLI. People sign in through the
+//! browser (`opngw login`); pipelines use a management token (ADR-0034, `OPNGW_TOKEN`), which wins
+//! over the stored login.
 //!
 //! ```text
-//! export OPNGW_URL=https://api.example.com OPNGW_TOKEN=opngw_pat_…
+//! opngw login --server https://console.example.com
+//! opngw whoami
+//! opngw switch --tenant acme/staging
+//! opngw registry setup registry.example.com     # docker push signs in through the browser
+//! opngw registry repos
+//! opngw registry tags shop/api
+//! opngw registry delete shop/api@sha256:…
+//! opngw logout
+//!
+//! export OPNGW_URL=https://console.example.com OPNGW_TOKEN=opngw_pat_…   # pipelines
 //! opngw config export -o opngw.yaml
 //! opngw config apply -f opngw.yaml --dry-run
 //! opngw config apply -f opngw.yaml --deploy
@@ -18,11 +28,15 @@
 
 mod app;
 pub mod client;
+pub mod credential_helper;
+mod device;
+mod login;
 pub mod node;
+mod profile;
 mod registry;
 
 use std::ffi::OsString;
-use std::io::Write;
+use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
 
 use clap::{Parser, Subcommand};
@@ -61,37 +75,75 @@ pub enum Error {
 #[derive(Debug, Parser)]
 #[command(name = "opngw", version = opngw_core::VERSION, about = "opngw command-line tool")]
 struct Cli {
-    /// Management API of the installation, e.g. `https://api.example.com`.
+    /// Address of the installation (console or management API), e.g.
+    /// `https://console.example.com`; with `OPNGW_TOKEN` in pipelines.
     #[arg(long, env = "OPNGW_URL", global = true)]
     url: Option<String>,
-    /// Management token (`opngw_pat_…`); prefer the environment variable.
+    /// Management token (`opngw_pat_…`) for pipelines; wins over `opngw login`. Prefer the
+    /// environment variable.
     #[arg(long, env = "OPNGW_TOKEN", hide_env_values = true, global = true)]
     token: Option<String>,
+    /// Tenant to act on (id, slug or `<organization>/<tenant>`) instead of the one chosen with
+    /// `opngw switch`.
+    #[arg(long, env = "OPNGW_TENANT", global = true)]
+    tenant: Option<String>,
     /// Additional CA certificates (PEM) for the server certificate.
     #[arg(long, env = "OPNGW_CA_FILE", global = true)]
     ca_file: Option<String>,
+    /// Directory of opngw's own configuration (default `~/.config/opngw`).
+    #[arg(long, env = "OPNGW_CONFIG_DIR", global = true, hide = true)]
+    config_dir: Option<PathBuf>,
     #[command(subcommand)]
     command: Command,
 }
 
 #[derive(Debug, Subcommand)]
 enum Command {
-    /// Declarative configuration of the token's tenant.
+    /// Sign in through the browser: confirm a code in the console; the login is remembered.
+    Login {
+        /// Address of the console, e.g. `https://console.example.com` (remembered).
+        #[arg(long)]
+        server: Option<String>,
+        /// Only print the address to open.
+        #[arg(long)]
+        no_browser: bool,
+    },
+    /// End the login and forget it.
+    Logout,
+    /// Show who is signed in and the organization and tenant commands act on.
+    Whoami,
+    /// Choose the organization and tenant commands act on: `--tenant <id|slug>`, or from a list.
+    Switch,
+    /// Declarative configuration of the tenant.
     #[command(subcommand)]
     Config(ConfigCommand),
-    /// Audit log of the token's tenant: export and offline verification.
+    /// Audit log of the tenant: export and offline verification.
     #[command(subcommand)]
     Audit(AuditCommand),
     /// Applications hosted on opngw (PLAN §6.9).
     #[command(subcommand)]
     App(AppCommand),
-    /// Image registry of the organizations: sign the docker CLI in and out (ADR-0077).
+    /// Image registry of the organization (ADR-0077): docker sign-in, repositories and tags.
     #[command(subcommand)]
     Registry(RegistryCommand),
 }
 
 #[derive(Debug, Subcommand)]
 enum RegistryCommand {
+    /// Make opngw the docker CLI's credential helper for a registry: `docker push` and
+    /// `docker pull` then sign in through the browser on first use.
+    Setup {
+        /// Registry host, e.g. `registry.example.com`.
+        #[arg(env = "OPNGW_REGISTRY_HOST")]
+        host: String,
+        /// Directory for the `docker-credential-opngw` link (default: next to opngw, else
+        /// `~/.local/bin`).
+        #[arg(long)]
+        bin_dir: Option<PathBuf>,
+        /// Configuration directory of the docker CLI (default `~/.docker`).
+        #[arg(long, env = "DOCKER_CONFIG")]
+        docker_config: Option<PathBuf>,
+    },
     /// Sign the docker CLI in with a login confirmed in the browser; only a revocable refresh
     /// token is kept (in the docker credential helper, else `~/.docker/config.json`).
     Login {
@@ -113,6 +165,33 @@ enum RegistryCommand {
         /// Configuration directory of the docker CLI (default `~/.docker`).
         #[arg(long, env = "DOCKER_CONFIG")]
         docker_config: Option<PathBuf>,
+    },
+    /// Repositories of the organization.
+    Repos {
+        /// Part of the path.
+        #[arg(long, short = 'q', default_value = "")]
+        search: String,
+        #[arg(long, default_value_t = 0)]
+        offset: i64,
+        #[arg(long, default_value_t = 50)]
+        limit: i64,
+    },
+    /// Tags of a repository with digest, size and creation time.
+    Tags {
+        /// Repository below the organization, e.g. `shop/api`.
+        repository: String,
+        #[arg(long, default_value_t = 0)]
+        offset: i64,
+        #[arg(long, default_value_t = 50)]
+        limit: i64,
+    },
+    /// Delete a manifest (and every tag pointing to it): `<repository>@<digest|tag>`.
+    Delete {
+        /// E.g. `shop/api@sha256:…` or `shop/api@1.0`.
+        reference: String,
+        /// Do not ask.
+        #[arg(long, short)]
+        yes: bool,
     },
 }
 
@@ -283,11 +362,6 @@ struct Revision {
     revision: i64,
 }
 
-#[derive(Debug, Deserialize)]
-struct TokenInfo {
-    tenant_id: String,
-}
-
 /// The command line definition (checks of documented commands).
 #[must_use]
 pub fn command() -> clap::Command {
@@ -311,45 +385,32 @@ where
     if let Command::App(AppCommand::Validate { file }) = &cli.command {
         return validate_manifest(file, out);
     }
-    if let Command::Registry(command) = cli.command {
-        let ca_file = cli.ca_file.as_deref();
-        return match command {
-            RegistryCommand::Login {
-                host,
-                no_browser,
-                docker_config,
-            } => {
-                let dir = registry::docker_dir(docker_config)?;
-                registry::login(
-                    &registry::Target::parse(&host)?,
-                    !no_browser,
-                    &dir,
-                    ca_file,
-                    out,
-                )
-                .await
-            }
-            RegistryCommand::Logout {
-                host,
-                docker_config,
-            } => {
-                let dir = registry::docker_dir(docker_config)?;
-                registry::logout(&registry::Target::parse(&host)?, &dir, ca_file, out).await
-            }
-        };
-    }
-    let url = cli
-        .url
-        .ok_or_else(|| Error::Usage("set OPNGW_URL or --url".into()))?;
-    let token = cli
-        .token
-        .ok_or_else(|| Error::Usage("set OPNGW_TOKEN (a management token)".into()))?;
-    let client = Client::new(&url, &token, cli.ca_file.as_deref())?;
-    let tenant = client
-        .call::<TokenInfo>(Method::GET, "/token", None::<&()>)
-        .await?
-        .tenant_id;
+    let dir = profile::dir(cli.config_dir.as_deref())?;
+    let options = login::Options {
+        url: cli.url,
+        token: cli.token,
+        tenant: cli.tenant,
+        ca_file: cli.ca_file,
+    };
     let command = match cli.command {
+        Command::Login { server, no_browser } => {
+            return login::login(&options, server.as_deref(), !no_browser, &dir, out).await;
+        }
+        Command::Logout => return login::logout(&options, &dir, out).await,
+        Command::Whoami => return login::whoami(&options, &dir, out).await,
+        Command::Switch => {
+            let stdin = std::io::stdin();
+            if options.tenant.is_none() && !stdin.is_terminal() {
+                return Err(Error::Usage("pass --tenant <id|slug>".into()));
+            }
+            return login::switch(&options, &dir, &mut stdin.lock(), out).await;
+        }
+        Command::Registry(command) => return run_registry(command, &options, &dir, out).await,
+        other => other,
+    };
+    let connection = login::connect(&options, &dir).await?;
+    let (client, tenant) = (connection.client, connection.tenant);
+    let command = match command {
         Command::Config(command) => command,
         Command::Audit(AuditCommand::Export { output }) => {
             let lines = client
@@ -358,9 +419,7 @@ where
             return save(output.as_deref(), &lines, out);
         }
         Command::App(command) => return app::run(&client, &tenant, command, out).await,
-        Command::Audit(AuditCommand::Verify { .. }) | Command::Registry(_) => {
-            unreachable!("handled above")
-        }
+        _ => unreachable!("handled above"),
     };
     let path = format!("/tenants/{tenant}/config");
     match command {
@@ -387,6 +446,153 @@ where
         }
     }
     Ok(())
+}
+
+async fn run_registry(
+    command: RegistryCommand,
+    options: &login::Options,
+    dir: &Path,
+    out: &mut dyn Write,
+) -> Result<(), Error> {
+    let ca_file = options.ca_file.as_deref();
+    let dirs = |docker_config: Option<PathBuf>| -> Result<registry::Dirs, Error> {
+        Ok(registry::Dirs {
+            docker: registry::docker_dir(docker_config)?,
+            opngw: dir.to_owned(),
+        })
+    };
+    match command {
+        RegistryCommand::Setup {
+            host,
+            bin_dir,
+            docker_config,
+        } => registry::setup(
+            &registry::Target::parse(&host)?,
+            &dirs(docker_config)?,
+            bin_dir.as_deref(),
+            out,
+        ),
+        RegistryCommand::Login {
+            host,
+            no_browser,
+            docker_config,
+        } => {
+            registry::login(
+                &registry::Target::parse(&host)?,
+                !no_browser,
+                &dirs(docker_config)?,
+                ca_file,
+                out,
+            )
+            .await
+        }
+        RegistryCommand::Logout {
+            host,
+            docker_config,
+        } => {
+            registry::logout(
+                &registry::Target::parse(&host)?,
+                &dirs(docker_config)?,
+                ca_file,
+                out,
+            )
+            .await
+        }
+        RegistryCommand::Repos {
+            search,
+            offset,
+            limit,
+        } => {
+            let (connection, org) = organization(options, dir).await?;
+            let page = registry::Page { offset, limit };
+            registry::repos(&connection.client, &org, &search, page, out).await
+        }
+        RegistryCommand::Tags {
+            repository,
+            offset,
+            limit,
+        } => {
+            let (connection, org) = organization(options, dir).await?;
+            let path =
+                registry::repository_path(&repository, connection.organization_slug.as_deref());
+            let page = registry::Page { offset, limit };
+            registry::tags(&connection.client, &org, &path, page, out).await
+        }
+        RegistryCommand::Delete { reference, yes } => {
+            let (connection, org) = organization(options, dir).await?;
+            let (repository, reference) = registry::split_reference(&reference)?;
+            let path =
+                registry::repository_path(repository, connection.organization_slug.as_deref());
+            let digest = registry::resolve(&connection.client, &org, &path, reference).await?;
+            if !yes {
+                let stdin = std::io::stdin();
+                if !stdin.is_terminal() {
+                    return Err(Error::Usage("pass --yes to delete without asking".into()));
+                }
+                write(
+                    out,
+                    &format!("Delete {path}@{digest} and every tag pointing to it? [y/N] "),
+                )?;
+                let _ = out.flush();
+                let mut line = String::new();
+                stdin
+                    .read_line(&mut line)
+                    .map_err(|e| Error::Io("standard input".into(), e))?;
+                if !matches!(line.trim(), "y" | "Y" | "yes") {
+                    return write(out, "Nothing deleted.\n");
+                }
+            }
+            registry::delete(&connection.client, &org, &path, &digest, out).await
+        }
+    }
+}
+
+/// The connection and the id of the tenant's organization.
+async fn organization(
+    options: &login::Options,
+    dir: &Path,
+) -> Result<(login::Connection, String), Error> {
+    let connection = login::connect(options, dir).await?;
+    let org = connection.organization.clone().ok_or_else(|| {
+        Error::Usage("the tenant's organization is unknown; run `opngw switch`".into())
+    })?;
+    Ok((connection, org))
+}
+
+/// Runs `docker-credential-opngw <action>` (the docker CLI's credential helper protocol): input
+/// from standard input, the answer (or the error) on standard output.
+///
+/// # Errors
+///
+/// Returns why the action failed; the caller prints it on standard output, where the docker CLI
+/// reads it.
+pub async fn credential_helper<I, T>(args: I, out: &mut dyn Write) -> Result<(), Error>
+where
+    I: IntoIterator<Item = T>,
+    T: Into<OsString> + Clone,
+{
+    let args: Vec<OsString> = args.into_iter().map(Into::into).collect();
+    let action = args
+        .get(1)
+        .and_then(|a| a.to_str())
+        .ok_or_else(|| Error::Usage("usage: docker-credential-opngw get|store|erase|list".into()))?
+        .to_owned();
+    let dir = profile::dir(
+        std::env::var_os("OPNGW_CONFIG_DIR")
+            .map(PathBuf::from)
+            .as_deref(),
+    )?;
+    let ca_file = std::env::var("OPNGW_CA_FILE").ok();
+    let mut terminal = credential_helper::terminal();
+    credential_helper::run(
+        &action,
+        &dir,
+        ca_file.as_deref(),
+        &mut std::io::stdin().lock(),
+        out,
+        terminal.as_mut().map(|t| t as &mut dyn Write),
+    )
+    .await
 }
 
 /// Writes `text` to `file`, or to `out` without one.
