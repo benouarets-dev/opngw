@@ -199,7 +199,7 @@ main() {
   server="${OPNGW_SERVER:-$DEFAULT_SERVER}"
   server="${server%/}"
   if [ -z "$server" ]; then
-    say "Next: opngw login --server https://console.example.com"
+    say "Next: opngw login   (self-hosted: opngw login --server https://<your-console>)"
   elif remember_server "$server"; then
     say "Remembered $server in $(config_dir)/config.json"
     say "Next: opngw login"
