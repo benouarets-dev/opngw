@@ -157,11 +157,11 @@ nothing between calls, as in Cloudflare Workflows.
   24 h), `retry` (the step `name` threw: `error`, and the step's own `retries: { limit, delay,
   backoff }` if it set one), `complete` (`output`) or `fail` (a `NonRetryableError`: `error`).
 - **Retries and backoff.** A failed step is retried up to its limit (the step's own, else
-  `workflow.retries`, default 3) after `delay` (default 10 s) growing by `backoff`: `constant`,
-  `linear` or `exponential` (default; capped at 1 hour). The attempt count is the engine's, so a
-  crash in the middle of a step counts as well. A failed call (timeout, unreachable runner,
-  status other than 200, an answer that does not parse) is retried the same way for the instance;
-  after the limit the instance is `errored`.
+  `workflow.retries`, default 3) after `delay` (default 10 s, at least 1 s, §8) growing by
+  `backoff`: `constant`, `linear` or `exponential` (default; capped at 1 hour). The attempt
+  count is the engine's, so a crash in the middle of a step counts as well. A failed call
+  (timeout, unreachable runner, status other than 200, an answer that does not parse) is retried
+  the same way for the instance; after the limit the instance is `errored`.
 - **Sleeps and events cost nothing:** while an instance sleeps or waits, nothing of it runs; the
   engine wakes it at `next_at` or when its event arrives (`steps[name].output` is the event's
   payload; a timeout is `steps[name].error = "timeout"`, which the SDK throws).
@@ -259,6 +259,50 @@ far; added without changing the engine's model:
   each fires (computed from the expression, UTC, up to eight years ahead; `null` for an
   expression that never fires such as `0 0 30 2 *`) and its newest recorded fire. The
   application-wide `GET …/applications/{id}/triggers` stays the list of fires.
+
+### 8. Limits the engine enforces (addendum, 2026-12-04)
+
+Found on the dev host: a component that answered `retry` again for a step whose retries were used
+up (instead of throwing the recorded error) was queued again at once, each time: 5,628 calls in
+4 minutes, and the instance never ended. The engine trusted the component to stop. Now the control
+plane is the authority on retries and calls; a component — or an SDK with a bug — can never make it
+loop:
+
+- **The engine counts the attempts.** `workflow_steps.attempts` is the engine's count; an answer
+  only says that the step threw and what its `retries` are. The limit is the step's own
+  `retries.limit`, else `workflow.retries` (default 3, 0–10), and never more than **100**
+  (`MAX_STEP_RETRIES`), whatever the step asks for: a step has at most 1 + limit attempts.
+- **A failed step after its last attempt** is recorded as failed for good with its error, and the
+  next call follows at once so that the SDK throws the error at the step's place (unchanged: the
+  workflow may catch it and go on, or the run ends with `fail`). That call is the only thing that
+  follows a failed step at once.
+- **`retry` for a step that failed for good ends the instance**: `errored` with the error
+  `retries_exhausted: step "<name>" failed for good after <n> attempts and was answered with retry
+  again: <error>`, whatever limit the answer carries. The retry of an errored instance (§7) runs
+  the step again with fresh attempts. A `retry` for a step that finished is a protocol error and
+  ends the instance as well.
+- **A retry is never immediate.** The delay is the step's `delay_ms` (default 10 s) grown by its
+  `backoff`, at least **1 s** (`MIN_RETRY_DELAY`; a delay of 0, or below a second, becomes 1 s, and
+  backoffs grow from there: exponential 1 s, 2 s, 4 s, …) and at most 1 hour. Failed calls keep
+  their 10 s exponential backoff. A `continue` that finished no step made no progress: the next
+  call waits 1 s instead of following at once (the SDKs never answer it, they always finish a
+  step before they answer `continue`).
+- **At most 10,000 calls per instance** (`MAX_INSTANCE_CALLS`): `workflow_instances.calls`
+  (migration 0131) counts every call; an instance that was called 10,000 times ends `errored` with
+  `invocation_limit: the instance was called 10000 times, …` instead of an 10,001st call. Ordinary
+  workflows stay far below it (1024 steps that all use up the default 3 retries need about
+  5,100 calls, plus one per sleep or wait). Restart and retry start the count again (the "fresh call budget"
+  of §7). The instance API shows `calls`.
+- **History** (§7): a `retrying` entry names the step and carries `attempts`, `limit` and the
+  chosen `delay_ms` next to `next_at` and `error`; the `errored` entry of a limit carries `code`
+  (`retries_exhausted` with the step and `attempts`, `invocation_limit` with `calls` and `limit`).
+- The limits are constants, not settings: they bound mistakes, not workloads. Should a real
+  workflow need more calls, the limit becomes a `workflow:` setting with this as its ceiling.
+
+The TypeScript and Go SDKs (`@opngw/sdk` `runWorkflow`, Go `RunWorkflow`) answer `retry` only for
+a step that threw in the same call; a recorded error is thrown at the step's place
+(`WorkflowStepError` / `*StepError`) and never retried, and an error out of `run` answers `fail`.
+Their local test engines follow the same limits.
 
 ## Consequences
 
