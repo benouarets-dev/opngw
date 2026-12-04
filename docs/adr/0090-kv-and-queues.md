@@ -260,6 +260,25 @@ Below `/api/v1/tenants/{tenant}/applications/{id}/environments/{env}`; reading n
   0092).
 - **0094:** `queue_deliveries`.
 
+### Verified on a real Docker host
+
+`scripts/e2e-devhost.sh` step `kvq` (2026-12-04; the dev host of ADR-0083: Docker 29 on Debian
+13, x86_64, 2 CPUs, 2 GB; control 370f5a2, agent 22efbb9 reporting 0.1.5):
+
+- **Container, bindings RPC in a real environment network** (`sdk`, Python standard library):
+  KV put with metadata and expiration, get, list by prefix, delete, then `404 key_not_found`;
+  queue send of two messages (JSON and text), pull, ack (`{"acked": 2}`).
+- **Isolate `jobs`** (workerd, the SDK's bindings module): `env.config` put/getWithMetadata/
+  list/delete; `env.jobs.sendBatch` of three messages from its fetch handler; its own `queue()`
+  handler consumed them and wrote them to KV: all three seen **3.0 s** after the send (the 2 s
+  pass plus `max_wait: 1s`).
+- **Consumer woken on demand:** after the environment had slept (scale to zero, idle 1 m), three
+  messages sent through the management API woke it (`cold_starts` 0 → 1, 3 ms with the warm
+  isolate host) and were delivered and acknowledged **3.0 s** after the send; the queue was empty
+  afterwards and both batches were recorded (3 messages, 3 acknowledged, status 200, 12–23 ms).
+- The whole run (with the earlier steps and the cold starts) stayed green; the host used 363 MiB
+  of 2 GiB afterwards, the bindings proxy 7 MiB, the control plane 41 MiB.
+
 ## Consequences
 
 - Configuration, sessions and background jobs need no extra service: a namespace or a queue costs

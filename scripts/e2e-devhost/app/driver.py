@@ -7,6 +7,8 @@
                                 `edge`, deployments
   driver.py sdk                 bindings checks through the gateway (GET /sdk) and isolation probes
   driver.py isolate             `edge`: routed through the gateway, env.db and env.files
+  driver.py kvq                 `jobs` (isolate, ADR-0090): env.config (KV) and env.jobs (queue);
+                                messages sent while it sleeps wake it and are consumed
   driver.py coldstart <app> <runs>  waits for the app to sleep, times the held request, repeats
 
 State (credential key, session) lives in E2E_STATE (a file in a volume the script removes).
@@ -167,14 +169,20 @@ def tenant_api(state, method, path, body=None, expect=(200, 201, 202, 204)):
 
 
 def gateway_get(host, path, timeout=60):
-    """HTTPS request to the gateway's public port (self-signed default certificate, SNI = host)."""
+    """HTTPS GET to the gateway's public port (self-signed default certificate, SNI = host)."""
+    return gateway_request(host, "GET", path, timeout)
+
+
+def gateway_request(host, method, path, timeout=60):
+    """HTTPS request without a body to the gateway's public port."""
     ctx = ssl.create_default_context()
     ctx.check_hostname = False
     ctx.verify_mode = ssl.CERT_NONE
     started = time.monotonic()
     with socket.create_connection((PUBLIC, 443), timeout=timeout) as sock:
         with ctx.wrap_socket(sock, server_hostname=host) as tls:
-            tls.sendall(f"GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n".encode())
+            tls.sendall(f"{method} {path} HTTP/1.1\r\nHost: {host}\r\nContent-Length: 0\r\n"
+                        f"Connection: close\r\n\r\n".encode())
             chunks = []
             while True:
                 chunk = tls.recv(65536)
@@ -285,6 +293,8 @@ resources:
   cache: {{ kind: sqlite }}
   files: {{ kind: bucket }}
   db: {{ kind: postgres, database: e2edb }}
+  config: {{ kind: kv }}
+  outbox: {{ kind: queue }}
 components:
   web:
     kind: application
@@ -309,6 +319,25 @@ components:
     isolate: {{ main: index.js, compatibility_date: 2026-11-01 }}
     routes:
       - {{ host: edge.{DOMAIN}, access: {{ public: true }} }}
+environments:
+  production:
+    scale_to_zero: {{ idle: {idle} }}
+""",
+        "jobs": f"""version: 1
+name: jobs
+resources:
+  config: {{ kind: kv }}
+  jobs: {{ kind: queue }}
+components:
+  web:
+    kind: isolate
+    image: {bundle}
+    isolate: {{ main: index.js, compatibility_date: 2026-11-01 }}
+    routes:
+      - {{ host: jobs.{DOMAIN}, access: {{ public: true }} }}
+    triggers:
+      queues:
+        - {{ queue: jobs, batch_size: 5, max_wait: 1s }}
 environments:
   production:
     scale_to_zero: {{ idle: {idle} }}
@@ -382,6 +411,66 @@ def isolate():
     return result
 
 
+def delivered(state, run, count, limit=120):
+    """Waits until the consumer recorded `count` messages of `run` in the KV namespace."""
+    app = state["apps"]["jobs"]
+    base = f"/tenants/{state['tenant']}/applications/{app}/environments/production"
+    started = time.time()
+    keys = []
+    while time.time() - started < limit:
+        page = tenant_api(state, "GET", f"{base}/kv/config/keys?prefix=delivered/{run}/&api-version=1")
+        keys = [k["name"] for k in page.get("keys", [])]
+        if len(keys) >= count:
+            break
+        time.sleep(0.5)
+    return {"keys": len(keys), "seconds": round(time.time() - started, 2)}
+
+
+def kvq():
+    """KV and queues (ADR-0090) in the isolate `jobs`: KV through env, a producer in the isolate,
+    and messages sent through the management API while the environment sleeps, which wake it."""
+    state = load_state()
+    host = f"jobs.{DOMAIN}"
+    app = state["apps"]["jobs"]
+    base = f"/tenants/{state['tenant']}/applications/{app}/environments/production"
+    result = {"routed": wait_routed(host)}
+    status, body, _ = gateway_get(host, "/kv")
+    result["kv"] = json.loads(body) if status == 200 else {"ok": False, "status": status}
+    # Producer in the isolate: sendBatch through the bindings proxy's socket.
+    run = f"awake-{int(time.time())}"
+    status, body, _ = gateway_request(host, "POST", f"/send?run={run}&n=3")
+    result["send"] = status
+    result["awake"] = delivered(state, run, 3)
+    # Consumer on demand: wait until the environment sleeps, send through the API, it wakes.
+    started_wait = time.time()
+    while scale(state, "jobs")["state"] != "idle":
+        if time.time() - started_wait > 600:
+            result["ok"] = False
+            result["error"] = "jobs never went idle"
+            return result
+        time.sleep(2)
+    result["idle_wait_s"] = round(time.time() - started_wait, 1)
+    before = scale(state, "jobs")
+    run = f"asleep-{int(time.time())}"
+    for n in (1, 2, 3):
+        tenant_api(state, "POST", f"{base}/queues/jobs/messages?api-version=1",
+                   {"body": {"run": run, "n": n}})
+    result["asleep"] = delivered(state, run, 3)
+    result["scale_before"] = {k: before.get(k) for k in ("state", "cold_starts")}
+    after = scale(state, "jobs")
+    result["scale_after"] = {k: after.get(k) for k in ("state", "cold_starts", "last_cold_start_ms")}
+    queues = tenant_api(state, "GET", f"{base}/queues?api-version=1")
+    result["queues"] = queues.get("queues")
+    deliveries = tenant_api(state, "GET", f"{base}/queues/jobs/deliveries?api-version=1")
+    result["deliveries"] = deliveries.get("deliveries", [])[:5]
+    jobs = next((q for q in queues.get("queues", []) if q["name"] == "jobs"), {})
+    result["ok"] = (result["kv"].get("ok") is True and result["send"] == 200
+                    and result["awake"]["keys"] == 3 and result["asleep"]["keys"] == 3
+                    and jobs.get("total") == 0
+                    and all(d.get("error") is None for d in result["deliveries"]))
+    return result
+
+
 def coldstart(name, runs):
     """Each run: wait until the app is idle, then time one request through the gateway."""
     state = load_state()
@@ -432,6 +521,8 @@ if __name__ == "__main__":
         out = sdk()
     elif step == "isolate":
         out = isolate()
+    elif step == "kvq":
+        out = kvq()
     elif step == "coldstart":
         out = coldstart(sys.argv[2], int(sys.argv[3]) if len(sys.argv) > 3 else 10)
     else:

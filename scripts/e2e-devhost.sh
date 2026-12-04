@@ -16,7 +16,10 @@
 #     the bindings of the sleeping-and-woken `sdk` application are checked again;
 #   - isolates: `edge` (kind: isolate, scripts/e2e-devhost/isolate) is deployed into a workerd host,
 #     routed through the gateway, uses env.db (D1-like) and env.files (R2-like) through the bindings
-#     proxy's socket, and sleeps and wakes like `hello` (timed E2E_RUNS times as well).
+#     proxy's socket, and sleeps and wakes like `hello` (timed E2E_RUNS times as well);
+#   - KV and queues (ADR-0090): `sdk` uses a KV namespace and a queue through the RPC; the isolate
+#     `jobs` uses env.config and env.jobs, consumes its queue, and is woken from sleep by messages
+#     sent through the management API (step kvq).
 #
 # Nothing is compiled on the Docker host: x86_64 Linux binaries are cross-compiled here with
 # cargo-zigbuild (brew install zig; cargo install cargo-zigbuild; rustup target add
@@ -30,7 +33,7 @@
 #   E2E_HOST=opngw-dev scripts/e2e-devhost.sh            # everything, then clean up
 #   E2E_HOST=opngw-dev E2E_KEEP=1 scripts/e2e-devhost.sh # leave the installation running
 #   E2E_HOST=opngw-dev scripts/e2e-devhost.sh down       # clean up a kept installation
-#   steps: build prepare images up test coldstart down (default: all of them in this order);
+#   steps: build prepare images up test kvq coldstart down (default: all of them in this order);
 #   `reset` removes the installation but keeps the images (then `up test` again)
 #
 # Settings (environment):
@@ -215,6 +218,13 @@ step_test() {
   printf '%s' "$out" | tee "$results/ports.txt"
 }
 
+step_kvq() {
+  mkdir -p "$results"
+  say "KV and queues: isolate jobs, producer awake, consumer woken from sleep"
+  driver kvq | tail -n 1 | tee "$results/kvq.json"
+  jq -e .ok "$results/kvq.json" >/dev/null || { compose logs --tail 80 runner control >&2; exit 1; }
+}
+
 step_coldstart() {
   mkdir -p "$results"
   local app
@@ -271,13 +281,13 @@ step_down() {
 
 steps=("$@")
 if [[ ${#steps[@]} -eq 0 ]]; then
-  steps=(build prepare images up test coldstart)
+  steps=(build prepare images up test kvq coldstart)
   # A full run cleans up after itself, also when a step fails (E2E_KEEP=1 keeps everything).
   if [[ "${E2E_KEEP:-0}" != 1 ]]; then trap step_down EXIT; fi
 fi
 for s in "${steps[@]}"; do
   case "$s" in
-    build | prepare | images | up | test | coldstart | reset | down) "step_$s" ;;
+    build | prepare | images | up | test | kvq | coldstart | reset | down) "step_$s" ;;
     *) echo "unknown step: $s" >&2; exit 1 ;;
   esac
 done

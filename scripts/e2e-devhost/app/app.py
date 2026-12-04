@@ -2,7 +2,8 @@
 
   GET /            -> {"boot": <start time>, "pid": ...}            (hello, cold starts)
   GET /sdk         -> SDK RPC v1 against SQLite and the bucket, PostgreSQL through the pooling
-                      proxy (ADR-0083); {"ok": bool, "checks": {...}}
+                      proxy (ADR-0083), a KV namespace and a queue (ADR-0090);
+                      {"ok": bool, "checks": {...}}
   GET /probe?t=host:port,...  -> TCP connect results from inside the environment's network
 
 Standard library only, except pg8000 (pure Python PostgreSQL driver with SCRAM-SHA-256).
@@ -88,6 +89,45 @@ def check_bucket(name):
     return out
 
 
+def check_kv(name):
+    out = {}
+    key = urllib.parse.quote(f"e2e/{time.time()}/k ä", safe="")
+    meta = urllib.parse.quote(json.dumps({"run": "e2e"}), safe="")
+    status, _, _ = rpc("PUT", f"/v1/kv/{name}/values/{key}?expiration_ttl=3600", b"\x00value",
+                       {"x-opngw-kv-metadata": meta})
+    out["put"] = status
+    status, headers, body = rpc("GET", f"/v1/kv/{name}/values/{key}")
+    lower = {k.lower(): v for k, v in headers.items()}
+    out["get"] = [status, body == b"\x00value", urllib.parse.unquote(lower.get("x-opngw-kv-metadata", ""))]
+    status, _, body = rpc("GET", f"/v1/kv/{name}/keys?prefix=e2e/&limit=1000")
+    out["list"] = [status, len(json.loads(body).get("keys", [])) if status == 200 else body.decode(errors="replace")]
+    status, _, _ = rpc("DELETE", f"/v1/kv/{name}/values/{key}")
+    out["delete"] = status
+    status, headers, _ = rpc("GET", f"/v1/kv/{name}/values/{key}")
+    out["after_delete"] = [status, {k.lower(): v for k, v in headers.items()}.get("x-opngw-error")]
+    out["ok"] = (out["put"] == 204 and out["get"][:2] == [200, True] and '"e2e"' in out["get"][2]
+                 and out["list"][0] == 200 and out["list"][1] >= 1 and out["delete"] == 204
+                 and out["after_delete"] == [404, "key_not_found"])
+    return out
+
+
+def check_queue(name):
+    out = {}
+    run = str(time.time())
+    status, _, body = rpc("POST", f"/v1/queue/{name}/messages", {"messages": [
+        {"body": {"run": run, "n": 1}}, {"body": "zwei", "content_type": "text"}]})
+    out["send"] = [status, len(json.loads(body).get("ids", [])) if status == 200 else body.decode(errors="replace")]
+    status, _, body = rpc("POST", f"/v1/queue/{name}/pull", {"batch_size": 100})
+    pulled = json.loads(body).get("messages", []) if status == 200 else []
+    mine = [m for m in pulled if m["body"] == "zwei" or (isinstance(m["body"], dict) and m["body"].get("run") == run)]
+    out["pull"] = [status, len(mine)]
+    status, _, body = rpc("POST", f"/v1/queue/{name}/ack", {"acks": [m["lease_id"] for m in pulled]})
+    out["ack"] = [status, json.loads(body) if status == 200 else body.decode(errors="replace")]
+    out["ok"] = (out["send"] == [200, 2] and out["pull"][0] == 200 and out["pull"][1] >= 2
+                 and out["ack"][0] == 200)
+    return out
+
+
 def check_postgres(name):
     import pg8000.native as pg
 
@@ -149,7 +189,8 @@ def sdk():
     listed = json.loads(body) if status == 200 else {}
     checks["bindings"] = {"status": status, "names": sorted(listed.get("bindings", {})),
                           "env": sorted(json.loads(os.environ.get("OPNGW_BINDINGS", "{}")))}
-    for name, fn in (("cache", check_sqlite), ("files", check_bucket), ("db", check_postgres)):
+    for name, fn in (("cache", check_sqlite), ("files", check_bucket), ("db", check_postgres),
+                     ("config", check_kv), ("outbox", check_queue)):
         try:
             checks[name] = fn(name)
         except Exception as err:  # noqa: BLE001
