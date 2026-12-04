@@ -33,7 +33,7 @@
 | [M22 – Managed DNS & Email Sending](#m22--managed-dns--email-sending) | 🟡 in progress (3/13) |
 | [M23 – Bindings & runtime](#m23--bindings--runtime) | 🟡 in progress (10/12) |
 | [M24 – KV & Queues](#m24--kv--queues) | 🟢 done (4/4) |
-| [M25 – Durable Objects & Workflows](#m25--durable-objects--workflows) | 🟡 in progress (4/6) |
+| [M25 – Durable Objects & Workflows](#m25--durable-objects--workflows) | 🟢 done (6/6) |
 | [M26 – Email Routing](#m26--email-routing) | 🟡 in progress (4/6) |
 | [M27 – Realtime & TURN](#m27--realtime--turn) | ⚪ not started (0/4) |
 | [M28 – Browser Run](#m28--browser-run) | ⚪ not started (0/3) |
@@ -914,14 +914,16 @@ through bindings, a common SDK and more load per node.
 - [x] Workflows with durable steps (`step.do`, `step.sleep`, `waitForEvent`), retries, a run
   history in the console (history, retry, pause, resume and restart checked against a real
   Docker host)
-- [ ] Durable Objects in every language and every binding in every runtime (ADR-0121): classes
+- [x] Durable Objects in every language and every binding in every runtime (ADR-0121): classes
   in Go, Python, Rust and TypeScript on Node in class hosts of container components (workerd's
   storage layout and ids, alarms, hibernating WebSockets, RPC), clients in every runtime through
-  the bindings proxy, PostgreSQL from isolates like Hyperdrive; binding matrix on a real Docker
-  host (`scripts/e2e-devhost.sh`, step `matrix`) green except the Rust WebSocket cell (fixed in
-  opngw-sdk 11bea2f, not re-run). Open: stopping idle class hosts while their environment sleeps
-- [ ] **Outcome:** stateful and long-running logic (chat rooms, collaboration, checkouts) without
-  an extra database or job system
+  the bindings proxy, PostgreSQL from isolates like Hyperdrive, class hosts that stop while their
+  environment sleeps and start for alarms and events; binding matrix on a real Docker host
+  (`scripts/e2e-devhost.sh`, step `matrix`) green in all 25 cells twice, sleeping class host
+  checked (cold start of a class host 335–374 ms)
+- [x] **Outcome:** stateful and long-running logic (chat rooms, collaboration, checkouts) without
+  an extra database or job system (Durable Objects in every runtime with storage, alarms and
+  hibernating WebSockets, workflows with durable steps; both checked on a real Docker host)
 
 ## M26 – Email Routing
 

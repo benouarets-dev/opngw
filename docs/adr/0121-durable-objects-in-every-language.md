@@ -456,7 +456,28 @@ instance evicted, the socket held); the isolate queried PostgreSQL with the `pos
 a later write (`applied`, counters back at 3 and 1, first answer 40–48 s after the request). Found
 and fixed on the way: containers never got `OPNGW_INVOCATION_TOKEN`; routes need
 `websocket: true`; uvicorn needs `websockets`; Rust's `forward_upgrade` needed a port for
-`http://opngw-bindings` (opngw-sdk 11bea2f): the Rust WebSocket cell is the one not re-run since.
+`http://opngw-bindings` (opngw-sdk 11bea2f).
+
+**Re-run 2026-12-05** (opngw-dev, now 6 CPUs; agent 0.1.6-dev at opngw-agent f39b1a0, opngw-sdk
+06ce8a6; the binaries built on the host with devbuild, `scripts/e2e-devhost.sh`), twice on one
+installation: **all 25 cells green in both runs, the Rust WebSocket cell included** (`rust:hi`,
+`rust:again` across the eviction); RPC through the gateway p50 5.1 ms and 4.5 ms; one object
+counted 1…5 in every namespace; relays, key-value and SQL storage, one alarm per runtime and
+PostgreSQL from the isolate (42) as before; the restore applied (57 and 109 files, counters back
+at 3 and 1, first answer 50 s and 68 s after the request).
+
+**Sleeping class hosts (§2),** `matrix-sleep` (a Go class host in an environment with
+`scale_to_zero: { idle: 1m }`, the runner's `OPNGW_CLASS_HOST_IDLE=10s`): the class host stopped
+11–25 s after the environment fell asleep (idle time plus the runner's pass); it started for an
+alarm due 97 s later while the environment still slept (running 4.7–9.6 s before the alarm), the
+alarm fired once, and it stopped again 10 s later; a request through the gateway woke the
+environment (3.6 s to the answer, replica and class host started side by side) and the object's
+storage was what it was (counter 3, one alarm). **Cold start of a class host** (container created
+→ classes registered, Go): 335–374 ms, logged by the runner as `cold_start_ms`. The first run
+found a race: an idle stop followed within a second by a wake left the proxy's configuration
+naming the stopped host's address (it reloads every 2 s), and the first event failed with 500;
+since opngw-agent f39b1a0 an event that reaches nothing at the configured address follows the next
+configuration (asking for a sleeping host) within 30 s.
 
 ### 16. API for the console
 
