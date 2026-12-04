@@ -1117,7 +1117,13 @@ impl EdgeServer {
             tasks.push(tokio::spawn(crate::server::serve_admin(
                 admin,
                 Arc::clone(&self.metrics),
-                move || routing.gateways().any_healthy() && routing.is_ready(),
+                // Without its node certificate the edge cannot reach a gateway (mTLS) and would
+                // answer `no_node_identity`; gateways start out healthy before the first check.
+                move || {
+                    routing.is_ready()
+                        && routing.node_identity().key().is_some()
+                        && routing.gateways().any_healthy()
+                },
                 stop.clone(),
             )));
         }

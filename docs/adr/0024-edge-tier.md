@@ -56,8 +56,8 @@ mTLS.
 - **DNS round robin operation:**
   - Publish one A/AAAA record per edge with a short TTL (30–60 s).
   - Point the DNS provider's health checks at `/readyz` on the edge's admin listener. It answers
-    200 only while the edge has a configuration, has at least one healthy gateway and is not
-    shutting down.
+    200 only while the edge has a configuration, holds its node certificate (mTLS to the
+    gateways), has at least one healthy gateway and is not shutting down.
   - Clients that hit a dead edge retry another address, as browsers and most HTTP clients do.
     Removing records automatically through a provider API follows with the providers (M15).
 
