@@ -34,13 +34,14 @@
 | [M23 – Bindings & runtime](#m23--bindings--runtime) | 🟡 in progress (10/12) |
 | [M24 – KV & Queues](#m24--kv--queues) | 🟢 done (4/4) |
 | [M25 – Durable Objects & Workflows](#m25--durable-objects--workflows) | 🟡 in progress (4/5) |
-| [M26 – Email Routing](#m26--email-routing) | 🟡 in progress (3/6) |
+| [M26 – Email Routing](#m26--email-routing) | 🟡 in progress (4/6) |
 | [M27 – Realtime & TURN](#m27--realtime--turn) | ⚪ not started (0/4) |
 | [M28 – Browser Run](#m28--browser-run) | ⚪ not started (0/3) |
 | [M29 – Global network](#m29--global-network) | ⚪ not started (0/8) |
 | [M30 – More platform products](#m30--more-platform-products) | ⚪ not started (0/3) |
 | [M31 – Database platform (Supabase-style)](#m31--database-platform-supabase-style) | 🟡 in progress (2/13) |
 | [M32 – Vulnerability scanning & SBOM monitoring (v0.2.1)](#m32--vulnerability-scanning--sbom-monitoring-v021) | ⚪ not started (0/9) |
+| [M33 – Consoles, design system & developer sites](#m33--consoles-design-system--developer-sites) | 🟡 in progress (6/11) |
 | [Later](#later) | ⚪ not started (0/2) |
 
 Legend: ⚪ not started · 🟡 in progress · 🟢 done. Counts are top-level items (outcome included);
@@ -240,7 +241,7 @@ once those are available.
 - [x] Load and chaos tests (node, region and control plane failure; `crates/opngw-gateway/tests/sync.rs`)
 - [x] Backup/restore tests, upgrade path (`SqliteStore::backup`, `opngw-control --backup`, `crates/opngw-control/tests/backup_restore.rs`)
 - [x] Reproducible signed releases (D11; `scripts/release.sh`, deterministic `scripts/package.sh`, CycloneDX SBOM, `scripts/images.sh`)
-- [x] Complete operations and user documentation ([operators](https://developers.opngw.com/operators), [get-started](https://developers.opngw.com/get-started))
+- [x] Complete operations and user documentation ([self-hosting](https://developers.opngw.com/self-hosting), [get-started](https://developers.opngw.com/get-started))
 - [x] Agent skills with starters, checked against the code (ADR-0044; `npx skills`, `pnpm dlx skills`,
       `uvx`); publishing to PyPI comes with the release
 - [x] In-dashboard updates with release channels `final` and `beta` (ADR-0079): prereleases
@@ -541,7 +542,7 @@ DNS) and, for Kubernetes, M16.
   single-host setups and native `containerd` (gRPC + CNI, per-tenant namespaces, optional
   gVisor/`runsc` sandboxing and `runwasi` shims) for hardened multi-tenant production runners
   - [x] Role `runner`, runner API with signed assignments and container reports, `opngw-agent run`
-    with the Docker Engine backend (ADR-0053, [guide](https://developers.opngw.com/operators/runners))
+    with the Docker Engine backend (ADR-0053, [guide](https://developers.opngw.com/self-hosting/runners))
   - [ ] containerd backend, gVisor, runwasi
 - [x] Image registry per organization: `docker push`/`pull` of `registry.<domain>/<org>/…` with
   token authentication (management tokens with `registry:pull`/`registry:push`, OAuth2 refresh
@@ -814,6 +815,8 @@ This milestone adds a mail submission service; the existing SMTP client alone is
 - [ ] Console: sending domains, DNS plan and verification, manual/automatic mode, SMTP/API
   credentials, delivery events and a test-send flow. Distinguish public domain-authentication
   records from the internal `smtp.opngw` service record.
+  - [x] Email area in the tenant console: sending domains with DNS plan and verification, sending
+    keys, routing (opngw-console f5078de)
 - [ ] An `email` binding (`kind: email`, `env.mail.send()` in `@opngw/sdk`), like Cloudflare's
   `send_email` binding: transactional mail to any recipient, or restricted per binding to allowed
   senders and allowed or fixed destination addresses; HTML, text, attachments and custom headers.
@@ -924,11 +927,13 @@ domain onboarding and verification).
 - [x] Destination addresses: forwarding only to addresses that confirmed a verification mail; SRS
   rewriting so forwarded mail passes SPF at the destination (ADR-0111: verification mail through
   M22's queue, confirm page in the console, SRS0 on the return path, bounces back to the sender)
-- [ ] An `email()` handler in applications (Email Workers): the parsed message, `forward()` to a
+- [x] An `email()` handler in applications (Email Workers): the parsed message, `forward()` to a
   verified destination, `reply()` through M22's sending, `setReject()` with a reason
   - [x] Control plane: `triggers.email: true`, `POST /.opngw/v1/email` through the runner's
     invocations with the parsed message, answers `reject`/`forward`/`reply` (ADR-0111 §6)
-  - [ ] Runtime: the isolate entry module and `@opngw/sdk` `email(message, env, ctx)` (M23)
+  - [x] Runtime: the isolate entry module (opngw-agent 640262b, ships with agent 0.1.6) and
+    `email(message, env, ctx)` in `@opngw/sdk` for TypeScript, Go, Python and Rust (opngw-sdk
+    af53788, in `parity.toml`); a missing handler is a permanent `550 5.3.5`
 - [x] Activity log and metrics of routed mail (received, forwarded, dropped, rejected, handled by an
   application) in the console, without storing message bodies (ADR-0111: `…/routing/activity`,
   `…/routing/metrics`, console Email → Activity)
@@ -1034,6 +1039,39 @@ SBOMs and attestations of the release pipeline (ADR-0004, ADR-0026) and on M18's
 - [ ] **Outcome:** a deployment with a critical vulnerability is stopped or flagged before it goes
   live, and a vulnerability published later in a running application's dependencies alerts its
   tenant without a new deployment
+
+## M33 – Consoles, design system & developer sites
+
+The 0.2.0 redesign and everything developers see around the platform: the consoles, the shared
+UI, the documentation sites, the CLI and the demos (decided 2026-12-03/04).
+
+- [x] Tenant console, platform console and sign-in pages rebuilt from scratch on shadcn/ui
+  (`base-nova`), Vercel/Supabase style: one fixed sidebar, top bar with ⌘K search and `?`
+  shortcuts, create flows as pages of their own, data tables, log explorer
+  ([design](docs/design/system.md))
+- [x] `@opngw/ui`: own shadcn registry (opngw-ui, MIT) with the complete console UI — shell, page
+  blocks, data table, pager incl. cursor paging, create flow, log explorer, charts, application
+  diagram, SQL editor and data browser for SQLite and PostgreSQL — installed unedited in both
+  consoles; docs site ui.opngw.com with examples and block demos
+- [x] Use-case blocks in `@opngw/ui`: shop, document management, realtime chat, help desk
+- [x] Developer documentation as Markdown in opngw-docs (CC BY 4.0), built into
+  developers.opngw.com by opngw-developers: managed service first, a self-hosting area, diagrams,
+  screenshots, code tabs per package manager and per SDK language; strata.opngw.com from the same
+  engine and opngw-strata's `docs/`
+- [x] Developer CLI `opngw` in its own repo opngw-cli: browser login, registry commands, Docker
+  credential helper, link/deploy/logs/env, installer served at `<console>/cli/install` (ADR-0089)
+- [x] Demo applications (opngw-demo, MIT): shop, help desk, document management and chat, each
+  with its own `opngw.yaml`, staff pages behind Zero Trust and a verified identity header; the
+  Demos area on developers.opngw.com
+- [ ] Reserved domains: the installation's own domains (opngw.com) only for organizations a
+  platform admin marks as admin organization in the platform console (ADR-0113)
+- [ ] GitHub Action `benouarets-dev/opngw-action`: deploys on push, previews on pull requests,
+  GitHub OIDC instead of stored secrets (ADR-0113); workflows for every site under opngw.com
+- [ ] ui.opngw.com, developers.opngw.com, strata.opngw.com and the demos live on the opngw.com
+  production server (after its upgrade to v0.2.0)
+- [ ] Browser walkthrough of both consoles and the sign-in pages before the tag
+- [ ] **Outcome:** everything published under opngw.com deploys itself from its repository, and
+  developers find the consoles, the UI kit, the docs and working demos consistent
 
 ## Later
 
