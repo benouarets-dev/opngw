@@ -392,6 +392,15 @@ R2's `onlyIf` for reads and writes, as additions within v1 (old SDKs send none o
 - The PostgreSQL accessor's `connection_string` percent-encodes user, password and database
   (it did not before; the SDKs rebuilt an escaped one).
 
+### Durable Objects and PostgreSQL from isolates (addendum, 2026-12-04)
+
+ADR-0121 extends RPC v1 with `/v1/objects/{namespace}/{id}/…` (the Durable Object client in
+every runtime, routed by the proxy to the environment's object hosts, and the calls of a class
+host for its held WebSockets) and lets the proxy serve PostgreSQL on an isolate's socket (a
+startup message instead of an HTTP request), so isolates connect with workerd's `hyperdrive`
+binding through the same pool. "No WebSockets" above stays true for the data services; the
+proxy holds the WebSockets of objects in class hosts (ADR-0121 §7).
+
 ## Consequences
 
 - No data service has a public address by default; applications reach exactly their bindings.

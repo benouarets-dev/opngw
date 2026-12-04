@@ -322,6 +322,16 @@ The console found three gaps in the management API; closed without a migration:
   `reaches`. `used_by` and a component's `bindings` keep their meaning (references through
   variables or secrets).
 
+### Every language and runtime (addendum, 2026-12-04)
+
+ADR-0121 supersedes §2's "Containers … get no client in this version" and §9's "Clients for
+Durable Objects in containers": a namespace's `component` may be a container component
+(`kind: api`, `application` or `worker`), whose classes run in a class host of the environment
+(the component's image, one container, pinned to the environment's runner like this ADR's object
+host, routed per object by the bindings proxy), and every runtime reaches every namespace through
+the proxy's `/v1/objects/…` routes. Storage layout, ids, alarms and backups stay this ADR's and
+ADR-0092's.
+
 ## Consequences
 
 - Stateful code written for Durable Objects (SQLite storage, RPC, alarms, hibernating
