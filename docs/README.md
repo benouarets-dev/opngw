@@ -27,18 +27,18 @@ What stays in this repository:
 | `application-manifest.md` | `developers/applications/manifest.md`, `components.md`, `environments.md`, `secrets-and-settings.md`; `developers/bindings.md`; `reference/manifest.md` |
 | `deployments.md` | `developers/applications/deployments.md`, `developers/github.md` |
 | `cli.md` | `developers/cli.md`, `reference/cli.md` |
-| `databases.md` | `developers/databases.md`, `operators/data-nodes.md` |
-| `storage.md` | `developers/storage.md`, `operators/data-nodes.md` |
-| `registry.md` | `developers/registry.md`, `operators/data-nodes.md` |
+| `databases.md` | `developers/databases.md`, `self-hosting/data-nodes.md` |
+| `storage.md` | `developers/storage.md`, `self-hosting/data-nodes.md` |
+| `registry.md` | `developers/registry.md`, `self-hosting/data-nodes.md` |
 | `identity-header.md` | `developers/identity-header.md` |
 | `api-versions.md` | `developers/apis/versions.md` |
 | `declarative-configuration.md` | `developers/declarative-configuration.md` |
-| `user-directories.md` | `administrators/user-directories.md`, `developers/sign-in.md`, `operators/configuration.md` |
+| `user-directories.md` | `administrators/user-directories.md`, `developers/sign-in.md`, `self-hosting/configuration.md` |
 | `saml.md`, `scim.md` | `administrators/saml.md`, `administrators/scim.md` |
-| `certificates.md` | `administrators/certificates.md`, `administrators/internal-acme.md`, `operators/pki.md` |
+| `certificates.md` | `administrators/certificates.md`, `administrators/internal-acme.md`, `self-hosting/pki.md` |
 | `internal-acme.md` | `administrators/internal-acme.md` |
 | `log-export.md` | `administrators/log-export.md` |
 | `tenant-export.md` | `administrators/tenant-export.md` |
-| `mobile-app.md` | `administrators/mobile-app.md`, `operators/configuration.md` |
-| `operations.md` | `operators/installation.md`, `nodes.md`, `monitoring.md`, `backups.md`, `updates.md`, `incidents.md`, `security.md`, `releases.md`; `get-started/architecture.md` |
-| `runners.md` | `operators/runners.md` (the old file stays until a pending change in it is moved over) |
+| `mobile-app.md` | `administrators/mobile-app.md`, `self-hosting/configuration.md` |
+| `operations.md` | `self-hosting/installation.md`, `nodes.md`, `monitoring.md`, `backups.md`, `updates.md`, `incidents.md`, `security.md`, `releases.md`; `get-started/architecture.md` |
+| `runners.md` | `self-hosting/runners.md` |
