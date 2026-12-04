@@ -4,7 +4,7 @@
 > Tick an item (`[x]`) in the same commit that completes it. A milestone is done when all items and its
 > outcome are ticked and `scripts/check.sh` passes.
 >
-> Last updated: 2026-12-03
+> Last updated: 2026-12-04
 
 | Milestone | Status |
 |---|---|
@@ -31,9 +31,9 @@
 | [M20 – Enterprise SSO for applications](#m20--enterprise-sso-for-applications) | ⚪ not started (0/7) |
 | [M21 – Usage & billing](#m21--usage--billing) | ⚪ not started (0/7) |
 | [M22 – Managed DNS & Email Sending](#m22--managed-dns--email-sending) | 🟡 in progress (2/13) |
-| [M23 – Bindings & runtime](#m23--bindings--runtime) | 🟡 in progress (8/12) |
-| [M24 – KV & Queues](#m24--kv--queues) | 🟡 in progress (2/4) |
-| [M25 – Durable Objects & Workflows](#m25--durable-objects--workflows) | 🟡 in progress (3/5) |
+| [M23 – Bindings & runtime](#m23--bindings--runtime) | 🟡 in progress (9/12) |
+| [M24 – KV & Queues](#m24--kv--queues) | 🟢 done (4/4) |
+| [M25 – Durable Objects & Workflows](#m25--durable-objects--workflows) | 🟡 in progress (4/5) |
 | [M26 – Email Routing](#m26--email-routing) | ⚪ not started (0/6) |
 | [M27 – Realtime & TURN](#m27--realtime--turn) | ⚪ not started (0/4) |
 | [M28 – Browser Run](#m28--browser-run) | ⚪ not started (0/3) |
@@ -820,11 +820,11 @@ through bindings, a common SDK and more load per node.
 - [x] Isolate runtime: workerd on runners for JS/TS/Wasm components, Workers-compatible `fetch`
   handler with bindings in `env` (ADR-0086; checked on a real Docker host with
   `scripts/e2e-devhost.sh`: deploy, gateway, D1/R2-like bindings, scale to zero)
-- [ ] Workflows and cron on demand instead of permanently running containers (ADR-0087: cron
+- [x] Workflows and cron on demand instead of permanently running containers (ADR-0087: cron
   triggers, the durable workflow engine with retries, sleeps and events, on-demand workflow
-  components, wakes of sleeping environments, service bindings between applications; done in
-  the control plane and the agent. Open: the SDK helpers for `scheduled` and workflows, a run on
-  a real Docker host, the console pages)
+  components, wakes of sleeping environments, service bindings between applications, SDK
+  helpers for `scheduled` and workflows, console pages; checked on a real Docker host with
+  `scripts/e2e-devhost.sh` and the console against it)
 - [ ] **Outcome:** an application written for Workers runs on opngw with few changes, and a node
   carries many more idle and small applications
 
@@ -839,8 +839,9 @@ through bindings, a common SDK and more load per node.
   isolates called on demand through the runner's invocations, pull consumers, an API with depth,
   deliveries and failures, paged messages and deliveries, redrive from the dead-letter queue
   (ADR-0090)
-- [ ] Console pages: KV browser, queues with depth, deliveries and failures (the API is there)
-- [ ] **Outcome:** configuration, sessions and background jobs without running an extra service
+- [x] Console pages: KV browser, queues with depth, deliveries and failures, paging and redrive
+  (checked against a real Docker host)
+- [x] **Outcome:** configuration, sessions and background jobs without running an extra service
 
 ## M25 – Durable Objects & Workflows
 
@@ -853,8 +854,9 @@ through bindings, a common SDK and more load per node.
 - [x] Workflows from code: `kind: workflow` bindings with `create`, `get`, status, pause, resume,
   terminate, restart and events through the bindings proxy, in the TypeScript and Go SDKs
   (ADR-0091)
-- [ ] Workflows with durable steps (`step.do`, `step.sleep`, `waitForEvent`), retries, a run
-  history in the console
+- [x] Workflows with durable steps (`step.do`, `step.sleep`, `waitForEvent`), retries, a run
+  history in the console (history, retry, pause, resume and restart checked against a real
+  Docker host)
 - [ ] **Outcome:** stateful and long-running logic (chat rooms, collaboration, checkouts) without
   an extra database or job system
 
