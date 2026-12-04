@@ -40,7 +40,7 @@
 | [M29 – Global network](#m29--global-network) | ⚪ not started (0/8) |
 | [M30 – More platform products](#m30--more-platform-products) | ⚪ not started (0/3) |
 | [M31 – Database platform (Supabase-style)](#m31--database-platform-supabase-style) | ⚪ not started (0/11) |
-| [M32 – Vulnerability scanning & SBOM monitoring (v0.2.1)](#m32--vulnerability-scanning--sbom-monitoring-v021) | ⚪ not started (0/6) |
+| [M32 – Vulnerability scanning & SBOM monitoring (v0.2.1)](#m32--vulnerability-scanning--sbom-monitoring-v021) | ⚪ not started (0/8) |
 | [Later](#later) | ⚪ not started (0/2) |
 
 Legend: ⚪ not started · 🟡 in progress · 🟢 done. Counts are top-level items (outcome included);
@@ -958,15 +958,22 @@ running deployments keep being checked so tenants are warned when a new vulnerab
 something already deployed (requested 2026-12-04; target: 0.2.1, not 0.2.0). Builds on the image
 SBOMs and attestations of the release pipeline (ADR-0004, ADR-0026) and on M18's builds.
 
+- [ ] opngw's own vulnerability database: CVEs and advisories (NVD, OSV, GitHub Security Advisories,
+  distribution trackers) replicated into opngw and kept current on a schedule, with source, severity,
+  affected versions and fixes per entry; offline installations import it as a signed bundle
 - [ ] Scan every image before it is deployed, built ones and external images alike, with a pluggable
-  scanner (e.g. Trivy or Grype) and a vulnerability database that can be mirrored for offline
-  installations; the scan runs on the builder or runner, never with control plane secrets
+  scanner (e.g. Trivy or Grype) matched against opngw's database; the scan runs on the builder or
+  runner, never with control plane secrets
 - [ ] Policy per tenant and environment: block, warn or allow by severity (and fix availability);
   a blocked deployment says which findings stopped it; exceptions with reason and expiry, audited
 - [ ] SBOM (SPDX or CycloneDX) for every deployed image: generated during the build or taken from the
   image's attestation, stored per deployment and downloadable
-- [ ] Continuous monitoring: stored SBOMs of running deployments are checked again whenever the
-  vulnerability database updates; new findings raise alerts (console, e-mail through M22, webhooks)
+- [ ] Continuous monitoring: stored SBOMs of running deployments are matched again whenever opngw's
+  vulnerability database receives new or changed entries; new findings raise alerts (console, e-mail
+  through M22, webhooks)
+- [ ] GitHub issues for findings: the opngw GitHub App opens (and updates or closes) an issue in the
+  application's repository for each new finding, with the affected package, CVE and fixed version
+  (later, after 0.2.1)
 - [ ] Console: findings per deployment and application, a tenant overview of affected applications,
   SBOM download, policy and exceptions; API and SDK access to the same data
 - [ ] **Outcome:** a deployment with a critical vulnerability is stopped or flagged before it goes
