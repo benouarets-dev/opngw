@@ -26,7 +26,7 @@
 | [M15 – Infrastructure providers & internal DNS](#m15--infrastructure-providers--internal-dns) | 🟡 in progress (4/14) |
 | [M16 – Kubernetes](#m16--kubernetes) | ⚪ not started (0/5) |
 | [M17 – User directory](#m17--user-directory) | 🟢 done (20/20) |
-| [M18 – Application hosting](#m18--application-hosting) | 🟡 in progress (12/24) |
+| [M18 – Application hosting](#m18--application-hosting) | 🟡 in progress (12/25) |
 | [M19 – Data services](#m19--data-services) | 🟡 in progress (8/12) |
 | [M20 – Enterprise SSO for applications](#m20--enterprise-sso-for-applications) | 🟡 in progress (6/7) |
 | [M21 – Usage & billing](#m21--usage--billing) | 🟡 in progress (5/7) |
@@ -504,10 +504,20 @@ DNS) and, for Kubernetes, M16.
   routes, environments, non-secret variables, secret references, service bindings and schedules
   where opngw equivalents exist. Support several Wrangler configs in one monorepo. Report every
   unsupported binding/compatibility flag before deployment; never silently drop it, import a
-  secret value, or change DNS during import. Later accept a documented compatible subset directly.
+  secret value, or change DNS during import.
+- [ ] Workers projects deploy without manual steps (user decision 2026-12-04, v0.2.0): a
+  repository with `wrangler.jsonc`/`wrangler.json`/`wrangler.toml` and no `opngw.yaml` is
+  connected and deployed as it is — opngw translates the Wrangler configuration on every build
+  (the import above is the same translator, run implicitly), and the code runs unchanged.
+  Bindings expose Cloudflare's APIs exactly (D1 `prepare/bind/all/first/run/batch/exec`, R2,
+  KV, Queues producer and consumer, Durable Objects, Workflows, service bindings, `scheduled`,
+  `email`, static assets, `vars`/secrets, compatibility dates and flags as workerd supports
+  them), verified by running Cloudflare's own Workers examples and templates unchanged in CI.
+  Anything without an opngw equivalent fails the build with a precise message instead of a manual
+  migration step.
 - [ ] Treat Wrangler configuration compatibility and Workers runtime compatibility separately:
   validate Cloudflare-specific APIs against available opngw runtimes/bindings (M19 for storage,
-  queues and databases) and offer explicit migration steps for unsupported behavior.
+  queues and databases); unsupported behavior is reported before deployment.
 - [ ] ~~Workflow components support scheduled, event/queue and explicit API invocation without a
   mandatory public route; track runs, retries, timeouts and per-run logs separately from services.~~
   Redundant: workflows and cron run on demand (M23) with durable steps, retries and a run history
