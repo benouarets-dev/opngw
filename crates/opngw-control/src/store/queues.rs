@@ -12,6 +12,8 @@ use crate::clock;
 /// One delivered batch.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct QueueDelivery {
+    /// Assigned by the store (ascending); ignored when recording.
+    pub id: i64,
     pub queue: String,
     pub component: String,
     pub started_at: OffsetDateTime,
@@ -37,15 +39,18 @@ pub trait QueueStore: Send + Sync + std::fmt::Debug {
         (application, environment): (Uuid, &str),
         delivery: &QueueDelivery,
     ) -> StoreResult<()>;
-    /// The newest deliveries of a queue, newest first.
+    /// The newest deliveries of a queue, newest first; with `before`, only those older than the
+    /// delivery with that id.
     async fn queue_deliveries(
         &self,
         (application, environment, queue): (Uuid, &str, &str),
+        before: Option<i64>,
         limit: i64,
     ) -> StoreResult<Vec<QueueDelivery>>;
 }
 
 type DeliveryRow = (
+    i64,
     String,
     String,
     String,
@@ -112,23 +117,26 @@ impl QueueStore for SqliteStore {
     async fn queue_deliveries(
         &self,
         (application, environment, queue): (Uuid, &str, &str),
+        before: Option<i64>,
         limit: i64,
     ) -> StoreResult<Vec<QueueDelivery>> {
         let rows: Vec<DeliveryRow> = sqlx::query_as(
-            "SELECT queue, component, started_at, duration_ms, messages, acked, retried, \
+            "SELECT id, queue, component, started_at, duration_ms, messages, acked, retried, \
              dead_lettered, http_status, error FROM queue_deliveries \
-             WHERE application_id = ? AND environment = ? AND queue = ? \
+             WHERE application_id = ? AND environment = ? AND queue = ? AND id < ? \
              ORDER BY id DESC LIMIT ?",
         )
         .bind(application.to_string())
         .bind(environment)
         .bind(queue)
+        .bind(before.unwrap_or(i64::MAX))
         .bind(limit)
         .fetch_all(&self.pool)
         .await?;
         rows.into_iter()
             .map(
                 |(
+                    id,
                     queue,
                     component,
                     started_at,
@@ -141,6 +149,7 @@ impl QueueStore for SqliteStore {
                     error,
                 )| {
                     Ok(QueueDelivery {
+                        id,
                         queue,
                         component,
                         started_at: ts(&started_at)?,

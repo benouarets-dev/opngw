@@ -39,6 +39,7 @@ pub(super) fn routes() -> Router<AppStateRef> {
             get(value).put(put_value).delete(delete_value),
         )
         .route(&format!("{base}/queues"), get(queues))
+        .route(&format!("{base}/queues/{{name}}"), get(queue))
         .route(
             &format!("{base}/queues/{{name}}/deliveries"),
             get(deliveries),
@@ -48,6 +49,7 @@ pub(super) fn routes() -> Router<AppStateRef> {
             get(messages).post(send),
         )
         .route(&format!("{base}/queues/{{name}}/purge"), post(purge))
+        .route(&format!("{base}/queues/{{name}}/redrive"), post(redrive))
 }
 
 /// A KV namespace of the environment.
@@ -66,6 +68,7 @@ pub struct NamespaceList {
 
 /// A page of keys, as the bindings RPC lists them.
 #[derive(Debug, Serialize, ToSchema)]
+#[schema(as = KvKeyPage)]
 pub struct KeyPage {
     /// `{"name", "expiration"?, "metadata"?}` in the order of their bytes.
     #[schema(value_type = Vec<Object>)]
@@ -170,27 +173,50 @@ pub struct DeliveryView {
     pub error: Option<String>,
 }
 
-/// The newest deliveries of a queue.
+/// A page of a queue's deliveries, newest first (the newest 100 are kept).
 #[derive(Debug, Serialize, ToSchema)]
 pub struct DeliveryList {
     pub deliveries: Vec<DeliveryView>,
+    /// The next page's cursor; `null` on the last page.
+    pub cursor: Option<String>,
 }
 
-/// How many.
+/// A page at a time.
 #[derive(Debug, Deserialize, IntoParams, Default)]
 #[serde(default)]
 #[into_params(parameter_in = Query)]
-pub struct LimitQuery {
+pub struct PageQuery {
     /// 1–100, default 50.
     pub limit: Option<u32>,
+    /// The `cursor` of the previous page.
+    pub cursor: Option<String>,
 }
 
-/// Messages of a queue in the order they were sent, without leasing them.
+/// A page of a queue's messages in the order they were sent, without leasing them.
 #[derive(Debug, Serialize, ToSchema)]
 pub struct MessageList {
     /// `{"id", "timestamp", "attempts", "content_type", "body", "visible_at", "in_flight"}`.
     #[schema(value_type = Vec<Object>)]
     pub messages: Vec<Value>,
+    /// The next page's cursor; `null` on the last page.
+    pub cursor: Option<String>,
+}
+
+/// Messages to move from the queue's dead-letter queue back to it.
+#[derive(Debug, Deserialize, ToSchema, Default)]
+#[serde(deny_unknown_fields, default)]
+pub struct RedriveInput {
+    /// Message ids of the dead-letter queue (at most 1000); missing: every message, which is
+    /// refused when other queues share the dead-letter queue.
+    pub ids: Option<Vec<String>>,
+}
+
+/// How many messages a redrive moved.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct RedrivenView {
+    /// The dead-letter queue they came from.
+    pub dead_letter: String,
+    pub moved: u64,
 }
 
 /// A message to send: `body` is JSON, text or base64 by `content_type`.
@@ -301,6 +327,33 @@ fn rows(results: &[Value], index: usize) -> Vec<Vec<Value>> {
 
 fn now_seconds() -> i64 {
     crate::clock::now().unix_timestamp()
+}
+
+/// A position in a list as an opaque cursor.
+fn cursor(position: i64) -> String {
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(position.to_string())
+}
+
+/// The position of a cursor from [`cursor`]; `None` without one.
+fn position(cursor: Option<&str>) -> ApiResult<Option<i64>> {
+    match cursor.filter(|c| !c.is_empty()) {
+        None => Ok(None),
+        Some(cursor) => base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(cursor)
+            .ok()
+            .and_then(|b| String::from_utf8(b).ok())
+            .and_then(|t| t.parse().ok())
+            .map(Some)
+            .ok_or_else(|| ApiError::bad_request("not a cursor of this list")),
+    }
+}
+
+fn page_limit(limit: Option<u32>) -> ApiResult<u32> {
+    let limit = limit.unwrap_or(50);
+    if !(1..=100).contains(&limit) {
+        return Err(ApiError::bad_request("limit is 1 to 100"));
+    }
+    Ok(limit)
 }
 
 /// The KV namespaces of an environment's live version.
@@ -552,6 +605,63 @@ pub async fn delete_value(
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// A queue of the manifest with its state from `states` and its recorded deliveries.
+async fn queue_view(
+    state: &AppStateRef,
+    (id, env): (Uuid, &str),
+    (name, settings, consumer): crate::queues::ManifestQueue,
+    states: &std::collections::BTreeMap<String, crate::queues::QueueState>,
+) -> ApiResult<QueueView> {
+    let s = states.get(&name).copied().unwrap_or_default();
+    let recorded = state
+        .runners
+        .queue_deliveries((id, env, &name), None, crate::store::QUEUE_HISTORY)
+        .await?;
+    Ok(QueueView {
+        consumer: consumer.map(|(component, c)| ConsumerView {
+            component,
+            batch_size: c.batch_size,
+            max_wait_ms: c.max_wait_ms,
+            retries: c.retries,
+            retry_delay_seconds: c.retry_delay_seconds,
+            dead_letter: c.dead_letter,
+            concurrency: c.concurrency,
+        }),
+        name,
+        delivery_delay_seconds: settings.delivery_delay_seconds,
+        retention_seconds: settings.retention_seconds,
+        ready: s.ready,
+        delayed: s.delayed,
+        in_flight: s.in_flight,
+        total: s.total,
+        bytes: s.bytes,
+        oldest_at: s
+            .oldest
+            .and_then(|ms| {
+                time::OffsetDateTime::from_unix_timestamp_nanos(i128::from(ms) * 1_000_000).ok()
+            })
+            .map(crate::clock::format),
+        dead_lettered: recorded.iter().map(|d| d.dead_lettered).sum(),
+        failed_deliveries: recorded.iter().filter(|d| d.error.is_some()).count() as u64,
+    })
+}
+
+/// The state of the environment's queues, empty before its queue database exists.
+async fn queue_states(
+    state: &AppStateRef,
+    (id, env): (Uuid, &str),
+) -> ApiResult<std::collections::BTreeMap<String, crate::queues::QueueState>> {
+    let database = crate::queues::database_of(state, id, env)
+        .await
+        .map_err(|e| ApiError::internal(&e))?;
+    match database {
+        Some(database) => crate::queues::snapshot(state, database)
+            .await
+            .map_err(unavailable),
+        None => Ok(std::collections::BTreeMap::new()),
+    }
+}
+
 /// The queues of an environment's live version with their state.
 #[utoipa::path(get,
     path = "/api/v1/tenants/{tenant}/applications/{id}/environments/{environment}/queues",
@@ -565,65 +675,51 @@ pub async fn queues(
 ) -> ApiResult<Json<QueueList>> {
     let (_, manifest) = environment(&state, &authed, (tenant, id, &env), false).await?;
     let queues = crate::queues::queues_of(&manifest);
-    let database = crate::queues::database_of(&state, id, &env)
-        .await
-        .map_err(|e| ApiError::internal(&e))?;
-    let states = match database {
-        Some(database) if !queues.is_empty() => crate::queues::snapshot(&state, database)
-            .await
-            .map_err(unavailable)?,
-        _ => std::collections::BTreeMap::new(),
+    let states = if queues.is_empty() {
+        std::collections::BTreeMap::new()
+    } else {
+        queue_states(&state, (id, &env)).await?
     };
     let mut out = Vec::new();
-    for (name, settings, consumer) in queues {
-        let s = states.get(&name).copied().unwrap_or_default();
-        let recorded = state
-            .runners
-            .queue_deliveries((id, &env, &name), crate::store::QUEUE_HISTORY)
-            .await?;
-        out.push(QueueView {
-            consumer: consumer.map(|(component, c)| ConsumerView {
-                component,
-                batch_size: c.batch_size,
-                max_wait_ms: c.max_wait_ms,
-                retries: c.retries,
-                retry_delay_seconds: c.retry_delay_seconds,
-                dead_letter: c.dead_letter,
-                concurrency: c.concurrency,
-            }),
-            name,
-            delivery_delay_seconds: settings.delivery_delay_seconds,
-            retention_seconds: settings.retention_seconds,
-            ready: s.ready,
-            delayed: s.delayed,
-            in_flight: s.in_flight,
-            total: s.total,
-            bytes: s.bytes,
-            oldest_at: s
-                .oldest
-                .and_then(|ms| {
-                    time::OffsetDateTime::from_unix_timestamp_nanos(i128::from(ms) * 1_000_000).ok()
-                })
-                .map(crate::clock::format),
-            dead_lettered: recorded.iter().map(|d| d.dead_lettered).sum(),
-            failed_deliveries: recorded.iter().filter(|d| d.error.is_some()).count() as u64,
-        });
+    for queue in queues {
+        out.push(queue_view(&state, (id, &env), queue, &states).await?);
     }
     Ok(Json(QueueList { queues: out }))
 }
 
-/// The newest deliveries of a queue, newest first.
+/// A queue of an environment's live version with its state.
+#[utoipa::path(get,
+    path = "/api/v1/tenants/{tenant}/applications/{id}/environments/{environment}/queues/{name}",
+    tag = "applications",
+    params(("tenant" = Uuid, Path), ("id" = Uuid, Path), ("environment" = String, Path),
+        ("name" = String, Path)),
+    responses((status = 200, body = QueueView)))]
+pub async fn queue(
+    State(state): State<AppStateRef>,
+    authed: Authed,
+    Path((tenant, id, env, name)): Path<(Uuid, Uuid, String, String)>,
+) -> ApiResult<Json<QueueView>> {
+    let (_, manifest) = environment(&state, &authed, (tenant, id, &env), false).await?;
+    let queue = crate::queues::queues_of(&manifest)
+        .into_iter()
+        .find(|(n, _, _)| *n == name)
+        .ok_or_else(ApiError::not_found)?;
+    let states = queue_states(&state, (id, &env)).await?;
+    Ok(Json(queue_view(&state, (id, &env), queue, &states).await?))
+}
+
+/// Deliveries of a queue, newest first, a page at a time.
 #[utoipa::path(get,
     path = "/api/v1/tenants/{tenant}/applications/{id}/environments/{environment}/queues/{name}/deliveries",
     tag = "applications",
     params(("tenant" = Uuid, Path), ("id" = Uuid, Path), ("environment" = String, Path),
-        ("name" = String, Path), LimitQuery),
+        ("name" = String, Path), PageQuery),
     responses((status = 200, body = DeliveryList)))]
 pub async fn deliveries(
     State(state): State<AppStateRef>,
     authed: Authed,
     Path((tenant, id, env, name)): Path<(Uuid, Uuid, String, String)>,
-    Query(query): Query<LimitQuery>,
+    Query(query): Query<PageQuery>,
 ) -> ApiResult<Json<DeliveryList>> {
     tenant_scope(&state, &authed, tenant).await?;
     state
@@ -631,11 +727,17 @@ pub async fn deliveries(
         .application(tenant, id)
         .await?
         .ok_or_else(ApiError::not_found)?;
-    let limit = i64::from(query.limit.unwrap_or(50).clamp(1, 100));
-    let deliveries = state
+    let limit = page_limit(query.limit)?;
+    let before = position(query.cursor.as_deref())?;
+    let mut found = state
         .runners
-        .queue_deliveries((id, &env, &name), limit)
-        .await?
+        .queue_deliveries((id, &env, &name), before, i64::from(limit) + 1)
+        .await?;
+    let next = (found.len() > limit as usize).then(|| {
+        found.truncate(limit as usize);
+        found.last().map(|d| cursor(d.id))
+    });
+    let deliveries = found
         .into_iter()
         .map(|d| DeliveryView {
             component: d.component,
@@ -649,33 +751,36 @@ pub async fn deliveries(
             error: d.error,
         })
         .collect();
-    Ok(Json(DeliveryList { deliveries }))
+    Ok(Json(DeliveryList {
+        deliveries,
+        cursor: next.flatten(),
+    }))
 }
 
-/// Messages of a queue in the order they were sent, without leasing them.
+/// Messages of a queue in the order they were sent, without leasing them, a page at a time.
 #[utoipa::path(get,
     path = "/api/v1/tenants/{tenant}/applications/{id}/environments/{environment}/queues/{name}/messages",
     tag = "applications",
     params(("tenant" = Uuid, Path), ("id" = Uuid, Path), ("environment" = String, Path),
-        ("name" = String, Path), LimitQuery),
+        ("name" = String, Path), PageQuery),
     responses((status = 200, body = MessageList)))]
 pub async fn messages(
     State(state): State<AppStateRef>,
     authed: Authed,
     Path((tenant, id, env, name)): Path<(Uuid, Uuid, String, String)>,
-    Query(query): Query<LimitQuery>,
+    Query(query): Query<PageQuery>,
 ) -> ApiResult<Json<MessageList>> {
     let (_, manifest) = environment(&state, &authed, (tenant, id, &env), false).await?;
     let database = queue_database(&state, &manifest, (id, &env, &name)).await?;
-    let messages = crate::queues::peek(
-        &state,
-        database,
-        &name,
-        query.limit.unwrap_or(50).clamp(1, 100),
-    )
-    .await
-    .map_err(unavailable)?;
-    Ok(Json(MessageList { messages }))
+    let limit = page_limit(query.limit)?;
+    let after = position(query.cursor.as_deref())?.unwrap_or(0);
+    let (messages, next) = crate::queues::peek(&state, database, &name, (after, limit))
+        .await
+        .map_err(unavailable)?;
+    Ok(Json(MessageList {
+        messages,
+        cursor: next.map(cursor),
+    }))
 }
 
 /// Sends a message to a queue.
@@ -775,4 +880,70 @@ pub async fn purge(
     .after(json!({ "environment": env, "queue": name, "deleted": deleted }));
     state.store.record_audit(entry).await?;
     Ok(Json(PurgedView { deleted }))
+}
+
+/// Moves messages from a queue's dead-letter queue back to the queue, visible at once with their
+/// attempts reset; messages in flight stay.
+#[utoipa::path(post,
+    path = "/api/v1/tenants/{tenant}/applications/{id}/environments/{environment}/queues/{name}/redrive",
+    tag = "applications", request_body = RedriveInput,
+    params(("tenant" = Uuid, Path), ("id" = Uuid, Path), ("environment" = String, Path),
+        ("name" = String, Path)),
+    responses((status = 200, body = RedrivenView)))]
+pub async fn redrive(
+    State(state): State<AppStateRef>,
+    authed: Authed,
+    Path((tenant, id, env, name)): Path<(Uuid, Uuid, String, String)>,
+    Json(input): Json<RedriveInput>,
+) -> ApiResult<Json<RedrivenView>> {
+    let (org, manifest) = environment(&state, &authed, (tenant, id, &env), true).await?;
+    let database = queue_database(&state, &manifest, (id, &env, &name)).await?;
+    let queues = crate::queues::queues_of(&manifest);
+    let dead_letter = queues
+        .iter()
+        .find(|(n, _, _)| *n == name)
+        .and_then(|(_, _, consumer)| consumer.as_ref())
+        .and_then(|(_, c)| c.dead_letter.clone())
+        .ok_or_else(|| {
+            ApiError::new(
+                StatusCode::CONFLICT,
+                "no_dead_letter",
+                "the queue's consumer has no dead-letter queue",
+            )
+        })?;
+    if let Some(ids) = &input.ids {
+        if ids.is_empty() || ids.len() > 1000 {
+            return Err(ApiError::bad_request("ids has 1 to 1000 message ids"));
+        }
+    } else if queues.iter().any(|(n, _, consumer)| {
+        *n != name
+            && consumer
+                .as_ref()
+                .is_some_and(|(_, c)| c.dead_letter.as_deref() == Some(&dead_letter))
+    }) {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "shared_dead_letter",
+            "other queues share the dead-letter queue: give the ids of the messages to move",
+        ));
+    }
+    let moved = crate::queues::redrive(
+        &state,
+        database,
+        (&name, &dead_letter),
+        input.ids.as_deref(),
+    )
+    .await
+    .map_err(unavailable)?;
+    let entry = audit(
+        &authed,
+        org,
+        tenant,
+        "application.queue.redrive",
+        format!("application:{id}"),
+    )
+    .after(json!({ "environment": env, "queue": name, "dead_letter": dead_letter, "moved": moved, "ids": input.ids }));
+    state.store.record_audit(entry).await?;
+    state.runner_hub.kick();
+    Ok(Json(RedrivenView { dead_letter, moved }))
 }

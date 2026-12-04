@@ -10920,6 +10920,118 @@ async fn queues_deliver_batches_to_consumers_through_the_runner() {
     assert_eq!(deliveries[1]["dead_lettered"], 1);
     assert_eq!(deliveries[2]["acked"], 1);
     assert_eq!(deliveries[2]["retried"], 1);
+    // Deliveries a page at a time.
+    let (_, page) = call(
+        app,
+        session,
+        "GET",
+        &format!("{queue}/jobs/deliveries?limit=2&api-version=1"),
+        None,
+    )
+    .await;
+    assert_eq!(page["deliveries"].as_array().unwrap().len(), 2, "{page}");
+    assert_eq!(page["deliveries"][1]["http_status"], 500);
+    let cursor = page["cursor"].as_str().unwrap().to_owned();
+    let (_, page) = call(
+        app,
+        session,
+        "GET",
+        &format!("{queue}/jobs/deliveries?limit=2&cursor={cursor}&api-version=1"),
+        None,
+    )
+    .await;
+    assert_eq!(page["deliveries"].as_array().unwrap().len(), 1, "{page}");
+    assert_eq!(page["deliveries"][0]["retried"], 1);
+    assert_eq!(page["cursor"], Value::Null);
+
+    // One queue on its own; a queue without a dead-letter queue has nothing to redrive.
+    let (status, jobs) = call(
+        app,
+        session,
+        "GET",
+        &format!("{queue}/jobs?api-version=1"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{jobs}");
+    assert_eq!(jobs["consumer"]["dead_letter"], "dlq");
+    assert_eq!(jobs["dead_lettered"], 1);
+    let (status, _) = call(
+        app,
+        session,
+        "GET",
+        &format!("{queue}/config?api-version=1"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, refused) = call(
+        app,
+        session,
+        "POST",
+        &format!("{queue}/dlq/redrive?api-version=1"),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+
+    // Two more dead letters; messages a page at a time.
+    for n in [4, 5] {
+        let (status, _) = call(
+            app,
+            session,
+            "POST",
+            &format!("{queue}/dlq/messages?api-version=1"),
+            Some(json!({ "body": { "n": n } })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+    }
+    let (_, page) = call(
+        app,
+        session,
+        "GET",
+        &format!("{queue}/dlq/messages?limit=2&api-version=1"),
+        None,
+    )
+    .await;
+    assert_eq!(ns(&page), [2, 4], "{page}");
+    let cursor = page["cursor"].as_str().unwrap().to_owned();
+    let (_, rest) = call(
+        app,
+        session,
+        "GET",
+        &format!("{queue}/dlq/messages?limit=2&cursor={cursor}&api-version=1"),
+        None,
+    )
+    .await;
+    assert_eq!(ns(&rest), [5], "{rest}");
+    assert_eq!(rest["cursor"], Value::Null);
+    let (status, _) = call(
+        app,
+        session,
+        "GET",
+        &format!("{queue}/dlq/messages?cursor=x&api-version=1"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // The first dead letter goes back to jobs and is delivered again with fresh attempts.
+    let (status, redriven) = call(
+        app,
+        session,
+        "POST",
+        &format!("{queue}/jobs/redrive?api-version=1"),
+        Some(json!({ "ids": [page["messages"][0]["id"]] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{redriven}");
+    assert_eq!(redriven, json!({ "dead_letter": "dlq", "moved": 1 }));
+    let (call_id, batch) = next_call().await;
+    assert_eq!(ns(&batch), [2], "{batch}");
+    assert_eq!(batch["messages"][0]["attempts"], 1);
+    answer(call_id, 200, json!({})).await;
     let (status, purged) = call(
         app,
         session,
@@ -10929,7 +11041,16 @@ async fn queues_deliver_batches_to_consumers_through_the_runner() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{purged}");
-    assert_eq!(purged["deleted"], 1);
+    assert_eq!(purged["deleted"], 2);
+    let (_, redriven) = call(
+        app,
+        session,
+        "POST",
+        &format!("{queue}/jobs/redrive?api-version=1"),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(redriven["moved"], 0, "{redriven}");
 
     // KV through the API: put, read, list by prefix, delete.
     let kv = format!("{base}/{id}/environments/production/kv");

@@ -248,9 +248,10 @@ Below `/api/v1/tenants/{tenant}/applications/{id}/environments/{env}`; reading n
   `GET|PUT|DELETE …/kv/{name}/values/{key}` (value as UTF-8 text or base64, metadata,
   expiration) — the console's KV browser.
 - `GET …/queues` → per queue: consumer settings, backlog, delayed, in flight, dead-lettered
-  totals, age of the oldest message, bytes; `GET …/queues/{name}/deliveries`;
-  `GET …/queues/{name}/messages?limit=` (peek without a lease); `POST …/queues/{name}/messages`
-  (send from the console), `POST …/queues/{name}/purge`.
+  totals, age of the oldest message, bytes; `GET …/queues/{name}` (one queue);
+  `GET …/queues/{name}/deliveries?limit=&cursor=`; `GET …/queues/{name}/messages?limit=&cursor=`
+  (peek without a lease); `POST …/queues/{name}/messages` (send from the console),
+  `POST …/queues/{name}/purge`, `POST …/queues/{name}/redrive` (see the addendum below).
 - The console pages (KV browser, queue list with depth and failures) are built on these by the
   console work; the API is enough to use them from the CLI.
 
@@ -278,6 +279,27 @@ Below `/api/v1/tenants/{tenant}/applications/{id}/environments/{env}`; reading n
   afterwards and both batches were recorded (3 messages, 3 acknowledged, status 200, 12–23 ms).
 - The whole run (with the earlier steps and the cold starts) stayed green; the host used 363 MiB
   of 2 GiB afterwards, the bindings proxy 7 MiB, the control plane 41 MiB.
+
+### API gaps closed (addendum, 2026-12-04)
+
+The console work found gaps in §6; closed without a migration:
+
+- **One queue:** `GET …/queues/{name}` answers the same view as an entry of `GET …/queues`.
+- **Paging:** `GET …/queues/{name}/messages` and `…/deliveries` take `limit` (1–100, default 50)
+  and `cursor`, and answer `cursor` (`null` on the last page), as the KV key list does. The cursor
+  is opaque (base64url of the message's `seq`, or of the delivery's id); messages page in the
+  order they were sent, deliveries newest first. The control plane still keeps the 100 newest
+  deliveries per queue.
+- **Redrive:** `POST …/queues/{name}/redrive` with `{"ids"?: […]}` (1–1000 message ids) moves
+  messages of the dead-letter queue of `{name}`'s consumer back to `{name}`, in one statement:
+  visible at once, `attempts` 0, lease cleared; messages the dead-letter queue's own consumer has
+  in flight stay. Without `ids` every message moves. A message does not record the queue it came
+  from, so when several queues share a dead-letter queue, a redrive without `ids` is refused
+  (`409 shared_dead_letter`); a queue whose consumer has no dead-letter queue answers
+  `409 no_dead_letter`. A redriven message keeps its id and its send time, so the queue's
+  retention counts from the original send. Audited as `application.queue.redrive`.
+- **OpenAPI:** the KV key page is the schema `KvKeyPage`; it had the same name as the storage
+  access keys' `KeyPage`, and the generated document kept only one of them.
 
 ## Consequences
 

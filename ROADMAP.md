@@ -821,7 +821,8 @@ through bindings, a common SDK and more load per node.
 - [x] Queues (`kind: queue`): durable on the database node, at-least-once, batches with
   `max_wait`, retries with delays, dead-letter queues, concurrency, consumers as components or
   isolates called on demand through the runner's invocations, pull consumers, an API with depth,
-  deliveries and failures (ADR-0090)
+  deliveries and failures, paged messages and deliveries, redrive from the dead-letter queue
+  (ADR-0090)
 - [ ] Console pages: KV browser, queues with depth, deliveries and failures (the API is there)
 - [ ] **Outcome:** configuration, sessions and background jobs without running an extra service
 

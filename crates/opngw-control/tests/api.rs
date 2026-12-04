@@ -687,6 +687,10 @@ async fn openapi_document_is_served() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(doc["info"]["title"], "opngw management API");
     assert!(doc["paths"]["/api/v1/organizations/{org}/tenants"]["post"].is_object());
+    // Same-named types of different modules have schemas of their own.
+    let schemas = &doc["components"]["schemas"];
+    assert!(schemas["KvKeyPage"]["properties"]["list_complete"].is_object());
+    assert!(schemas["KeyPage"]["properties"]["total"].is_object());
 }
 
 /// Creates an API, a pool and a route in the tenant; returns the route path prefix.

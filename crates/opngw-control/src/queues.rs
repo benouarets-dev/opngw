@@ -89,6 +89,9 @@ const ACK: &str = "DELETE FROM messages WHERE queue = ?1 AND lease = ?2 AND id I
 /// Makes the messages `json_each(?4)` (`{"id", "delay_ms"}`) of queue ?1 under lease ?2 visible
 /// again at ?3 plus their delay (else the retry delay); dead after their last attempt.
 const RETRY: &str = "UPDATE messages SET lease = NULL, lease_until = NULL, visible_at = ?3 + coalesce(j.value ->> '$.delay_ms', (SELECT retry_delay_ms FROM queues WHERE name = ?1), 0), dead = (messages.attempts > coalesce((SELECT retries FROM queues WHERE name = ?1), 3)) FROM json_each(?4) AS j WHERE messages.queue = ?1 AND messages.lease = ?2 AND messages.id = j.value ->> '$.id'";
+/// Moves the messages of queue ?2 (a dead-letter queue) that are not in flight at ?3 to queue ?1,
+/// visible at ?3 with no attempts: those with the ids `json_each(?4)`, or all when ?4 is null.
+const REDRIVE: &str = "UPDATE messages SET queue = ?1, dead = 0, attempts = 0, lease = NULL, lease_until = NULL, visible_at = ?3 WHERE queue = ?2 AND (lease_until IS NULL OR lease_until <= ?3) AND (?4 IS NULL OR id IN (SELECT value FROM json_each(?4)))";
 /// The visible backlog of queue ?1 at ?2 and since when its oldest message is visible.
 const READY: &str = "SELECT count(*), min(visible_at) FROM messages WHERE queue = ?1 AND dead = 0 AND visible_at <= ?2 AND (lease_until IS NULL OR lease_until <= ?2)";
 
@@ -568,6 +571,7 @@ async fn deliver_one(
             .and_then(|v| v["error"].as_str().map(|e| crate::invoke::cut(e, 4096)));
     }
     let delivery = QueueDelivery {
+        id: 0,
         queue: queue.to_owned(),
         component: component.to_owned(),
         started_at,
@@ -620,8 +624,9 @@ pub async fn send(
     .map(|_| ())
 }
 
-/// The newest messages of a queue without leasing them: id, sent, attempts, content type, body,
-/// visible at, in flight, dead.
+/// Messages of a queue in the order they were sent, without leasing them: those after the
+/// message with sequence number `after`, at most `limit`, with the sequence number of the last
+/// one when more follow.
 ///
 /// # Errors
 ///
@@ -630,28 +635,62 @@ pub async fn peek(
     state: &AppState,
     database: Uuid,
     queue: &str,
-    limit: u32,
-) -> Result<Vec<Value>, String> {
+    (after, limit): (i64, u32),
+) -> Result<(Vec<Value>, Option<i64>), String> {
     let now = now_ms();
     let results = query(
         state,
         database,
         &SCHEMA,
         vec![json!({
-            "sql": "SELECT id, body, content_type, attempts, enqueued_at, visible_at, lease_until FROM messages WHERE queue = ?1 ORDER BY seq LIMIT ?2",
-            "params": [queue, limit],
+            "sql": "SELECT id, body, content_type, attempts, enqueued_at, visible_at, lease_until, seq FROM messages WHERE queue = ?1 AND seq > ?2 ORDER BY seq LIMIT ?3",
+            "params": [queue, after, limit + 1],
         })],
     )
     .await?;
-    Ok(rows(results.first())
-        .iter()
+    let found = rows(results.first());
+    let more = found.len() > limit as usize;
+    let page: Vec<&Vec<Value>> = found.iter().take(limit as usize).collect();
+    let next = if more {
+        page.last().and_then(|row| int(row.get(7)))
+    } else {
+        None
+    };
+    let messages = page
+        .into_iter()
         .filter_map(|row| {
             let mut m = message(row)?;
             m["visible_at"] = json!(int(row.get(5)));
             m["in_flight"] = json!(int(row.get(6)).is_some_and(|until| until > now));
             Some(m)
         })
-        .collect())
+        .collect();
+    Ok((messages, next))
+}
+
+/// Moves messages of dead-letter queue `dead_letter` back to `queue`, visible at once with their
+/// attempts reset: the ids `ids`, or every one; messages in flight stay. Returns how many moved.
+///
+/// # Errors
+///
+/// The database node failed.
+pub async fn redrive(
+    state: &AppState,
+    database: Uuid,
+    (queue, dead_letter): (&str, &str),
+    ids: Option<&[String]>,
+) -> Result<u64, String> {
+    let results = query(
+        state,
+        database,
+        &SCHEMA,
+        vec![json!({
+            "sql": REDRIVE,
+            "params": [queue, dead_letter, now_ms(), ids.map(|ids| Value::from(ids.to_vec()).to_string())],
+        })],
+    )
+    .await?;
+    Ok(changes(results.first()))
 }
 
 /// Deletes every message of a queue; returns how many.
