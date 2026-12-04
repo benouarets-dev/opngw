@@ -23,7 +23,13 @@
 #   - Durable Objects and workflows from code (ADR-0091): the isolate `rooms` keeps a counter per
 #     object in SQLite storage, sets alarms (one fires while the environment sleeps), keeps its
 #     storage across a redeployment of its object host, and starts, pauses, resumes and completes
-#     an instance of its workflow `checkout` through a workflow binding (step objects).
+#     an instance of its workflow `checkout` through a workflow binding (step objects);
+#   - backups of Durable Objects and a restore onto another runner (ADR-0092, step restore, after
+#     the cold starts: it replaces the runner): counters written and backed up on request, one
+#     more write after the backup; then the runner, its state volume and its objects volume are
+#     removed and its node deleted (deployments of `rooms` fail with object_storage_unavailable);
+#     a new runner joins with an empty disk, the restore moves `rooms` there, and the counters
+#     are the backup's.
 #
 # Nothing is compiled on the Docker host: x86_64 Linux binaries are cross-compiled here with
 # cargo-zigbuild (brew install zig; cargo install cargo-zigbuild; rustup target add
@@ -37,8 +43,8 @@
 #   E2E_HOST=opngw-dev scripts/e2e-devhost.sh            # everything, then clean up
 #   E2E_HOST=opngw-dev E2E_KEEP=1 scripts/e2e-devhost.sh # leave the installation running
 #   E2E_HOST=opngw-dev scripts/e2e-devhost.sh down       # clean up a kept installation
-#   steps: build prepare images up test kvq objects coldstart down (default: all of them in this
-#   order);
+#   steps: build prepare images up test kvq objects coldstart restore down (default: all of them
+#   in this order);
 #   `reset` removes the installation but keeps the images (then `up test` again)
 #
 # Settings (environment):
@@ -251,6 +257,28 @@ step_coldstart() {
   remote "free -m; docker stats --no-stream --format '{{.Name}} {{.MemUsage}}'" | tee "$results/memory.txt"
 }
 
+step_restore() {
+  mkdir -p "$results"
+  say "Durable Object backups (ADR-0092): counters in rooms, a backup on request"
+  driver objects-backup | tail -n 1 | tee "$results/objects-backup.json"
+  jq -e .ok "$results/objects-backup.json" >/dev/null || { compose logs --tail 80 runner control >&2; exit 1; }
+  compose logs --no-log-prefix runner 2>/dev/null | grep -E 'Durable Objects backed up|object backup failed' \
+    | tail -n 5 | tee "$results/objects-backup-runner.log" >&2 || true
+  say "runner loss: the runner, its state and its objects volume are gone, its node is removed"
+  compose stop runner >&2
+  compose rm -f runner >&2
+  remote "ids=\$(docker ps -aq --filter label=com.opngw.isolate-host); [ -z \"\$ids\" ] || docker rm -f \$ids >/dev/null
+    docker volume rm opngw_runner-data opngw_objects >/dev/null"
+  driver objects-runner-gone | tail -n 1 | tee "$results/objects-runner-gone.json"
+  jq -e .ok "$results/objects-runner-gone.json" >/dev/null || { compose logs --tail 80 control >&2; exit 1; }
+  say "a new runner joins with an empty disk; the restore moves rooms there"
+  compose up -d --no-deps runner >&2
+  driver objects-restore | tail -n 1 | tee "$results/objects-restore.json"
+  compose logs --no-log-prefix runner 2>/dev/null | grep -E 'Durable Objects (restored|backed up)|restore of Durable Objects' \
+    | tail -n 5 | tee "$results/objects-restore-runner.log" >&2 || true
+  jq -e .ok "$results/objects-restore.json" >/dev/null || { compose logs --tail 80 runner control >&2; exit 1; }
+}
+
 # The installation's containers, networks and volumes, and the runner's (images stay).
 uninstall() {
   remote "set -u
@@ -261,6 +289,8 @@ uninstall() {
     docker network rm opngw-isolates >/dev/null 2>&1 || true
     ids=\$(docker network ls -q --filter label=com.opngw.managed=true); [ -z \"\$ids\" ] || docker network rm \$ids >/dev/null
     ids=\$(docker volume ls -q --filter label=com.opngw.managed=true); [ -z \"\$ids\" ] || docker volume rm \$ids >/dev/null
+    # Volumes the isolate hosts still mounted when compose went down (bindings, objects).
+    ids=\$(docker volume ls -q --filter label=com.docker.compose.project=opngw); [ -z \"\$ids\" ] || docker volume rm \$ids >/dev/null
     rm -rf '$dir/.e2e/driver'/* '$dir/.e2e/docker' '$dir/.opngw' '$dir/.env'"
 }
 
@@ -293,13 +323,13 @@ step_down() {
 
 steps=("$@")
 if [[ ${#steps[@]} -eq 0 ]]; then
-  steps=(build prepare images up test kvq objects coldstart)
+  steps=(build prepare images up test kvq objects coldstart restore)
   # A full run cleans up after itself, also when a step fails (E2E_KEEP=1 keeps everything).
   if [[ "${E2E_KEEP:-0}" != 1 ]]; then trap step_down EXIT; fi
 fi
 for s in "${steps[@]}"; do
   case "$s" in
-    build | prepare | images | up | test | kvq | objects | coldstart | reset | down) "step_$s" ;;
+    build | prepare | images | up | test | kvq | objects | coldstart | restore | reset | down) "step_$s" ;;
     *) echo "unknown step: $s" >&2; exit 1 ;;
   esac
 done

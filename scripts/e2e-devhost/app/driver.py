@@ -14,6 +14,12 @@
                                 redeployment; the workflow `checkout` started, steered and
                                 completed from the isolate through its workflow binding
   driver.py coldstart <app> <runs>  waits for the app to sleep, times the held request, repeats
+  driver.py objects-backup      `rooms` (ADR-0092): counters written, a backup requested and
+                                listed, one more write after it (the restore loses it)
+  driver.py objects-runner-gone the runner holding the objects removed (platform API): deployments
+                                of `rooms` fail with 409 object_storage_unavailable
+  driver.py objects-restore     a new runner joined: the restore moves `rooms` there; the counters
+                                are those of the backup, the new runner backs them up
 
 State (credential key, session) lives in E2E_STATE (a file in a volume the script removes).
 Every step prints one JSON object on its last line.
@@ -612,6 +618,139 @@ def objects():
     return result
 
 
+def platform_session(state):
+    """A session on the platform surface with the passkey (the nodes API lives there)."""
+    cred = state["cred"]
+    status, _, started = call("POST", "http://127.0.0.1:8081/api/v1/auth/login/start", {"email": EMAIL},
+                              PLATFORM_ORIGIN)
+    if status != 200 or started.get("method") != "passkey":
+        raise SystemExit(f"platform login/start: {status} {started}")
+    status, headers, me = call("POST", "http://127.0.0.1:8081/api/v1/auth/login/finish",
+                               {"ceremony_id": started["ceremony_id"],
+                                "credential": assert_(started["options"], PLATFORM_ORIGIN, cred)},
+                               PLATFORM_ORIGIN)
+    save_state(state)
+    if status != 200:
+        raise SystemExit(f"platform login/finish: {status} {me}")
+    return session_cookie(headers)
+
+
+def platform_api(cookie, method, path, expect=(200, 201, 202, 204)):
+    status, _, payload = call(method, "http://127.0.0.1:8081/api/v1" + path, None, PLATFORM_ORIGIN, cookie)
+    if status not in expect:
+        raise SystemExit(f"{method} {path}: {status} {payload}")
+    return payload
+
+
+def objects_path(state):
+    app = state["apps"]["rooms"]
+    return f"/tenants/{state['tenant']}/applications/{app}/environments/production/objects"
+
+
+def objects_backup():
+    """Durable Object backups (ADR-0092): counters, a backup on request, a write after it."""
+    state = load_state()
+    base = objects_path(state)
+    result = {"routed": wait_routed(f"rooms.{DOMAIN}")}
+    run = str(int(time.time()))
+    a, b = f"keep-{run}", f"also-{run}"
+    counts = [rooms_get(f"/do/inc?name={a}")[1].get("n") for _ in range(3)]
+    counts.append(rooms_get(f"/do/inc?name={b}")[1].get("n"))
+    result["counts"] = counts
+    before = tenant_api(state, "GET", f"{base}?api-version=1")
+    result["storage_before"] = before
+    asked = tenant_api(state, "POST", f"{base}/backups?api-version=1")
+    started, found = time.time(), None
+    while time.time() - started < 120:
+        page = tenant_api(state, "GET", f"{base}/backups?api-version=1&limit=20")
+        found = next((x for x in page["backups"] if x.get("request") == asked["id"]), None)
+        if found:
+            break
+        time.sleep(0.5)
+    result["request_to_listed_s"] = round(time.time() - started, 2)
+    result["backup"] = found
+    result["listed"] = len(page["backups"])
+    # Written after the backup: a restore of it loses this.
+    result["after_backup"] = rooms_get(f"/do/inc?name={a}")[1].get("n")
+    state["restore_check"] = {"a": a, "b": b, "backup": found and found["id"],
+                              "runner": before["runner"]["id"]}
+    save_state(state)
+    result["ok"] = (counts == [1, 2, 3, 1] and found is not None and found["files"] >= 3
+                    and before["runner"]["available"] is True and result["after_backup"] == 4)
+    return result
+
+
+def objects_runner_gone():
+    """The runner that holds the objects is removed: deployments of `rooms` are refused."""
+    state = load_state()
+    check = state["restore_check"]
+    cookie = platform_session(state)
+    platform_api(cookie, "DELETE", f"/nodes/{check['runner']}")
+    app = state["apps"]["rooms"]
+    status, _, refused = call("POST", f"http://127.0.0.1:8080/api/v1/tenants/{state['tenant']}/applications/{app}"
+                              "/deployments?api-version=1", {"environment": "production"}, TENANT_ORIGIN,
+                              state["tenant_cookie"])
+    storage = tenant_api(state, "GET", f"{objects_path(state)}?api-version=1")
+    result = {"removed": check["runner"], "deploy": status,
+              "error": refused.get("error") if isinstance(refused, dict) else refused,
+              "available": storage["runner"]["available"]}
+    result["ok"] = (status == 409 and result["error"] == "object_storage_unavailable"
+                    and result["available"] is False)
+    return result
+
+
+def objects_restore():
+    """A new runner joined: the restore moves `rooms` there with the backup's counters."""
+    state = load_state()
+    check = state["restore_check"]
+    base = objects_path(state)
+    cookie = platform_session(state)
+    deadline, fresh = time.time() + 180, None
+    while time.time() < deadline:
+        nodes = platform_api(cookie, "GET", "/nodes")
+        fresh = next((n for n in nodes if n["role"] == "runner" and n["approved"] and n["id"] != check["runner"]
+                      and (n.get("software_version") or "").startswith("0.1.5")), None)
+        if fresh:
+            break
+        time.sleep(2)
+    if not fresh:
+        return {"ok": False, "error": "no new runner joined"}
+    result = {"new_runner": fresh["id"]}
+    app = state["apps"]["rooms"]
+    started = time.time()
+    d = tenant_api(state, "POST", f"{base}/restore?api-version=1", {})
+    done = wait_deployment(state, app, d["id"])
+    result["deployment"] = done["status"]
+    result["request_to_deployed_s"] = round(time.time() - started, 1)
+    deadline, answer = time.time() + 120, {}
+    while time.time() < deadline:
+        status, answer, _ = rooms_get(f"/do/state?name={check['a']}")
+        if status == 200 and "n" in answer:
+            break
+        time.sleep(0.5)
+    result["request_to_first_answer_s"] = round(time.time() - started, 1)
+    result["a"] = answer.get("n")
+    result["b"] = rooms_get(f"/do/state?name={check['b']}")[1].get("n")
+    result["a_inc"] = rooms_get(f"/do/inc?name={check['a']}")[1].get("n")
+    storage = tenant_api(state, "GET", f"{base}?api-version=1")
+    result["storage"] = {"runner": storage["runner"], "restore": storage.get("restore")}
+    # The new runner backs the environment up from now on (due at once after the move).
+    deadline, own = time.time() + 120, None
+    while time.time() < deadline:
+        page = tenant_api(state, "GET", f"{base}/backups?api-version=1&limit=20")
+        own = next((x for x in page["backups"] if x["runner"] == fresh["id"]), None)
+        if own:
+            break
+        time.sleep(1)
+    result["new_runner_backup"] = own
+    result["ok"] = (done["status"] == "succeeded" and result["a"] == 3 and result["b"] == 1
+                    and result["a_inc"] == 4 and storage["runner"]["id"] == fresh["id"]
+                    and storage["runner"]["available"] is True
+                    and (storage.get("restore") or {}).get("backup") == check["backup"]
+                    and own is not None)
+    return result
+
+
 def coldstart(name, runs):
     """Each run: wait until the app is idle, then time one request through the gateway."""
     state = load_state()
@@ -666,6 +805,12 @@ if __name__ == "__main__":
         out = kvq()
     elif step == "objects":
         out = objects()
+    elif step == "objects-backup":
+        out = objects_backup()
+    elif step == "objects-runner-gone":
+        out = objects_runner_gone()
+    elif step == "objects-restore":
+        out = objects_restore()
     elif step == "coldstart":
         out = coldstart(sys.argv[2], int(sys.argv[3]) if len(sys.argv) > 3 else 10)
     else:

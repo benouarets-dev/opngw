@@ -185,6 +185,33 @@ Below `/api/v1/tenants/{tenant}/applications/{id}/environments/{environment}/obj
   host stopped before the last backup is taken, a step of its own.
 - Removing an application's object backups together with the application (see Consequences).
 
+### Verified on a real Docker host
+
+`scripts/e2e-devhost.sh` step `restore` (2026-12-04; the development Docker host of ADR-0083:
+Docker 29, x86_64, 2 CPUs, 2 GB; opngw 5c8e0e6, agent 1a09ea6 reporting 0.1.5, workerd
+1.20261113.1), after the whole run of the other steps (`E2E_RUNS=3`), on the isolate app `rooms`:
+
+- **Schedule:** the first check right after the first deployment found no object yet and was
+  recorded as answered; with objects present a backup comes at the next interval or on request.
+- **Backup on request:** two counters written (1, 2, 3 and 1), `POST …/objects/backups`; the
+  backup was listed 11.0 s later (the runner asks every 15 s): 5 files (the counters, two objects
+  of the `objects` step, `metadata.sqlite`), 72 KiB, taken in 54 ms while the object host ran.
+  One more increment after it (4) was the change a restore loses.
+- **Runner loss:** the runner container, its state volume and the `objects` volume removed, its
+  node deleted through the platform API: a deployment of `rooms` was refused with
+  `409 object_storage_unavailable`, `GET …/objects` showed the runner unavailable.
+- **Restore onto another runner:** a new runner joined with an empty disk (a new node);
+  `POST …/objects/restore {}` chose it, moved the pin and rolled out: the runner put the 5 files
+  in place in 10 ms before the object host started; the deployment succeeded 6.0 s after the
+  request and the first counter answered 6.2 s after it, with the backup's values (3 and 1; the
+  increment after the backup was lost, as designed); the next increment gave 4.
+- **The new runner backs up from then on:** its first backup (due at once after the move) came
+  14 s after the restore and uploaded 24 KiB of 72 KiB: only the files that changed since, the
+  rest shared with the earlier backup.
+- The whole run stayed green (cold starts hello p50 641 ms, edge 24 ms); the host was cleaned,
+  including the compose volumes the isolate hosts still mounted when compose went down (left over
+  by earlier runs).
+
 ## Consequences
 
 - An environment with Durable Objects survives the loss of its runner with at most an interval
@@ -192,6 +219,8 @@ Below `/api/v1/tenants/{tenant}/applications/{id}/environments/{environment}/obj
 - Runners need an agent with object backups (the control plane's `ObjectBackups` call is
   answered `Unimplemented` by older control planes, and the runner tries again later; older
   runners never call it, and their environments get no backups).
+- A new environment's first scheduled check can come before its first object exists; its first
+  scheduled backup then follows an interval later (a backup on request does not wait).
 - Backups cost the bucket space of the changed objects per interval for seven days; the API
   shows each backup's size and what it uploaded.
 - An environment's backups stay in the bucket when its runner is gone and no restore follows,
