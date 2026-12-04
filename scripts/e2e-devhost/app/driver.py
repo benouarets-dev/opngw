@@ -3,9 +3,11 @@
 (tenant) and 127.0.0.1:8081 (platform) without publishing them.
 
   driver.py setup               first user with a software passkey (none attestation), session
-  driver.py deploy              standalone PostgreSQL, applications `hello` and `sdk`, deployments
+  driver.py deploy              standalone PostgreSQL, applications `hello`, `sdk` and the isolate
+                                `edge`, deployments
   driver.py sdk                 bindings checks through the gateway (GET /sdk) and isolation probes
-  driver.py coldstart <runs>    waits for `hello` to sleep, times the held request, repeats
+  driver.py isolate             `edge`: routed through the gateway, env.db and env.files
+  driver.py coldstart <app> <runs>  waits for the app to sleep, times the held request, repeats
 
 State (credential key, session) lives in E2E_STATE (a file in a volume the script removes).
 Every step prints one JSON object on its last line.
@@ -250,6 +252,7 @@ def deploy():
     state = load_state()
     tenant = state["tenant"]
     image = os.environ["E2E_APP_IMAGE"]
+    bundle = os.environ["E2E_ISOLATE_IMAGE"]
     idle = os.environ.get("E2E_IDLE", "1m")
     pg = tenant_api(state, "POST", f"/tenants/{tenant}/postgres", {"name": "e2edb", "version": "18"})
     # The container state may stay empty for a standalone database; the bindings checks show
@@ -290,6 +293,22 @@ components:
     health: {{ path: /, interval: 10s, timeout: 2s }}
     routes:
       - {{ host: sdk.{DOMAIN}, access: {{ public: true }} }}
+environments:
+  production:
+    scale_to_zero: {{ idle: {idle} }}
+""",
+        "edge": f"""version: 1
+name: edge
+resources:
+  db: {{ kind: sqlite }}
+  files: {{ kind: bucket }}
+components:
+  web:
+    kind: isolate
+    image: {bundle}
+    isolate: {{ main: index.js, compatibility_date: 2026-11-01 }}
+    routes:
+      - {{ host: edge.{DOMAIN}, access: {{ public: true }} }}
 environments:
   production:
     scale_to_zero: {{ idle: {idle} }}
@@ -348,28 +367,43 @@ def sdk():
     return result
 
 
-def coldstart(runs):
-    """Each run: wait until `hello` is idle, then time one request through the gateway."""
+def isolate():
     state = load_state()
-    host = f"hello.{DOMAIN}"
+    host = f"edge.{DOMAIN}"
+    routed = wait_routed(host)
+    status, body, elapsed = gateway_get(host, "/sdk")
+    result = {"routed": routed, "status": status, "seconds": round(elapsed, 2)}
+    try:
+        result.update(json.loads(body))
+    except ValueError:
+        result["ok"] = False
+        result["body"] = body.decode(errors="replace")[:500]
+    result["scale"] = scale(state, "edge")
+    return result
+
+
+def coldstart(name, runs):
+    """Each run: wait until the app is idle, then time one request through the gateway."""
+    state = load_state()
+    host = f"{name}.{DOMAIN}"
     if not wait_routed(host):
-        raise SystemExit("hello is not routed")
+        raise SystemExit(f"{name} is not routed")
     samples, recorded, waits = [], [], []
     for run in range(runs):
         started_wait = time.time()
-        while scale(state, "hello")["state"] != "idle":
+        while scale(state, name)["state"] != "idle":
             if time.time() - started_wait > 600:
-                raise SystemExit("hello never went idle")
+                raise SystemExit(f"{name} never went idle")
             time.sleep(2)
         waits.append(round(time.time() - started_wait, 1))
-        before = scale(state, "hello")
+        before = scale(state, name)
         status, body, elapsed = gateway_get(host, f"/run-{run}")
         boot = json.loads(body).get("boot") if status == 200 else None
-        after = scale(state, "hello")
+        after = scale(state, name)
         deadline = time.time() + 30
         while after["state"] != "running" and time.time() < deadline:
             time.sleep(0.5)
-            after = scale(state, "hello")
+            after = scale(state, name)
         samples.append(round(elapsed * 1000))
         recorded.append(after.get("last_cold_start_ms"))
         log(f"run {run}: status {status} {elapsed * 1000:.0f} ms (control: {after.get('last_cold_start_ms')} ms,"
@@ -385,7 +419,7 @@ def coldstart(runs):
             "client_p50_ms": statistics.median(samples), "client_p95_ms": pct(samples, 95),
             "control_p50_ms": statistics.median([r for r in recorded if r is not None] or [0]),
             "control_p95_ms": pct([r for r in recorded if r is not None] or [0], 95),
-            "idle_wait_s": waits, "scale": scale(state, "hello")}
+            "idle_wait_s": waits, "scale": scale(state, name)}
 
 
 if __name__ == "__main__":
@@ -396,8 +430,10 @@ if __name__ == "__main__":
         out = deploy()
     elif step == "sdk":
         out = sdk()
+    elif step == "isolate":
+        out = isolate()
     elif step == "coldstart":
-        out = coldstart(int(sys.argv[2]) if len(sys.argv) > 2 else 10)
+        out = coldstart(sys.argv[2], int(sys.argv[3]) if len(sys.argv) > 3 else 10)
     else:
         raise SystemExit(f"unknown step {step}")
     print(json.dumps(out))

@@ -199,6 +199,8 @@ BUILD_IMAGES="${BUILD_IMAGES:-false}"
 NON_INTERACTIVE="${NON_INTERACTIVE:-false}"
 UPDATE="${UPDATE:-false}"
 CONFIGURE_ONLY="false"
+# workerd for isolate hosts (ADR-0086): resolved from the release below unless given.
+OPNGW_WORKERD_IMAGE="${OPNGW_WORKERD_IMAGE:-}"
 # Object storage and SQLite are reached through bindings inside the installation (ADR-0083);
 # these publish them as platform routes as well, for tools outside it. Not kept for --update.
 PUBLIC_STORAGE="false"
@@ -540,6 +542,8 @@ OPNGW_BRIDGE_ADDRESS=${OPNGW_BRIDGE_ADDRESS}
 OPNGW_TENANT_SUBNETS=${OPNGW_TENANT_SUBNETS}
 OPNGW_ALLOW_REGISTRIES=${OPNGW_ALLOW_REGISTRIES}
 DOCKER_GID=${DOCKER_GID}
+# Isolate hosts of the runner (ADR-0086); empty: the runner hosts no isolates.
+OPNGW_WORKERD_IMAGE=${OPNGW_WORKERD_IMAGE}
 EOF
 chmod 600 "$ENV_FILE"
 
@@ -843,6 +847,28 @@ else
     echo "Error: the images of opngw ${OPNGW_TAG} could not be pulled from ${OPNGW_REGISTRY}." >&2
     echo "       Build them from source instead: add --build." >&2
     exit 1
+  fi
+fi
+
+# workerd for the runner's isolate hosts (ADR-0086): the release's image pinned by digest, or
+# built from the agent's tagged repository with --build. Without it no isolates are offered.
+if [[ -z "$OPNGW_WORKERD_IMAGE" ]]; then
+  WORKERD_REF="${OPNGW_REGISTRY}/workerd:${OPNGW_TAG}"
+  if [[ "$BUILD_IMAGES" == "true" ]]; then
+    AGENT_REF="${OPNGW_AGENT_REF:-$(sed -n 's/.*OPNGW_AGENT_REF:-\(v[0-9][^}]*\)}.*/\1/p' docker-compose.yml | head -n 1)}"
+    if docker build -q --target workerd -t "$WORKERD_REF" \
+        "https://github.com/benouarets-dev/opngw-agent.git#${AGENT_REF}" >/dev/null; then
+      OPNGW_WORKERD_IMAGE="$WORKERD_REF"
+    fi
+  elif docker pull -q "$WORKERD_REF" >/dev/null 2>&1; then
+    OPNGW_WORKERD_IMAGE="$(docker image inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' \
+      "$WORKERD_REF" | grep -m 1 "^${OPNGW_REGISTRY}/workerd@" || true)"
+  fi
+  if [[ -n "$OPNGW_WORKERD_IMAGE" ]]; then
+    sed -i.bak "s|^OPNGW_WORKERD_IMAGE=.*|OPNGW_WORKERD_IMAGE=${OPNGW_WORKERD_IMAGE}|" "$ENV_FILE" \
+      && rm -f "${ENV_FILE:?}.bak"
+  else
+    echo "Warning: no workerd image (${WORKERD_REF}); isolate components will not run." >&2
   fi
 fi
 

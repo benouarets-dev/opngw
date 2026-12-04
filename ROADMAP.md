@@ -31,7 +31,7 @@
 | [M20 – Enterprise SSO for applications](#m20--enterprise-sso-for-applications) | ⚪ not started (0/7) |
 | [M21 – Usage & billing](#m21--usage--billing) | ⚪ not started (0/7) |
 | [M22 – Managed DNS & Email Sending](#m22--managed-dns--email-sending) | ⚪ not started (0/13) |
-| [M23 – Bindings & runtime](#m23--bindings--runtime) | 🟡 in progress (6/12) |
+| [M23 – Bindings & runtime](#m23--bindings--runtime) | 🟡 in progress (7/12) |
 | [M24 – KV & Queues](#m24--kv--queues) | ⚪ not started (0/3) |
 | [M25 – Durable Objects & Workflows](#m25--durable-objects--workflows) | ⚪ not started (0/3) |
 | [M26 – Email Routing](#m26--email-routing) | ⚪ not started (0/6) |
@@ -800,8 +800,9 @@ through bindings, a common SDK and more load per node.
 - [x] Scale to zero for containers: idle stop, the gateway holds requests during a cold start
   (ADR-0085)
 - [ ] SQLite as the default database of new applications
-- [ ] Isolate runtime: workerd on runners for JS/TS/Wasm components, Workers-compatible `fetch`
-  handler with bindings in `env`
+- [x] Isolate runtime: workerd on runners for JS/TS/Wasm components, Workers-compatible `fetch`
+  handler with bindings in `env` (ADR-0086; checked on a real Docker host with
+  `scripts/e2e-devhost.sh`: deploy, gateway, D1/R2-like bindings, scale to zero)
 - [ ] Workflows and cron on demand instead of permanently running containers
 - [ ] **Outcome:** an application written for Workers runs on opngw with few changes, and a node
   carries many more idle and small applications

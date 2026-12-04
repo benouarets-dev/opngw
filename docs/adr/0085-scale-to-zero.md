@@ -200,6 +200,10 @@ public port, ten times in a row.
 - Before agent fa1b151 every cold start took 10.3 s: the pass that created the woken container
   saw no starting container yet and the runner waited a whole tick (10 s) before probing it. The
   pass after creating containers now follows after 250 ms.
+- **Isolates** (ADR-0086, a `kind: isolate` component in a workerd host, same host and method,
+  2026-12-04): p50 1050 ms, p95 1127 ms for the client; a new generation of the tenant's host
+  takes about 0.74 s of it (10.8 s before agent 18e9fa6, which made the pass after starting a
+  generation fast as well).
 - **Bindings across sleep and wake:** an environment with SQLite, a bucket and a standalone
   PostgreSQL database slept, the bindings proxy container was recreated meanwhile (the runner
   attached it again to the sleeping environment's network at once), and after the wake every

@@ -216,6 +216,34 @@ Measured on the development Docker host (Docker 29, x86_64, 2 CPUs, 2 GiB), work
 - Real applications add their heap (a framework bundle: tens of MB); the budget per isolate is
   `resources.memory` (default 128 MiB) for placement, the process limit is the sum.
 
+### Verified with control plane, gateway and runner
+
+`scripts/e2e-devhost.sh` (2026-12-04; the development Docker host above, installed with
+`install.sh --configure-only` and the repository's compose file, the workerd image built from the
+agent's Dockerfile, agent built from its main branch and reporting 0.1.5): an application with one
+`kind: isolate` component (`fetch` handler, bundle image in the internal registry), a SQLite and a
+bucket binding, a public route and `scale_to_zero: { idle: 1m }`.
+
+- **Deploy → gateway → isolate:** the deployment succeeded, the runner started the tenant's isolate
+  host (one process, 15 MiB resident with this isolate), and HTTPS requests through the gateway's
+  public port reached the worker. Its socket is published on the bridge address only.
+- **Bindings in `env`:** `env.db` (`batch` of three statements in one transaction, `first`) and
+  `env.files` (`put` with custom metadata, `get().text()`, `list`, `delete`, then `head` → `null`)
+  went through the proxy's socket for the environment, the gateway's bindings listener and the
+  database and storage nodes; the whole check took 0.23 s.
+- **Scale to zero:** ten times asleep and woken by one request (client's wait p50 1050 ms, p95
+  1127 ms; control plane's `last_cold_start_ms` p50 1040 ms, p95 1118 ms). Where the time goes:
+  `Sync.Wake` to the runner's assignment 8 ms, a new generation (network, config, container
+  create and start) 740 ms, then the fast pass's probe, the report and the snapshot about 280 ms.
+  The workerd process itself is ready in 7 ms (above); the container around it is the cost.
+  The bindings answered again after the wakes.
+- Found and fixed on the way: the agent's workload check (its opngw tag) refused a routed isolate,
+  which is published without a port, and with it the whole assignment (agent 07c7f34); the pass
+  after starting a generation waited a whole tick, so every cold start took 10.8 s (agent
+  18e9fa6); an empty `OPNGW_WORKERD_IMAGE` from Compose counted as set (agent c7ca4f1); and the
+  compose file mounted the bindings volume read-only into the proxy, which then could not create
+  the isolates' sockets (opngw docker-compose.yml, now read-write).
+
 ### Shipping workerd
 
 - workerd is Apache-2.0 (compatible with opngw's AGPL-3.0-only distribution; the license and

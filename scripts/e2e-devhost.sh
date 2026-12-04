@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
-# End-to-end check of hosting on a real Docker host (bindings ADR-0083, scale to zero ADR-0085).
+# End-to-end check of hosting on a real Docker host (bindings ADR-0083, scale to zero ADR-0085,
+# isolates ADR-0086).
 #
 # Installs a minimal opngw on a disposable Docker host with install.sh and the repository's
 # docker-compose.yml (control, gateway, runner, bindings proxy, storage and database node, internal
-# registry; no consoles, no BuildKit), deploys two test applications and checks:
+# registry; no consoles, no BuildKit), deploys three test applications and checks:
 #   - bindings in real per-environment networks: SDK RPC v1 against SQLite and a bucket, a
 #     standalone PostgreSQL database through the proxy's pooling (20 clients, at most 10 server
 #     connections), and what the environment's network can reach (scripts/e2e-devhost/app);
@@ -12,12 +13,19 @@
 #   - scale to zero: `hello` sleeps after the idle period, a request is held by the gateway, the
 #     environment wakes and the request is answered; the cold start is timed E2E_RUNS times
 #     (p50/p95 of the client's wait and of the control plane's `last_cold_start_ms`); afterwards
-#     the bindings of the sleeping-and-woken `sdk` application are checked again.
+#     the bindings of the sleeping-and-woken `sdk` application are checked again;
+#   - isolates: `edge` (kind: isolate, scripts/e2e-devhost/isolate) is deployed into a workerd host,
+#     routed through the gateway, uses env.db (D1-like) and env.files (R2-like) through the bindings
+#     proxy's socket, and sleeps and wakes like `hello` (timed E2E_RUNS times as well).
 #
 # Nothing is compiled on the Docker host: x86_64 Linux binaries are cross-compiled here with
 # cargo-zigbuild (brew install zig; cargo install cargo-zigbuild; rustup target add
 # x86_64-unknown-linux-gnu) for glibc 2.36 (the distroless Debian 12 runtime image), and the images
-# are assembled on the host from them (scripts/e2e-devhost/node/Dockerfile).
+# are assembled on the host from them (scripts/e2e-devhost/node/Dockerfile). The binaries are built
+# from committed sources (E2E_OPNGW_REF, E2E_AGENT_REF; other sessions' uncommitted changes stay
+# out); this script, install.sh, the compose file and the test applications come from the checkout.
+# The workerd image is built on the host from the agent's Dockerfile (it downloads the pinned
+# release binary).
 #
 #   E2E_HOST=opngw-dev scripts/e2e-devhost.sh            # everything, then clean up
 #   E2E_HOST=opngw-dev E2E_KEEP=1 scripts/e2e-devhost.sh # leave the installation running
@@ -33,11 +41,15 @@
 #   E2E_PUBLIC_ADDRESS  the host's address this machine connects to (default: first of hostname -I)
 #   E2E_DIR             installation directory on the host (default: /root/opngw-e2e; removed by down)
 #   E2E_DOMAIN          made-up base domain of the installation (default: e2e.test)
-#   E2E_RUNS            cold starts to time (default: 10)
+#   E2E_RUNS            cold starts to time per application (default: 10)
+#   E2E_COLDSTART_APPS  applications to time (default: "hello edge")
 #   E2E_IDLE            idle period of the test environments (default: 1m, the minimum)
 #   E2E_TARGET_DIR      cargo target directory of the cross build (default: target/e2e-devhost)
-#   E2E_OPNGW_SRC       opngw sources to build (default: this checkout)
-#   OPNGW_AGENT_DIR     opngw-agent sources to build (default: ../opngw-agent)
+#   E2E_OPNGW_REF       commit of this repository to build (default: HEAD)
+#   OPNGW_AGENT_DIR     opngw-agent repository (default: ../opngw-agent)
+#   E2E_AGENT_REF       its commit to build (default: HEAD)
+#   E2E_AGENT_VERSION   version the built agent reports, for an unreleased one (the control plane
+#                       places isolates only on runners from agent 0.1.5 on), e.g. 0.1.5
 #   E2E_KEEP=1          skip `down` at the end of a full run
 #
 # `down` removes the compose project, containers, networks and volumes the runner created
@@ -57,8 +69,8 @@ domain=${E2E_DOMAIN:-e2e.test}
 runs=${E2E_RUNS:-10}
 idle=${E2E_IDLE:-1m}
 target_dir=${E2E_TARGET_DIR:-$ROOT/target/e2e-devhost}
-opngw_src=${E2E_OPNGW_SRC:-$ROOT}
-agent_src=${OPNGW_AGENT_DIR:-$ROOT/../opngw-agent}
+agent_repo=${OPNGW_AGENT_DIR:-$ROOT/../opngw-agent}
+src="$target_dir/src"
 triple=x86_64-unknown-linux-gnu
 registry=opngw-e2e
 results=${E2E_RESULTS:-$target_dir/results}
@@ -73,10 +85,20 @@ public_address() {
 compose() { remote "cd '$dir' && docker compose $*"; }
 
 step_build() {
+  say "sources: opngw ${E2E_OPNGW_REF:-HEAD}, opngw-agent ${E2E_AGENT_REF:-HEAD}"
+  rm -rf "$src" && mkdir -p "$src/opngw" "$src/agent"
+  git -C "$ROOT" archive "${E2E_OPNGW_REF:-HEAD}" | tar -x -C "$src/opngw"
+  git -C "$agent_repo" archive "${E2E_AGENT_REF:-HEAD}" | tar -x -C "$src/agent"
+  if [[ -n "${E2E_AGENT_VERSION:-}" ]]; then
+    # The workspace version and the agent's entry in Cargo.lock (--locked).
+    sed -i.bak "s/^version = \".*\"/version = \"$E2E_AGENT_VERSION\"/" "$src/agent/Cargo.toml"
+    awk -v v="$E2E_AGENT_VERSION" '/^name = "opngw-agent"$/ {print; getline; print "version = \"" v "\""; next} {print}' \
+      "$src/agent/Cargo.lock" >"$src/agent/Cargo.lock.new" && mv "$src/agent/Cargo.lock.new" "$src/agent/Cargo.lock"
+  fi
   say "cross-compiling x86_64 Linux binaries (cargo zigbuild, target $triple.2.36)"
   export CARGO_TARGET_DIR="$target_dir" CARGO_PROFILE_RELEASE_LTO=false CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16
-  (cd "$opngw_src" && cargo zigbuild --release --locked --target "$triple.2.36" -p opngw-control -p opngw-gateway)
-  (cd "$agent_src" && cargo zigbuild --release --locked --target "$triple.2.36" -p opngw-agent)
+  (cd "$src/opngw" && cargo zigbuild --release --locked --target "$triple.2.36" -p opngw-control -p opngw-gateway)
+  (cd "$src/agent" && cargo zigbuild --release --locked --target "$triple.2.36" -p opngw-agent)
 }
 
 step_prepare() {
@@ -100,15 +122,24 @@ step_images() {
     say "image $registry/$name:local"
     dk build -q --target "$name" -t "$registry/$name:local" "$ctx" >/dev/null
   done
-  say "test application image"
+  # workerd (ADR-0086): the agent's Dockerfile needs only itself and the NOTICE for this target.
+  say "image $registry/workerd:local"
+  local workerd
+  workerd=$(mktemp -d)
+  cp "$src/agent/Dockerfile" "$src/agent/NOTICE.workerd" "$workerd/"
+  dk build -q --target workerd -t "$registry/workerd:local" "$workerd" >/dev/null
+  rm -rf "$workerd"
+  say "test application and isolate bundle images"
   dk build -q -t e2e/app:local "$ROOT/scripts/e2e-devhost/app" >/dev/null
+  dk build -q -t e2e/isolate:local "$ROOT/scripts/e2e-devhost/isolate" >/dev/null
 }
 
 step_up() {
   local address
   address=$(public_address)
   say "install.sh --configure-only (domain $domain, sync host $address)"
-  remote "cd '$dir' && ./install.sh --non-interactive --configure-only --domain '$domain' \
+  remote "cd '$dir' && OPNGW_WORKERD_IMAGE='$registry/workerd:local' \
+    ./install.sh --non-interactive --configure-only --domain '$domain' \
     --no-console-letsencrypt --no-platform-letsencrypt --acme-staging \
     --registry '$registry' --tag local --sync-host '$address'" >&2
   say "starting control, registry, storage, database, gateway, bindings, runner"
@@ -118,27 +149,35 @@ step_up() {
     sleep 2
   done
   remote "curl -fsS http://127.0.0.1:9090/readyz" >/dev/null || { compose logs --tail 50 >&2; exit 1; }
-  # The test application goes into the internal registry, from where the runner pulls it.
-  say "pushing the test application to the internal registry"
+  # The test application and the bundle go into the internal registry; the runner pulls them.
+  say "pushing the test application and the isolate bundle to the internal registry"
   remote "set -e; cd '$dir'; pw=\$(sed -n 's/^OPNGW_REGISTRY_PASSWORD=//p' .env)
     printf '%s' \"\$pw\" | docker --config '$dir/.e2e/docker' login -u opngw --password-stdin localhost:5000 >/dev/null 2>&1
     docker tag e2e/app:local localhost:5000/e2e/app:1
     docker --config '$dir/.e2e/docker' push -q localhost:5000/e2e/app:1 >/dev/null
+    docker tag e2e/isolate:local localhost:5000/e2e/isolate:1
+    docker --config '$dir/.e2e/docker' push -q localhost:5000/e2e/isolate:1 >/dev/null
     chown -R 65532:65532 '$dir/.e2e/driver'"
 }
 
 control_container() { remote "cd '$dir' && docker compose ps -q control"; }
 
+pushed() { # name
+  remote "docker image inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' localhost:5000/e2e/$1:1" \
+    | grep -m 1 "^localhost:5000/e2e/$1@"
+}
+
 driver() { # step args...
-  local token image address control
+  local token image isolate address control
   address=$(public_address)
   control=$(control_container)
   token=$(compose logs control 2>/dev/null | grep -oE 'setup_token[^,}]*' | grep -oE '[A-Za-z0-9_-]{20,}' | tail -n 1 || true)
-  # The digest the registry gave the pushed image (RepoDigests also lists the local tag's).
-  image=$(remote "docker image inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' localhost:5000/e2e/app:1" \
-    | grep -m 1 '^localhost:5000/e2e/app@')
+  # The digests the registry gave the pushed images (RepoDigests also lists the local tags').
+  image=$(pushed app)
+  isolate=$(pushed isolate)
   remote "docker run --rm --network container:$control -v '$dir/.e2e/driver:/state' \
-    -e E2E_SETUP_TOKEN='$token' -e E2E_APP_IMAGE='$image' -e E2E_PUBLIC_ADDRESS='$address' \
+    -e E2E_SETUP_TOKEN='$token' -e E2E_APP_IMAGE='$image' -e E2E_ISOLATE_IMAGE='$isolate' \
+    -e E2E_PUBLIC_ADDRESS='$address' \
     -e E2E_DOMAIN='$domain' -e E2E_IDLE='$idle' -e E2E_PROBE='${E2E_PROBE:-}' \
     e2e/app:local python /app/driver.py $*"
 }
@@ -153,7 +192,7 @@ step_test() {
   mkdir -p "$results"
   say "first user with a software passkey"
   driver setup | tail -n 1 | tee "$results/setup.json"
-  say "standalone PostgreSQL, applications hello and sdk"
+  say "standalone PostgreSQL, applications hello and sdk, isolate edge"
   driver deploy | tail -n 1 | tee "$results/deploy.json"
   jq -e .ok "$results/deploy.json" >/dev/null || { compose logs --tail 80 runner control >&2; exit 1; }
 
@@ -163,6 +202,8 @@ step_test() {
     | grep -oE '10\.233\.0\.1:[0-9]+' | head -n 1 || true)
   E2E_PROBE="opngw-bindings:80,$(ip_of gateway):7443,$(ip_of gateway):8443,$(ip_of storage):9000,$(ip_of database):9100,$(ip_of control):8444,10.233.0.1:5000${hello_port:+,$hello_port},$address:22,$address:443" \
     driver sdk | tail -n 1 | tee "$results/sdk.json"
+  say "isolate edge: routed through the gateway, bindings in env"
+  driver isolate | tail -n 1 | tee "$results/isolate.json"
 
   say "listeners on the host (not loopback)"
   remote "ss -ltnH" | awk '{print $4}' | grep -vE '^(127\.|\[::1\]|\[::ffff:127\.)' | sort -u | tee "$results/listeners.txt"
@@ -176,10 +217,14 @@ step_test() {
 
 step_coldstart() {
   mkdir -p "$results"
-  say "cold starts of hello ($runs runs, idle $idle)"
-  driver coldstart "$runs" | tail -n 1 | tee "$results/coldstart.json"
-  say "bindings of sdk after sleeping and waking"
+  local app
+  for app in ${E2E_COLDSTART_APPS:-hello edge}; do
+    say "cold starts of $app ($runs runs, idle $idle)"
+    driver coldstart "$app" "$runs" | tail -n 1 | tee "$results/coldstart-$app.json"
+  done
+  say "bindings of sdk and edge after sleeping and waking"
   E2E_PROBE="" driver sdk | tail -n 1 | tee "$results/sdk-after-wake.json"
+  driver isolate | tail -n 1 | tee "$results/isolate-after-wake.json"
   say "memory on the host"
   remote "free -m; docker stats --no-stream --format '{{.Name}} {{.MemUsage}}'" | tee "$results/memory.txt"
 }
@@ -189,6 +234,9 @@ uninstall() {
   remote "set -u
     if [ -f '$dir/docker-compose.yml' ]; then (cd '$dir' && docker compose down -v --remove-orphans --timeout 5) || true; fi
     ids=\$(docker ps -aq --filter label=com.opngw.managed=true); [ -z \"\$ids\" ] || docker rm -f \$ids >/dev/null
+    ids=\$(docker ps -aq --filter label=com.opngw.isolate-host); [ -z \"\$ids\" ] || docker rm -f \$ids >/dev/null
+    ids=\$(docker ps -aq --filter label=com.opngw.bundle); [ -z \"\$ids\" ] || docker rm -f \$ids >/dev/null
+    docker network rm opngw-isolates >/dev/null 2>&1 || true
     ids=\$(docker network ls -q --filter label=com.opngw.managed=true); [ -z \"\$ids\" ] || docker network rm \$ids >/dev/null
     ids=\$(docker volume ls -q --filter label=com.opngw.managed=true); [ -z \"\$ids\" ] || docker volume rm \$ids >/dev/null
     rm -rf '$dir/.e2e/driver'/* '$dir/.e2e/docker' '$dir/.opngw' '$dir/.env'"

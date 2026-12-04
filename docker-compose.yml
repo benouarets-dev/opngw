@@ -186,6 +186,10 @@ services:
       # The bindings proxy (service `bindings`) and the directory it reads its configuration from.
       OPNGW_BINDINGS_CONTAINER: opngw-bindings
       OPNGW_BINDINGS_DIR: /var/lib/opngw-bindings
+      # Isolate hosts (ADR-0086): the workerd image (install.sh pins it), and the volume above by
+      # its Docker name, whose sockets/<tenant> directories the hosts mount for their bindings.
+      OPNGW_WORKERD_IMAGE: ${OPNGW_WORKERD_IMAGE:-}
+      OPNGW_BINDINGS_VOLUME: opngw_bindings
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
       - shared:/shared:ro
@@ -209,8 +213,9 @@ services:
       net.ipv4.ip_unprivileged_port_start: "0"
     networks: [opngw]
     volumes:
-      # Written by the runner (environments, identities, credentials); read here.
-      - bindings:/var/lib/opngw-bindings:ro
+      # Written by the runner (environments, identities, credentials); read here. Writable for
+      # the sockets/<tenant>/<network>.sock the proxy serves isolate hosts on (ADR-0086).
+      - bindings:/var/lib/opngw-bindings
 
   storage:
     image: ${OPNGW_REGISTRY:-opngw}/agent:${OPNGW_TAG:-local}

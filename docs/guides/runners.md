@@ -47,6 +47,8 @@ opngw-agent run \
 | `--publish-address` | `127.0.0.1` | private address published ports are bound to; the gateway connects there. `0.0.0.0` is refused |
 | `--allow-registry` | none | image repositories the runner pulls from (prefix of `registry/path`; Docker Hub images are `docker.io/library/<name>`). Without one every image is refused |
 | `--registry-auth` | none | `{ "ghcr.io": { "username": "…", "password": "…" } }` for private registries |
+| `--workerd-image` | none | the `workerd` image (pinned by digest) for isolate hosts (ADR-0086, `OPNGW_WORKERD_IMAGE`); without it the runner hosts no isolates. `install.sh` pins the release's image |
+| `--bindings-volume` | none | Docker name of the volume at `--bindings-dir` (`OPNGW_BINDINGS_VOLUME`, `opngw_bindings` in the compose file): isolate hosts mount its `sockets/<tenant>` for their bindings |
 | `--pretty` | off | human-readable logs instead of JSON |
 
 On a single host with opngw and the runner together, keep `--publish-address 127.0.0.1`.
