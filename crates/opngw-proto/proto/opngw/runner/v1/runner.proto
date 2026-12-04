@@ -52,6 +52,48 @@ service Runner {
   // The host's bindings proxy sent messages to queues of an environment (ADR-0090): the control
   // plane's dispatcher looks at the environment's queues at once instead of at its next pass.
   rpc QueueSent(QueueSentRequest) returns (QueueSentResponse);
+  // Backups of Durable Objects (ADR-0092): the runner calls it every 15 seconds with the outcome
+  // of the backups it took since; the answer lists the environments pinned to it whose backup is
+  // due (by the control plane's schedule, or requested).
+  rpc ObjectBackups(ObjectBackupsRequest) returns (ObjectBackupsResponse);
+}
+
+message ObjectBackupsRequest {
+  repeated ObjectBackupReport reports = 1;
+}
+
+// The outcome of one due backup.
+message ObjectBackupReport {
+  string application = 1;
+  string environment = 2;
+  // The request it answers ("" = a scheduled backup).
+  string request = 3;
+  // The written backup's id: unix milliseconds of its manifest; "" = nothing changed since the
+  // last backup, or it failed.
+  string backup = 4;
+  // Database files in the backup (objects and namespace metadata), their bytes, and the bytes
+  // uploaded for it (files of unchanged objects are not uploaded again).
+  uint64 files = 5;
+  uint64 bytes = 6;
+  uint64 uploaded_bytes = 7;
+  // Empty when it succeeded.
+  string error = 8;
+  // Backups of the environment removed by retention.
+  repeated string removed = 9;
+}
+
+message ObjectBackupsResponse {
+  repeated ObjectBackupDue due = 1;
+}
+
+// An environment whose objects the runner backs up now, below
+// `objects/<tenant>/<application>/<environment>/` of the backup bucket (BackupTarget).
+message ObjectBackupDue {
+  string tenant = 1;
+  string application = 2;
+  string environment = 3;
+  // The request's id ("" = scheduled); the report carries it back.
+  string request = 4;
 }
 
 message QueueSentRequest {

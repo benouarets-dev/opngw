@@ -225,6 +225,10 @@ pub const EXCLUDED: &[(&str, &str)] = &[
         "object_storage",
         "Durable Objects live on a runner of this installation (ADR-0091)",
     ),
+    (
+        "object_backups",
+        "backups of Durable Objects in this installation's bucket (ADR-0092)",
+    ),
     ("quota_usage", "counters"),
     ("version_usage", "counters"),
     ("traffic_log", "operational log"),

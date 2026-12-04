@@ -379,6 +379,14 @@ fn sync_service(state: &Arc<AppState>) -> SyncService {
         )
         .with_secrets(Arc::clone(&state.hosting), state.vault.clone())
         .with_backup(backup_target(state))
+        .with_object_backups(state.hosting_config.as_ref().map_or_else(
+            || {
+                Some(time::Duration::minutes(i64::from(
+                    crate::config::OBJECTS_BACKUP_MINUTES,
+                )))
+            },
+            crate::config::HostingConfig::objects_backup_interval,
+        ))
         .with_postgres_jobs(Arc::clone(&state.databases))
         .with_bindings(
             state

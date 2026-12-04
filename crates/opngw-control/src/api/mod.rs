@@ -8,6 +8,7 @@ mod apps;
 mod environments;
 mod github;
 mod hosting;
+mod objects;
 mod queues;
 pub mod workflow_bindings;
 mod workflows;
@@ -533,6 +534,7 @@ async fn require_api_version(request: Request, next: Next) -> Response {
         queues::namespaces, queues::keys, queues::value, queues::put_value, queues::delete_value,
         queues::queues, queues::queue, queues::deliveries, queues::messages, queues::send,
         queues::purge, queues::redrive,
+        objects::storage, objects::backups, objects::request_backup, hosting::restore_objects,
         hosting::logs, hosting::scale, hosting::managed_routes, hosting::set_sign_in, github::app, github::manifest, github::conversion, github::delete_app,
         github::connection, github::repositories, github::organization,
         github::bind_organization, github::unbind_organization, github::personal,
@@ -1154,6 +1156,7 @@ pub fn router(state: AppStateRef) -> Router {
         .merge(hosting::routes())
         .merge(workflows::routes())
         .merge(queues::routes())
+        .merge(objects::routes())
         .merge(environments::routes())
         .merge(postgres::routes())
         .merge(storage::routes())

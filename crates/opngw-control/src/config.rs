@@ -238,6 +238,10 @@ pub struct HostingConfig {
     /// object storage); without it databases have no backups (ADR-0067).
     #[serde(default)]
     pub backup_endpoint: Option<String>,
+    /// Minutes between scheduled backups of Durable Objects (ADR-0092; default 15, at most 1440);
+    /// `0` leaves only backups requested through the API.
+    #[serde(default)]
+    pub objects_backup_minutes: Option<u32>,
     /// Bytes each tenant may store in buckets (objects and unfinished uploads together, e.g.
     /// `107374182400` for 100 GiB); without it there is no limit.
     #[serde(default)]
@@ -265,6 +269,20 @@ pub struct HostingConfig {
     /// GitHub web address for OAuth and app creation (only changed for tests).
     #[serde(default = "default_github_web")]
     pub github_web: String,
+}
+
+/// Minutes between scheduled backups of Durable Objects without a setting (ADR-0092).
+pub const OBJECTS_BACKUP_MINUTES: u32 = 15;
+
+impl HostingConfig {
+    /// The interval of scheduled Durable Object backups; `None` when they are off.
+    #[must_use]
+    pub fn objects_backup_interval(&self) -> Option<time::Duration> {
+        let minutes = self
+            .objects_backup_minutes
+            .unwrap_or(OBJECTS_BACKUP_MINUTES);
+        (minutes > 0).then(|| time::Duration::minutes(i64::from(minutes)))
+    }
 }
 
 /// Where the bindings of hosted applications lead (ADR-0083), as the gateways and the runners'
@@ -671,6 +689,14 @@ impl ControlConfig {
                 .any(|r| r.is_empty() || r.contains('/') || r.contains(char::is_whitespace))
         {
             return invalid("hosting registries are host[:port] without a path");
+        }
+        if self
+            .hosting
+            .as_ref()
+            .and_then(|h| h.objects_backup_minutes)
+            .is_some_and(|m| m > 1440)
+        {
+            return invalid("hosting.objects_backup_minutes is at most 1440 (a day)");
         }
         if let Some(registry) = &self.registry {
             check_registry(registry, self)?;

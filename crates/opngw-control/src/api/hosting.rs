@@ -146,6 +146,180 @@ pub async fn restore_postgres(
     Ok((StatusCode::CREATED, Json(view(deployment))))
 }
 
+/// Which backup of an environment's Durable Objects to restore, and where (ADR-0092).
+#[derive(Debug, Default, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ObjectRestoreInput {
+    /// A backup's id, `latest` (the default), or `none`: start the objects empty (only together
+    /// with a move to another runner).
+    #[serde(default)]
+    pub backup: Option<String>,
+    /// The runner to move the objects to; allowed only when the runner that holds them is not an
+    /// approved runner any more. Left out, such a move goes to the runner with the fewest
+    /// workloads.
+    #[serde(default)]
+    pub runner: Option<Uuid>,
+}
+
+/// The backup a restore puts in place: an id, the newest (`latest`, the default), or none
+/// (`none`, only with a move).
+async fn restore_backup(
+    state: &AppStateRef,
+    (id, environment): (Uuid, &str),
+    backup: Option<&str>,
+    target: Option<Uuid>,
+) -> ApiResult<Option<i64>> {
+    Ok(match backup.map(str::trim) {
+        Some("none") if target.is_none() => {
+            return Err(ApiError::bad_request(
+                "backup none starts the objects empty and needs a move to another runner",
+            ));
+        }
+        Some("none") => None,
+        None | Some("" | "latest") => {
+            let newest = state
+                .runners
+                .object_backups((id, environment), None, 1)
+                .await?;
+            let Some(newest) = newest.first() else {
+                return Err(ApiError::new(
+                    StatusCode::CONFLICT,
+                    "no_backup",
+                    "the environment's Durable Objects have no backup; with a move, backup none starts them empty",
+                ));
+            };
+            Some(newest.id)
+        }
+        Some(wanted) => {
+            let wanted = wanted
+                .parse::<i64>()
+                .map_err(|_| ApiError::bad_request("backup is an id, latest or none"))?;
+            let kept = state
+                .runners
+                .object_backups((id, environment), wanted.checked_add(1), 1)
+                .await?;
+            if kept.first().is_none_or(|b| b.id != wanted) {
+                return Err(ApiError::new(
+                    StatusCode::NOT_FOUND,
+                    "backup_not_found",
+                    "no such backup of the environment's Durable Objects",
+                ));
+            }
+            Some(wanted)
+        }
+    })
+}
+
+/// Restores an environment's Durable Objects from a backup (ADR-0092), in place or, when the
+/// runner that held them is gone, onto another runner: the request is recorded (and the
+/// environment pinned to the new runner), and the latest deployment is rolled out again. The
+/// runner stops the object host, puts the backup in place and starts it. Every change after the
+/// backup is lost.
+#[utoipa::path(post,
+    path = "/api/v1/tenants/{tenant}/applications/{id}/environments/{environment}/objects/restore",
+    tag = "applications", request_body = ObjectRestoreInput,
+    params(("tenant" = Uuid, Path), ("id" = Uuid, Path), ("environment" = String, Path)),
+    responses((status = 201, body = DeploymentView)))]
+pub async fn restore_objects(
+    State(state): State<AppStateRef>,
+    authed: Authed,
+    Path((tenant, id, environment)): Path<(Uuid, Uuid, String)>,
+    Json(input): Json<ObjectRestoreInput>,
+) -> ApiResult<(StatusCode, Json<DeploymentView>)> {
+    let (org, scope) = tenant_scope(&state, &authed, tenant).await?;
+    authed.require(Permission::ConfigDeploy, scope)?;
+    let app = application(&state, tenant, id).await?;
+    let storage = state
+        .runners
+        .object_storage_info(id, &environment)
+        .await?
+        .ok_or_else(ApiError::not_found)?;
+    let nodes = state.config.nodes().await?;
+    let runner_ok = |node: Uuid| {
+        nodes
+            .iter()
+            .any(|n| n.id == node && n.role == NodeRole::Runner && n.approved)
+    };
+    let held = runner_ok(storage.node);
+    let target = match input.runner {
+        Some(node) if node == storage.node && !held => {
+            return Err(ApiError::new(
+                StatusCode::CONFLICT,
+                "object_storage_unavailable",
+                "the runner that holds the environment's Durable Objects is not an approved runner any more; restore onto another runner",
+            ));
+        }
+        Some(node) if node == storage.node => None,
+        Some(_) if held => {
+            return Err(ApiError::new(
+                StatusCode::CONFLICT,
+                "object_storage_available",
+                "the runner that holds the environment's Durable Objects is still an approved runner; restore in place, or remove that runner first",
+            ));
+        }
+        Some(node) => {
+            let suitable = nodes
+                .iter()
+                .find(|n| n.id == node && n.role == NodeRole::Runner && n.approved);
+            match suitable {
+                None => return Err(ApiError::bad_request("runner is not an approved runner")),
+                Some(n) if !hosts_isolates(n.software_version.as_deref()) => {
+                    return Err(ApiError::new(
+                        StatusCode::CONFLICT,
+                        "no_isolate_runner",
+                        format!(
+                            "Durable Objects need a runner from agent {ISOLATE_RUNNER} on; update the runner"
+                        ),
+                    ));
+                }
+                Some(_) => Some(node),
+            }
+        }
+        None if held => None,
+        None => Some(least_loaded_runner(&state, true).await?),
+    };
+    let backup =
+        restore_backup(&state, (id, &environment), input.backup.as_deref(), target).await?;
+    let (deployments, _) = state.hosting.app_deployments(id, 0, 200).await?;
+    let earlier = deployments
+        .into_iter()
+        .find(|d| d.environment == environment)
+        .ok_or_else(|| ApiError::bad_request("the environment has no deployment to restore"))?;
+    let restore = backup.map(|backup| crate::store::ObjectRestore {
+        id: Uuid::new_v4(),
+        backup,
+        requested_at: crate::clock::now(),
+    });
+    let entry = audit(
+        &authed,
+        org,
+        tenant,
+        "application.objects.restore",
+        format!("application:{id}"),
+    )
+    .after(serde_json::json!({
+        "environment": environment,
+        "backup": backup.map(|b| b.to_string()),
+        "from_runner": storage.node,
+        "runner": target.unwrap_or(storage.node),
+    }));
+    state
+        .runners
+        .request_object_restore((id, &environment), restore.as_ref(), target, entry)
+        .await?;
+    let input = DeployInput {
+        environment: earlier.environment,
+        images: earlier.images,
+    };
+    let deployer = Deployer::Person {
+        authed: &authed,
+        org,
+    };
+    let app = synced(&state, &deployer, app).await?;
+    let deployment = start(&state, &deployer, &app, &app.manifest, input).await?;
+    Ok((StatusCode::CREATED, Json(view(deployment))))
+}
+
 /// A secret without its value.
 #[derive(Debug, Serialize, ToSchema)]
 pub struct SecretView {
@@ -821,6 +995,20 @@ async fn choose_runner(
         }
         return Ok(live.node_id);
     }
+    least_loaded_runner(state, isolates).await
+}
+
+/// The approved runner with the fewest workloads; with `isolates`, only one that hosts them.
+async fn least_loaded_runner(state: &AppStateRef, isolates: bool) -> ApiResult<Uuid> {
+    let without_isolates = || {
+        ApiError::new(
+            StatusCode::CONFLICT,
+            "no_isolate_runner",
+            format!(
+                "isolate components need a runner from agent {ISOLATE_RUNNER} on; update the runner"
+            ),
+        )
+    };
     let mut best: Option<(usize, Uuid)> = None;
     let mut skipped = false;
     for node in state.config.nodes().await? {
@@ -1138,6 +1326,9 @@ pub(super) async fn start_at(
         .await
         .map_err(|e| ApiError::internal(&e))?;
     crate::provision::postgres_restores(state, app.id, &input.environment, &mut services)
+        .await
+        .map_err(|e| ApiError::internal(&e))?;
+    crate::provision::object_restores(state, app.id, &input.environment, &mut services)
         .await
         .map_err(|e| ApiError::internal(&e))?;
     let deployment = AppDeployment {

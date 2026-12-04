@@ -193,6 +193,7 @@ async fn control_full(
             database_endpoint: Some("https://db.example.com".into()),
             backup_endpoint: Some("http://storage:9000".into()),
             storage_quota_bytes: None,
+            objects_backup_minutes: None,
             postgres_images: std::collections::BTreeMap::from([(
                 "17".to_owned(),
                 format!(
@@ -11004,6 +11005,294 @@ async fn durable_objects_keep_their_environment_on_one_runner() {
     let gone = environments().await;
     assert_eq!(gone["available"], false, "{gone}");
     assert_eq!(gone["runner_name"], Value::Null);
+}
+
+/// ADR-0092: the control plane schedules backups of an environment's Durable Objects on the
+/// runner that holds them, records what it reports, takes requests through the API, and moves the
+/// environment onto another runner with a restore once that runner is gone.
+#[tokio::test]
+#[allow(clippy::too_many_lines)] // one scenario
+async fn durable_object_backups_are_scheduled_and_restored_onto_another_runner() {
+    use opngw_proto::runner::{ObjectBackupReport, ObjectBackupsRequest};
+
+    let dir = temp_dir("object-backups");
+    let control = control(&dir).await;
+    let (app, session) = (&control.app, control.session.as_str());
+    let (_stop, stop_rx) = watch::channel(false);
+    tokio::spawn(opngw_control::hosting::run(
+        Arc::clone(&control.state),
+        stop_rx,
+    ));
+    let mut runner = FakeRunner::join_as(&dir, &control, "0.1.5").await;
+    let base = format!("/api/tenants/{}/applications", control.tenant);
+    let manifest = format!(
+        "version: 1\nname: chat\ncomponents:\n  chat:\n    kind: isolate\n    image: ghcr.io/acme/chat@sha256:{0}\n    isolate: {{ main: index.js, compatibility_date: 2026-11-01 }}\n  digest:\n    kind: workflow\n    image: ghcr.io/acme/chat@sha256:{0}\n    isolate: {{ main: index.js, compatibility_date: 2026-11-01 }}\n    workflow: {{ api: true }}\nresources:\n  rooms: {{ kind: durable_object, class_name: ChatRoom, component: chat }}\n",
+        "c".repeat(64)
+    );
+    let (status, created) = call(
+        app,
+        session,
+        "POST",
+        &format!("{base}?api-version=1"),
+        Some(json!({ "manifest": manifest })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let id = created["id"].as_str().unwrap().to_owned();
+    let objects = format!("{base}/{id}/environments/production/objects");
+    // No Durable Objects deployed yet: nothing to show.
+    let (status, _) = call(
+        app,
+        session,
+        "GET",
+        &format!("{objects}?api-version=1"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, first) = call(
+        app,
+        session,
+        "POST",
+        &format!("{base}/{id}/deployments?api-version=1"),
+        Some(json!({ "environment": "production" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{first}");
+    let services = runner.next().await;
+    runner.report_at(&services, "healthy", "127.0.0.1:9").await;
+    deployment_status(
+        &control,
+        &format!(
+            "{base}/{id}/deployments/{}?api-version=1",
+            first["id"].as_str().unwrap()
+        ),
+        "succeeded",
+    )
+    .await;
+
+    let report = |request: &str, backup: &str, removed: &[&str]| ObjectBackupReport {
+        application: id.clone(),
+        environment: "production".into(),
+        request: request.into(),
+        backup: backup.into(),
+        files: 3,
+        bytes: 12_288,
+        uploaded_bytes: if backup.is_empty() { 0 } else { 8192 },
+        error: String::new(),
+        removed: removed.iter().map(|r| (*r).to_owned()).collect(),
+    };
+    let ask = async |runner: &mut FakeRunner, reports: Vec<ObjectBackupReport>| {
+        runner
+            .client
+            .object_backups(bearer(ObjectBackupsRequest { reports }, &runner.token))
+            .await
+            .unwrap()
+            .into_inner()
+            .due
+    };
+    // Never backed up: due at once, with where its files go.
+    let due = ask(&mut runner, Vec::new()).await;
+    assert_eq!(due.len(), 1, "{due:?}");
+    assert_eq!(
+        (
+            due[0].tenant.as_str(),
+            due[0].application.as_str(),
+            due[0].environment.as_str(),
+            due[0].request.as_str()
+        ),
+        (
+            control.tenant.to_string().as_str(),
+            id.as_str(),
+            "production",
+            ""
+        )
+    );
+    // Answered with a backup: the next one is an interval (15 minutes) away.
+    let due = ask(&mut runner, vec![report("", "1796000000000", &[])]).await;
+    assert!(due.is_empty(), "{due:?}");
+    let (status, view) = call(
+        app,
+        session,
+        "GET",
+        &format!("{objects}?api-version=1"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{view}");
+    assert_eq!(view["runner"]["available"], true, "{view}");
+    assert_eq!(view["backup_minutes"], 15);
+    assert!(view["last_check_at"].is_string(), "{view}");
+    let (status, list) = call(
+        app,
+        session,
+        "GET",
+        &format!("{objects}/backups?api-version=1"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{list}");
+    assert_eq!(list["backups"].as_array().unwrap().len(), 1, "{list}");
+    assert_eq!(list["backups"][0]["id"], "1796000000000");
+    assert_eq!(list["backups"][0]["taken_at"], "2026-11-30T00:53:20.000Z");
+    assert_eq!(list["backups"][0]["uploaded_bytes"], 8192);
+
+    // A backup on request: due before the interval; answered (nothing changed), it is cleared.
+    let (status, requested) = call(
+        app,
+        session,
+        "POST",
+        &format!("{objects}/backups?api-version=1"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{requested}");
+    let request = requested["id"].as_str().unwrap().to_owned();
+    let due = ask(&mut runner, Vec::new()).await;
+    assert_eq!(due.len(), 1, "{due:?}");
+    assert_eq!(due[0].request, request);
+    let due = ask(&mut runner, vec![report(&request, "", &[])]).await;
+    assert!(due.is_empty(), "{due:?}");
+    let (_, view) = call(
+        app,
+        session,
+        "GET",
+        &format!("{objects}?api-version=1"),
+        None,
+    )
+    .await;
+    assert!(view["backup_requested_at"].is_null(), "{view}");
+    // Another request, answered with a backup that names it; retention removes the first.
+    let (_, requested) = call(
+        app,
+        session,
+        "POST",
+        &format!("{objects}/backups?api-version=1"),
+        None,
+    )
+    .await;
+    let request = requested["id"].as_str().unwrap().to_owned();
+    ask(
+        &mut runner,
+        vec![report(&request, "1796000900000", &["1796000000000"])],
+    )
+    .await;
+    let (_, list) = call(
+        app,
+        session,
+        "GET",
+        &format!("{objects}/backups?api-version=1"),
+        None,
+    )
+    .await;
+    assert_eq!(list["backups"].as_array().unwrap().len(), 1, "{list}");
+    assert_eq!(list["backups"][0]["id"], "1796000900000");
+    assert_eq!(list["backups"][0]["request"], request.as_str());
+
+    // While the runner is there, the objects cannot move to another one.
+    let mut other = FakeRunner::join_as(&dir, &control, "0.1.5").await;
+    let other_id = control
+        .state
+        .config
+        .nodes()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|n| n.role == opngw_core::NodeRole::Runner)
+        .map(|n| n.id)
+        .max()
+        .unwrap();
+    let held = control
+        .state
+        .runners
+        .object_storage_info(id.parse().unwrap(), "production")
+        .await
+        .unwrap()
+        .unwrap()
+        .node;
+    assert_ne!(held, other_id);
+    let restore = |body: Value| {
+        let path = format!("{objects}/restore?api-version=1");
+        async move { call(app, session, "POST", &path, Some(body)).await }
+    };
+    let (status, refused) = restore(json!({ "runner": other_id })).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+    assert_eq!(refused["error"], "object_storage_available");
+    let (status, refused) = restore(json!({ "backup": "none" })).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}");
+    // Reports of a runner that does not hold the environment change nothing; nothing is due
+    // for it.
+    let due = ask(&mut other, vec![report("", "1796001800000", &[])]).await;
+    assert!(due.is_empty(), "{due:?}");
+    let (_, list) = call(
+        app,
+        session,
+        "GET",
+        &format!("{objects}/backups?api-version=1"),
+        None,
+    )
+    .await;
+    assert_eq!(list["backups"].as_array().unwrap().len(), 1, "{list}");
+
+    // The runner is gone: deployments fail until a restore moves the objects.
+    control
+        .state
+        .config
+        .delete_node(held, AuditEntry::new(None, "node.delete", "test"))
+        .await
+        .unwrap();
+    let (status, view) = call(
+        app,
+        session,
+        "GET",
+        &format!("{objects}?api-version=1"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{view}");
+    assert_eq!(view["runner"]["available"], false, "{view}");
+    let (status, refused) = restore(json!({ "backup": "1" })).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{refused}");
+    assert_eq!(refused["error"], "backup_not_found");
+    let (status, restored) = restore(json!({})).await;
+    assert_eq!(status, StatusCode::CREATED, "{restored}");
+    let services = loop {
+        let next = other.next().await;
+        if !next.is_empty() {
+            break next;
+        }
+    };
+    let chat = services.iter().find(|w| w.component == "chat").unwrap();
+    let carried: Value = serde_json::from_str(&chat.env["OPNGW_OBJECTS_RESTORE"]).unwrap();
+    assert_eq!(carried["backup"], "1796000900000", "{carried}");
+    assert!(carried["id"].is_string(), "{carried}");
+    // A workflow component is not in the object host: no restore for it.
+    let digest = services.iter().find(|w| w.component == "digest").unwrap();
+    assert!(!digest.env.contains_key("OPNGW_OBJECTS_RESTORE"));
+    other.report_at(&services, "healthy", "127.0.0.1:9").await;
+    deployment_status(
+        &control,
+        &format!(
+            "{base}/{id}/deployments/{}?api-version=1",
+            restored["id"].as_str().unwrap()
+        ),
+        "succeeded",
+    )
+    .await;
+    let (_, view) = call(
+        app,
+        session,
+        "GET",
+        &format!("{objects}?api-version=1"),
+        None,
+    )
+    .await;
+    assert_eq!(view["runner"]["id"], other_id.to_string(), "{view}");
+    assert_eq!(view["runner"]["available"], true, "{view}");
+    assert_eq!(view["restore"]["backup"], "1796000900000", "{view}");
+    // The new runner backs the environment up from now on (due at once after the move).
+    let due = ask(&mut other, Vec::new()).await;
+    assert_eq!(due.len(), 1, "{due:?}");
 }
 
 /// ADR-0091: a workflow binding starts and steers instances from code. The bindings API (what the

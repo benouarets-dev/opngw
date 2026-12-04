@@ -95,7 +95,7 @@ a reader as 65532 like the runner):
   only changed files; with nothing changed it reports `unchanged` and writes no manifest. The
   control plane still records the check, so the next one is an interval later.
 - **Records:** each report of a written backup becomes a row of `object_backups` (migration 0099:
-  application, environment, id, runner, time, objects, bytes, uploaded bytes, request); the API
+  application, environment, id, runner, time, files, bytes, uploaded bytes, request); the API
   lists them without reading the bucket. The manifests stay the source of truth for a restore.
 - **Retention** (by the runner, after each backup it writes, like ADR-0069): manifests older than
   seven days are removed, the two newest are always kept, and files no kept manifest names are
@@ -103,8 +103,8 @@ a reader as 65532 like the runner):
   environment whose runner is gone keeps all its backups until a restore moves it.
 - **On demand:** `POST …/environments/{environment}/objects/backups` records a request (its id
   and time on `object_storage`); the runner takes it on its next call (within 15 s) even when the
-  interval has not passed, and the request id appears on the backup it wrote (or the report says
-  `unchanged`).
+  interval has not passed, and always writes a backup (sharing every unchanged file with the
+  previous one) that carries the request's id.
 
 ### 4. Restore, and moving to another runner
 
@@ -169,11 +169,12 @@ Below `/api/v1/tenants/{tenant}/applications/{id}/environments/{environment}/obj
 
 - `GET …/objects` → `{"runner": {"id", "name"?, "available"}, "backup_minutes",
   "last_check_at"?, "last_error"?, "backup_requested_at"?, "restore"?: {"id", "backup",
-  "requested_at"}}`; `404` when the environment never had Durable Objects.
+  "requested_at"}, "created_at"}`; `404` when the environment never had Durable Objects.
 - `GET …/objects/backups?limit=&cursor=` → `{"backups": [{"id", "taken_at", "runner",
-  "objects", "bytes", "uploaded_bytes", "request"?}], "cursor"?}`, newest first (limit 1–200,
-  default 50).
-- `POST …/objects/backups` → `202 {"requested_at"}` (`config:deploy`).
+  "files", "bytes", "uploaded_bytes", "request"?}], "cursor"?}`, newest first (limit 1–100,
+  default 50); `files` counts the objects' databases and each namespace's `metadata.sqlite`.
+- `POST …/objects/backups` → `202 {"id", "requested_at"}` (`config:deploy`, audited as
+  `application.objects.backup`).
 - `POST …/objects/restore` → `201` with the deployment (as ADR-0070).
 
 ### 7. Out of scope

@@ -16,6 +16,7 @@ mod github;
 mod hosting;
 mod infrastructure;
 mod nodes;
+mod object_backups;
 mod pki;
 mod postgres_instances;
 mod postgres_jobs;
@@ -45,6 +46,10 @@ pub use bindings::{
 };
 pub use databases::{AppDatabase, DatabaseState, DatabaseStore, DatabaseToken, HostedDatabase};
 pub use domains::JitMember;
+pub use object_backups::{
+    ObjectBackup, ObjectBackupDue, ObjectBackupOutcome, ObjectBackupStore, ObjectRestore,
+    ObjectStorage,
+};
 pub use postgres_instances::{PostgresInstance, PostgresInstanceStore};
 pub use postgres_jobs::{EXPORT_DAYS as POSTGRES_EXPORT_DAYS, PostgresJob, PostgresJobStore};
 pub use postgres_upgrades::{PostgresUpgrade, PostgresUpgradeStore};

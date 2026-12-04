@@ -1124,6 +1124,58 @@ pub(crate) async fn postgres_restores(
     Ok(())
 }
 
+/// The variable that carries a requested restore of an environment's Durable Objects to the
+/// isolates of its object host (ADR-0092): `{"id", "backup"}`. The runner passes no `OPNGW_`
+/// variable of its own into isolates, so it changes their fingerprint and nothing else.
+pub const OBJECTS_RESTORE_VARIABLE: &str = "OPNGW_OBJECTS_RESTORE";
+
+/// Whether a workload runs in its environment's object host: an isolate whose bindings describe
+/// Durable Object namespaces (ADR-0091).
+fn in_object_host(workload: &opngw_core::workload::Workload) -> bool {
+    workload.isolate.is_some()
+        && workload
+            .env
+            .get("OPNGW_BINDINGS")
+            .is_some_and(|b| b.contains("\"durable_object\""))
+}
+
+/// Hands a requested restore of an environment's Durable Objects to the isolates of its object
+/// host (ADR-0092); every later deployment carries it, the runner applies it once.
+///
+/// # Errors
+///
+/// A store failure.
+pub(crate) async fn object_restores(
+    state: &AppState,
+    application: Uuid,
+    environment: &str,
+    services: &mut [opngw_core::workload::Workload],
+) -> Result<(), String> {
+    if !services.iter().any(in_object_host) {
+        return Ok(());
+    }
+    let restore = state
+        .runners
+        .object_storage_info(application, environment)
+        .await
+        .map_err(|e| e.to_string())?
+        .and_then(|storage| storage.restore);
+    let Some(restore) = restore else {
+        return Ok(());
+    };
+    let value = serde_json::json!({
+        "id": restore.id.to_string(),
+        "backup": restore.backup.to_string(),
+    })
+    .to_string();
+    for workload in services.iter_mut().filter(|w| in_object_host(w)) {
+        workload
+            .env
+            .insert(OBJECTS_RESTORE_VARIABLE.to_owned(), value.clone());
+    }
+    Ok(())
+}
+
 /// Service bindings (ADR-0087): each names a component with an HTTP port of an application of
 /// the same tenant, which may limit its callers. Provides `${<resource>-url}` = `http://<resource>`.
 async fn services(

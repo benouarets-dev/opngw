@@ -11,9 +11,10 @@ use opngw_proto::runner::{
     BackupTargetRequest, BackupTargetResponse, Binding, BindingEnvironment, BindingSet,
     BindingsRequest, BuildJob, BuildReport, BuildReportResponse, BuildsRequest, Invocation,
     InvocationAnswer, InvocationAnswerResponse, InvocationsRequest, LogAnswer, LogLine, LogQuery,
-    PostgresJob, PostgresJobReport, PostgresJobReportResponse, PostgresJobsRequest, QueriesRequest,
-    Query, QueryAnswer, QueryAnswerResponse, QueueSentRequest, QueueSentResponse, RunnerReport,
-    RunnerReportResponse, SecretsRequest, SecretsResponse, SignedAssignment, WatchRequest,
+    ObjectBackupDue, ObjectBackupsRequest, ObjectBackupsResponse, PostgresJob, PostgresJobReport,
+    PostgresJobReportResponse, PostgresJobsRequest, QueriesRequest, Query, QueryAnswer,
+    QueryAnswerResponse, QueueSentRequest, QueueSentResponse, RunnerReport, RunnerReportResponse,
+    SecretsRequest, SecretsResponse, SignedAssignment, WatchRequest,
 };
 use tokio::sync::{mpsc, watch};
 use tokio_stream::wrappers::ReceiverStream;
@@ -383,6 +384,8 @@ pub struct RunnerService {
     secrets: Option<(Arc<dyn HostingStore>, Arc<opngw_pki::vault::Vault>)>,
     github: Option<(Arc<dyn crate::store::GitHubStore>, crate::github::GitHub)>,
     backup: Option<crate::databases::BackupTarget>,
+    /// Interval of scheduled Durable Object backups (ADR-0092); `None`: on request only.
+    objects_backup: Option<time::Duration>,
     postgres: Option<Arc<dyn crate::store::DatabaseStore>>,
     bindings: Option<Arc<Bindings>>,
 }
@@ -574,9 +577,19 @@ impl RunnerService {
             secrets: None,
             github: None,
             backup: None,
+            objects_backup: Some(time::Duration::minutes(i64::from(
+                crate::config::OBJECTS_BACKUP_MINUTES,
+            ))),
             postgres: None,
             bindings: None,
         }
+    }
+
+    /// The schedule of Durable Object backups (ADR-0092); `None`: on request only.
+    #[must_use]
+    pub fn with_object_backups(mut self, interval: Option<time::Duration>) -> Self {
+        self.objects_backup = interval;
+        self
     }
 
     /// Hands runners the bindings of their environments (ADR-0083); needs the PostgreSQL store
@@ -635,6 +648,49 @@ impl RunnerService {
             }
         }
     }
+}
+
+/// A runner's report of an object backup as the store records it, with its application; `None`
+/// when it is malformed.
+fn object_backup_outcome(
+    node: Uuid,
+    report: &opngw_proto::runner::ObjectBackupReport,
+) -> Option<(Uuid, crate::store::ObjectBackupOutcome)> {
+    let application = report.application.parse::<Uuid>().ok()?;
+    if report.environment.is_empty() || report.environment.len() > 64 {
+        return None;
+    }
+    let request = match report.request.as_str() {
+        "" => None,
+        r => Some(r.parse::<Uuid>().ok()?),
+    };
+    let backup = match report.backup.as_str() {
+        "" => None,
+        id => Some(crate::store::ObjectBackup {
+            id: id.parse::<i64>().ok().filter(|ms| *ms > 0)?,
+            node,
+            files: report.files,
+            bytes: report.bytes,
+            uploaded_bytes: report.uploaded_bytes,
+            request,
+        }),
+    };
+    let removed = report
+        .removed
+        .iter()
+        .map(|id| id.parse::<i64>().ok())
+        .collect::<Option<Vec<_>>>()?;
+    let error =
+        (!report.error.is_empty()).then(|| report.error.chars().take(1000).collect::<String>());
+    Some((
+        application,
+        crate::store::ObjectBackupOutcome {
+            request,
+            backup,
+            error,
+            removed,
+        },
+    ))
 }
 
 /// Signs the runner's current assignment.
@@ -1037,6 +1093,55 @@ impl Runner for RunnerService {
             .queues
             .sent(application, &sent.environment, Some(node.id));
         Ok(Response::new(QueueSentResponse {}))
+    }
+
+    async fn object_backups(
+        &self,
+        request: Request<ObjectBackupsRequest>,
+    ) -> Result<Response<ObjectBackupsResponse>, Status> {
+        let node = self.authenticate(&request).await?;
+        let now = crate::clock::now();
+        for report in request.into_inner().reports {
+            let Some((application, outcome)) = object_backup_outcome(node.id, &report) else {
+                tracing::warn!(node = %node.name, "malformed object backup report");
+                continue;
+            };
+            if let Some(error) = &outcome.error {
+                tracing::warn!(%application, environment = report.environment, error,
+                    "Durable Object backup failed");
+            }
+            if let Err(err) = self
+                .runners
+                .record_object_backup((node.id, application, &report.environment), &outcome, now)
+                .await
+            {
+                tracing::error!(error = %err, "cannot record an object backup");
+                return Err(Status::internal("internal error"));
+            }
+        }
+        // Without the backup bucket nothing is due: the runner could not write a backup.
+        if self.backup.is_none() {
+            return Ok(Response::new(ObjectBackupsResponse::default()));
+        }
+        let due = self
+            .runners
+            .object_backups_due(node.id, now, self.objects_backup)
+            .await
+            .map_err(|err| {
+                tracing::error!(error = %err, "cannot read due object backups");
+                Status::internal("internal error")
+            })?;
+        Ok(Response::new(ObjectBackupsResponse {
+            due: due
+                .into_iter()
+                .map(|d| ObjectBackupDue {
+                    tenant: d.tenant.to_string(),
+                    application: d.application.to_string(),
+                    environment: d.environment,
+                    request: d.request.map_or_else(String::new, |r| r.to_string()),
+                })
+                .collect(),
+        }))
     }
 
     async fn bindings(

@@ -1789,6 +1789,8 @@ async fn built(
     apply_replicas(state, d.application_id, &d.environment, &mut services).await?;
     crate::provision::postgres_restores(state, d.application_id, &d.environment, &mut services)
         .await?;
+    crate::provision::object_restores(state, d.application_id, &d.environment, &mut services)
+        .await?;
     state
         .hosting
         .set_deployment_workloads(d.id, &images, &releases, &services)
