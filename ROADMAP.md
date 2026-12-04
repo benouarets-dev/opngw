@@ -33,7 +33,7 @@
 | [M22 – Managed DNS & Email Sending](#m22--managed-dns--email-sending) | ⚪ not started (0/13) |
 | [M23 – Bindings & runtime](#m23--bindings--runtime) | 🟡 in progress (8/12) |
 | [M24 – KV & Queues](#m24--kv--queues) | 🟡 in progress (2/4) |
-| [M25 – Durable Objects & Workflows](#m25--durable-objects--workflows) | ⚪ not started (0/3) |
+| [M25 – Durable Objects & Workflows](#m25--durable-objects--workflows) | ⚪ not started (0/5) |
 | [M26 – Email Routing](#m26--email-routing) | ⚪ not started (0/6) |
 | [M27 – Realtime & TURN](#m27--realtime--turn) | ⚪ not started (0/4) |
 | [M28 – Browser Run](#m28--browser-run) | ⚪ not started (0/3) |
@@ -828,7 +828,13 @@ through bindings, a common SDK and more load per node.
 ## M25 – Durable Objects & Workflows
 
 - [ ] Durable Objects (`kind: durable_object`): one instance per id with SQLite storage,
-  placement on a runner, routing by object id, WebSockets with hibernation, alarms
+  run by workerd in an isolate host of their environment, the environment pinned to the runner
+  that holds the objects, requests through the environment's Worker, WebSockets with hibernation,
+  alarms (ADR-0091)
+- [ ] Backups of Durable Objects to the storage nodes, restore onto another runner (ADR-0091)
+- [ ] Workflows from code: `kind: workflow` bindings with `create`, `get`, status, pause, resume,
+  terminate, restart and events through the bindings proxy, in the TypeScript and Go SDKs
+  (ADR-0091)
 - [ ] Workflows with durable steps (`step.do`, `step.sleep`, `waitForEvent`), retries, a run
   history in the console
 - [ ] **Outcome:** stateful and long-running logic (chat rooms, collaboration, checkouts) without
