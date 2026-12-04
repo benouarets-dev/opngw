@@ -205,7 +205,9 @@ public port, ten times in a row.
   takes about 0.74 s of it (10.8 s before agent 18e9fa6, which made the pass after starting a
   generation fast as well). ADR-0086's addendum "Warm isolate hosts" keeps sleeping isolates
   loaded in their tenant's host, unrouted, so waking one needs neither Docker nor a runner round
-  trip; the host stops after all its isolates slept for the runner's host idle time.
+  trip; the host stops after all its isolates slept for the runner's host idle time. Measured
+  the same way (2026-12-04): **isolate p50 13 ms, p95 16 ms** (control plane 1 ms) on a warm host,
+  989 ms once the host has stopped; containers in the same run p50 614 ms, p95 694 ms.
 - **Bindings across sleep and wake:** an environment with SQLite, a bucket and a standalone
   PostgreSQL database slept, the bindings proxy container was recreated meanwhile (the runner
   attached it again to the sleeping environment's network at once), and after the wake every

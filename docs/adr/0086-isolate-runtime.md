@@ -335,6 +335,42 @@ between changing the process and not changing it:
 - The field ships with agent 0.1.5, the first release with isolate hosts; the agent takes it out
   of the assignment before parsing, like `isolate`, until it depends on an opngw tag that knows it.
 
+**Measured** (`scripts/e2e-devhost.sh`, 2026-12-04, the development Docker host above, opngw
+4a415bd and agent c84c081 reporting 0.1.5; same method as before: the environment asleep, one
+HTTPS request through the gateway wakes it, ten times):
+
+| Cold start after scale to zero | Client's wait p50 | p95 | Control plane's `last_cold_start_ms` p50 |
+|---|---|---|---|
+| Isolate, before (a new generation per wake) | 1050 ms | 1127 ms | 1040 ms |
+| **Isolate, warm host (default)** | **13 ms** | **16 ms** (range 12–16) | **1 ms** |
+| Isolate, host stopped (`OPNGW_ISOLATE_HOST_IDLE=0`, five runs) | 989 ms | 1031 ms | 978 ms |
+| Container (`hello`, for comparison, same run) | 614 ms | 694 ms | 603 ms |
+
+- With the warm host the tenant's host container was the same one for the whole run (created
+  once, no Docker call on any sleep or wake); the 13 ms are the gateway's hold, `Sync.Wake`, the
+  hosting loop's pass and the snapshot, the TLS handshake and the request itself. The bindings
+  (`env.db`, `env.files`) answered after the wakes.
+- With a host idle time of `0` the runner logged "every isolate of the host sleeps; stopping it"
+  at each sleep and started a new host at each wake: the cold path of before, about a second.
+- **Memory of an idle warm host** (workerd 1.20261113.1 in the `opngw-workerd` image, a health
+  worker plus N minimal `fetch` isolates, each called once, as the runner runs them; cgroup
+  memory from `docker stats`, and the process's resident set, which also counts the pages of the
+  161 MB binary that every host shares through the page cache):
+
+  | Loaded isolates (awake or asleep) | `docker stats` | Resident set |
+  |---|---|---|
+  | 0 (the host's own cost) | 10.2 MiB | 29.5 MiB |
+  | 1 | 12.1 MiB | 31.3 MiB |
+  | 10 | 30.0 MiB | 49.0 MiB |
+  | 50 | 109.9 MiB | 127.4 MiB |
+  | **per loaded isolate** | **≈ 2.0 MiB** | ≈ 2.0 MiB |
+
+  The end-to-end isolate (its bundle, the SDK's bindings module, the entry module and the tail
+  worker) kept its host at 39 MiB (`docker stats`) and 35.6 MiB resident while asleep. So a
+  sleeping small isolate costs about 2 MiB and a tenant whose isolates all sleep about 10 MiB
+  plus its isolates for the host idle time; a sleeping container costs nothing but wakes in about
+  0.6 s.
+
 ## Consequences
 
 - JavaScript, TypeScript and Wasm components written for Workers run with their `fetch` handler
