@@ -73,14 +73,56 @@ impl MailConfig {
         if self.username.is_some() != self.password_file.is_some() {
             return Err("mail.username and mail.password_file belong together");
         }
-        // A development server: this device, or a container next to it (no domain).
-        let local = self.host.parse::<std::net::IpAddr>().map_or_else(
-            |_| !self.host.contains('.'),
-            |address| address.is_loopback(),
-        );
-        if self.security == Security::None && (!local || self.username.is_some()) {
+        if self.security == Security::None && (!local(&self.host) || self.username.is_some()) {
             return Err(
                 "mail.security \"none\" is for local development servers without credentials",
+            );
+        }
+        Ok(())
+    }
+}
+
+/// A development server: this device, or a container next to it (no domain).
+fn local(host: &str) -> bool {
+    host.parse::<std::net::IpAddr>()
+        .map_or_else(|_| !host.contains('.'), |address| address.is_loopback())
+}
+
+/// `[email.relay]`: the upstream SMTP relay that delivers the mail applications send
+/// (ADR-0108). The same client as `[mail]`, without a fixed sender.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RelayConfig {
+    /// Host of the relay.
+    pub host: String,
+    /// Port.
+    pub port: u16,
+    /// Protection of the connection.
+    pub security: Security,
+    /// User name.
+    pub username: Option<String>,
+    /// File with the password.
+    pub password_file: Option<PathBuf>,
+    /// PEM file with an additional certificate authority.
+    pub ca: Option<PathBuf>,
+}
+
+impl RelayConfig {
+    /// Checks the settings.
+    ///
+    /// # Errors
+    ///
+    /// Returns what is wrong.
+    pub fn check(&self) -> Result<(), &'static str> {
+        if self.host.is_empty() || self.port == 0 {
+            return Err("email.relay.host and email.relay.port are required");
+        }
+        if self.username.is_some() != self.password_file.is_some() {
+            return Err("email.relay.username and email.relay.password_file belong together");
+        }
+        if self.security == Security::None && (!local(&self.host) || self.username.is_some()) {
+            return Err(
+                "email.relay.security \"none\" is for local development servers without credentials",
             );
         }
         Ok(())
@@ -149,42 +191,109 @@ impl Smtp {
     /// Returns what is wrong with the settings or files.
     pub fn new(config: &MailConfig) -> Result<Self, String> {
         config.check()?;
-        let read =
-            |path: &PathBuf| std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()));
-        let tls = || {
-            let mut tls =
-                TlsParameters::builder(config.host.clone()).set_min_tls_version(TlsVersion::Tlsv12);
-            if let Some(ca) = &config.ca {
-                let certificate = Certificate::from_pem(&read(ca)?).map_err(|e| e.to_string())?;
-                tls = tls.add_root_certificate(certificate);
-            }
-            tls.build_rustls().map_err(|e| e.to_string())
-        };
-        let mode = match config.security {
-            Security::Tls => Tls::Wrapper(tls()?),
-            Security::Starttls => Tls::Required(tls()?),
-            Security::None => Tls::None,
-        };
         let from: Address = config.from.parse().map_err(|_| "mail.from".to_owned())?;
-        let mut builder = AsyncSmtpTransport::<Tokio1Executor>::builder_dangerous(&config.host)
-            .port(config.port)
-            .tls(mode)
-            .timeout(Some(Duration::from_secs(20)))
-            .hello_name(lettre::transport::smtp::extension::ClientId::Domain(
-                from.domain().to_owned(),
-            ));
-        if let (Some(user), Some(file)) = (&config.username, &config.password_file) {
-            let password = String::from_utf8(read(file)?)
-                .map_err(|_| format!("{}: not text", file.display()))?;
-            builder = builder.credentials(Credentials::new(
-                user.clone(),
-                password.trim_end_matches(['\r', '\n']).to_owned(),
-            ));
+        let transport = transport(
+            &RelayConfig {
+                host: config.host.clone(),
+                port: config.port,
+                security: config.security,
+                username: config.username.clone(),
+                password_file: config.password_file.clone(),
+                ca: config.ca.clone(),
+            },
+            from.domain(),
+        )?;
+        Ok(Self { transport, from })
+    }
+}
+
+/// An SMTP client for `relay`, greeting with `hello` (the `EHLO` name).
+fn transport(
+    relay: &RelayConfig,
+    hello: &str,
+) -> Result<AsyncSmtpTransport<Tokio1Executor>, String> {
+    let read = |path: &PathBuf| std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()));
+    let tls = || {
+        let mut tls =
+            TlsParameters::builder(relay.host.clone()).set_min_tls_version(TlsVersion::Tlsv12);
+        if let Some(ca) = &relay.ca {
+            let certificate = Certificate::from_pem(&read(ca)?).map_err(|e| e.to_string())?;
+            tls = tls.add_root_certificate(certificate);
         }
-        Ok(Self {
-            transport: builder.build(),
-            from,
-        })
+        tls.build_rustls().map_err(|e| e.to_string())
+    };
+    let mode = match relay.security {
+        Security::Tls => Tls::Wrapper(tls()?),
+        Security::Starttls => Tls::Required(tls()?),
+        Security::None => Tls::None,
+    };
+    let mut builder = AsyncSmtpTransport::<Tokio1Executor>::builder_dangerous(&relay.host)
+        .port(relay.port)
+        .tls(mode)
+        .timeout(Some(Duration::from_secs(20)))
+        .hello_name(lettre::transport::smtp::extension::ClientId::Domain(
+            hello.to_owned(),
+        ));
+    if let (Some(user), Some(file)) = (&relay.username, &relay.password_file) {
+        let password =
+            String::from_utf8(read(file)?).map_err(|_| format!("{}: not text", file.display()))?;
+        builder = builder.credentials(Credentials::new(
+            user.clone(),
+            password.trim_end_matches(['\r', '\n']).to_owned(),
+        ));
+    }
+    Ok(builder.build())
+}
+
+/// Hands finished (signed) messages to a server, with their own envelope.
+#[async_trait]
+pub trait RawTransport: Send + Sync + fmt::Debug {
+    /// Sends `message` from the envelope sender `from` to `to`.
+    ///
+    /// # Errors
+    ///
+    /// Returns why the server did not take it.
+    async fn send_raw(&self, from: &str, to: &[String], message: &[u8]) -> Result<(), SendError>;
+}
+
+/// The upstream relay of email sending (ADR-0108).
+#[derive(Debug)]
+pub struct Relay(AsyncSmtpTransport<Tokio1Executor>);
+
+impl Relay {
+    /// The client of `config`, greeting with `hello`.
+    ///
+    /// # Errors
+    ///
+    /// Returns what is wrong with the settings or files.
+    pub fn new(config: &RelayConfig, hello: &str) -> Result<Self, String> {
+        config.check()?;
+        transport(config, hello).map(Self)
+    }
+}
+
+#[async_trait]
+impl RawTransport for Relay {
+    async fn send_raw(&self, from: &str, to: &[String], message: &[u8]) -> Result<(), SendError> {
+        let permanent = |e: &dyn fmt::Display| SendError {
+            message: e.to_string(),
+            permanent: true,
+        };
+        let from: Address = from.parse().map_err(|e| permanent(&e))?;
+        let to = to
+            .iter()
+            .map(|t| t.parse::<Address>())
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| permanent(&e))?;
+        let envelope = lettre::address::Envelope::new(Some(from), to).map_err(|e| permanent(&e))?;
+        self.0
+            .send_raw(&envelope, message)
+            .await
+            .map(|_| ())
+            .map_err(|e| SendError {
+                permanent: e.is_permanent(),
+                message: e.to_string(),
+            })
     }
 }
 
@@ -326,6 +435,68 @@ impl Transport for Recorder {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .push(message.clone());
+        Ok(())
+    }
+}
+
+/// A message handed to a [`RawRecorder`].
+#[derive(Debug, Clone)]
+pub struct RawMessage {
+    /// Envelope sender.
+    pub from: String,
+    /// Envelope recipients.
+    pub to: Vec<String>,
+    /// The message as sent.
+    pub data: Vec<u8>,
+}
+
+/// Keeps raw messages instead of sending them (tests); fails as told before that.
+#[derive(Debug, Default)]
+pub struct RawRecorder {
+    messages: std::sync::Mutex<Vec<RawMessage>>,
+    failures: std::sync::Mutex<Vec<SendError>>,
+}
+
+impl RawRecorder {
+    /// Takes the messages received so far.
+    pub fn take(&self) -> Vec<RawMessage> {
+        std::mem::take(
+            &mut self
+                .messages
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        )
+    }
+
+    /// The next sends fail with these errors, in order.
+    pub fn fail(&self, errors: Vec<SendError>) {
+        *self
+            .failures
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = errors;
+    }
+}
+
+#[async_trait]
+impl RawTransport for RawRecorder {
+    async fn send_raw(&self, from: &str, to: &[String], message: &[u8]) -> Result<(), SendError> {
+        {
+            let mut failures = self
+                .failures
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if !failures.is_empty() {
+                return Err(failures.remove(0));
+            }
+        }
+        self.messages
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(RawMessage {
+                from: from.to_owned(),
+                to: to.to_vec(),
+                data: message.to_vec(),
+            });
         Ok(())
     }
 }

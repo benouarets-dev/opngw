@@ -1,0 +1,575 @@
+//! Email sending (M22, ADR-0108): tenants verify sending domains, applications send through the
+//! HTTPS send API, the control plane signs each message with the domain's DKIM key and hands it to
+//! the configured upstream relay, retrying temporary failures with backoff.
+//!
+//! The queue lives in the control plane's database (`email_messages`): a message survives a
+//! restart, its content is sealed with the vault while it waits and removed once it is sent or has
+//! failed; what remains is the delivery log, purged after [`LOG_DAYS`].
+
+pub mod dkim;
+pub mod plan;
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use lettre::message::header::{HeaderName, HeaderValue};
+use lettre::message::{Mailbox, MultiPart, SinglePart};
+use opngw_pki::vault::Vault;
+use serde::Deserialize;
+use tokio::sync::{Notify, watch};
+use uuid::Uuid;
+
+use crate::clock;
+use crate::domains::TxtLookup;
+use crate::mail::{RawTransport, RelayConfig};
+use crate::store::{ClaimedMessage, EmailAttempt, EmailStore};
+
+/// Largest message the send API takes (`max_message_bytes` may only lower it).
+pub const MAX_MESSAGE_BYTES: usize = 5 * 1024 * 1024;
+/// Days the delivery log keeps sent and failed messages.
+pub const LOG_DAYS: i64 = 30;
+/// Hours an idempotency key stays bound to its message.
+pub const IDEMPOTENCY_HOURS: i64 = 24;
+/// Pauses before the second, third … attempt; after the last one a message fails.
+const BACKOFF: [Duration; 7] = [
+    Duration::from_mins(1),
+    Duration::from_mins(5),
+    Duration::from_mins(15),
+    Duration::from_hours(1),
+    Duration::from_hours(3),
+    Duration::from_hours(6),
+    Duration::from_hours(12),
+];
+/// Messages handed to the relay at the same time.
+const PARALLEL: i64 = 4;
+/// How long a claimed message is reserved for its attempt.
+const LEASE: Duration = Duration::from_secs(120);
+/// Pause between passes when nothing wakes the worker.
+const IDLE: Duration = Duration::from_secs(5);
+
+fn default_return_path() -> String {
+    "opngw-bounce".into()
+}
+const fn default_rate() -> u32 {
+    60
+}
+const fn default_queue() -> u32 {
+    1_000
+}
+const fn default_size() -> usize {
+    1024 * 1024
+}
+const fn default_recipients() -> usize {
+    50
+}
+
+/// `[email]`: email sending for applications (ADR-0108); needs `[pki]` (DKIM keys are sealed).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EmailConfig {
+    /// The upstream SMTP relay that delivers the messages.
+    pub relay: RelayConfig,
+    /// SPF mechanisms that authorize the relay's servers, placed in the return-path record as
+    /// `v=spf1 <spf> -all`, e.g. `include:spf.relay.example` or `ip4:203.0.113.0/24`.
+    pub spf: String,
+    /// Label of the return-path subdomain of each sending domain (default `opngw-bounce`).
+    #[serde(default = "default_return_path")]
+    pub return_path: String,
+    /// Host that receives bounces for the return-path subdomains; adds an optional MX record to
+    /// each DNS plan. Bounce processing itself is not part of this version.
+    pub bounce_mx: Option<String>,
+    /// `EHLO` name towards the relay (default: the host of `public_origin`).
+    pub helo: Option<String>,
+    /// Messages each tenant may send per minute (default 60; short bursts up to that many).
+    #[serde(default = "default_rate")]
+    pub rate_per_minute: u32,
+    /// Messages each tenant may have waiting (default 1000).
+    #[serde(default = "default_queue")]
+    pub queue_limit: u32,
+    /// Largest message in bytes after encoding (default 1 MiB, at most 5 MiB).
+    #[serde(default = "default_size")]
+    pub max_message_bytes: usize,
+    /// Recipients (To, Cc and Bcc together) per message (default 50, at most 100).
+    #[serde(default = "default_recipients")]
+    pub max_recipients: usize,
+}
+
+impl EmailConfig {
+    /// Checks the settings.
+    ///
+    /// # Errors
+    ///
+    /// Returns what is wrong.
+    pub fn check(&self) -> Result<(), &'static str> {
+        self.relay.check()?;
+        let spf = self.spf.trim();
+        if spf.is_empty()
+            || spf.contains(['"', ';'])
+            || spf
+                .split_whitespace()
+                .any(|m| m.starts_with("v=") || m.ends_with("all"))
+        {
+            return Err(
+                "email.spf lists the relay's SPF mechanisms (e.g. include:spf.relay.example), \
+                 without v=spf1 and without an all mechanism",
+            );
+        }
+        if crate::domains::normalize(&format!("{}.example.com", self.return_path)).is_none()
+            || self.return_path.contains('.')
+        {
+            return Err("email.return_path is a single DNS label");
+        }
+        if self.rate_per_minute == 0 || self.queue_limit == 0 {
+            return Err("email.rate_per_minute and email.queue_limit are positive");
+        }
+        if !(1024..=MAX_MESSAGE_BYTES).contains(&self.max_message_bytes) {
+            return Err("email.max_message_bytes is between 1 KiB and 5 MiB");
+        }
+        if !(1..=100).contains(&self.max_recipients) {
+            return Err("email.max_recipients is between 1 and 100");
+        }
+        Ok(())
+    }
+}
+
+/// A token bucket per tenant.
+#[derive(Debug, Clone, Copy)]
+struct Bucket {
+    tokens: f64,
+    at: Instant,
+}
+
+/// The email service of a control plane.
+pub struct Email {
+    /// The settings.
+    pub config: EmailConfig,
+    /// Domains, keys and the queue.
+    pub store: Arc<dyn EmailStore>,
+    /// DNS lookups for verification.
+    pub dns: Arc<dyn TxtLookup>,
+    vault: Arc<Vault>,
+    transport: Arc<dyn RawTransport>,
+    wake: Notify,
+    buckets: Mutex<HashMap<Uuid, Bucket>>,
+}
+
+impl std::fmt::Debug for Email {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Email")
+            .field("config", &self.config)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Email {
+    /// The service; [`run`] delivers what it queues.
+    #[must_use]
+    pub fn new(
+        config: EmailConfig,
+        store: Arc<dyn EmailStore>,
+        vault: Arc<Vault>,
+        dns: Arc<dyn TxtLookup>,
+        transport: Arc<dyn RawTransport>,
+    ) -> Self {
+        Self {
+            config,
+            store,
+            dns,
+            vault,
+            transport,
+            wake: Notify::new(),
+            buckets: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// The operator's part of every DNS plan.
+    #[must_use]
+    pub fn settings(&self) -> plan::Settings<'_> {
+        plan::Settings {
+            return_path: &self.config.return_path,
+            spf: self.config.spf.trim(),
+            bounce_mx: self.config.bounce_mx.as_deref(),
+        }
+    }
+
+    /// Seals a domain's DKIM private key.
+    ///
+    /// # Errors
+    ///
+    /// Returns the vault's error.
+    pub fn seal_key(&self, domain: Uuid, pkcs8: &[u8]) -> Result<Vec<u8>, String> {
+        self.vault
+            .seal(&format!("email-dkim:{domain}"), pkcs8)
+            .map_err(|e| e.to_string())
+    }
+
+    /// Seals a message's content while it waits.
+    ///
+    /// # Errors
+    ///
+    /// Returns the vault's error.
+    pub fn seal_content(&self, message: Uuid, content: &[u8]) -> Result<Vec<u8>, String> {
+        self.vault
+            .seal(&format!("email-message:{message}"), content)
+            .map_err(|e| e.to_string())
+    }
+
+    /// Takes one message from the tenant's rate; `Err` with the time until the next one.
+    ///
+    /// # Errors
+    ///
+    /// Returns how long to wait when the tenant sends faster than `rate_per_minute`.
+    pub fn take(&self, tenant: Uuid) -> Result<(), Duration> {
+        let rate = f64::from(self.config.rate_per_minute);
+        let now = Instant::now();
+        let mut buckets = self
+            .buckets
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if buckets.len() > 10_000 {
+            // Full buckets are the same as none.
+            buckets.retain(|_, b| now.duration_since(b.at).as_secs_f64() < 60.0);
+        }
+        let bucket = buckets.entry(tenant).or_insert(Bucket {
+            tokens: rate,
+            at: now,
+        });
+        let refill = now.duration_since(bucket.at).as_secs_f64() * rate / 60.0;
+        bucket.tokens = (bucket.tokens + refill).min(rate);
+        bucket.at = now;
+        if bucket.tokens >= 1.0 {
+            bucket.tokens -= 1.0;
+            Ok(())
+        } else {
+            Err(Duration::from_secs_f64((1.0 - bucket.tokens) * 60.0 / rate))
+        }
+    }
+
+    /// Gives back a message taken with [`Email::take`] that was not queued.
+    pub fn give_back(&self, tenant: Uuid) {
+        let rate = f64::from(self.config.rate_per_minute);
+        if let Some(bucket) = self
+            .buckets
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get_mut(&tenant)
+        {
+            bucket.tokens = (bucket.tokens + 1.0).min(rate);
+        }
+    }
+
+    /// Wakes the worker after a message was queued.
+    pub fn wake(&self) {
+        self.wake.notify_one();
+    }
+
+    /// One pass: attempts every due message (up to a batch); how many were attempted.
+    pub async fn deliver_due(&self) -> usize {
+        let now = clock::now();
+        let claimed = match self
+            .store
+            .claim_email_messages(now, now + LEASE, PARALLEL * 4)
+            .await
+        {
+            Ok(claimed) => claimed,
+            Err(error) => {
+                tracing::error!(%error, "email queue not readable");
+                return 0;
+            }
+        };
+        let count = claimed.len();
+        let mut chunks = claimed.into_iter().peekable();
+        while chunks.peek().is_some() {
+            let batch: Vec<ClaimedMessage> = chunks.by_ref().take(4).collect();
+            let mut set = tokio::task::JoinSet::new();
+            for claimed in batch {
+                let attempt = self.attempt(&claimed);
+                set.spawn(async move { (claimed.message.id, attempt.await) });
+            }
+            while let Some(done) = set.join_next().await {
+                let Ok((id, attempt)) = done else { continue };
+                if let Err(error) = self
+                    .store
+                    .finish_email_attempt(id, &attempt, clock::now())
+                    .await
+                {
+                    tracing::error!(%error, message = %id, "email attempt not recorded");
+                }
+            }
+        }
+        count
+    }
+
+    /// Signs and sends one message; what to record. The future owns what it needs.
+    fn attempt(
+        &self,
+        claimed: &ClaimedMessage,
+    ) -> impl std::future::Future<Output = EmailAttempt> + Send + 'static {
+        let store = Arc::clone(&self.store);
+        let vault = Arc::clone(&self.vault);
+        let transport = Arc::clone(&self.transport);
+        let return_path = self.config.return_path.clone();
+        let message = claimed.message.clone();
+        let sealed = claimed.sealed_content.clone();
+        async move {
+            let failed = |error: String| EmailAttempt::Failed { error };
+            let domain = match store
+                .email_domain(message.tenant_id, &message.from_domain)
+                .await
+            {
+                Ok(Some(domain)) if domain.verified => domain,
+                Ok(_) => return failed("the sending domain is no longer verified".into()),
+                Err(error) => {
+                    return retry(&message, format!("store: {error}"));
+                }
+            };
+            let content = vault.open(&format!("email-message:{}", message.id), &sealed);
+            let key = vault.open(&format!("email-dkim:{}", domain.id), &domain.sealed_key);
+            let (Ok(content), Ok(key)) = (content, key) else {
+                return failed("the vault cannot open the message or the DKIM key".into());
+            };
+            let dkim_signer = dkim::Signer {
+                domain: &domain.domain,
+                selector: &domain.selector,
+                private_pkcs8: &key,
+            };
+            let signed = match dkim::sign(&dkim_signer, &content, clock::now().unix_timestamp()) {
+                Ok(signed) => signed,
+                Err(error) => return failed(format!("DKIM signing failed: {error}")),
+            };
+            let bounce = format!(
+                "bounce-{}@{return_path}.{}",
+                message.id.simple(),
+                domain.domain
+            );
+            match transport
+                .send_raw(&bounce, &message.recipients, &signed)
+                .await
+            {
+                Ok(()) => {
+                    tracing::info!(message = %message.id, "email sent to the relay");
+                    EmailAttempt::Sent
+                }
+                Err(error) if error.permanent => {
+                    tracing::warn!(message = %message.id, "email rejected by the relay");
+                    failed(error.message)
+                }
+                Err(error) => retry(&message, error.message),
+            }
+        }
+    }
+}
+
+/// A temporary failure: another attempt after the next pause, or failed when none is left.
+fn retry(message: &crate::store::EmailMessage, error: String) -> EmailAttempt {
+    match usize::try_from(message.attempts)
+        .ok()
+        .and_then(|n| BACKOFF.get(n))
+    {
+        Some(pause) => EmailAttempt::Deferred {
+            error,
+            next_at: clock::now() + *pause,
+        },
+        None => EmailAttempt::Failed {
+            error: format!("gave up after {} attempts: {error}", message.attempts + 1),
+        },
+    }
+}
+
+/// Delivers queued messages until `stop`, and purges the old delivery log once an hour.
+pub async fn run(email: Arc<Email>, mut stop: watch::Receiver<bool>) {
+    let mut purged = Instant::now().checked_sub(Duration::from_secs(3600));
+    loop {
+        while email.deliver_due().await > 0 {}
+        if purged.is_none_or(|at| at.elapsed() >= Duration::from_secs(3600)) {
+            match email
+                .store
+                .purge_email_messages(clock::now() - time::Duration::days(LOG_DAYS))
+                .await
+            {
+                Ok(0) => {}
+                Ok(count) => tracing::info!(count, "old email delivery log purged"),
+                Err(error) => tracing::error!(%error, "email delivery log not purged"),
+            }
+            purged = Some(Instant::now());
+        }
+        tokio::select! {
+            _ = stop.changed() => return,
+            () = email.wake.notified() => {}
+            () = tokio::time::sleep(IDLE) => {}
+        }
+    }
+}
+
+/// A message to compose.
+#[derive(Debug, Clone)]
+pub struct Outgoing {
+    pub from: Mailbox,
+    pub to: Vec<Mailbox>,
+    pub cc: Vec<Mailbox>,
+    pub bcc: Vec<Mailbox>,
+    pub reply_to: Option<Mailbox>,
+    pub subject: String,
+    pub text: Option<String>,
+    pub html: Option<String>,
+    /// Extra headers: `X-…`, `List-Unsubscribe`, `List-Unsubscribe-Post`, `In-Reply-To`,
+    /// `References`.
+    pub headers: Vec<(String, String)>,
+}
+
+/// Whether an application may set a header of this name.
+#[must_use]
+pub fn allowed_header(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    (lower.starts_with("x-") && lower.len() > 2 && !lower.starts_with("x-opngw"))
+        || matches!(
+            lower.as_str(),
+            "list-unsubscribe" | "list-unsubscribe-post" | "in-reply-to" | "references"
+        )
+}
+
+/// The MIME message (CRLF line ends, without `Bcc`), as it will be signed.
+///
+/// # Errors
+///
+/// Returns what is wrong with the message.
+pub fn compose(message: &Outgoing, id: Uuid) -> Result<Vec<u8>, String> {
+    let mut builder = lettre::Message::builder()
+        .from(message.from.clone())
+        .subject(&message.subject)
+        .message_id(Some(format!(
+            "<{}@{}>",
+            id.simple(),
+            message.from.email.domain()
+        )));
+    for to in &message.to {
+        builder = builder.to(to.clone());
+    }
+    for cc in &message.cc {
+        builder = builder.cc(cc.clone());
+    }
+    for bcc in &message.bcc {
+        builder = builder.bcc(bcc.clone());
+    }
+    if let Some(reply_to) = &message.reply_to {
+        builder = builder.reply_to(reply_to.clone());
+    }
+    for (name, value) in &message.headers {
+        if !allowed_header(name) || value.contains(['\r', '\n']) {
+            return Err(format!("header {name} is not allowed"));
+        }
+        let name = HeaderName::new_from_ascii(name.clone())
+            .map_err(|_| format!("header name {name} is invalid"))?;
+        builder = builder.raw_header(HeaderValue::new(name, value.clone()));
+    }
+    let built = match (&message.text, &message.html) {
+        (Some(text), Some(html)) => builder.multipart(MultiPart::alternative_plain_html(
+            text.clone(),
+            html.clone(),
+        )),
+        (Some(text), None) => builder.singlepart(SinglePart::plain(text.clone())),
+        (None, Some(html)) => builder.singlepart(SinglePart::html(html.clone())),
+        (None, None) => return Err("a message needs text or html".into()),
+    }
+    .map_err(|e| e.to_string())?;
+    Ok(built.formatted())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn config() -> EmailConfig {
+        toml::from_str(
+            r#"
+            spf = "include:spf.relay.example"
+            [relay]
+            host = "127.0.0.1"
+            port = 1025
+            security = "none"
+            "#,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn settings_are_checked() {
+        let good = config();
+        assert_eq!(good.check(), Ok(()));
+        assert_eq!(good.return_path, "opngw-bounce");
+        for spf in ["v=spf1 include:x", "include:x -all", "include:x; a", ""] {
+            let mut bad = good.clone();
+            bad.spf = spf.into();
+            assert!(bad.check().is_err(), "{spf}");
+        }
+        let mut bad = good.clone();
+        bad.return_path = "a.b".into();
+        assert!(bad.check().is_err());
+        let mut bad = good.clone();
+        bad.max_message_bytes = MAX_MESSAGE_BYTES + 1;
+        assert!(bad.check().is_err());
+        let mut bad = good;
+        bad.relay.host = "relay.example.com".into();
+        assert!(bad.check().is_err(), "plain text to a remote relay");
+    }
+
+    #[tokio::test]
+    async fn the_rate_refills_over_time() {
+        let mut settings = config();
+        settings.rate_per_minute = 2;
+        let email = Email::new(
+            settings,
+            Arc::new(
+                crate::store::SqliteStore::open("sqlite::memory:")
+                    .await
+                    .unwrap(),
+            ),
+            Arc::new(Vault::from_key(&[1; 32]).unwrap()),
+            Arc::new(crate::domains::StaticDns::default()),
+            Arc::new(crate::mail::RawRecorder::default()),
+        );
+        let tenant = Uuid::now_v7();
+        assert!(email.take(tenant).is_ok());
+        assert!(email.take(tenant).is_ok());
+        let wait = email.take(tenant).unwrap_err();
+        assert!(wait <= Duration::from_secs(30) && wait > Duration::from_secs(25));
+        email.give_back(tenant);
+        assert!(email.take(tenant).is_ok());
+        // Other tenants have their own rate.
+        assert!(email.take(Uuid::now_v7()).is_ok());
+    }
+
+    #[test]
+    fn composed_messages_have_no_bcc_and_only_allowed_headers() {
+        let message = Outgoing {
+            from: "Shop <shop@example.com>".parse().unwrap(),
+            to: vec!["a@example.org".parse().unwrap()],
+            cc: Vec::new(),
+            bcc: vec!["hidden@example.org".parse().unwrap()],
+            reply_to: None,
+            subject: "Order\r\nBcc: x@example.com".into(),
+            text: Some("Thanks".into()),
+            html: Some("<p>Thanks</p>".into()),
+            headers: vec![("X-Order".into(), "42".into())],
+        };
+        let id = Uuid::now_v7();
+        let text = String::from_utf8(compose(&message, id).unwrap()).unwrap();
+        assert!(!text.contains("hidden@"), "{text}");
+        assert!(!text.contains("\nBcc:"));
+        assert!(text.contains("X-Order: 42\r\n"));
+        assert!(text.contains(&format!("Message-ID: <{}@example.com>", id.simple())));
+        for header in ["Received", "X-Opngw-Tenant", "From"] {
+            let mut bad = message.clone();
+            bad.headers = vec![(header.into(), "x".into())];
+            assert!(compose(&bad, id).is_err(), "{header}");
+        }
+        let mut bad = message.clone();
+        bad.headers = vec![("X-A".into(), "a\r\nBcc: b@example.com".into())];
+        assert!(compose(&bad, id).is_err());
+        let mut empty = message;
+        empty.text = None;
+        empty.html = None;
+        assert!(compose(&empty, id).is_err());
+    }
+}

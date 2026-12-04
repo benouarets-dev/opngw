@@ -236,6 +236,7 @@ async fn control_full(
             },
         },
         mail: None,
+        email: None,
         scim: store.clone(),
         oidc: opngw_control::sso::oidc::Client::default(),
         dns: dns.clone(),

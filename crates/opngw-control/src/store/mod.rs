@@ -10,6 +10,7 @@ mod bindings;
 mod config;
 mod databases;
 mod domains;
+mod email;
 mod export;
 mod firewall;
 mod github;
@@ -46,6 +47,10 @@ pub use bindings::{
 };
 pub use databases::{AppDatabase, DatabaseState, DatabaseStore, DatabaseToken, HostedDatabase};
 pub use domains::JitMember;
+pub use email::{
+    Attempt as EmailAttempt, ClaimedMessage, EmailDomain, EmailKey, EmailMessage, EmailStore,
+    Enqueued, MessageStatus,
+};
 pub use object_backups::{
     ObjectBackup, ObjectBackupDue, ObjectBackupOutcome, ObjectBackupStore, ObjectRestore,
     ObjectStorage,

@@ -16,6 +16,7 @@ pub mod databases;
 pub mod dns;
 pub mod domain;
 pub mod domains;
+pub mod email;
 pub mod export;
 pub mod gateway;
 pub mod github;

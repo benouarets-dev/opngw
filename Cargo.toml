@@ -48,6 +48,9 @@ rcgen = { version = "0.14", features = ["x509-parser"] }
 p12-keystore = "0.4"
 x509-parser = "0.18"
 ring = "0.17"
+# DKIM key generation only (ADR-0108); signing uses ring. Pinned: the release candidate
+# webauthn-rs already brings in.
+rsa = { version = "=0.10.0-rc.19", default-features = false, features = ["std", "encoding"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 rustls-pki-types = "1"
 serde = { version = "1", features = ["derive"] }

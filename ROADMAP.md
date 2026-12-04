@@ -30,7 +30,7 @@
 | [M19 – Data services](#m19--data-services) | 🟡 in progress (8/12) |
 | [M20 – Enterprise SSO for applications](#m20--enterprise-sso-for-applications) | ⚪ not started (0/7) |
 | [M21 – Usage & billing](#m21--usage--billing) | ⚪ not started (0/7) |
-| [M22 – Managed DNS & Email Sending](#m22--managed-dns--email-sending) | ⚪ not started (0/13) |
+| [M22 – Managed DNS & Email Sending](#m22--managed-dns--email-sending) | 🟡 in progress (2/13) |
 | [M23 – Bindings & runtime](#m23--bindings--runtime) | 🟡 in progress (8/12) |
 | [M24 – KV & Queues](#m24--kv--queues) | 🟡 in progress (2/4) |
 | [M25 – Durable Objects & Workflows](#m25--durable-objects--workflows) | 🟡 in progress (3/5) |
@@ -740,10 +740,17 @@ outbound mail for applications hosted on or connected to opngw. Builds on M15's 
 record API and internal DNS, M17's existing outbound SMTP client, and M18's application identities.
 This milestone adds a mail submission service; the existing SMTP client alone is not that service.
 
-- [ ] Verify each tenant's sending domain before enabling it. Bind applications and scoped API keys
+- [x] Verify each tenant's sending domain before enabling it. Bind applications and scoped API keys
   to permitted From addresses/domains; audit sends without storing message bodies in audit events.
+  (ADR-0108: `POST …/email/domains/{domain}/verify`, sending keys `opngw_mail_…` with
+  `allowed_from` and an optional `application_id`, `email.send` audits From, recipient count and
+  size only)
 - [ ] Provide a tenant-scoped HTTPS send API and official SDK methods for website/backend use, with
   idempotency keys, bounded queues, delivery status, retries, rate limits and abuse controls.
+  - [x] HTTPS send API `POST /tenants/{tenant}/email/messages` (ADR-0108): `Idempotency-Key`
+    (24 h), bounded queue per tenant, delivery status, retries with backoff, rate limit per tenant,
+    recipient, size and header limits
+  - [ ] SDK methods (`@opngw/sdk`, with the `email` binding below)
 - [ ] Offer an authenticated SMTP submission endpoint for applications that need SMTP. Publish its
   private service name (for example `smtp.opngw`) only in opngw's internal DNS and require TLS and
   per-application credentials; the private name is never a public MX destination.
@@ -751,13 +758,20 @@ This milestone adds a mail submission service; the existing SMTP client alone is
   delivery only with dedicated egress IPs, reverse DNS, bounce processing and operational monitoring.
   Reuse the existing outbound SMTP client where appropriate, without implying it is an inbound MTA.
   (needs: dedicated egress IPs with reverse DNS for direct delivery)
-- [ ] Sign outgoing messages with per-domain DKIM keys held in the vault. Generate a DNS plan for a
+  - [x] Upstream relay `[email.relay]` with the M17 client (ADR-0108), checked against Mailpit
+  - [ ] Direct delivery with dedicated egress IPs, reverse DNS, bounce processing and monitoring
+- [x] Sign outgoing messages with per-domain DKIM keys held in the vault. Generate a DNS plan for a
   new DKIM selector, a dedicated return-path/bounce subdomain and its SPF/DMARC records as needed.
-  Validate alignment and DNS propagation before enabling sending.
+  Validate alignment and DNS propagation before enabling sending. (ADR-0108: RSA 2048,
+  `rsa-sha256` relaxed/relaxed signed with ring, plan with DKIM, return-path SPF and MX, DMARC
+  only where none exists)
 - [ ] Let the tenant choose **manual DNS** (copyable records plus verification) or **automatic DNS**
   through a configured provider. Automatic apply is opt-in, previews the exact changes, and uses
   only new names or records already owned by opngw. Do not create a second SPF record at an
   existing name; report conflicts and require a separate manual decision.
+  - [x] Manual DNS: copyable records and verification; a foreign SPF record at the return path
+    is reported as a conflict, never replaced (ADR-0108)
+  - [ ] Automatic DNS through a configured provider (needs M15's provider-neutral record API)
 - [ ] Never edit, replace or delete existing apex MX, Exchange/Autodiscover, SPF, DKIM, DMARC or
   other mail-provider records. Do not change inbound routing. Delete/rollback only record IDs
   created and tracked by opngw, after rechecking their contents and ownership.

@@ -186,6 +186,11 @@ pub const TABLES: &[TableSpec] = &[
         "database_id IN (SELECT id FROM databases WHERE tenant_id = ?1)",
     ),
     t("application_databases", APPLICATION),
+    TableSpec {
+        sealed: &[("sealed_key", "email-dkim:{id}")],
+        ..t("email_domains", TENANT)
+    },
+    t("email_keys", TENANT),
 ];
 
 /// Tables with a tenant reference that are not exported, and why (checked by a test, so a new
@@ -228,6 +233,10 @@ pub const EXCLUDED: &[(&str, &str)] = &[
     (
         "object_backups",
         "backups of Durable Objects in this installation's bucket (ADR-0092)",
+    ),
+    (
+        "email_messages",
+        "the outbound queue and delivery log of this installation (ADR-0108)",
     ),
     ("quota_usage", "counters"),
     ("version_usage", "counters"),

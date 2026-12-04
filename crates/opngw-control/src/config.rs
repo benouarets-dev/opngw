@@ -54,6 +54,9 @@ pub struct ControlConfig {
     pub login: Option<LoginConfig>,
     /// Mail server for user directories; without it no mails are sent.
     pub mail: Option<crate::mail::MailConfig>,
+    /// Email sending for applications (ADR-0108): an upstream relay, the SPF of the return
+    /// paths and limits; needs `[pki]`. Without it the email API answers 503.
+    pub email: Option<crate::email::EmailConfig>,
     /// Own certificate authority; without it, the PKI endpoints are disabled.
     pub pki: Option<PkiConfig>,
     /// ACME client for public listener certificates (requires `[pki]` for sealing keys).
@@ -682,6 +685,14 @@ impl ControlConfig {
         if let Some(Err(message)) = self.mail.as_ref().map(crate::mail::MailConfig::check) {
             return invalid(message);
         }
+        if let Some(email) = &self.email {
+            if self.pki.is_none() {
+                return invalid("[email] requires [pki] (DKIM keys are sealed)");
+            }
+            if let Err(message) = email.check() {
+                return invalid(message);
+            }
+        }
         check_platform_routes(&self.platform_routes)?;
         if let Some(hosting) = &self.hosting
             && [&hosting.build_registry, &hosting.pull_registry]
@@ -841,6 +852,18 @@ mod tests {
     fn example_file_is_valid() {
         let text = include_str!("../../../deploy/config/control.example.toml");
         ControlConfig::from_toml(text).unwrap();
+    }
+
+    #[test]
+    fn email_needs_pki_and_a_valid_relay() {
+        let base = "public_origin = \"http://localhost:3000\"\nsigning_key = \"k.pk8\"\n[listener]\naddress = \"127.0.0.1:8080\"\n[database]\nurl = \"sqlite::memory:\"\n";
+        let email = "[email]\nspf = \"include:spf.relay.example\"\n[email.relay]\nhost = \"127.0.0.1\"\nport = 1025\nsecurity = \"none\"\n";
+        assert!(ControlConfig::from_toml(&format!("{base}{email}")).is_err());
+        let pki = "[pki]\nmaster_key = \"m.key\"\n";
+        let config = ControlConfig::from_toml(&format!("{base}{pki}{email}")).unwrap();
+        assert_eq!(config.email.unwrap().return_path, "opngw-bounce");
+        let remote = email.replace("127.0.0.1", "relay.example.com");
+        assert!(ControlConfig::from_toml(&format!("{base}{pki}{remote}")).is_err());
     }
 
     #[test]

@@ -143,6 +143,7 @@ pub async fn state(config: &ControlConfig) -> Result<States, StartError> {
     let vault = vault(config)?;
     let acme_wake = Arc::new(tokio::sync::Notify::new());
     let mail = mailer(config)?;
+    let email = email(config, &store, vault.as_ref())?;
     let oidc = crate::sso::oidc::Client::default();
     // One hub each for both surfaces: the tenant API wakes the nodes the sync API serves.
     let runner_hub = Arc::<crate::runner::RunnerHub>::default();
@@ -194,6 +195,7 @@ pub async fn state(config: &ControlConfig) -> Result<States, StartError> {
             realm_ceremonies: api::login::Ceremonies::default(),
             login: login_settings(config),
             mail: mail.clone(),
+            email: email.clone(),
             scim: store.clone(),
             oidc: oidc.clone(),
             dns: Arc::new(crate::domains::SystemDns),
@@ -267,6 +269,32 @@ fn mailer(config: &ControlConfig) -> Result<Option<crate::mail::Mailer>, StartEr
     Ok(Some(crate::mail::Mailer::start(Arc::new(smtp))))
 }
 
+/// The email service (ADR-0108), if `[email]` is configured; the relay client is created now,
+/// connections only when messages go out.
+fn email(
+    config: &ControlConfig,
+    store: &Arc<SqliteStore>,
+    vault: Option<&Arc<Vault>>,
+) -> Result<Option<Arc<crate::email::Email>>, StartError> {
+    let Some(settings) = &config.email else {
+        return Ok(None);
+    };
+    let vault = vault.ok_or_else(|| StartError::Mail("[email] requires [pki]".into()))?;
+    let hello = settings
+        .helo
+        .clone()
+        .or_else(|| config.public_origin.host_str().map(str::to_owned))
+        .unwrap_or_else(|| "localhost".into());
+    let relay = crate::mail::Relay::new(&settings.relay, &hello).map_err(StartError::Mail)?;
+    Ok(Some(Arc::new(crate::email::Email::new(
+        settings.clone(),
+        store.clone(),
+        Arc::clone(vault),
+        Arc::new(crate::domains::SystemDns),
+        Arc::new(relay),
+    ))))
+}
+
 fn tls_acceptor(files: &TlsFiles) -> Result<TlsAcceptor, StartError> {
     let tls = |e: &dyn std::fmt::Display| StartError::Tls(e.to_string());
     let certs = CertificateDer::pem_file_iter(&files.cert)
@@ -327,6 +355,12 @@ fn spawn_jobs(
             stop_rx.clone(),
         )),
     ];
+    if let Some(email) = &state.email {
+        jobs.push(tokio::spawn(crate::email::run(
+            Arc::clone(email),
+            stop_rx.clone(),
+        )));
+    }
     if let Some(acme) = config.acme.clone() {
         jobs.push(tokio::spawn(crate::acme::run(
             Arc::clone(state),

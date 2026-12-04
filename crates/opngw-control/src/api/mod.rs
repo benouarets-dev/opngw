@@ -24,6 +24,7 @@ mod discovery;
 mod dns;
 mod domains;
 mod editor;
+mod email;
 mod exports;
 mod firewall;
 mod import;
@@ -148,6 +149,8 @@ pub struct AppState {
     pub login: login::LoginSettings,
     /// Sends mails to people of user directories; `None` without `[mail]`.
     pub mail: Option<crate::mail::Mailer>,
+    /// Email sending for applications (ADR-0108); `None` without `[email]`.
+    pub email: Option<Arc<crate::email::Email>>,
     /// Persistence of SCIM provisioning.
     pub scim: Arc<dyn crate::store::ScimStore>,
     /// HTTP client for identity providers.
@@ -535,6 +538,9 @@ async fn require_api_version(request: Request, next: Next) -> Response {
         queues::queues, queues::queue, queues::deliveries, queues::messages, queues::send,
         queues::purge, queues::redrive,
         objects::storage, objects::backups, objects::request_backup, hosting::restore_objects,
+        email::domains, email::add_domain, email::domain, email::verify_domain,
+        email::remove_domain, email::keys, email::create_key, email::delete_key, email::send,
+        email::messages, email::message,
         hosting::logs, hosting::scale, hosting::managed_routes, hosting::set_sign_in, github::app, github::manifest, github::conversion, github::delete_app,
         github::connection, github::repositories, github::organization,
         github::bind_organization, github::unbind_organization, github::personal,
@@ -591,6 +597,7 @@ async fn require_api_version(request: Request, next: Next) -> Response {
          (name = "storage", description = "Object storage buckets and access keys"),
          (name = "databases", description = "SQLite databases and their tokens, managed PostgreSQL instances"),
          (name = "registry", description = "Image registries of the organizations"),
+         (name = "email", description = "Email sending: domains, sending keys, messages"),
          (name = "logs", description = "Traffic log, retention periods and log export"))
 )]
 pub struct ApiDoc;
@@ -1163,6 +1170,7 @@ pub fn router(state: AppStateRef) -> Router {
         .merge(bucket_objects::routes())
         .merge(postgres_upgrades::routes())
         .merge(databases::routes())
+        .merge(email::routes())
         .merge(editor::routes())
         .merge(transfer::routes())
         .merge(github::tenant_routes());

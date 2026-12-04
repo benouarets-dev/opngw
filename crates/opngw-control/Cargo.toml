@@ -33,6 +33,7 @@ percent-encoding.workspace = true
 opngw-proto.workspace = true
 opngw-storage.workspace = true
 ring.workspace = true
+rsa.workspace = true
 rustls.workspace = true
 rustls-pki-types.workspace = true
 x509-parser.workspace = true

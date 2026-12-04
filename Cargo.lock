@@ -2477,6 +2477,7 @@ dependencies = [
  "percent-encoding",
  "rcgen",
  "ring",
+ "rsa",
  "rustls",
  "rustls-pki-types",
  "serde",

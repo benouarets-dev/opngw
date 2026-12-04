@@ -177,6 +177,7 @@ async fn harness(github: &str) -> Harness {
             realm_ceremonies: api::login::Ceremonies::default(),
             login: api::login::LoginSettings::default(),
             mail: Some(opngw_control::mail::Mailer::start(mails.clone())),
+            email: None,
             scim: store.clone(),
             oidc: opngw_control::sso::oidc::Client::default(),
             dns: Arc::new(opngw_control::domains::StaticDns::default()),

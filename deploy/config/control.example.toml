@@ -64,6 +64,26 @@ master_key = "data/pki-master.key"
 # password_file = "secrets/smtp-password"
 # ca = "certs/mail-ca.pem"        # additional certificate authority
 
+# Email sending for applications (ADR-0108); requires [pki] (DKIM keys are sealed). Tenants verify
+# sending domains and send through /api/v1/tenants/{tenant}/email/messages; the control plane signs
+# every message with the domain's DKIM key and hands it to this relay. `spf` lists the relay's SPF
+# mechanisms; every domain's return-path record becomes "v=spf1 <spf> -all".
+# [email]
+# spf = "include:spf.relay.example"
+# return_path = "opngw-bounce"     # label of the envelope-sender subdomain of each domain
+# bounce_mx = "bounce.relay.example"  # optional MX for the return path (bounces)
+# helo = "control.example.com"     # EHLO name (default: host of public_origin)
+# rate_per_minute = 60             # messages per tenant and minute
+# queue_limit = 1000               # messages per tenant waiting
+# max_message_bytes = 1048576      # at most 5 MiB
+# max_recipients = 50              # to, cc and bcc together, at most 100
+# [email.relay]
+# host = "smtp.relay.example"
+# port = 587
+# security = "starttls"            # "tls", "starttls" or, for Mailpit and the like, "none"
+# username = "opngw"
+# password_file = "secrets/relay-password"
+
 # ACME client for public listener certificates (ADR-0013); requires [pki] and gateways with
 # listener.http_address on port 80.
 # [acme]
