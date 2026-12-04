@@ -17,6 +17,11 @@
                                 `copy` and `schema`) and `pgbranch` (PostgreSQL, `copy`) get a
                                 preview each; rows written in the preview leave the base alone; the
                                 branches go with the preview
+  driver.py matrix              the binding matrix (ADR-0121): `matrix` with Durable Object classes
+                                in Go, Python, Rust and TypeScript (class hosts) and JavaScript
+                                (isolate); every runtime calls every class (RPC, fetch, by name),
+                                class-to-class calls across languages, storage, alarms, hibernating
+                                WebSockets, PostgreSQL from the isolate, a backup and a restore
   driver.py coldstart <app> <runs>  waits for the app to sleep, times the held request, repeats
   driver.py objects-backup      `rooms` (ADR-0092): counters written, a backup requested and
                                 listed, one more write after it (the restore loses it)
@@ -1163,6 +1168,289 @@ environments:
     return result
 
 
+# ------------------------------------------------------------------ binding matrix (ADR-0121)
+
+MATRIX = {
+    # app component -> (namespace binding, class, language)
+    "go": ("gocounter", "GoCounter", "go"),
+    "py": ("pycounter", "PyCounter", "python"),
+    "rs": ("rscounter", "RsCounter", "rust"),
+    "ts": ("tscounter", "TsCounter", "typescript"),
+    "edge": ("jscounter", "JsCounter", "javascript"),
+}
+
+
+def matrix_manifest():
+    images = json.loads(os.environ["E2E_MATRIX_IMAGES"])
+    resources = "\n".join(
+        f"  {ns}: {{ kind: durable_object, class_name: {cls}, component: {comp} }}"
+        for comp, (ns, cls, _) in MATRIX.items()
+    )
+    components = []
+    for comp in ("go", "py", "rs", "ts"):
+        components.append(f"""  {comp}:
+    kind: api
+    image: {images[comp]}
+    port: 8080
+    health: {{ path: /healthz, interval: 10s, timeout: 2s }}
+    routes:
+      - {{ host: {comp}.matrix.{DOMAIN}, access: {{ public: true }} }}""")
+    components.append(f"""  edge:
+    kind: isolate
+    image: {images["edge"]}
+    isolate: {{ main: index.js, compatibility_date: 2026-11-01 }}
+    routes:
+      - {{ host: edge.matrix.{DOMAIN}, access: {{ public: true }} }}""")
+    return f"""version: 1
+name: matrix
+resources:
+{resources}
+  db: {{ kind: postgres, database: e2edb }}
+components:
+""" + "\n".join(components) + "\n"
+
+
+def matrix_get(app, path, timeout=60):
+    status, body, elapsed = gateway_get(f"{app}.matrix.{DOMAIN}", path, timeout)
+    try:
+        value = json.loads(body)
+    except ValueError:
+        value = body.decode(errors="replace")
+    return status, value, elapsed
+
+
+def matrix_call(app, ns, name, method, *args):
+    query = "?args=" + urllib.parse.quote(json.dumps(list(args))) if args else ""
+    status, value, elapsed = matrix_get(app, f"/call/{ns}/{urllib.parse.quote(name)}/{method}{query}")
+    if status != 200 or not isinstance(value, dict) or "result" not in value:
+        return {"status": status, "body": value}, elapsed
+    return value["result"], elapsed
+
+
+def ws_connect(host, path):
+    """A WebSocket through the gateway's TLS port (RFC 6455, client side, text frames only)."""
+    ctx = ssl.create_default_context()
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE
+    sock = socket.create_connection((PUBLIC, 443), timeout=30)
+    tls = ctx.wrap_socket(sock, server_hostname=host)
+    key = base64.b64encode(os.urandom(16)).decode()
+    tls.sendall(f"GET {path} HTTP/1.1\r\nHost: {host}\r\nUpgrade: websocket\r\n"
+                f"Connection: Upgrade\r\nSec-WebSocket-Key: {key}\r\n"
+                f"Sec-WebSocket-Version: 13\r\n\r\n".encode())
+    head = b""
+    while b"\r\n\r\n" not in head:
+        chunk = tls.recv(1)
+        if not chunk:
+            raise SystemExit(f"websocket {host}{path}: closed during the handshake: {head!r}")
+        head += chunk
+    status = int(head.split(b" ", 2)[1])
+    if status != 101:
+        raise SystemExit(f"websocket {host}{path}: {head!r}")
+    return tls
+
+
+def ws_send(tls, text):
+    data = text.encode()
+    mask = os.urandom(4)
+    header = bytes([0x81])
+    if len(data) < 126:
+        header += bytes([0x80 | len(data)])
+    else:
+        header += bytes([0x80 | 126]) + struct.pack(">H", len(data))
+    tls.sendall(header + mask + bytes(b ^ mask[i % 4] for i, b in enumerate(data)))
+
+
+def ws_recv(tls):
+    def exact(n):
+        out = b""
+        while len(out) < n:
+            chunk = tls.recv(n - len(out))
+            if not chunk:
+                raise SystemExit("websocket closed")
+            out += chunk
+        return out
+    first, second = exact(2)
+    length = second & 0x7F
+    if length == 126:
+        length = struct.unpack(">H", exact(2))[0]
+    elif length == 127:
+        length = struct.unpack(">Q", exact(8))[0]
+    payload = exact(length)
+    if first & 0x0F == 0x8:
+        return None
+    return payload.decode(errors="replace")
+
+
+def matrix_deploy(state):
+    tenant = state["tenant"]
+    created = tenant_api(state, "POST", f"/tenants/{tenant}/applications?api-version=1",
+                         {"manifest": matrix_manifest()})
+    app = created["id"]
+    d = tenant_api(state, "POST", f"/tenants/{tenant}/applications/{app}/deployments?api-version=1",
+                   {"environment": "production"})
+    done = wait_deployment(state, app, d["id"])
+    state.setdefault("apps", {})["matrix"] = app
+    save_state(state)
+    return app, done
+
+
+def matrix_hosts(state, app, limit=180):
+    path = f"/tenants/{state['tenant']}/applications/{app}/environments/production/objects/hosts?api-version=1"
+    deadline, hosts = time.time() + limit, []
+    while time.time() < deadline:
+        hosts = tenant_api(state, "GET", path)["hosts"]
+        running = [h for h in hosts if h["state"] == "running"]
+        if len(running) == 5:
+            break
+        time.sleep(2)
+    return hosts
+
+
+def matrix():
+    """The binding matrix of ADR-0121 on a real installation."""
+    state = load_state()
+    result = {}
+    app, done = matrix_deploy(state)
+    result["deploy"] = done["status"]
+    if done["status"] != "succeeded":
+        log(json.dumps(done)[:2000])
+        result["ok"] = False
+        return result
+    for comp in MATRIX:
+        wait_routed(f"{comp}.matrix.{DOMAIN}")
+    hosts = matrix_hosts(state, app)
+    result["hosts"] = sorted(
+        f"{h['component'] or 'workerd'}:{h['runtime']}:{h['language']}:{h['state']}" for h in hosts)
+    view = tenant_api(state, "GET", f"/tenants/{state['tenant']}/applications/{app}?api-version=1")
+    result["languages"] = {r["name"]: r.get("language") for r in view["resources"]
+                           if r["kind"] == "durable_object"}
+    run = str(int(time.time()))
+
+    # Every runtime calls every class: RPC by name twice (1, 2), whoami, fetch.
+    cells, timings = {}, []
+    for caller in MATRIX:
+        for comp, (ns, _cls, language) in MATRIX.items():
+            name = f"{caller}-{comp}-{run}"
+            first, _ = matrix_call(caller, ns, name, "increment", 1)
+            second, elapsed = matrix_call(caller, ns, name, "increment", 1)
+            who, _ = matrix_call(caller, ns, name, "whoami")
+            status, fetched, _ = matrix_get(caller, f"/fetch/{ns}/{name}")
+            timings.append(elapsed * 1000)
+            ok = (first == 1 and second == 2 and isinstance(who, dict)
+                  and who.get("language") == language and who.get("name") == name
+                  and status == 200 and fetched == f"{language}:{name}")
+            cells[f"{caller}->{comp}"] = "ok" if ok else {"first": first, "second": second,
+                                                         "whoami": who, "fetch": [status, fetched]}
+    result["cells"] = cells
+    result["rpc_ms_p50"] = round(statistics.median(timings), 1)
+    # One object, every caller: a single instance counts them all.
+    shared = {}
+    for comp, (ns, _, _) in MATRIX.items():
+        counts = [matrix_call(caller, ns, f"shared-{run}", "increment", 1)[0] for caller in MATRIX]
+        shared[comp] = counts
+    result["shared"] = shared
+    # Classes call classes of the other languages (from inside their events).
+    order = list(MATRIX)
+    relays = {}
+    for i, comp in enumerate(order):
+        target = order[(i + 1) % len(order)]
+        ns, target_ns = MATRIX[comp][0], MATRIX[target][0]
+        got, _ = matrix_call(comp, ns, f"relay-{run}", "relay", target_ns, f"relayed-{comp}-{run}")
+        relays[f"{comp}->{target}"] = got
+    result["relays"] = relays
+    # Storage: key-value and SQL agree.
+    counted, _ = matrix_call("go", "pycounter", f"go-py-{run}", "count")
+    result["storage"] = counted
+    # Alarms: armed 2 s ahead from each class's own runtime, each fires once.
+    for comp, (ns, _, _) in MATRIX.items():
+        matrix_call(comp, ns, f"alarm-{run}", "arm", 2000)
+    deadline, alarms = time.time() + 60, {}
+    while time.time() < deadline:
+        alarms = {comp: matrix_call(comp, ns, f"alarm-{run}", "alarms")[0]
+                  for comp, (ns, _, _) in MATRIX.items()}
+        if all(v == 1 for v in alarms.values()):
+            break
+        time.sleep(1)
+    result["alarms"] = alarms
+    # Hibernating WebSockets: a message, the object evicted (no event for 15 s), another message.
+    sockets = {}
+    for comp, (ns, _, language) in MATRIX.items():
+        try:
+            tls = ws_connect(f"{comp}.matrix.{DOMAIN}", f"/ws/{ns}/room-{run}")
+            ws_send(tls, "hi")
+            sockets[comp] = (tls, [ws_recv(tls)], language)
+        except SystemExit as err:
+            sockets[comp] = (None, [str(err)], language)
+    time.sleep(15)
+    for comp, (tls, seen, _) in sockets.items():
+        if tls is not None:
+            try:
+                ws_send(tls, "again")
+                seen.append(ws_recv(tls))
+            finally:
+                tls.close()
+    result["websockets"] = {comp: seen for comp, (_, seen, _) in sockets.items()}
+    ws_ok = all(seen == [f"{language}:hi", f"{language}:again"]
+                for _, seen, language in sockets.values())
+    # PostgreSQL from the isolate through the proxy's pool.
+    status, pg, _ = matrix_get("edge", "/pg")
+    result["postgres_from_isolate"] = [status, pg]
+    # Backups and a restore of an environment with class hosts.
+    result["restore"] = matrix_restore(state, app, run)
+    expected_cells = all(v == "ok" for v in cells.values())
+    result["ok"] = (
+        expected_cells
+        and all(v == [1, 2, 3, 4, 5] for v in shared.values())
+        and all(v == 1 for v in relays.values())
+        and counted == {"kv": 2, "rows": 2}
+        and all(v == 1 for v in alarms.values())
+        and ws_ok
+        and status == 200 and isinstance(pg, dict) and pg.get("answer") == 42
+        and result["restore"].get("ok") is True
+        and len([h for h in hosts if h["state"] == "running"]) == 5
+    )
+    return result
+
+
+def matrix_restore(state, app, run):
+    base = f"/tenants/{state['tenant']}/applications/{app}/environments/production/objects"
+    name = f"keep-{run}"
+    before = [matrix_call("go", "gocounter", name, "increment", 1)[0] for _ in range(3)]
+    before.append(matrix_call("py", "pycounter", name, "increment", 1)[0])
+    asked = tenant_api(state, "POST", f"{base}/backups?api-version=1")
+    started, found = time.time(), None
+    while time.time() - started < 120:
+        page = tenant_api(state, "GET", f"{base}/backups?api-version=1&limit=20")
+        found = next((x for x in page["backups"] if x.get("request") == asked["id"]), None)
+        if found:
+            break
+        time.sleep(0.5)
+    after = matrix_call("go", "gocounter", name, "increment", 1)[0]
+    if not found:
+        return {"ok": False, "before": before, "backup": None}
+    started = time.time()
+    d = tenant_api(state, "POST", f"{base}/restore?api-version=1", {"backup": found["id"]})
+    deployed = wait_deployment(state, app, d["id"])
+    outcome = restore_outcome(base, limit=180)
+    deadline, restored = time.time() + 180, None
+    while time.time() < deadline:
+        restored, _ = matrix_call("go", "gocounter", name, "count")
+        if isinstance(restored, dict) and "kv" in restored:
+            break
+        time.sleep(1)
+    py_restored, _ = matrix_call("py", "pycounter", name, "count")
+    return {
+        "before": before, "after_backup": after, "backup_files": found["files"],
+        "restore": outcome, "deployment": deployed["status"], "go": restored, "py": py_restored,
+        "request_to_answer_s": round(time.time() - started, 1),
+        "ok": (before == [1, 2, 3, 1] and after == 4 and isinstance(restored, dict)
+               and restored.get("kv") == 3 and isinstance(py_restored, dict)
+               and py_restored.get("kv") == 1
+               and (outcome or {}).get("state") == "applied"),
+    }
+
+
 if __name__ == "__main__":
     step = sys.argv[1]
     if step == "setup":
@@ -1191,6 +1479,8 @@ if __name__ == "__main__":
         out = branches()
     elif step == "previews":
         out = previews()
+    elif step == "matrix":
+        out = matrix()
     elif step == "coldstart":
         out = coldstart(sys.argv[2], int(sys.argv[3]) if len(sys.argv) > 3 else 10)
     else:

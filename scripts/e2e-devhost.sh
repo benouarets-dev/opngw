@@ -24,6 +24,14 @@
 #     object in SQLite storage, sets alarms (one fires while the environment sleeps), keeps its
 #     storage across a redeployment of its object host, and starts, pauses, resumes and completes
 #     an instance of its workflow `checkout` through a workflow binding (step objects);
+#   - the binding matrix of ADR-0121 (step matrix): one application with Durable Object classes in
+#     Go, Python, Rust and TypeScript on Node (class hosts of container components) and JavaScript
+#     (an isolate), built from scripts/e2e-devhost/matrix against the opngw-sdk checkout; every
+#     runtime calls every class by name (RPC and fetch), one object counts the calls of all of
+#     them, classes call the classes of the next language, key-value and SQL storage agree, an
+#     alarm fires in each runtime, a WebSocket per runtime survives its object's eviction
+#     (hibernation), the isolate queries PostgreSQL with a driver through the proxy's pool, and a
+#     backup of the environment is restored over later writes;
 #   - database branches of previews (ADR-0120, step branches): `shopbranch` (SQLite, a `copy` and
 #     a `schema` branch) and `pgbranch` (PostgreSQL, `copy` through pg_dump/pg_restore) each get a
 #     preview opened through the API; the branches hold the base's rows (the schema branch only
@@ -59,7 +67,7 @@
 #   E2E_HOST=opngw-dev scripts/e2e-devhost.sh            # everything, then clean up
 #   E2E_HOST=opngw-dev E2E_KEEP=1 scripts/e2e-devhost.sh # leave the installation running
 #   E2E_HOST=opngw-dev scripts/e2e-devhost.sh down       # clean up a kept installation
-#   steps: build prepare images up test kvq objects branches previews coldstart restore down (default: all of them
+#   steps: build prepare images up test kvq objects matrix branches previews coldstart restore down (default: all of them
 #   in this order);
 #   `reset` removes the installation but keeps the images (then `up test` again)
 #
@@ -78,6 +86,8 @@
 #   E2E_OPNGW_REF       commit of this repository to build (default: HEAD)
 #   OPNGW_AGENT_DIR     opngw-agent repository (default: ../opngw-agent)
 #   E2E_AGENT_REF       its commit to build (default: HEAD)
+#   OPNGW_SDK_DIR       opngw-sdk repository for the matrix applications (default: ../opngw-sdk)
+#   E2E_SDK_REF         its commit to build (default: HEAD)
 #   E2E_AGENT_VERSION   version the built agent reports, for an unreleased one (the control plane
 #                       places isolates only on runners from agent 0.1.5 on), e.g. 0.1.6-dev
 #   E2E_KEEP=1          skip `down` at the end of a full run
@@ -100,6 +110,8 @@ runs=${E2E_RUNS:-10}
 idle=${E2E_IDLE:-1m}
 target_dir=${E2E_TARGET_DIR:-$ROOT/target/e2e-devhost}
 agent_repo=${OPNGW_AGENT_DIR:-$ROOT/../opngw-agent}
+sdk_repo=${OPNGW_SDK_DIR:-$ROOT/../opngw-sdk}
+matrix_apps=(go py rs ts edge)
 src="$target_dir/src"
 triple=x86_64-unknown-linux-gnu
 registry=opngw-e2e
@@ -129,6 +141,30 @@ step_build() {
   export CARGO_TARGET_DIR="$target_dir" CARGO_PROFILE_RELEASE_LTO=false CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16
   (cd "$src/opngw" && cargo zigbuild --release --locked --target "$triple.2.36" -p opngw-control -p opngw-gateway)
   (cd "$src/agent" && cargo zigbuild --release --locked --target "$triple.2.36" -p opngw-agent)
+  if [[ $with_matrix == 1 ]]; then build_matrix; fi
+}
+
+# The matrix applications (ADR-0121) against the SDK's committed sources: Go and Rust
+# cross-compiled here, the SDK's TypeScript build and Python package copied into their images,
+# the isolate bundled with esbuild.
+build_matrix() {
+  say "matrix applications against opngw-sdk ${E2E_SDK_REF:-HEAD}"
+  rm -rf "$src/sdk" "$src/matrix" && mkdir -p "$src/sdk"
+  git -C "$sdk_repo" archive "${E2E_SDK_REF:-HEAD}" | tar -x -C "$src/sdk"
+  cp -R "$ROOT/scripts/e2e-devhost/matrix" "$src/matrix"
+  (cd "$src/sdk/js" && pnpm install --frozen-lockfile --silent && cd sdk && pnpm -s build)
+  mkdir -p "$src/matrix/ts/node_modules/@opngw/sdk"
+  cp -R "$src/sdk/js/sdk/dist" "$src/sdk/js/sdk/package.json" "$src/matrix/ts/node_modules/@opngw/sdk/"
+  cp -R "$src/sdk/python/src/opngw" "$src/matrix/py/opngw"
+  (cd "$src/matrix/go" && go mod edit -replace "github.com/benouarets-dev/opngw-sdk=$src/sdk" \
+    -replace "github.com/benouarets-dev/opngw-sdk/objects=$src/sdk/objects" \
+    && GOFLAGS=-mod=mod GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -o matrix-go .)
+  (cd "$src/matrix/rs" && sed -i.bak "s#__SDK__#$src/sdk/rust#" Cargo.toml \
+    && cargo zigbuild --release --target "$triple.2.36")
+  cp "$target_dir/$triple/release/matrix-rs" "$src/matrix/rs/matrix-rs"
+  (cd "$src/matrix/edge" && npm install --silent --no-audit --no-fund \
+    && npx esbuild index.js --bundle --format=esm --platform=neutral --conditions=workerd,worker \
+      '--external:cloudflare:*' '--external:node:*' --outfile=dist/index.js)
 }
 
 step_prepare() {
@@ -162,6 +198,12 @@ step_images() {
   say "test application and isolate bundle images"
   dk build -q -t e2e/app:local "$ROOT/scripts/e2e-devhost/app" >/dev/null
   dk build -q -t e2e/isolate:local "$ROOT/scripts/e2e-devhost/isolate" >/dev/null
+  if [[ $with_matrix == 1 ]]; then
+    say "matrix application images (ADR-0121)"
+    for app in "${matrix_apps[@]}"; do
+      dk build -q -t "e2e/matrix-$app:local" "$src/matrix/$app" >/dev/null
+    done
+  fi
 }
 
 step_up() {
@@ -187,6 +229,11 @@ step_up() {
     docker --config '$dir/.e2e/docker' push -q localhost:5000/e2e/app:1 >/dev/null
     docker tag e2e/isolate:local localhost:5000/e2e/isolate:1
     docker --config '$dir/.e2e/docker' push -q localhost:5000/e2e/isolate:1 >/dev/null
+    for app in ${matrix_apps[*]}; do
+      docker image inspect e2e/matrix-\$app:local >/dev/null 2>&1 || continue
+      docker tag e2e/matrix-\$app:local localhost:5000/e2e/matrix-\$app:1
+      docker --config '$dir/.e2e/docker' push -q localhost:5000/e2e/matrix-\$app:1 >/dev/null
+    done
     chown -R 65532:65532 '$dir/.e2e/driver'"
 }
 
@@ -205,8 +252,15 @@ driver() { # step args...
   # The digests the registry gave the pushed images (RepoDigests also lists the local tags').
   image=$(pushed app)
   isolate=$(pushed isolate)
+  local matrix="{" app sep=""
+  for app in "${matrix_apps[@]}"; do
+    matrix+="$sep\"$app\":\"$(pushed "matrix-$app" 2>/dev/null || true)\""
+    sep=","
+  done
+  matrix+="}"
   remote "docker run --rm --network container:$control -v '$dir/.e2e/driver:/state' \
     -e E2E_SETUP_TOKEN='$token' -e E2E_APP_IMAGE='$image' -e E2E_ISOLATE_IMAGE='$isolate' \
+    -e E2E_MATRIX_IMAGES='$matrix' \
     -e E2E_PUBLIC_ADDRESS='$address' \
     -e E2E_DOMAIN='$domain' -e E2E_IDLE='$idle' -e E2E_PROBE='${E2E_PROBE:-}' \
     e2e/app:local python /app/driver.py $*"
@@ -257,6 +311,15 @@ step_objects() {
   say "Durable Objects and a workflow started from code: isolate rooms"
   driver objects | tail -n 1 | tee "$results/objects.json"
   jq -e .ok "$results/objects.json" >/dev/null || { compose logs --tail 80 runner control >&2; exit 1; }
+}
+
+step_matrix() {
+  mkdir -p "$results"
+  say "the binding matrix (ADR-0121): Durable Objects in Go, Python, Rust, TypeScript and JavaScript"
+  driver matrix | tail -n 1 | tee "$results/matrix.json"
+  remote "docker ps --filter label=com.opngw.class-host --format '{{.Names}} {{.Status}}'" \
+    | tee "$results/matrix-class-hosts.txt" >&2
+  jq -e .ok "$results/matrix.json" >/dev/null || { compose logs --tail 120 runner bindings control >&2; exit 1; }
 }
 
 step_branches() {
@@ -406,6 +469,7 @@ uninstall() {
     if [ -f '$dir/docker-compose.yml' ]; then (cd '$dir' && docker compose down -v --remove-orphans --timeout 5) || true; fi
     ids=\$(docker ps -aq --filter label=com.opngw.managed=true); [ -z \"\$ids\" ] || docker rm -f \$ids >/dev/null
     ids=\$(docker ps -aq --filter label=com.opngw.isolate-host); [ -z \"\$ids\" ] || docker rm -f \$ids >/dev/null
+    ids=\$(docker ps -aq --filter label=com.opngw.class-host); [ -z \"\$ids\" ] || docker rm -f \$ids >/dev/null
     ids=\$(docker ps -aq --filter label=com.opngw.bundle); [ -z \"\$ids\" ] || docker rm -f \$ids >/dev/null
     docker network rm opngw-isolates >/dev/null 2>&1 || true
     ids=\$(docker network ls -q --filter label=com.opngw.managed=true); [ -z \"\$ids\" ] || docker network rm \$ids >/dev/null
@@ -443,14 +507,17 @@ step_down() {
 }
 
 steps=("$@")
+# The matrix applications are built only for a run that has the step `matrix`.
+with_matrix=0
+if [[ ${#steps[@]} -eq 0 || " ${steps[*]} " == *" matrix "* ]]; then with_matrix=1; fi
 if [[ ${#steps[@]} -eq 0 ]]; then
-  steps=(build prepare images up test kvq objects branches previews coldstart restore)
+  steps=(build prepare images up test kvq objects matrix branches previews coldstart restore)
   # A full run cleans up after itself, also when a step fails (E2E_KEEP=1 keeps everything).
   if [[ "${E2E_KEEP:-0}" != 1 ]]; then trap step_down EXIT; fi
 fi
 for s in "${steps[@]}"; do
   case "$s" in
-    build | prepare | images | up | test | kvq | objects | branches | previews | coldstart | restore | reset | down) "step_$s" ;;
+    build | prepare | images | up | test | kvq | objects | matrix | branches | previews | coldstart | restore | reset | down) "step_$s" ;;
     *) echo "unknown step: $s" >&2; exit 1 ;;
   esac
 done

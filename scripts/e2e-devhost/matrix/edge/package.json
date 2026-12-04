@@ -1,0 +1,7 @@
+{
+  "name": "matrix-edge",
+  "private": true,
+  "type": "module",
+  "dependencies": { "postgres": "3.4.7" },
+  "devDependencies": { "esbuild": "0.25.12" }
+}
