@@ -293,6 +293,29 @@ fn check(authed: &Authed, scope: crate::domain::Scope, input: &QueryInput) -> Ed
     Ok(())
 }
 
+/// The answer to a statement that would write without `write: true`.
+fn read_only() -> EditorError {
+    EditorError::Api(ApiError::new(
+        StatusCode::FORBIDDEN,
+        "read_only",
+        "the statement writes; run it with write: true",
+    ))
+}
+
+/// The declared types of a table's columns on the columns of a page of its rows.
+fn declared_types(columns: &mut [ResultColumn], table: &Table) {
+    for column in columns {
+        if let Some(kind) = table
+            .columns
+            .iter()
+            .find(|c| c.name == column.name)
+            .and_then(|c| c.kind.clone())
+        {
+            column.kind = Some(kind);
+        }
+    }
+}
+
 // ---- SQLite ----
 
 /// One request to the SQLite database's query API with the editor's token.
@@ -561,7 +584,8 @@ pub async fn sqlite_table(
         .ok_or_else(|| ApiError::not_found().into())
 }
 
-/// A page of a SQLite table's rows, ordered by its primary key (or row id).
+/// A page of a SQLite table's rows, ordered by its primary key (or row id), with the columns'
+/// declared types.
 #[utoipa::path(get,
     path = "/api/v1/tenants/{tenant}/databases/{id}/editor/tables/{schema}/{table}/rows",
     tag = "databases",
@@ -607,20 +631,14 @@ pub async fn sqlite_rows(
     )
     .await?;
     let (columns, rows, _, duration_ms) = first_result(&answer);
-    let types: std::collections::HashMap<&str, Option<String>> = described
-        .columns
-        .iter()
-        .map(|c| (c.name.as_str(), c.kind.clone()))
+    let mut columns: Vec<ResultColumn> = columns
+        .into_iter()
+        .map(|name| ResultColumn { name, kind: None })
         .collect();
+    declared_types(&mut columns, &described);
     let (rows, truncated) = limit_rows(rows);
     Ok(Json(QueryResult {
-        columns: columns
-            .into_iter()
-            .map(|name| ResultColumn {
-                kind: types.get(name.as_str()).cloned().flatten(),
-                name,
-            })
-            .collect(),
+        columns,
         row_count: rows.len(),
         rows,
         truncated,
@@ -682,11 +700,7 @@ async fn sqlite_statement(
         .await?;
         let (columns, rows, _, _) = first_result(&explained);
         if sqlite_writes(&columns, &rows) {
-            return Err(EditorError::Api(ApiError::new(
-                StatusCode::FORBIDDEN,
-                "read_only",
-                "the statement writes; run it with write: true",
-            )));
+            return Err(read_only());
         }
     }
     let answer = sqlite_call(state, id, json!({ "sql": input.sql, "params": [] })).await?;
@@ -933,6 +947,33 @@ fn texts(result: &QueryResult) -> Vec<Vec<Option<String>>> {
         .collect()
 }
 
+/// The order of a page of a PostgreSQL table's rows: its primary key, else the physical
+/// position (`ctid`) of a table or materialized view, so pages neither overlap nor skip rows
+/// while the table does not change (SQLite's `rowid` order).
+fn pg_order(table: &Table) -> String {
+    let keys: Vec<String> = table
+        .columns
+        .iter()
+        .filter(|c| c.primary_key)
+        .map(|c| quoted(&c.name))
+        .collect();
+    if !keys.is_empty() {
+        format!(" ORDER BY {}", keys.join(", "))
+    } else if matches!(table.kind.as_str(), "table" | "materialized_view") {
+        " ORDER BY ctid".to_owned()
+    } else {
+        String::new()
+    }
+}
+
+/// A statement refused by `BEGIN READ ONLY` (SQLSTATE 25006) is `403 read_only`, as on SQLite.
+fn pg_read_only(error: EditorError) -> EditorError {
+    match error {
+        EditorError::Sql { sqlstate, .. } if sqlstate.as_deref() == Some("25006") => read_only(),
+        other => other,
+    }
+}
+
 fn relkind(kind: &str) -> &'static str {
     match kind {
         "v" => "view",
@@ -1077,7 +1118,8 @@ pub async fn pg_table(
         .ok_or_else(|| ApiError::not_found().into())
 }
 
-/// A page of a PostgreSQL table's rows, ordered by its primary key when it has one.
+/// A page of a PostgreSQL table's rows, ordered by its primary key (or physical position), with
+/// the columns' declared types.
 #[utoipa::path(get,
     path = "/api/v1/tenants/{tenant}/postgres/{instance}/editor/tables/{schema}/{table}/rows",
     tag = "databases",
@@ -1098,19 +1140,9 @@ pub async fn pg_rows(
     let described = pg_describe(&state, &target, &schema, &table)
         .await?
         .ok_or_else(ApiError::not_found)?;
-    let keys: Vec<String> = described
-        .columns
-        .iter()
-        .filter(|c| c.primary_key)
-        .map(|c| quoted(&c.name))
-        .collect();
-    let order = if keys.is_empty() {
-        String::new()
-    } else {
-        format!(" ORDER BY {}", keys.join(", "))
-    };
+    let order = pg_order(&described);
     let offset = u64::from(page - 1) * u64::from(per_page);
-    let result = pg_run(
+    let mut result = pg_run(
         &state,
         &target,
         &format!(
@@ -1122,16 +1154,19 @@ pub async fn pg_rows(
         false,
     )
     .await?;
+    declared_types(&mut result.columns, &described);
     Ok(Json(result))
 }
 
 /// Runs one statement on a PostgreSQL instance: in `BEGIN READ ONLY` and rolled back unless
-/// `write`; as the application role unless `role: owner` (never the superuser).
+/// `write` (refused with `403 read_only` when it would write, as on SQLite); as the application
+/// role unless `role: owner` (never the superuser).
 #[utoipa::path(post, path = "/api/v1/tenants/{tenant}/postgres/{instance}/editor/query",
     tag = "databases", request_body = QueryInput,
     params(("tenant" = Uuid, Path), ("instance" = String, Path)),
     responses((status = 200, body = QueryResult),
         (status = 400, description = "invalid or sql_error (with sqlstate and position)"),
+        (status = 403, description = "read_only"),
         (status = 409, description = "not_running")))]
 pub async fn pg_query(
     State(state): State<AppStateRef>,
@@ -1146,7 +1181,9 @@ pub async fn pg_query(
         Some("owner") => true,
         Some(_) => return Err(invalid("role is app or owner")),
     };
-    let outcome = pg_run(&state, &target, &input.sql, input.write, owner).await;
+    let outcome = pg_run(&state, &target, &input.sql, input.write, owner)
+        .await
+        .map_err(pg_read_only);
     let entry = audit(
         &authed,
         target.org,
@@ -1205,6 +1242,95 @@ mod tests {
         let (rows, truncated) = limit_rows(vec![vec![json!(1)]; MAX_ROWS + 1]);
         assert_eq!((rows.len(), truncated), (MAX_ROWS, true));
         assert_eq!(quoted("a\"b"), "\"a\"\"b\"");
+    }
+
+    fn table(kind: &str, columns: &[(&str, &str, bool)]) -> Table {
+        Table {
+            schema: "public".to_owned(),
+            name: "items".to_owned(),
+            kind: kind.to_owned(),
+            columns: columns
+                .iter()
+                .map(|(name, kind, key)| TableColumn {
+                    name: (*name).to_owned(),
+                    kind: Some((*kind).to_owned()),
+                    nullable: true,
+                    default: None,
+                    primary_key: *key,
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn postgres_pages_have_a_stable_order() {
+        let keyed = table("table", &[("a", "int4", true), ("b", "text", true)]);
+        assert_eq!(pg_order(&keyed), r#" ORDER BY "a", "b""#);
+        let plain = table("table", &[("a", "int4", false)]);
+        assert_eq!(pg_order(&plain), " ORDER BY ctid");
+        let view = table("materialized_view", &[("a", "int4", false)]);
+        assert_eq!(pg_order(&view), " ORDER BY ctid");
+        assert_eq!(pg_order(&table("view", &[("a", "int4", false)])), "");
+    }
+
+    #[test]
+    fn postgres_read_only_refusals_match_sqlite() {
+        let refused = pg_read_only(EditorError::Sql {
+            message: "cannot execute INSERT in a read-only transaction".to_owned(),
+            sqlstate: Some("25006".to_owned()),
+            position: None,
+        });
+        let EditorError::Api(error) = refused else {
+            panic!("not an API error");
+        };
+        assert_eq!(error.into_response().status(), StatusCode::FORBIDDEN);
+        let other = pg_read_only(EditorError::Sql {
+            message: "relation does not exist".to_owned(),
+            sqlstate: Some("42P01".to_owned()),
+            position: Some(15),
+        });
+        assert!(matches!(
+            other,
+            EditorError::Sql {
+                position: Some(15),
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn page_columns_carry_declared_types() {
+        let described = table(
+            "table",
+            &[
+                ("id", "bigint", true),
+                ("tags", "character varying(20)[]", false),
+            ],
+        );
+        let mut columns = vec![
+            ResultColumn {
+                name: "id".to_owned(),
+                kind: Some("int8".to_owned()),
+            },
+            ResultColumn {
+                name: "tags".to_owned(),
+                kind: Some("oid:1015".to_owned()),
+            },
+            ResultColumn {
+                name: "extra".to_owned(),
+                kind: Some("text".to_owned()),
+            },
+        ];
+        declared_types(&mut columns, &described);
+        let kinds: Vec<_> = columns.iter().map(|c| c.kind.as_deref()).collect();
+        assert_eq!(
+            kinds,
+            [
+                Some("bigint"),
+                Some("character varying(20)[]"),
+                Some("text")
+            ]
+        );
     }
 
     #[test]

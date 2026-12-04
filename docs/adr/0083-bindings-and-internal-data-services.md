@@ -223,7 +223,9 @@ the same shapes; SQLite has the single schema `main`.
 - `GET …/editor/tables/{schema}/{table}` → `{"schema", "name", "kind", "columns": [{"name",
   "type", "nullable", "default", "primary_key"}]}`.
 - `GET …/editor/tables/{schema}/{table}/rows?page=&per_page=` (per page 1–200, default 50;
-  ordered by the primary key when there is one) → a result.
+  ordered by the primary key, else by the physical position: SQLite's `rowid`, PostgreSQL's
+  `ctid` for tables and materialized views, so pages neither overlap nor skip rows) → a result
+  whose column types are the declared ones of the table description on both engines.
 - `POST …/editor/query` with `{"sql", "write": false, "role": "app" | "owner"}` → a result; one
   statement per request.
 - **Result:** `{"columns": [{"name", "type"}], "rows": [[…]], "row_count", "truncated",
@@ -233,8 +235,9 @@ the same shapes; SQLite has the single schema `main`.
   `{"blob": "<base64>"}`). `type` is the PostgreSQL type name (`oid:<n>` for types without a
   known name); for SQLite the declared type where known, else `null`.
 - **Read-only by default.** PostgreSQL runs the statement in `BEGIN READ ONLY` and rolls back;
-  SQLite statements are first compiled with `EXPLAIN` and refused (`403 read_only`) when the
-  program opens a write transaction (what `sqlite3_stmt_readonly` checks). `write: true`
+  SQLite statements are first compiled with `EXPLAIN` and refused when the program opens a
+  write transaction (what `sqlite3_stmt_readonly` checks). Both answer a statement that would
+  write with `403 read_only` (PostgreSQL's SQLSTATE 25006 is mapped to it). `write: true`
   commits (PostgreSQL) or runs the statement as is (SQLite).
 - **Roles (PostgreSQL):** the application role by default (row-level security applies), the
   owner role on request; never the superuser.

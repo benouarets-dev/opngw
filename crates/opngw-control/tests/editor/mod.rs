@@ -1,4 +1,5 @@
-//! The database editor (ADR-0083) against a real SQLite database node.
+//! The database editor (ADR-0083) against a real SQLite database node, and its PostgreSQL
+//! routes up to the runner.
 
 use super::*;
 
@@ -182,4 +183,47 @@ async fn sqlite_databases_are_browsed_and_queried() {
     assert!(text.contains("database.query"), "{text}");
     assert!(text.contains("DELETE FROM items"), "{text}");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The PostgreSQL editor has the same routes as the SQLite one; an unknown instance is not
+/// found on each of them, and a statement is checked before it reaches a runner.
+#[tokio::test]
+async fn postgres_editor_routes_match_sqlite() {
+    let h = harness(true).await;
+    let base = format!("/api/v1/tenants/{}/postgres/shop-db/editor", h.tenant);
+    for path in [
+        "schemas",
+        "tables",
+        "tables?schema=public",
+        "tables/public/items",
+        "tables/public/items/rows?page=2&per_page=10",
+    ] {
+        let (status, body) = call(
+            &h.app,
+            "GET",
+            &format!("{base}/{path}"),
+            Some(&h.admin),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{path}: {body}");
+    }
+    let (status, body) = call(
+        &h.app,
+        "POST",
+        &format!("{base}/query"),
+        Some(&h.admin),
+        Some(json!({ "sql": "SELECT 1", "write": false, "role": "app" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    let (status, _) = call(
+        &h.app,
+        "POST",
+        &format!("{base}/query"),
+        Some(&h.admin),
+        Some(json!({ "sql": "SELECT 1", "unknown": true })),
+    )
+    .await;
+    assert!(status.is_client_error(), "{status}");
 }
