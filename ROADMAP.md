@@ -832,7 +832,10 @@ through bindings, a common SDK and more load per node.
   tenant context for RLS; in its own repository `opngw-strata` with its own npm release
 - [x] Strata: Go code generation from the schema (`strata generate go`; runtime in the Go SDK
   module, package `github.com/benouarets-dev/opngw-sdk/strata`: typed rows, filters, cursor
-  pagination and tenancy on the SQLite binding and PostgreSQL; opngw-strata `docs/go.md`)
+  pagination and tenancy on the SQLite binding and PostgreSQL; relations with eager loading
+  incl. many-to-many, typed joins, upserts on typed conflict targets, atomic batches over the
+  bindings RPC, Go types for JSON columns, portable default generators shared with TypeScript;
+  opngw-strata 69128d2, opngw-sdk e35448a; docs at strata.opngw.com from opngw-strata `docs/`)
 - [x] Scale to zero for containers: idle stop, the gateway holds requests during a cold start
   (ADR-0085)
 - [x] SQLite as the default database of new applications (starters declare a SQLite `db`;
