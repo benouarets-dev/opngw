@@ -826,7 +826,10 @@ through bindings, a common SDK and more load per node.
   own npm release
 - [ ] `@opngw/sdk` for Go, then Python, Rust, .NET and Java (Go done; Python done: `opngw-sdk` on
   PyPI from `python/` in opngw-sdk, sync and async API, `Invocations` for ASGI/WSGI, contract
-  tests against the bindings RPC test server; Rust, .NET and Java open)
+  tests against the bindings RPC test server; Rust done: crate `opngw-sdk` (library `opngw`) on
+  crates.io from `rust/`, async on tokio/hyper, `Invocations` with a tower layer, contract tests
+  against the bindings RPC test server; feature parity of all SDKs checked by `parity.toml` in
+  the gate; .NET and Java open)
 - [x] Strata, the opngw ORM (`@opngw/strata`): schema as code for SQLite and PostgreSQL, typed
   queries, generated SQL migrations for the release step (`strata generate`/`strata migrate`),
   tenant context for RLS; in its own repository `opngw-strata` with its own npm release
