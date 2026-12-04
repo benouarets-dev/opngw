@@ -421,31 +421,36 @@ pub struct DnsListener {
 impl DnsListener {
     /// Binds the UDP socket (and TCP listener if `config.tcp` is true).
     ///
+    /// With port 0 the system picks the UDP port; the same TCP port can already be taken by
+    /// another socket, so another UDP port is tried a few times.
+    ///
     /// # Errors
     ///
     /// Returns [`ServerError::Bind`] if binding UDP or TCP fails.
     pub async fn bind(config: &DnsServerConfig) -> Result<Self, ServerError> {
-        let udp = UdpSocket::bind(&config.address)
-            .await
-            .map_err(|source| ServerError::Bind {
-                address: config.address.clone(),
-                source,
-            })?;
-        let local = udp.local_addr().map_err(|source| ServerError::Bind {
-            address: config.address.clone(),
-            source,
-        })?;
-        let tcp = if config.tcp {
-            Some(
-                TcpListener::bind(local)
-                    .await
-                    .map_err(|source| ServerError::Bind {
-                        address: local.to_string(),
-                        source,
-                    })?,
-            )
-        } else {
-            None
+        let bind_error =
+            |address: String| move |source: std::io::Error| ServerError::Bind { address, source };
+        let ephemeral = config
+            .address
+            .parse::<SocketAddr>()
+            .is_ok_and(|a| a.port() == 0);
+        let mut attempts = if ephemeral { 16 } else { 1 };
+        let (udp, tcp) = loop {
+            attempts -= 1;
+            let udp = UdpSocket::bind(&config.address)
+                .await
+                .map_err(bind_error(config.address.clone()))?;
+            let local = udp
+                .local_addr()
+                .map_err(bind_error(config.address.clone()))?;
+            if !config.tcp {
+                break (udp, None);
+            }
+            match TcpListener::bind(local).await {
+                Ok(tcp) => break (udp, Some(tcp)),
+                Err(source) if source.kind() == std::io::ErrorKind::AddrInUse && attempts > 0 => {}
+                Err(source) => return Err(bind_error(local.to_string())(source)),
+            }
         };
         Ok(Self {
             udp: Arc::new(udp),
