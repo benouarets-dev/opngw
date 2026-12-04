@@ -54,6 +54,9 @@ pub struct StarterInput {
     /// Framework preset, e.g. `nextjs`, `fastapi` or `python`; a Dockerfile without one.
     #[serde(default)]
     pub preset: Option<String>,
+    /// The database resource `db`: `sqlite` (the default), `postgres` or `none`.
+    #[serde(default)]
+    pub database: Option<String>,
 }
 
 /// A manifest to store or check.
@@ -294,7 +297,12 @@ fn starter(input: &StarterInput) -> ApiResult<String> {
                 .map_err(|_| ApiError::bad_request(format!("unknown preset {p:?}")))
         })
         .transpose()?;
-    manifest::starter(input.name.trim(), kind, preset).map_err(ApiError::bad_request)
+    let database = match input.database.as_deref().filter(|d| !d.is_empty()) {
+        None => manifest::StarterDatabase::default(),
+        Some(d) => serde_json::from_value(serde_json::Value::String(d.to_owned()))
+            .map_err(|_| ApiError::bad_request("database must be sqlite, postgres or none"))?,
+    };
+    manifest::starter_with(input.name.trim(), kind, preset, database).map_err(ApiError::bad_request)
 }
 
 /// Applications of the tenant.

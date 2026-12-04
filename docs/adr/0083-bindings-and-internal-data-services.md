@@ -341,6 +341,29 @@ bindings resolve as soon as it wakes. SQLite is the default database; PostgreSQL
 choice and always a dedicated, isolated instance (no shared PostgreSQL tier), reached through its
 binding and pooled by the proxy.
 
+### SQLite is the default database (addendum, 2026-12-04)
+
+PLATFORM.md §3.6 and §5 item 5: like D1 for Workers, a new application starts on SQLite.
+
+- **Starters** (`POST /tenants/{t}/applications` with `starter`, the creation wizard, the
+  framework detection) declare a SQLite resource `db` unless the request says otherwise:
+  `starter.database` is `sqlite` (default), `postgres` (an instance of each environment) or
+  `none`. The component reaches it as `env.db` (SDK) or `${db-url}` with the secret `db-token`.
+- **Why SQLite first:** a database is a file on a database node, not a process; it costs nothing
+  while idle, has continuous backups and point-in-time restore (ADR-0067), the editor, and the
+  D1-like SDK binding; isolates can use it (PostgreSQL in isolates needs the socket binding,
+  ADR-0086). Strata keeps queries portable, so moving later does not mean rewriting them.
+- **PostgreSQL when the application needs it** (`kind: postgres`, always a dedicated instance):
+  several writers that must not wait for each other (SQLite serializes writes per database, every
+  request is one transaction), interactive transactions across round trips, row-level security
+  for tenant isolation in the database, PostgreSQL features (`jsonb` operators, extensions,
+  `LISTEN`/`NOTIFY`, logical replication), data beyond the SQLite size limit of the database node,
+  or an existing PostgreSQL schema and drivers (Manduo's pgx).
+- Manifests that already declare their resources are unchanged; nothing is added at deployment.
+- Until database branching (M31), pull request previews refuse an application's own SQLite
+  databases (ADR-0100); an application that needs previews before then is created with
+  `database: none` and binds a database later.
+
 ## Consequences
 
 - No data service has a public address by default; applications reach exactly their bindings.

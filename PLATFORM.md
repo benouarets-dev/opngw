@@ -296,7 +296,8 @@ Only the rows marked **new** are milestone M31.
    (TypeScript SDK and Strata done, in the repositories `opngw-sdk` and `opngw-strata`).
 4. Scale to zero for containers: an idle stop, and a gateway that holds the request until the
    container is up (done, ADR-0085: opt-in per environment).
-5. SQLite as the default database in the starter manifests and the creation wizard.
+5. SQLite as the default database in the starter manifests and the creation wizard (done,
+   ADR-0083 addendum: starters declare a SQLite `db`, `postgres` or `none` on request).
 6. Isolate runtime (ADR-0086): workerd on runners, a component kind for JS/TS/Wasm, and bindings
    in `env`.
 7. Workflows and cron on demand; service bindings between applications.

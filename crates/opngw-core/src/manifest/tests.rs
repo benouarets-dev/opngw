@@ -445,6 +445,8 @@ fn starters_are_valid_manifests() {
                 Ok(yaml) => {
                     let manifest = parse(&yaml).unwrap_or_else(|e| panic!("{yaml}\n{e:?}"));
                     assert_eq!(manifest.components[0].kind, kind);
+                    // SQLite first (PLATFORM.md §3.6).
+                    assert_eq!(manifest.resources["db"].kind, ResourceKind::Sqlite);
                 }
                 Err(message) => {
                     assert!(preset.is_some_and(|p| !p.fits(kind)), "{message}");
@@ -453,6 +455,18 @@ fn starters_are_valid_manifests() {
         }
     }
     assert!(starter("Shop", ComponentKind::Api, None).is_err());
+}
+
+#[test]
+fn starters_choose_their_database() {
+    let postgres =
+        starter_with("shop", ComponentKind::Api, None, StarterDatabase::Postgres).expect("starter");
+    let manifest = parse(&postgres).expect("valid");
+    assert!(manifest.resources["db"].runs_postgres());
+    let none =
+        starter_with("shop", ComponentKind::Api, None, StarterDatabase::None).expect("starter");
+    assert!(parse(&none).expect("valid").resources.is_empty());
+    assert!(starter_with("Shop", ComponentKind::Api, None, StarterDatabase::None).is_err());
 }
 
 /// Manduo's shape: one Go image for API, worker and migrations, a Next.js web app and PostgreSQL.

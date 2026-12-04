@@ -6969,8 +6969,25 @@ async fn applications_are_validated_paged_and_audited() {
         assert_eq!(status, StatusCode::CREATED, "{app}");
         assert_eq!(app["components"][0]["name"], name);
         assert_eq!(app["components"][0]["kind"], kind);
+        // SQLite is the default database of new applications.
+        assert_eq!(app["resources"][0]["name"], "db");
+        assert_eq!(app["resources"][0]["kind"], "sqlite");
     }
+    let (status, app) = call(
+        &h.app,
+        "POST",
+        &base,
+        Some(&h.admin),
+        Some(json!({ "starter": { "name": "pg-app", "kind": "api", "database": "postgres" } })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{app}");
+    assert_eq!(app["resources"][0]["kind"], "postgres");
+    let pg = format!("{base}/{}", app["id"].as_str().unwrap());
+    let (status, _) = call(&h.app, "DELETE", &pg, Some(&h.admin), None).await;
+    assert!(status.is_success(), "{status}");
     for body in [
+        json!({ "starter": { "name": "x", "kind": "api", "database": "mysql" } }),
         json!({ "starter": { "name": "x", "kind": "api", "preset": "nextjs" } }),
         json!({ "starter": { "name": "x", "kind": "database" } }),
         json!({}),
@@ -7088,7 +7105,7 @@ async fn applications_are_validated_paged_and_audited() {
             .iter()
             .filter(|a| **a == "application.create")
             .count(),
-        3
+        4
     );
     assert!(actions.contains(&"application.update"), "{actions:?}");
     assert!(actions.contains(&"application.delete"), "{actions:?}");

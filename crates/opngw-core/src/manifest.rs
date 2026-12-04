@@ -1227,14 +1227,64 @@ pub fn document_json(text: &str) -> Result<serde_json::Value, String> {
     serde_saphyr::from_str::<serde_json::Value>(text).map_err(|e| e.to_string())
 }
 
-/// A starter manifest for a new application with one component of `kind`, as the creation wizard
-/// offers it. Without a preset, APIs and applications build from a Dockerfile and workflows use the
-/// Python preset.
+/// The database a starter manifest declares (PLATFORM.md §3.6: SQLite first).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum StarterDatabase {
+    /// A SQLite database `db` (the default): a file on a database node, no process.
+    #[default]
+    Sqlite,
+    /// A PostgreSQL instance `db` of each environment, chosen explicitly.
+    Postgres,
+    /// No database.
+    None,
+}
+
+/// Name of the database resource of a starter manifest.
+pub const STARTER_DATABASE: &str = "db";
+
+/// A starter manifest for a new application with one component of `kind` and a SQLite database
+/// `db`, as the creation wizard offers it. Without a preset, APIs and applications build from a
+/// Dockerfile and workflows use the Python preset.
 ///
 /// # Errors
 ///
 /// Returns a message if `name` is not a DNS label or `preset` does not build a `kind`.
 pub fn starter(name: &str, kind: ComponentKind, preset: Option<Preset>) -> Result<String, String> {
+    starter_with(name, kind, preset, StarterDatabase::default())
+}
+
+/// [`starter`] with the database chosen: SQLite (the default), PostgreSQL or none.
+///
+/// # Errors
+///
+/// Returns a message if `name` is not a DNS label or `preset` does not build a `kind`.
+pub fn starter_with(
+    name: &str,
+    kind: ComponentKind,
+    preset: Option<Preset>,
+    database: StarterDatabase,
+) -> Result<String, String> {
+    let resources = match database {
+        StarterDatabase::Sqlite => format!(
+            "resources:\n  # SQLite first: a file on a database node, no process. Switch to `kind: postgres`\n  # when the application needs PostgreSQL (https://developers.opngw.com/developers/databases).\n  {STARTER_DATABASE}:\n    kind: sqlite\n"
+        ),
+        StarterDatabase::Postgres => {
+            format!("resources:\n  {STARTER_DATABASE}:\n    kind: postgres\n")
+        }
+        StarterDatabase::None => String::new(),
+    };
+    Ok(format!(
+        "{}{resources}",
+        starter_component(name, kind, preset)?
+    ))
+}
+
+fn starter_component(
+    name: &str,
+    kind: ComponentKind,
+    preset: Option<Preset>,
+) -> Result<String, String> {
     if !is_label(name) {
         return Err(format!("name: {LABEL}"));
     }
