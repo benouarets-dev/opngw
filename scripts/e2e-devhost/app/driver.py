@@ -22,6 +22,12 @@
                                 (isolate); every runtime calls every class (RPC, fetch, by name),
                                 class-to-class calls across languages, storage, alarms, hibernating
                                 WebSockets, PostgreSQL from the isolate, a backup and a restore
+  driver.py workers-translate <name>  Workers projects (ADR-0122): /workers/<name> (read-only) is
+                                translated through the dry-run endpoint; the manifest, the
+                                Dockerfile and the components go to /state/workers/<name>
+  driver.py workers-deploy <name>   the translated manifest deployed with the image the script built
+                                from the generated Dockerfile (/state/workers/<name>/image), and its
+                                answers checked through the gateway
   driver.py coldstart <app> <runs>  waits for the app to sleep, times the held request, repeats
   driver.py objects-backup      `rooms` (ADR-0092): counters written, a backup requested and
                                 listed, one more write after it (the restore loses it)
@@ -1504,7 +1510,12 @@ def matrix_sleep():
     armed, _ = call("arm", (idle + 120) * 1000)
     alarm_at = armed / 1000 if isinstance(armed, (int, float)) else time.time() + idle + 120
     result["before"] = before
-    asleep_env = wait_for(lambda: scale(state, "sleepy")["state"] == "idle", idle + 120)
+    def scale_state():
+        # The control plane records the environment's scale to zero at its next pass.
+        listed = tenant_api(state, "GET", f"/tenants/{tenant}/applications/{app}/scale?api-version=1")
+        return listed[0]["state"] if listed else None
+
+    asleep_env = wait_for(lambda: scale_state() == "idle", idle + 120)
     slept_at = time.time()
     stopped = wait_for(lambda: host_state() == "asleep", 120)
     result["class_host_stopped_after_env_idle_s"] = round(time.time() - slept_at, 1)
@@ -1512,14 +1523,14 @@ def matrix_sleep():
     # Started for the alarm while the environment still sleeps, and stopped again after it.
     seen_running = None
     while time.time() < alarm_at + 30:
-        if host_state() == "running" and scale(state, "sleepy")["state"] == "idle":
+        if host_state() == "running" and scale_state() == "idle":
             seen_running = round(time.time() - alarm_at, 1)
             break
         time.sleep(1)
     result["class_host_running_for_alarm_s"] = seen_running
     asleep_again = wait_for(lambda: host_state() == "asleep", 120)
     result["asleep_again"] = asleep_again
-    env_still_idle = scale(state, "sleepy")["state"] == "idle"
+    env_still_idle = scale_state() == "idle"
     # A request wakes the environment: the object's storage is what it was, the alarm fired once.
     started = time.time()
     after, _ = call("increment", 1)
@@ -1534,6 +1545,111 @@ def matrix_sleep():
     )
     return result
 
+
+
+# ------------------------------------------------------------------ Workers projects (ADR-0122)
+
+WORKERS_FILES = ["wrangler.json", "wrangler.jsonc", "wrangler.toml", "package.json", ".dev.vars.example"]
+
+# What each project must answer through the gateway, beyond 200 on its first path:
+# path -> a text the body contains ("" for any body).
+WORKERS_CHECKS = {
+    "d1-template": {"/": "author"},
+    "hello-world-do-template": {"/": "Hello, World!"},
+    "vite-react-template": {"/": "root", "/api/": "Cloudflare", "/no/such/page": "root"},
+    "workflows-starter-template": {"/": ""},
+    "to-do-list-kv-template": {"/": ""},
+    "r2-explorer-template": {"/": ""},
+    "email-routing-template": {"/": ""},
+    "workers-builds-notifications-template": {"/": ""},
+    "durable-chat-template": {"/": ""},
+}
+
+
+def workers_host(name):
+    return f"{name[:60].strip('-')}.{DOMAIN}"
+
+
+def workers_translate(name):
+    state = load_state()
+    files = {}
+    for f in WORKERS_FILES:
+        path = f"/workers/{name}/{f}"
+        if os.path.exists(path):
+            with open(path, encoding="utf-8") as fh:
+                files[f] = fh.read()
+    t = tenant_api(state, "POST", f"/tenants/{state['tenant']}/applications/translate?api-version=1",
+                   {"files": files, "host": workers_host(name)})
+    out = f"/state/workers/{name}"
+    os.makedirs(out, exist_ok=True)
+    problems = [d for d in t["diagnostics"] if d["level"] == "error"]
+    if t["ok"]:
+        with open(f"{out}/manifest.yaml", "w", encoding="utf-8") as fh:
+            fh.write(t["manifest"])
+        with open(f"{out}/Dockerfile", "w", encoding="utf-8") as fh:
+            fh.write(t["dockerfiles"]["worker"])
+        with open(f"{out}/components", "w", encoding="utf-8") as fh:
+            fh.write("\n".join(sorted(t["dockerfiles"])) + "\n")
+    return {"ok": t["ok"], "project": name, "source": t["source"], "framework": (t["framework"] or {}).get("id"),
+            "errors": problems, "warnings": [d["code"] + " " + d["path"] for d in t["diagnostics"] if d["level"] == "warning"]}
+
+
+def workers_deploy(name):
+    state = load_state()
+    tenant = state["tenant"]
+    base = f"/state/workers/{name}"
+    with open(f"{base}/manifest.yaml", encoding="utf-8") as fh:
+        manifest = fh.read()
+    with open(f"{base}/image", encoding="utf-8") as fh:
+        image = fh.read().strip()
+    with open(f"{base}/components", encoding="utf-8") as fh:
+        components = [c for c in fh.read().split() if c]
+    apps = state.setdefault("workers", {})
+    started = time.time()
+    if name in apps:
+        tenant_api(state, "PUT", f"/tenants/{tenant}/applications/{apps[name]}?api-version=1", {"manifest": manifest})
+    else:
+        apps[name] = tenant_api(state, "POST", f"/tenants/{tenant}/applications?api-version=1",
+                                {"manifest": manifest})["id"]
+        save_state(state)
+    d = tenant_api(state, "POST", f"/tenants/{tenant}/applications/{apps[name]}/deployments?api-version=1",
+                   {"environment": "production", "images": {c: image for c in components}})
+    done = wait_deployment(state, apps[name], d["id"])
+    result = {"project": name, "deployment": done["status"], "deploy_s": round(time.time() - started, 1),
+              "checks": {}}
+    if done["status"] != "succeeded":
+        result["ok"] = False
+        result["error"] = json.dumps(done)[:1500]
+        return result
+    host = workers_host(name)
+    wait_routed_any(host)
+    ok = True
+    for path, text in WORKERS_CHECKS.get(name, {"/": ""}).items():
+        try:
+            status, body, elapsed = gateway_request(host, "GET", path)
+            body = body.decode("utf-8", "replace")
+        except OSError as e:
+            status, body, elapsed = 0, str(e), 0
+        passed = status == 200 and len(body) > 0 and text in body
+        ok = ok and passed
+        result["checks"][path] = {"status": status, "ok": passed, "ms": round(elapsed * 1000),
+                                  **({} if passed else {"body": body[:400]})}
+    result["ok"] = ok
+    return result
+
+
+def wait_routed_any(host, limit=120):
+    """Until the gateway routes the host anywhere (any status but its own 404 for unknown hosts)."""
+    deadline = time.time() + limit
+    while time.time() < deadline:
+        try:
+            status, body, _ = gateway_get(host, "/")
+            if status != 404 or body:
+                return True
+        except OSError:
+            pass
+        time.sleep(1)
+    return False
 
 def matrix_restore(state, app, run):
     base = f"/tenants/{state['tenant']}/applications/{app}/environments/production/objects"
@@ -1605,6 +1721,10 @@ if __name__ == "__main__":
         out = matrix()
     elif step == "matrix-sleep":
         out = matrix_sleep()
+    elif step == "workers-translate":
+        out = workers_translate(sys.argv[2])
+    elif step == "workers-deploy":
+        out = workers_deploy(sys.argv[2])
     elif step == "coldstart":
         out = coldstart(sys.argv[2], int(sys.argv[3]) if len(sys.argv) > 3 else 10)
     else:

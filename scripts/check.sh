@@ -62,7 +62,7 @@ cargo test --workspace --locked
 if [ "${OPNGW_SKIP_SKILLS:-0}" != 1 ]; then
   step "Agent skills: installer and starters"
   cargo build -q -p opngw-gateway --locked
-  OPNGW_GATEWAY="$ROOT/target/debug/opngw-gateway" "$SKILLS/scripts/check.sh"
+  OPNGW_GATEWAY="${CARGO_TARGET_DIR:-$ROOT/target}/debug/opngw-gateway" "$SKILLS/scripts/check.sh"
 fi
 
 step "ACME: end to end against Pebble"
