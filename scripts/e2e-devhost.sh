@@ -68,6 +68,7 @@
 #   E2E_HOST=opngw-dev scripts/e2e-devhost.sh            # everything, then clean up
 #   E2E_HOST=opngw-dev E2E_KEEP=1 scripts/e2e-devhost.sh # leave the installation running
 #   E2E_HOST=opngw-dev scripts/e2e-devhost.sh down       # clean up a kept installation
+#   (`sleep` alone reruns the sleeping class host check of step matrix on a kept installation)
 #   steps: build prepare images up test kvq objects matrix branches previews coldstart restore down (default: all of them
 #   in this order);
 #   `reset` removes the installation but keeps the images (then `up test` again)
@@ -333,6 +334,14 @@ step_matrix() {
   remote "docker ps --filter label=com.opngw.class-host --format '{{.Names}} {{.Status}}'" \
     | tee "$results/matrix-class-hosts.txt" >&2
   jq -e .ok "$results/matrix.json" >/dev/null || { compose logs --tail 120 runner bindings control >&2; exit 1; }
+  step_sleep
+}
+
+# Class hosts of a sleeping environment (part of step matrix; alone on a kept installation after
+# `build images`, the runner and the bindings proxy then run the new agent image).
+step_sleep() {
+  mkdir -p "$results"
+  compose up -d --no-deps runner bindings >&2
   say "class hosts of a sleeping environment (ADR-0121 §2): idle stop, an alarm, a request"
   driver matrix-sleep | tail -n 1 | tee "$results/matrix-sleep.json"
   # Cold starts of class hosts as the runner logged them (created → classes registered).
@@ -537,7 +546,7 @@ if [[ ${#steps[@]} -eq 0 ]]; then
 fi
 for s in "${steps[@]}"; do
   case "$s" in
-    build | prepare | images | up | test | kvq | objects | matrix | branches | previews | coldstart | restore | reset | down) "step_$s" ;;
+    build | prepare | images | up | test | kvq | objects | matrix | sleep | branches | previews | coldstart | restore | reset | down) "step_$s" ;;
     *) echo "unknown step: $s" >&2; exit 1 ;;
   esac
 done
