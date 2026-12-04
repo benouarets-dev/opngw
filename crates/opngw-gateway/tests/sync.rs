@@ -3377,16 +3377,18 @@ async fn storage_nodes_receive_buckets_and_access_keys() {
         assert_eq!(page["total"], total, "{path}: {page}");
     }
 
-    // The latest state reaches the node with data keys and the secret.
+    // The latest state reaches the node with data keys and the secret. States are pushed as the
+    // control plane changes, so an earlier one may still be in flight: wait for the final one.
     let state = loop {
         let state = tenant_only(next_state(&mut stream).await);
         if state.buckets.len() == 2 && state.keys.len() == 2 {
-            break state;
+            // The tenant's console key (ADR-0105) reaches all its buckets; the rest are its own keys.
+            let (console, state) = console_key(state);
+            if console.all_buckets && console.write && console.buckets.is_empty() {
+                break state;
+            }
         }
     };
-    // The tenant's console key (ADR-0105) reaches all its buckets; the rest are its own keys.
-    let (console, state) = console_key(state);
-    assert!(console.all_buckets && console.write && console.buckets.is_empty());
     let names: Vec<&str> = state.buckets.iter().map(|b| b.name.as_str()).collect();
     assert_eq!(names, ["backups", "media"]);
     assert!(state.buckets.iter().all(|b| b.data_key.len() == 32));
