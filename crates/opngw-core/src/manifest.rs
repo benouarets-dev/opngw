@@ -354,6 +354,9 @@ pub enum ResourceKind {
     /// A queue (like Cloudflare Queues), reached through the bindings RPC; consumers list it under
     /// `triggers.queues` (ADR-0090).
     Queue,
+    /// A workflow of this manifest (`kind: workflow` component) started and steered from code
+    /// through the bindings RPC (ADR-0091).
+    Workflow,
 }
 
 /// Who provides a resource.
@@ -386,7 +389,7 @@ impl ResourceKind {
             Self::Mysql => &MYSQL_VARIABLES,
             Self::Oidc => &OIDC_VARIABLES,
             Self::Service => &SERVICE_VARIABLES,
-            Self::Kv | Self::Queue => &[],
+            Self::Kv | Self::Queue | Self::Workflow => &[],
         }
     }
 
@@ -399,7 +402,7 @@ impl ResourceKind {
             Self::Postgres => &POSTGRES_SECRETS,
             Self::Mysql => &MYSQL_SECRETS,
             Self::Oidc => &[OIDC_SECRET],
-            Self::Service | Self::Kv | Self::Queue => &[],
+            Self::Service | Self::Kv | Self::Queue | Self::Workflow => &[],
         }
     }
 }
@@ -432,6 +435,9 @@ pub struct ResourceSpec {
     /// Settings of a `kind: queue` resource (ADR-0090).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub queue: Option<QueueSettings>,
+    /// The workflow component a `kind: workflow` resource binds (ADR-0091).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workflow: Option<String>,
 }
 
 /// Settings of a queue (ADR-0090).
@@ -593,7 +599,8 @@ impl ResourceSpec {
                 | ResourceKind::Sqlite
                 | ResourceKind::Service
                 | ResourceKind::Kv
-                | ResourceKind::Queue => true,
+                | ResourceKind::Queue
+                | ResourceKind::Workflow => true,
                 ResourceKind::Postgres => self.database.is_some(),
                 ResourceKind::Mysql | ResourceKind::Oidc => false,
             }
@@ -843,7 +850,8 @@ fn external_secrets(
             | ResourceKind::Oidc
             | ResourceKind::Service
             | ResourceKind::Kv
-            | ResourceKind::Queue => {}
+            | ResourceKind::Queue
+            | ResourceKind::Workflow => {}
         }
     }
 }
@@ -1511,6 +1519,7 @@ struct RawResource {
     environment: Option<Spanned<String>>,
     delivery_delay: Option<Spanned<String>>,
     retention: Option<Spanned<String>>,
+    workflow: Option<Spanned<String>>,
 }
 
 /// The sign-in fields of a resource, taken apart from the rest.
@@ -1729,6 +1738,8 @@ struct Check {
     routes: BTreeMap<(String, String), String>,
     /// `${NAME}` in component variables, checked against the declared variables at the end.
     placeholders: Vec<(String, Location, String)>,
+    /// Workflows a `kind: workflow` resource binds: code can start them (ADR-0091).
+    bound_workflows: BTreeSet<String>,
 }
 
 impl Check {
@@ -1788,6 +1799,7 @@ impl Check {
         let environments = self.environments(raw.environments, &components);
         self.sign_in_component(&mut resources, &components, &raw.components.referenced);
         self.queue_consumers(&resources, &components, &raw.components.referenced);
+        self.workflow_bindings(&resources, &components, &raw.components.referenced);
         let mut variables = self.declared_variables(raw.variables);
         self.external_variables(&resources, &mut variables, &raw.components.referenced);
         let mut components = components;
@@ -1859,7 +1871,8 @@ impl Check {
                 format!("at most {MAX_RESOURCES} resources"),
             );
         }
-        raw.into_iter()
+        let resources = raw
+            .into_iter()
             .map(|(name, resource)| {
                 // Short labels, so that the bucket name built from it stays readable.
                 if !is_label(&name) || name.len() > 32 {
@@ -1886,9 +1899,9 @@ impl Check {
                              external database",
                             ),
                             (
-                                ResourceKind::Kv | ResourceKind::Queue,
+                                ResourceKind::Kv | ResourceKind::Queue | ResourceKind::Workflow,
                                 ResourceProvider::External,
-                            ) => Some("KV namespaces and queues are always opngw's"),
+                            ) => Some("KV namespaces, queues and workflows are always opngw's"),
                             _ => None,
                         };
                         if let Some(message) = refused {
@@ -1969,6 +1982,12 @@ impl Check {
                     resource.value.delivery_delay.as_ref(),
                     resource.value.retention.as_ref(),
                 );
+                let workflow = self.workflow_target(
+                    &name,
+                    kind,
+                    resource.value.workflow,
+                    &resource.referenced,
+                );
                 (
                     name,
                     ResourceSpec {
@@ -1981,10 +2000,51 @@ impl Check {
                         database,
                         service,
                         queue,
+                        workflow,
                     },
                 )
             })
-            .collect()
+            .collect::<BTreeMap<_, _>>();
+        self.bound_workflows = resources
+            .values()
+            .filter_map(|spec| spec.workflow.clone())
+            .collect();
+        resources
+    }
+
+    /// The workflow a `kind: workflow` resource binds (ADR-0091); refused on other kinds.
+    fn workflow_target(
+        &mut self,
+        name: &str,
+        kind: ResourceKind,
+        workflow: Option<Spanned<String>>,
+        at: &Location,
+    ) -> Option<String> {
+        let path = format!("resources.{name}.workflow");
+        match (kind, workflow) {
+            (ResourceKind::Workflow, Some(w)) if is_label(&w.value) => Some(w.value),
+            (ResourceKind::Workflow, Some(w)) => {
+                self.at(&w.referenced, path, LABEL);
+                None
+            }
+            (ResourceKind::Workflow, None) => {
+                self.at(
+                    at,
+                    path,
+                    "required: the workflow component (kind: workflow) this binding starts",
+                );
+                None
+            }
+            (_, Some(w)) => {
+                self.at(
+                    &w.referenced,
+                    path,
+                    "only workflow bindings (kind: workflow) have it",
+                );
+                None
+            }
+            (_, None) => None,
+        }
     }
 
     /// The settings of a `kind: queue` resource; refused on other kinds.
@@ -2772,21 +2832,23 @@ impl Check {
             (&path, &at),
             (kind == ComponentKind::Workflow || http, http && !workflow),
         );
+        let bound = self.bound_workflows.contains(&name);
         if let Some(settings) = &workflow_settings
             && cron.is_empty()
             && settings.events.is_empty()
             && !settings.api
+            && !bound
         {
             self.at(
                 &at,
                 format!("{path}.workflow"),
-                "declare a trigger: triggers.cron or workflow.api: true",
+                "declare a trigger: triggers.cron, workflow.api: true or a workflow binding",
             );
-        } else if workflow && workflow_settings.is_none() && cron.is_empty() {
+        } else if workflow && workflow_settings.is_none() && cron.is_empty() && !bound {
             self.at(
                 &at,
                 &path,
-                "declare a trigger: triggers.cron or workflow.api: true",
+                "declare a trigger: triggers.cron, workflow.api: true or a workflow binding",
             );
         }
         let callers = raw.callers.map(|list| {
@@ -3047,6 +3109,32 @@ impl Check {
                         );
                     }
                 }
+            }
+        }
+    }
+
+    /// Workflow bindings name a workflow component of the manifest (ADR-0091).
+    fn workflow_bindings(
+        &mut self,
+        resources: &BTreeMap<String, ResourceSpec>,
+        components: &[Component],
+        at: &Location,
+    ) {
+        for (name, spec) in resources {
+            let Some(workflow) = &spec.workflow else {
+                continue;
+            };
+            if !components
+                .iter()
+                .any(|c| &c.name == workflow && c.kind == ComponentKind::Workflow)
+            {
+                self.at(
+                    at,
+                    format!("resources.{name}.workflow"),
+                    format!(
+                        "{workflow} is not a workflow component (kind: workflow) of this manifest"
+                    ),
+                );
             }
         }
     }

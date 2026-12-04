@@ -9,6 +9,7 @@ mod environments;
 mod github;
 mod hosting;
 mod queues;
+pub mod workflow_bindings;
 mod workflows;
 pub(crate) use config::republish;
 pub(crate) use hosting::redeploy_environment;
@@ -527,7 +528,8 @@ async fn require_api_version(request: Request, next: Next) -> Response {
         environments::environments, environments::delete_preview, environments::detect,
         environments::logs_stream, environments::deployment_events, environments::metrics,
         workflows::create, workflows::instances, workflows::instance, workflows::event,
-        workflows::terminate, workflows::triggers,
+        workflows::terminate, workflows::pause, workflows::resume, workflows::restart,
+        workflows::triggers,
         queues::namespaces, queues::keys, queues::value, queues::put_value, queues::delete_value,
         queues::queues, queues::queue, queues::deliveries, queues::messages, queues::send,
         queues::purge, queues::redrive,

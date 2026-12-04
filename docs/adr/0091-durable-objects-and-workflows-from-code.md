@@ -206,12 +206,14 @@ components:
 resources:
   checkout-flow:
     kind: workflow
-    workflow: checkout        # a kind: workflow component of this manifest (default: the name)
+    workflow: checkout        # a kind: workflow component of this manifest
 ```
 
 - A **`kind: workflow` resource** binds a workflow of the same application and environment
-  (another application's workflow is reached through its service). It is described as
-  `{"kind": "workflow", "workflow"}` and works in containers and isolates.
+  (another application's workflow is reached through its service); `workflow` is required (a
+  binding's name may not be a component's). It is described as `{"kind": "workflow",
+  "workflow"}`, works in containers and isolates, and counts as the workflow's trigger (a
+  workflow needs `triggers.cron`, `workflow.api: true` or a binding).
 - **Bindings RPC (v1 addition)**, below `/v1/workflow/{name}`:
   - `POST …/instances` `{"id"?, "params"?}` → `201 {"id", "status"}`; `409 instance_exists` for a
     taken id;

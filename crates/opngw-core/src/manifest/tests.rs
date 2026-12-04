@@ -1832,3 +1832,57 @@ fn kv_namespaces_queues_and_consumers() {
         );
     }
 }
+
+/// ADR-0091: workflow bindings name a workflow component of the manifest.
+#[test]
+fn workflow_bindings() {
+    let yaml = "version: 1\nname: shop\ncomponents:\n  api:\n    kind: api\n    image: api\n    port: 8080\n  checkout:\n    kind: workflow\n    image: wf\n    port: 8080\nresources:\n  checkout-flow: { kind: workflow, workflow: checkout }\n";
+    let manifest = parse(yaml).unwrap_or_else(|e| panic!("{e:?}"));
+    let spec = &manifest.resources["checkout-flow"];
+    assert_eq!(spec.kind, ResourceKind::Workflow);
+    assert_eq!(spec.workflow.as_deref(), Some("checkout"));
+    assert!(spec.is_binding());
+    assert!(spec.variables().is_empty() && spec.secrets().is_empty());
+
+    let with = |resources: &str| {
+        format!(
+            "version: 1\nname: shop\ncomponents:\n  api:\n    kind: api\n    image: api\n    port: 8080\n  checkout:\n    kind: workflow\n    image: wf\n    port: 8080\nresources:\n{resources}"
+        )
+    };
+    for (resources, expected) in [
+        (
+            "  flow: { kind: workflow }\n",
+            "required: the workflow component",
+        ),
+        (
+            "  flow: { kind: workflow, workflow: api }\n",
+            "api is not a workflow component",
+        ),
+        (
+            "  flow: { kind: workflow, workflow: nope }\n",
+            "nope is not a workflow component",
+        ),
+        (
+            "  flow: { kind: workflow, workflow: Bad_Name }\n",
+            "resources.flow.workflow",
+        ),
+        (
+            "  flow: { kind: kv, workflow: checkout }\n",
+            "only workflow bindings",
+        ),
+        (
+            "  flow: { kind: workflow, workflow: checkout, provider: external }\n",
+            "always opngw's",
+        ),
+        (
+            "  checkout: { kind: workflow, workflow: checkout }\n",
+            "a component has the same name",
+        ),
+    ] {
+        let found = problems(&with(resources));
+        assert!(
+            found.iter().any(|p| p.contains(expected)),
+            "{resources}: {found:?}"
+        );
+    }
+}

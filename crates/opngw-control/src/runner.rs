@@ -717,6 +717,20 @@ async fn credentials(
         binding.component = b.target.rsplit('/').next().unwrap_or_default().to_owned();
         binding.caller = format!("{application}/{environment}");
     }
+    if binding.kind == "workflow" {
+        // The proxy names the environment in the path and proves it with the token (ADR-0091).
+        binding.component.clone_from(&b.target);
+        binding.caller = format!("{application}/{environment}");
+        if let Some((hosting, _)) = &bindings.secrets {
+            binding.token = bindings
+                .secret(
+                    hosting.as_ref(),
+                    (application, environment, crate::provision::WORKFLOWS_SECRET),
+                )
+                .await?
+                .unwrap_or_default();
+        }
+    }
     if binding.kind == "postgres"
         && let Ok(id) = b.target.parse::<Uuid>()
         && let Some(instance) = store

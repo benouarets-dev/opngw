@@ -114,30 +114,100 @@ fn workflow_settings<'a>(manifest: &'a Manifest, name: &str) -> Option<&'a Workf
         .and_then(|c| c.workflow.as_ref())
 }
 
-/// Starts an instance of `workflow` in the live deployment's environment.
+/// Longest id code may give an instance (Cloudflare's limit).
+pub const MAX_INSTANCE_NAME: usize = 100;
+
+/// Whether `name` can be an instance's id (ADR-0091): 1–100 characters of `[A-Za-z0-9_-]`, not
+/// starting with `-`.
+#[must_use]
+pub fn valid_instance_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= MAX_INSTANCE_NAME
+        && !name.starts_with('-')
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+/// An instance's status in Cloudflare Workflows' words (ADR-0091): `queued`, `running` (also
+/// while retrying), `waiting` (sleeping or waiting for an event), `paused`, `waitingForPause`
+/// (paused while a call holds it), `complete`, `errored` or `terminated`.
+#[must_use]
+pub fn public_status(instance: &WorkflowInstance, now: OffsetDateTime) -> &'static str {
+    match instance.status.as_str() {
+        "complete" => return "complete",
+        "errored" => return "errored",
+        "terminated" => return "terminated",
+        _ => {}
+    }
+    if instance.paused_at.is_some() {
+        return if instance.busy(now) {
+            "waitingForPause"
+        } else {
+            "paused"
+        };
+    }
+    match instance.status.as_str() {
+        "queued" => "queued",
+        "sleeping" | "waiting" => "waiting",
+        _ => "running",
+    }
+}
+
+/// Why an instance was not created.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CreateError {
+    /// No such workflow, an invalid id or params too large.
+    Invalid(String),
+    /// The workflow already has an instance with that id.
+    Exists,
+    Internal(String),
+}
+
+impl std::fmt::Display for CreateError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Invalid(message) | Self::Internal(message) => f.write_str(message),
+            Self::Exists => f.write_str("an instance with this id exists"),
+        }
+    }
+}
+
+/// Starts an instance of `workflow` in the live deployment's environment, with the id `name`
+/// when code gives one (ADR-0091).
 ///
 /// # Errors
 ///
-/// No such workflow, params too large, or a store error.
+/// No such workflow, an invalid or taken id, params too large, or a store error.
 pub async fn create(
     state: &AppState,
     d: &AppDeployment,
-    workflow: &str,
+    (workflow, name): (&str, Option<&str>),
     params: &Value,
     created_by: Option<Uuid>,
-) -> Result<Uuid, String> {
-    let manifest =
-        opngw_core::manifest::parse(&d.manifest).map_err(|_| "the deployed manifest is invalid")?;
+) -> Result<Uuid, CreateError> {
+    let manifest = opngw_core::manifest::parse(&d.manifest)
+        .map_err(|_| CreateError::Invalid("the deployed manifest is invalid".into()))?;
     if !manifest
         .components
         .iter()
         .any(|c| c.name == workflow && c.kind == ComponentKind::Workflow)
     {
-        return Err(format!("no workflow {workflow:?} in the deployment"));
+        return Err(CreateError::Invalid(format!(
+            "no workflow {workflow:?} in the deployment"
+        )));
+    }
+    if let Some(name) = name
+        && !valid_instance_name(name)
+    {
+        return Err(CreateError::Invalid(format!(
+            "an instance id has 1–{MAX_INSTANCE_NAME} characters of A–Z, a–z, 0–9, _ and -, not \
+             starting with -"
+        )));
     }
     let params = params.to_string();
     if params.len() > MAX_JSON {
-        return Err("params are larger than 1 MiB".into());
+        return Err(CreateError::Invalid("params are larger than 1 MiB".into()));
     }
     let now = crate::clock::now();
     let id = Uuid::new_v4();
@@ -145,6 +215,7 @@ pub async fn create(
         .runners
         .create_instance(&WorkflowInstance {
             id,
+            name: name.map_or_else(|| id.to_string(), str::to_owned),
             tenant: d.tenant_id,
             application: d.application_id,
             environment: d.environment.clone(),
@@ -161,9 +232,14 @@ pub async fn create(
             created_at: now,
             updated_at: now,
             finished_at: None,
+            paused_at: None,
+            lease_until: None,
         })
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| match e {
+            crate::store::StoreError::Conflict => CreateError::Exists,
+            e => CreateError::Internal(e.to_string()),
+        })?;
     state.runner_hub.kick();
     Ok(id)
 }
@@ -345,7 +421,7 @@ async fn run(
         "version": 1,
         "workflow": instance.workflow,
         "instance": {
-            "id": instance.id,
+            "id": instance.name,
             "params": params,
             "created_at": crate::clock::format(instance.created_at),
         },

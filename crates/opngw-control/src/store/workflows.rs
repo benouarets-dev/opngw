@@ -4,7 +4,7 @@ use async_trait::async_trait;
 use time::OffsetDateTime;
 use uuid::Uuid;
 
-use super::sqlite::{ts, uuid};
+use super::sqlite::{map_conflict, ts, uuid};
 use super::{SqliteStore, StoreError, StoreResult};
 use crate::clock;
 
@@ -12,6 +12,8 @@ use crate::clock;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkflowInstance {
     pub id: Uuid,
+    /// The id code gave it (ADR-0091), unique per workflow and environment; else `id` as text.
+    pub name: String,
     pub tenant: Uuid,
     pub application: Uuid,
     pub environment: String,
@@ -32,6 +34,10 @@ pub struct WorkflowInstance {
     pub created_at: OffsetDateTime,
     pub updated_at: OffsetDateTime,
     pub finished_at: Option<OffsetDateTime>,
+    /// Since when it is paused: the engine does not call it (ADR-0091).
+    pub paused_at: Option<OffsetDateTime>,
+    /// A call holds it until then.
+    pub lease_until: Option<OffsetDateTime>,
 }
 
 impl WorkflowInstance {
@@ -40,6 +46,21 @@ impl WorkflowInstance {
     pub fn finished(&self) -> bool {
         matches!(self.status.as_str(), "complete" | "errored" | "terminated")
     }
+
+    /// Whether a call holds it at `now`.
+    #[must_use]
+    pub fn busy(&self, now: OffsetDateTime) -> bool {
+        self.lease_until.is_some_and(|until| until > now)
+    }
+}
+
+/// What a restart found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Restart {
+    Restarted,
+    /// A call holds the instance.
+    Busy,
+    NotFound,
 }
 
 /// One step of an instance.
@@ -79,6 +100,18 @@ pub trait WorkflowStore: Send + Sync + std::fmt::Debug {
     /// Records a new instance, `queued` to run now.
     async fn create_instance(&self, instance: &WorkflowInstance) -> StoreResult<()>;
     async fn workflow_instance(&self, id: Uuid) -> StoreResult<Option<WorkflowInstance>>;
+    /// An instance of an environment's workflow by the id code gave it.
+    async fn workflow_instance_named(
+        &self,
+        (application, environment, workflow): (Uuid, &str, &str),
+        name: &str,
+    ) -> StoreResult<Option<WorkflowInstance>>;
+    /// Pauses an instance that has not ended; returns whether it changed.
+    async fn pause_instance(&self, id: Uuid, now: OffsetDateTime) -> StoreResult<bool>;
+    /// Lets a paused instance go on; returns whether it changed.
+    async fn resume_instance(&self, id: Uuid, now: OffsetDateTime) -> StoreResult<bool>;
+    /// Starts an instance again from its first step with its params, unless a call holds it.
+    async fn restart_instance(&self, id: Uuid, now: OffsetDateTime) -> StoreResult<Restart>;
     /// Instances of an environment's workflow, newest first, optionally of one status.
     async fn workflow_instances(
         &self,
@@ -142,6 +175,7 @@ pub trait WorkflowStore: Send + Sync + std::fmt::Debug {
 #[derive(sqlx::FromRow)]
 struct InstanceRow {
     id: String,
+    name: Option<String>,
     tenant_id: String,
     application_id: String,
     environment: String,
@@ -158,11 +192,14 @@ struct InstanceRow {
     created_at: String,
     updated_at: String,
     finished_at: Option<String>,
+    paused_at: Option<String>,
+    lease_until: Option<String>,
 }
 
 impl InstanceRow {
     fn into_instance(self) -> StoreResult<WorkflowInstance> {
         Ok(WorkflowInstance {
+            name: self.name.unwrap_or_else(|| self.id.clone()),
             id: uuid(&self.id)?,
             tenant: uuid(&self.tenant_id)?,
             application: uuid(&self.application_id)?,
@@ -181,6 +218,8 @@ impl InstanceRow {
             created_at: ts(&self.created_at)?,
             updated_at: ts(&self.updated_at)?,
             finished_at: self.finished_at.as_deref().map(ts).transpose()?,
+            paused_at: self.paused_at.as_deref().map(ts).transpose()?,
+            lease_until: self.lease_until.as_deref().map(ts).transpose()?,
         })
     }
 }
@@ -189,9 +228,9 @@ impl InstanceRow {
 macro_rules! instances {
     ($rest:literal) => {
         concat!(
-            "SELECT id, tenant_id, application_id, environment, workflow, status, params, \
+            "SELECT id, name, tenant_id, application_id, environment, workflow, status, params, \
              output, error, attempt, next_at, wait_step, wait_event, created_by, created_at, \
-             updated_at, finished_at FROM workflow_instances ",
+             updated_at, finished_at, paused_at, lease_until FROM workflow_instances ",
             $rest
         )
     };
@@ -225,11 +264,12 @@ struct StepRow {
 impl WorkflowStore for SqliteStore {
     async fn create_instance(&self, i: &WorkflowInstance) -> StoreResult<()> {
         sqlx::query(
-            "INSERT INTO workflow_instances (id, tenant_id, application_id, environment, \
+            "INSERT INTO workflow_instances (id, name, tenant_id, application_id, environment, \
              workflow, status, params, attempt, next_at, created_by, created_at, updated_at) \
-             VALUES (?, ?, ?, ?, ?, 'queued', ?, 0, ?, ?, ?, ?)",
+             VALUES (?, ?, ?, ?, ?, ?, 'queued', ?, 0, ?, ?, ?, ?)",
         )
         .bind(i.id.to_string())
+        .bind(&i.name)
         .bind(i.tenant.to_string())
         .bind(i.application.to_string())
         .bind(&i.environment)
@@ -240,8 +280,85 @@ impl WorkflowStore for SqliteStore {
         .bind(clock::format(i.created_at))
         .bind(clock::format(i.created_at))
         .execute(&self.pool)
-        .await?;
+        .await
+        .map_err(map_conflict)?;
         Ok(())
+    }
+
+    async fn workflow_instance_named(
+        &self,
+        (application, environment, workflow): (Uuid, &str, &str),
+        name: &str,
+    ) -> StoreResult<Option<WorkflowInstance>> {
+        let row: Option<InstanceRow> = sqlx::query_as(instances!(
+            "WHERE application_id = ? AND environment = ? AND workflow = ? AND name = ?"
+        ))
+        .bind(application.to_string())
+        .bind(environment)
+        .bind(workflow)
+        .bind(name)
+        .fetch_optional(&self.pool)
+        .await?;
+        row.map(InstanceRow::into_instance).transpose()
+    }
+
+    async fn pause_instance(&self, id: Uuid, now: OffsetDateTime) -> StoreResult<bool> {
+        let done = sqlx::query(
+            "UPDATE workflow_instances SET paused_at = ?1, updated_at = ?1 WHERE id = ?2 \
+             AND paused_at IS NULL AND status NOT IN ('complete', 'errored', 'terminated')",
+        )
+        .bind(clock::format(now))
+        .bind(id.to_string())
+        .execute(&self.pool)
+        .await?;
+        Ok(done.rows_affected() == 1)
+    }
+
+    async fn resume_instance(&self, id: Uuid, now: OffsetDateTime) -> StoreResult<bool> {
+        let done = sqlx::query(
+            "UPDATE workflow_instances SET paused_at = NULL, updated_at = ?1 WHERE id = ?2 \
+             AND paused_at IS NOT NULL AND status NOT IN ('complete', 'errored', 'terminated')",
+        )
+        .bind(clock::format(now))
+        .bind(id.to_string())
+        .execute(&self.pool)
+        .await?;
+        Ok(done.rows_affected() == 1)
+    }
+
+    async fn restart_instance(&self, id: Uuid, now: OffsetDateTime) -> StoreResult<Restart> {
+        let now = clock::format(now);
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let lease: Option<(Option<String>,)> =
+            sqlx::query_as("SELECT lease_until FROM workflow_instances WHERE id = ?")
+                .bind(id.to_string())
+                .fetch_optional(&mut *tx)
+                .await?;
+        match lease {
+            None => return Ok(Restart::NotFound),
+            Some((Some(until),)) if until > now => return Ok(Restart::Busy),
+            Some(_) => {}
+        }
+        for delete in [
+            "DELETE FROM workflow_steps WHERE instance_id = ?",
+            "DELETE FROM workflow_events WHERE instance_id = ?",
+        ] {
+            sqlx::query(delete)
+                .bind(id.to_string())
+                .execute(&mut *tx)
+                .await?;
+        }
+        sqlx::query(
+            "UPDATE workflow_instances SET status = 'queued', output = NULL, error = NULL, \
+             attempt = 0, next_at = ?1, wait_step = NULL, wait_event = NULL, lease_until = NULL, \
+             paused_at = NULL, finished_at = NULL, updated_at = ?1 WHERE id = ?2",
+        )
+        .bind(&now)
+        .bind(id.to_string())
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(Restart::Restarted)
     }
 
     async fn workflow_instance(&self, id: Uuid) -> StoreResult<Option<WorkflowInstance>> {
@@ -266,9 +383,9 @@ impl WorkflowStore for SqliteStore {
             .fetch_one(&self.pool)
             .await?;
         let rows: Vec<InstanceRow> = sqlx::query_as(listed!(
-            "SELECT id, tenant_id, application_id, environment, workflow, status, params, \
+            "SELECT id, name, tenant_id, application_id, environment, workflow, status, params, \
              output, error, attempt, next_at, wait_step, wait_event, created_by, created_at, \
-             updated_at, finished_at FROM workflow_instances",
+             updated_at, finished_at, paused_at, lease_until FROM workflow_instances",
             " ORDER BY created_at DESC, id LIMIT ?5 OFFSET ?6"
         ))
         .bind(application.to_string())
@@ -319,7 +436,7 @@ impl WorkflowStore for SqliteStore {
         let now = clock::format(now);
         let rows: Vec<InstanceRow> = sqlx::query_as(instances!(
             "WHERE status IN ('queued', 'running', 'sleeping', 'waiting', 'retrying') \
-             AND next_at IS NOT NULL AND next_at <= ?1 \
+             AND next_at IS NOT NULL AND next_at <= ?1 AND paused_at IS NULL \
              AND (lease_until IS NULL OR lease_until <= ?1) ORDER BY next_at, id LIMIT ?2"
         ))
         .bind(&now)
@@ -353,7 +470,7 @@ impl WorkflowStore for SqliteStore {
     ) -> StoreResult<bool> {
         let done = sqlx::query(
             "UPDATE workflow_instances SET lease_until = ?, updated_at = ? WHERE id = ? \
-             AND status NOT IN ('complete', 'errored', 'terminated') \
+             AND status NOT IN ('complete', 'errored', 'terminated') AND paused_at IS NULL \
              AND (lease_until IS NULL OR lease_until <= ?)",
         )
         .bind(clock::format(until))

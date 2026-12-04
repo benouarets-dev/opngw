@@ -138,6 +138,8 @@ async fn harness_bindings(database: String) -> Harness {
         address: "gateway:7443".into(),
         storage: "storage:9000".into(),
         database,
+        control: Some("control:8447".into()),
+        control_listen: None,
     };
     harness_inner(true, None, None, None, None, Some(bindings)).await
 }

@@ -71,7 +71,7 @@ pub use transfer::{
 pub use triggers::{CronFire, CronOutcome, CronRun, TriggerStore};
 pub use workflows::{
     HISTORY_DAYS as WORKFLOW_HISTORY_DAYS, InstanceUpdate, MAX_STEPS as WORKFLOW_MAX_STEPS,
-    WorkflowInstance, WorkflowStep, WorkflowStore,
+    Restart as WorkflowRestart, WorkflowInstance, WorkflowStep, WorkflowStore,
 };
 mod traffic;
 mod transfer;

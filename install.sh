@@ -615,6 +615,10 @@ postgres_images = { ${POSTGRES_IMAGES} }
 address = "gateway:7443"
 storage = "storage:9000"
 database = "database:9100"
+# Workflow bindings (ADR-0091): the gateways pass them to the control plane's bindings API, which
+# listens only inside the installation.
+control = "control:8447"
+control_listen = "0.0.0.0:8447"
 
 # Image registries of the organizations (ADR-0077): docker push/pull ${REGISTRY_DOMAIN}/<org>/…,
 # signed in with a management token or \`opngw registry login\`; forwarded to the internal registry.

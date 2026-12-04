@@ -199,6 +199,7 @@ const fn kind_name(kind: ResourceKind) -> &'static str {
         ResourceKind::Service => "service",
         ResourceKind::Kv => "kv",
         ResourceKind::Queue => "queue",
+        ResourceKind::Workflow => "workflow",
     }
 }
 

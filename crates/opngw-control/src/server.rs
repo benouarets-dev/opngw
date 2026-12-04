@@ -482,6 +482,7 @@ pub async fn serve(
     .await?;
     let login_task = spawn_login(config, &states.tenant, &stop_rx).await?;
     let registry_task = spawn_registry(config, &states.tenant, &stop_rx).await?;
+    let bindings_task = spawn_bindings_api(config, &states.tenant, &stop_rx).await?;
     let tenant_task = tokio::spawn(serve_http(
         tenant.0,
         tenant.1,
@@ -499,7 +500,10 @@ pub async fn serve(
     let _ = stop_tx.send(true);
     let _ = tenant_task.await;
     let _ = platform_task.await;
-    for task in [login_task, registry_task].into_iter().flatten() {
+    for task in [login_task, registry_task, bindings_task]
+        .into_iter()
+        .flatten()
+    {
         let _ = task.await;
     }
     if let Some(task) = renew_task {
@@ -547,6 +551,29 @@ async fn spawn_registry(
         listener,
         acceptor,
         crate::registry::router(Arc::clone(state)),
+        stop_rx.clone(),
+    ))))
+}
+
+/// The bindings API for the gateways (ADR-0091), if it is configured.
+async fn spawn_bindings_api(
+    config: &ControlConfig,
+    state: &Arc<AppState>,
+    stop_rx: &watch::Receiver<bool>,
+) -> Result<Option<tokio::task::JoinHandle<()>>, StartError> {
+    let Some(address) = config
+        .hosting
+        .as_ref()
+        .and_then(|h| h.bindings.as_ref())
+        .and_then(|b| b.control_listen)
+    else {
+        return Ok(None);
+    };
+    let (listener, _) = listen(address, None, "bindings").await?;
+    Ok(Some(tokio::spawn(serve_http(
+        listener,
+        None,
+        api::workflow_bindings::router(Arc::clone(state)),
         stop_rx.clone(),
     ))))
 }

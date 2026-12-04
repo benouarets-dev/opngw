@@ -280,6 +280,15 @@ pub struct BindingsConfig {
     /// The database node's query API as the gateways and the control plane reach it (e.g.
     /// `database:9100`).
     pub database: String,
+    /// The control plane's bindings API as the gateways reach it (e.g. `control:8447`): workflow
+    /// bindings (ADR-0091). Without it workflow bindings are refused at deployment.
+    #[serde(default)]
+    pub control: Option<String>,
+    /// Where the control plane serves its bindings API (e.g. `0.0.0.0:8447`): plain HTTP inside
+    /// the installation, never published; it answers only calls with an environment's workflows
+    /// token.
+    #[serde(default)]
+    pub control_listen: Option<std::net::SocketAddr>,
 }
 
 const fn default_postgres_port() -> u16 {

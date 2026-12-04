@@ -28,6 +28,7 @@ pub(crate) async fn resources(
     let mut variables = buckets(state, scope, manifest, present, audit, &mut bindings).await?;
     variables.extend(databases(state, scope, manifest, present, audit, &mut bindings).await?);
     kv_and_queues(state, scope, manifest, present, audit, &mut bindings).await?;
+    workflows(state, scope, manifest, present, audit, &mut bindings).await?;
     variables.extend(postgres(state, scope, manifest, present, audit).await?);
     variables.extend(standalone(state, scope, manifest, present, audit, &mut bindings).await?);
     variables.extend(external(state, scope, manifest, present, audit).await?);
@@ -440,6 +441,59 @@ async fn kv_and_queues(
                 workload: None,
             });
         }
+    }
+    Ok(())
+}
+
+/// The secret of an environment's workflows token (ADR-0091): the bindings proxy sends it to the
+/// control plane's bindings API; no component receives it.
+pub const WORKFLOWS_SECRET: &str = "opngw-workflows-token";
+
+/// The workflow bindings of the manifest (ADR-0091): routes to the control plane's bindings API,
+/// and the environment's workflows token, generated on first use.
+async fn workflows(
+    state: &AppState,
+    (_, application, environment): (Uuid, Uuid, &str),
+    manifest: &Manifest,
+    present: &BTreeSet<String>,
+    audit: &(dyn Fn(&'static str) -> crate::audit::AuditEntry + Sync),
+    bindings: &mut Vec<crate::store::EnvironmentBinding>,
+) -> Result<(), PrepareError> {
+    let wanted: Vec<(&String, &String)> = manifest
+        .resources
+        .iter()
+        .filter(|(_, spec)| spec.kind == ResourceKind::Workflow)
+        .filter_map(|(name, spec)| Some((name, spec.workflow.as_ref()?)))
+        .collect();
+    if wanted.is_empty() {
+        return Ok(());
+    }
+    let control = bindings_config(state)
+        .and_then(|c| c.control.clone())
+        .ok_or_else(|| {
+            PrepareError::Refused(
+                "workflow bindings reach the control plane through the gateways; this installation has no bindings API ([hosting.bindings] control)".into(),
+            )
+        })?;
+    if !present.contains(WORKFLOWS_SECRET) {
+        let vault = state.vault.as_ref().ok_or(PrepareError::NoVault)?;
+        crate::hosting::store_secret(
+            state,
+            vault,
+            (application, environment, WORKFLOWS_SECRET),
+            &crate::hosting::generate_value(Generate::Hex, 32),
+            audit("application.secret.generate"),
+        )
+        .await?;
+    }
+    for (name, workflow) in wanted {
+        bindings.push(crate::store::EnvironmentBinding {
+            name: name.clone(),
+            kind: "workflow".into(),
+            target: workflow.clone(),
+            address: Some(control.clone()),
+            workload: None,
+        });
     }
     Ok(())
 }

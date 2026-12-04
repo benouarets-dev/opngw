@@ -10680,6 +10680,323 @@ async fn workflows_run_on_demand_through_the_runner() {
     assert_eq!(runs["total"], 0);
 }
 
+/// ADR-0091: a workflow binding starts and steers instances from code. The bindings API (what the
+/// proxy reaches through the gateways) takes the environment's workflows token, creates an
+/// instance with the id code gave it, reports Cloudflare's statuses, pauses, resumes, takes
+/// events and restarts; the engine calls the workflow with that id.
+#[tokio::test]
+#[allow(clippy::too_many_lines)] // one scenario
+async fn workflow_bindings_start_and_steer_instances_from_code() {
+    use opngw_proto::runner::{InvocationAnswer, InvocationsRequest};
+
+    let dir = temp_dir("workflow-bindings");
+    let control = control_full(
+        &dir,
+        None,
+        "http://127.0.0.1:9",
+        Some(opngw_control::config::BindingsConfig {
+            address: "127.0.0.1:9".into(),
+            storage: "127.0.0.1:9".into(),
+            database: "127.0.0.1:9".into(),
+            control: Some("control:8447".into()),
+            control_listen: None,
+        }),
+    )
+    .await;
+    let (app, session) = (&control.app, control.session.as_str());
+    let (_stop, stop_rx) = watch::channel(false);
+    tokio::spawn(opngw_control::hosting::run(
+        Arc::clone(&control.state),
+        stop_rx,
+    ));
+    let mut runner = FakeRunner::join(&dir, &control).await;
+    let mut calls = runner
+        .client
+        .invocations(bearer(InvocationsRequest {}, &runner.token))
+        .await
+        .unwrap()
+        .into_inner();
+
+    let base = format!("/api/tenants/{}/applications", control.tenant);
+    let image = |c: char| format!("ghcr.io/acme/x@sha256:{}", c.to_string().repeat(64));
+    let manifest = format!(
+        "version: 1\nname: shop\ncomponents:\n  api:\n    kind: api\n    image: {}\n    port: 8080\n  checkout:\n    kind: workflow\n    image: {}\n    port: 8080\n    workflow: {{ retries: 1 }}\nresources:\n  flow: {{ kind: workflow, workflow: checkout }}\n",
+        image('a'),
+        image('d')
+    );
+    let (status, created) = call(
+        app,
+        session,
+        "POST",
+        &format!("{base}?api-version=1"),
+        Some(json!({ "manifest": manifest })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let id = created["id"].as_str().unwrap().to_owned();
+    let application: Uuid = id.parse().unwrap();
+    let (status, first) = call(
+        app,
+        session,
+        "POST",
+        &format!("{base}/{id}/deployments?api-version=1"),
+        Some(json!({ "environment": "production" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{first}");
+    let services = runner.next().await;
+    assert_eq!(services.len(), 2);
+    let api = services.iter().find(|w| w.component == "api").unwrap();
+    let described: Value = serde_json::from_str(&api.env["OPNGW_BINDINGS"]).unwrap();
+    assert_eq!(
+        described["flow"],
+        json!({ "kind": "workflow", "workflow": "checkout" })
+    );
+    runner.report(&services, "running").await;
+    deployment_status(
+        &control,
+        &format!(
+            "{base}/{id}/deployments/{}?api-version=1",
+            first["id"].as_str().unwrap()
+        ),
+        "succeeded",
+    )
+    .await;
+    let idle = runner.next().await;
+    assert_eq!(idle.len(), 1, "{idle:?}");
+    runner.report(&idle, "running").await;
+
+    // The gateways route the binding to the control plane's bindings API.
+    let routes = control.state.databases.binding_routes().await.unwrap();
+    let route = routes.iter().find(|r| r.name == "flow").unwrap();
+    assert_eq!(
+        (route.kind.as_str(), route.targets.clone()),
+        ("workflow", vec!["control:8447".to_owned()])
+    );
+    // Only the proxy holds the token: no component gets it.
+    assert!(
+        services
+            .iter()
+            .all(|w| !w.secrets.values().any(|s| s == "opngw-workflows-token"))
+    );
+    let (sealed, _) = control
+        .state
+        .hosting
+        .app_secret_value(application, "production", "opngw-workflows-token")
+        .await
+        .unwrap()
+        .expect("generated at deployment");
+    let token = String::from_utf8(
+        opngw_control::hosting::open_secret(
+            control.state.vault.as_ref().unwrap(),
+            application,
+            "production",
+            "opngw-workflows-token",
+            &sealed,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+
+    let bindings = opngw_control::api::workflow_bindings::router(Arc::clone(&control.state));
+    let rpc = async |method: &str, path: &str, token: &str, body: Option<Value>| {
+        let request = Request::builder()
+            .method(method)
+            .uri(format!(
+                "/v1/environments/{application}/production/workflows/{path}"
+            ))
+            .header("authorization", format!("Bearer {token}"))
+            .header("content-type", "application/json")
+            .body(body.map_or_else(Body::empty, |b| Body::from(b.to_string())))
+            .unwrap();
+        let response = bindings.clone().oneshot(request).await.unwrap();
+        let status = response.status();
+        let code = response
+            .headers()
+            .get("x-opngw-error")
+            .map(|v| v.to_str().unwrap().to_owned());
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        let value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+        (status, code, value)
+    };
+
+    let (status, code, _) = rpc("POST", "flow/instances", "wrong", Some(json!({}))).await;
+    assert_eq!(
+        (status, code.as_deref()),
+        (StatusCode::UNAUTHORIZED, Some("denied"))
+    );
+    let (status, code, _) = rpc("POST", "nope/instances", &token, Some(json!({}))).await;
+    assert_eq!(
+        (status, code.as_deref()),
+        (StatusCode::NOT_FOUND, Some("workflow_not_found"))
+    );
+    let (status, code, _) = rpc(
+        "POST",
+        "flow/instances",
+        &token,
+        Some(json!({ "id": "-bad" })),
+    )
+    .await;
+    assert_eq!(
+        (status, code.as_deref()),
+        (StatusCode::BAD_REQUEST, Some("invalid"))
+    );
+    let (status, _, created) = rpc(
+        "POST",
+        "flow/instances",
+        &token,
+        Some(json!({ "id": "order-7", "params": { "order": 7 } })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    assert_eq!(created, json!({ "id": "order-7", "status": "queued" }));
+    let (status, code, _) = rpc(
+        "POST",
+        "flow/instances",
+        &token,
+        Some(json!({ "id": "order-7" })),
+    )
+    .await;
+    assert_eq!(
+        (status, code.as_deref()),
+        (StatusCode::CONFLICT, Some("instance_exists"))
+    );
+
+    // The engine calls the workflow with the id code gave it; it waits for an event.
+    let woken = runner.next().await;
+    runner.report(&woken, "running").await;
+    let mut maybe_call = async |limit: Duration| {
+        let invocation = tokio::time::timeout(limit, calls.message())
+            .await
+            .ok()?
+            .unwrap()
+            .unwrap();
+        let body: Value = serde_json::from_slice(&invocation.body).unwrap();
+        Some((invocation.id, body))
+    };
+    let mut answer = async |id: String, reply: Value| {
+        runner
+            .client
+            .invocation_result(bearer(
+                InvocationAnswer {
+                    id,
+                    status: 200,
+                    body: reply.to_string().into_bytes(),
+                    error: String::new(),
+                    duration_ms: 1.0,
+                },
+                &runner.token,
+            ))
+            .await
+            .unwrap();
+    };
+    let (call_id, body) = maybe_call(Duration::from_secs(20))
+        .await
+        .expect("a call in time");
+    assert_eq!(body["instance"]["id"], "order-7");
+    assert_eq!(body["instance"]["params"]["order"], 7);
+    answer(
+        call_id,
+        json!({ "next": { "kind": "wait", "name": "approval", "event": "approved" } }),
+    )
+    .await;
+    let status_of = async || rpc("GET", "flow/instances/order-7", &token, None).await.2;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while status_of().await["status"] != "waiting" {
+        assert!(Instant::now() < deadline, "not waiting");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    // Paused, an event does not make the engine call it; resumed, it goes on.
+    let (status, _, paused) = rpc("POST", "flow/instances/order-7/pause", &token, None).await;
+    assert_eq!(
+        (status, paused["status"].as_str()),
+        (StatusCode::OK, Some("paused"))
+    );
+    let (status, _, _) = rpc(
+        "POST",
+        "flow/instances/order-7/events",
+        &token,
+        Some(json!({ "type": "approved", "payload": { "by": "ann" } })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert!(
+        maybe_call(Duration::from_secs(3)).await.is_none(),
+        "a paused instance was called"
+    );
+    let (_, _, resumed) = rpc("POST", "flow/instances/order-7/resume", &token, None).await;
+    assert_eq!(resumed["status"], "waiting");
+    let (call_id, body) = maybe_call(Duration::from_secs(20))
+        .await
+        .expect("a call in time");
+    assert_eq!(body["steps"]["approval"]["output"]["by"], "ann");
+    answer(
+        call_id,
+        json!({ "next": { "kind": "complete", "output": { "done": true } } }),
+    )
+    .await;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let done = loop {
+        let read = status_of().await;
+        if read["status"] == "complete" {
+            break read;
+        }
+        assert!(Instant::now() < deadline, "{read}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    assert_eq!(done["output"], json!({ "done": true }));
+    let (status, code, _) = rpc("POST", "flow/instances/order-7/pause", &token, None).await;
+    assert_eq!(
+        (status, code.as_deref()),
+        (StatusCode::CONFLICT, Some("instance_finished"))
+    );
+
+    // Restarted, it runs from its first step again and fails for good this time.
+    let (_, _, restarted) = rpc("POST", "flow/instances/order-7/restart", &token, None).await;
+    assert_eq!(restarted, json!({ "id": "order-7", "status": "queued" }));
+    let (call_id, body) = maybe_call(Duration::from_secs(20))
+        .await
+        .expect("a call in time");
+    assert_eq!(body["steps"], json!({}));
+    answer(
+        call_id,
+        json!({ "next": { "kind": "fail", "error": "out of stock" } }),
+    )
+    .await;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let failed = loop {
+        let read = status_of().await;
+        if read["status"] == "errored" {
+            break read;
+        }
+        assert!(Instant::now() < deadline, "{read}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    assert_eq!(failed["error"]["message"], "out of stock");
+    let (status, code, _) = rpc("GET", "flow/instances/order-8", &token, None).await;
+    assert_eq!(
+        (status, code.as_deref()),
+        (StatusCode::NOT_FOUND, Some("instance_not_found"))
+    );
+    // The management API finds the instance by the same id and shows both.
+    let (status, read) = call(
+        app,
+        session,
+        "GET",
+        &format!(
+            "{base}/{id}/environments/production/workflows/checkout/instances/order-7?api-version=1"
+        ),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{read}");
+    assert_eq!(
+        (read["name"].as_str(), read["state"].as_str()),
+        (Some("order-7"), Some("errored"))
+    );
+}
+
 /// ADR-0090: queues deliver batches to their consumer through the runner's invocations, with
 /// acknowledgements, retries and a dead-letter queue; KV namespaces and queues are browsed and
 /// changed through the API. A real database engine serves the queue and KV databases.
@@ -10709,6 +11026,8 @@ async fn queues_deliver_batches_to_consumers_through_the_runner() {
             address: "127.0.0.1:9".into(),
             storage: "127.0.0.1:9".into(),
             database: database.to_string(),
+            control: None,
+            control_listen: None,
         }),
     )
     .await;

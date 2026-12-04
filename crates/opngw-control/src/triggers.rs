@@ -140,7 +140,7 @@ async fn fire_now(state: &AppState, d: &AppDeployment, manifest: &Manifest, fire
     let workflow = component.and_then(|c| c.workflow.as_ref());
     let outcome = if component.is_some_and(|c| c.kind == ComponentKind::Workflow) {
         let params = serde_json::json!({ "cron": fire.cron, "scheduled_time": scheduled_ms });
-        match crate::workflows::create(state, d, &fire.component, &params, None).await {
+        match crate::workflows::create(state, d, (&fire.component, None), &params, None).await {
             Ok(instance) => CronOutcome {
                 succeeded: true,
                 http_status: None,
@@ -152,7 +152,7 @@ async fn fire_now(state: &AppState, d: &AppDeployment, manifest: &Manifest, fire
                 succeeded: false,
                 http_status: None,
                 duration_ms: 0,
-                error: Some(crate::invoke::cut(&e, 4096)),
+                error: Some(crate::invoke::cut(&e.to_string(), 4096)),
                 instance: None,
             },
         }
