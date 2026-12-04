@@ -8,6 +8,7 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use opngw_core::manifest::{
     self, Component, ComponentKind, Diagnostic, Manifest, Preset, ResourceKind, ResourceProvider,
+    ResourceSpec,
 };
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
@@ -108,6 +109,10 @@ pub struct ComponentView {
     /// Resources the component uses through their variables or secrets (`${db-host}`,
     /// `db-password`), by name.
     pub bindings: Vec<String>,
+    /// Resources the component can reach when it runs, by name: its `bindings` and the resources
+    /// whose `reach` takes it in (`environment`: every component; `isolates`: `kind: isolate`
+    /// components). Empty for a PostgreSQL instance.
+    pub reaches: Vec<String>,
 }
 
 /// A resource the application declares (`resources:` in `opngw.yaml`) and who uses it.
@@ -115,14 +120,32 @@ pub struct ComponentView {
 pub struct ResourceView {
     /// Name; the prefix of the variables and secrets it provides.
     pub name: String,
-    /// `bucket`, `sqlite`, `postgres`, `mysql`, `oidc` or `service`.
+    /// `bucket`, `sqlite`, `postgres`, `mysql`, `oidc`, `service`, `kv`, `queue`, `workflow` or
+    /// `durable_object`.
     pub kind: &'static str,
     /// `opngw` (created and run by opngw) or `external` (connection details asked for).
     pub provider: &'static str,
     /// Major version (PostgreSQL).
     pub version: Option<String>,
-    /// Components bound to it, by name.
+    /// Components whose variables or secrets refer to it (`${db-host}`, `db-password`), by name.
     pub used_by: Vec<String>,
+    /// Which components can reach it when they run: `environment` (a binding of every component
+    /// of the environment, `env.<name>` in the SDKs and `OPNGW_BINDINGS`, ADR-0083), `isolates`
+    /// (every `kind: isolate` component: a Durable Object namespace, ADR-0091) or `variables`
+    /// (only the components in `used_by`).
+    pub reach: &'static str,
+    /// The components that can reach it when they run, by name: `used_by` and the components
+    /// its `reach` takes in.
+    pub reachable_by: Vec<String>,
+    /// The exported class of a `kind: durable_object` resource (ADR-0091).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub class_name: Option<String>,
+    /// The isolate component whose main module exports `class_name` (`kind: durable_object`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub component: Option<String>,
+    /// The workflow component a `kind: workflow` resource starts (ADR-0091).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub workflow: Option<String>,
 }
 
 /// An application.
@@ -213,6 +236,30 @@ fn binds(component: &Component, resource: &str) -> bool {
         || component.secrets.values().any(|s| s.starts_with(&prefix))
 }
 
+/// Which components reach a resource when they run (see [`ResourceView::reach`]), as the
+/// deployment hands out `OPNGW_BINDINGS` (`hosting::workloads`).
+fn reach(spec: &ResourceSpec) -> &'static str {
+    if spec.kind == ResourceKind::DurableObject {
+        "isolates"
+    } else if spec.is_binding() || spec.runs_postgres() {
+        "environment"
+    } else {
+        "variables"
+    }
+}
+
+/// Whether a component reaches a resource when it runs: through a variable or secret, or because
+/// the resource is a binding of every component (Durable Objects: of every isolate component;
+/// workflow components never get them, and containers get no client).
+fn reaches(component: &Component, name: &str, spec: &ResourceSpec) -> bool {
+    !component.postgres
+        && match reach(spec) {
+            "environment" => true,
+            "isolates" => component.kind == ComponentKind::Isolate || binds(component, name),
+            _ => binds(component, name),
+        }
+}
+
 fn view(app: Application, with_manifest: bool) -> ApplicationView {
     // Stored manifests were valid when written; a newer opngw that rejects one still lists it.
     let parsed = manifest::parse(&app.manifest).ok();
@@ -236,6 +283,16 @@ fn view(app: Application, with_manifest: bool) -> ApplicationView {
                         .filter(|c| !c.postgres && binds(c, name))
                         .map(|c| c.name.clone())
                         .collect(),
+                    reach: reach(spec),
+                    reachable_by: m
+                        .components
+                        .iter()
+                        .filter(|c| reaches(c, name, spec))
+                        .map(|c| c.name.clone())
+                        .collect(),
+                    class_name: spec.durable_object.as_ref().map(|o| o.class_name.clone()),
+                    component: spec.durable_object.as_ref().map(|o| o.component.clone()),
+                    workflow: spec.workflow.clone(),
                 })
                 .collect();
             let components = m
@@ -261,6 +318,12 @@ fn view(app: Application, with_manifest: bool) -> ApplicationView {
                             .cloned()
                             .collect()
                     },
+                    reaches: m
+                        .resources
+                        .iter()
+                        .filter(|(name, spec)| reaches(c, name, spec))
+                        .map(|(name, _)| name.clone())
+                        .collect(),
                 })
                 .collect();
             let environments = m.environments.into_iter().map(|e| e.name).collect();
@@ -495,6 +558,8 @@ resources:
   db: { kind: postgres, version: "18" }
   files: { kind: bucket }
   cache: { kind: sqlite }
+  config: { kind: kv }
+  legacy: { kind: mysql, provider: external }
 components:
   api:
     kind: api
@@ -535,14 +600,41 @@ components:
             resources,
             [
                 ("cache", "sqlite", vec![]),
+                ("config", "kv", vec![]),
                 ("db", "postgres", vec!["api"]),
                 ("files", "bucket", vec!["api"]),
+                ("legacy", "mysql", vec![]),
             ]
         );
         let api = view.components.iter().find(|c| c.name == "api").unwrap();
         assert_eq!(api.bindings, ["db", "files"]);
         // The PostgreSQL instance is the resource, flagged on its component.
         let db = view.components.iter().find(|c| c.name == "db").unwrap();
-        assert!(db.postgres && db.bindings.is_empty());
+        assert!(db.postgres && db.bindings.is_empty() && db.reaches.is_empty());
+        // At run time every component gets the bindings (OPNGW_BINDINGS); an external database
+        // only reaches the components that refer to it.
+        let reach: Vec<(&str, &str, Vec<&str>)> = view
+            .resources
+            .iter()
+            .map(|r| {
+                (
+                    r.name.as_str(),
+                    r.reach,
+                    r.reachable_by.iter().map(String::as_str).collect(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            reach,
+            [
+                ("cache", "environment", vec!["api", "web"]),
+                ("config", "environment", vec!["api", "web"]),
+                ("db", "environment", vec!["api", "web"]),
+                ("files", "environment", vec!["api", "web"]),
+                ("legacy", "variables", vec![]),
+            ]
+        );
+        let web = view.components.iter().find(|c| c.name == "web").unwrap();
+        assert_eq!(web.reaches, ["cache", "config", "db", "files"]);
     }
 }

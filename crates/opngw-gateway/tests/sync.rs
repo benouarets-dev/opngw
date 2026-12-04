@@ -10935,6 +10935,57 @@ async fn durable_objects_keep_their_environment_on_one_runner() {
         .await
         .unwrap();
     assert_eq!(pinned, Some(live.node_id));
+    // The environments view names the runner and the directory of the objects.
+    let environments = async || {
+        let (status, views) = call(
+            app,
+            session,
+            "GET",
+            &format!("{base}/{id}/environments?api-version=1"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{views}");
+        views[0]["object_storage"].clone()
+    };
+    let nodes = control.state.config.nodes().await.unwrap();
+    let held_by = nodes.iter().find(|n| n.id == live.node_id).unwrap();
+    assert_eq!(
+        environments().await,
+        json!({
+            "runner": live.node_id,
+            "runner_name": held_by.name,
+            "available": true,
+            "directory": format!("{}/{application}/production", control.tenant),
+        })
+    );
+    // The application view: the namespace's class and who reaches it (every isolate component,
+    // not the workflow).
+    let (_, view) = call(
+        app,
+        session,
+        "GET",
+        &format!("{base}/{id}?api-version=1"),
+        None,
+    )
+    .await;
+    let rooms = &view["resources"][0];
+    assert_eq!(rooms["class_name"], "ChatRoom", "{view}");
+    assert_eq!(rooms["component"], "chat");
+    assert_eq!(rooms["reach"], "isolates");
+    assert_eq!(rooms["reachable_by"], json!(["chat"]));
+    assert_eq!(rooms["used_by"], json!([]));
+    let reaches = |name: &str| {
+        view["components"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["name"] == name)
+            .unwrap()["reaches"]
+            .clone()
+    };
+    assert_eq!(reaches("chat"), json!(["rooms"]));
+    assert_eq!(reaches("digest"), json!([]));
     // Durable Objects are no binding of the proxy.
     let routes = control.state.databases.binding_routes().await.unwrap();
     assert!(routes.iter().all(|r| r.name != "rooms"), "{routes:?}");
@@ -10950,6 +11001,9 @@ async fn durable_objects_keep_their_environment_on_one_runner() {
     let (status, refused) = deploy().await;
     assert_eq!(status, StatusCode::CONFLICT, "{refused}");
     assert_eq!(refused["error"], "object_storage_unavailable");
+    let gone = environments().await;
+    assert_eq!(gone["available"], false, "{gone}");
+    assert_eq!(gone["runner_name"], Value::Null);
 }
 
 /// ADR-0091: a workflow binding starts and steers instances from code. The bindings API (what the
@@ -11024,6 +11078,28 @@ async fn workflow_bindings_start_and_steer_instances_from_code() {
         described["flow"],
         json!({ "kind": "workflow", "workflow": "checkout" })
     );
+    // The application view says what the runtime does: every component gets the binding.
+    let (_, view) = call(
+        app,
+        session,
+        "GET",
+        &format!("{base}/{id}?api-version=1"),
+        None,
+    )
+    .await;
+    let flow = &view["resources"][0];
+    assert_eq!(flow["workflow"], "checkout", "{view}");
+    assert_eq!(flow["reach"], "environment");
+    assert_eq!(flow["reachable_by"], json!(["api", "checkout"]));
+    assert!(flow.get("class_name").is_none());
+    for component in view["components"].as_array().unwrap() {
+        assert_eq!(component["reaches"], json!(["flow"]), "{component}");
+        let workload = services
+            .iter()
+            .find(|w| w.component == component["name"])
+            .unwrap();
+        assert!(workload.env["OPNGW_BINDINGS"].contains("\"flow\""));
+    }
     runner.report(&services, "running").await;
     deployment_status(
         &control,

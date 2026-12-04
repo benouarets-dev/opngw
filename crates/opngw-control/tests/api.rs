@@ -693,6 +693,12 @@ async fn openapi_document_is_served() {
     let schemas = &doc["components"]["schemas"];
     assert!(schemas["KvKeyPage"]["properties"]["list_complete"].is_object());
     assert!(schemas["KeyPage"]["properties"]["total"].is_object());
+    // Durable Object storage of an environment and who reaches a resource (ADR-0091).
+    assert!(schemas["EnvironmentView"]["properties"]["object_storage"].is_object());
+    assert!(schemas["ObjectStorageView"]["properties"]["runner_name"].is_object());
+    assert!(schemas["ResourceView"]["properties"]["reachable_by"].is_object());
+    assert!(schemas["ResourceView"]["properties"]["class_name"].is_object());
+    assert!(schemas["ComponentView"]["properties"]["reaches"].is_object());
 }
 
 /// Creates an API, a pool and a route in the tenant; returns the route path prefix.

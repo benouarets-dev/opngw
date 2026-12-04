@@ -300,6 +300,28 @@ Docker 29, x86_64, 2 CPUs, 2 GB; agent reporting 0.1.5; workerd 1.20261113.1): t
   deployed" (it now gets the defaults); the runner image needed `/var/lib/opngw-objects` owned by
   its user for the named volume to be writable.
 
+### API for the console (addendum, 2026-12-04)
+
+The console found three gaps in the management API; closed without a migration:
+
+- **Object storage:** each entry of `GET …/applications/{id}/environments` has `object_storage`
+  (`null` until the environment's first deployment with a `durable_object` resource):
+  `{"runner", "runner_name", "available", "directory"}`, the runner recorded in
+  `object_storage`, its name (`null` when the node is gone), whether it is still an approved
+  runner (otherwise deployments fail with `409 object_storage_unavailable`), and the
+  environment's directory in the runner's `objects` volume (`<tenant>/<application>/<environment>`,
+  as the runner lays it out).
+- **Resource details:** the application view's resources carry `class_name` and `component`
+  (`kind: durable_object`) and `workflow` (`kind: workflow`); absent for other kinds.
+- **Who reaches a resource:** bindings are not per component. Every component of an environment
+  gets every binding (`OPNGW_BINDINGS`, ADR-0083: buckets, SQLite, KV, queues, workflows,
+  services, PostgreSQL run by opngw or bound), Durable Object namespaces go to every
+  `kind: isolate` component (§2), and the rest (external databases, MySQL, sign-in clients) only
+  through variables and secrets. A resource says so in `reach` (`environment`, `isolates` or
+  `variables`) and lists the components in `reachable_by`; a component lists what it can reach in
+  `reaches`. `used_by` and a component's `bindings` keep their meaning (references through
+  variables or secrets).
+
 ## Consequences
 
 - Stateful code written for Durable Objects (SQLite storage, RPC, alarms, hibernating

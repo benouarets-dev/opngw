@@ -731,6 +731,61 @@ pub struct EnvironmentView {
     pub deployment: Option<EnvironmentDeployment>,
     /// The deployment that serves traffic.
     pub live: Option<Uuid>,
+    /// The runner that holds the environment's Durable Objects (ADR-0091); recorded at its first
+    /// deployment with a `durable_object` resource, none before.
+    pub object_storage: Option<ObjectStorageView>,
+}
+
+/// Where an environment's Durable Objects are stored (ADR-0091): every deployment of the
+/// environment goes to this runner.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct ObjectStorageView {
+    /// The runner (node id).
+    pub runner: Uuid,
+    /// Its name; none when the node is gone.
+    pub runner_name: Option<String>,
+    /// Whether it is still an approved runner; otherwise deployments fail with `409
+    /// object_storage_unavailable` until the objects are restored onto another runner.
+    pub available: bool,
+    /// The environment's directory in the runner's `objects` volume
+    /// (`<tenant>/<application>/<environment>`), one directory per namespace below it.
+    pub directory: String,
+}
+
+/// The Durable Object storage of each of `environments` that has one.
+async fn object_storage(
+    state: &AppStateRef,
+    (tenant, application): (Uuid, Uuid),
+    environments: &[&str],
+) -> ApiResult<BTreeMap<String, ObjectStorageView>> {
+    let mut pinned = BTreeMap::new();
+    for environment in environments {
+        if let Some(node) = state
+            .hosting
+            .object_storage(application, environment)
+            .await?
+        {
+            pinned.insert((*environment).to_owned(), node);
+        }
+    }
+    if pinned.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let nodes = state.config.nodes().await?;
+    Ok(pinned
+        .into_iter()
+        .map(|(environment, runner)| {
+            let node = nodes.iter().find(|n| n.id == runner);
+            let view = ObjectStorageView {
+                runner,
+                runner_name: node.map(|n| n.name.clone()),
+                available: node
+                    .is_some_and(|n| n.role == opngw_core::NodeRole::Runner && n.approved),
+                directory: format!("{tenant}/{application}/{environment}"),
+            };
+            (environment, view)
+        })
+        .collect())
 }
 
 /// Public addresses of the manifest's routes in `environment`.
@@ -760,7 +815,7 @@ fn urls(manifest: &Manifest, environment: &str) -> Vec<String> {
 }
 
 /// The application's environments: those of the manifest and one per open pull request, with
-/// their addresses and newest deployment.
+/// their addresses, newest deployment and the runner that holds their Durable Objects.
 #[utoipa::path(get, path = "/api/v1/tenants/{tenant}/applications/{id}/environments",
     tag = "applications", params(("tenant" = Uuid, Path), ("id" = Uuid, Path)),
     responses((status = 200, body = [EnvironmentView])))]
@@ -812,6 +867,7 @@ pub async fn environments(
             },
             deployment: deployment(&e.name),
             live: live(&e.name),
+            object_storage: None,
         })
         .collect();
     for p in state.hosting.app_previews(id).await? {
@@ -831,7 +887,13 @@ pub async fn environments(
                 url: p.url,
                 sha: p.sha,
             }),
+            object_storage: None,
         });
+    }
+    let names: Vec<&str> = views.iter().map(|v| v.name.as_str()).collect();
+    let mut storage = object_storage(&state, (tenant, id), &names).await?;
+    for view in &mut views {
+        view.object_storage = storage.remove(&view.name);
     }
     Ok(Json(views))
 }
