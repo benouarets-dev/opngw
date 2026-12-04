@@ -153,9 +153,8 @@ Nothing changes for applications: the branch is the preview environment's own re
     then the control plane deletes the instance's objects in the backup bucket (its base backups
     and WAL, which hold branch data). Until then the preview is listed with its branches in
     `removing`.
-  - What remains: the runner keeps the instance's volume (an empty cluster and recycled WAL
-    segments), as for every removed environment (ADR-0100); removing volumes of removed workloads
-    is a runner change for later.
+  - What remained at first: the runner kept the instance's volume (an empty cluster and recycled
+    WAL segments); since the addendum below the runner removes it once the backups are deleted.
 - **Quota:** at most **10 previews with database branches per application** at a time; a further
   preview is refused with `422 branch_quota` (close a pull request). A SQLite branch has the base's
   size limit; a PostgreSQL branch counts against the runner like any instance.
@@ -175,8 +174,8 @@ Nothing changes for applications: the branch is the preview environment's own re
   `resource`, `kind`, `mode`, `status` (`pending`, `copying`, `ready`, `failed`, `removing`),
   `source_environment`, `created_at`, `branched_at`, `message` — so the console can show
   "branched from production at 14:02".
-- ADR-0100's block on SQLite in previews is lifted; buckets and sign-in resources still block
-  previews.
+- ADR-0100's block on SQLite in previews is lifted; buckets and sign-in resources followed in the
+  addendum below, so nothing blocks previews any more.
 
 ## Consequences
 
@@ -185,6 +184,133 @@ Nothing changes for applications: the branch is the preview environment's own re
 - A `copy` branch of PostgreSQL reads the whole base once per opened pull request; large or busy
   databases should use `schema` and seed in the release step.
 - SQLite copies need database nodes on agent 0.1.6; until then only `schema` and `empty` work.
-- Left for later: branches by hand in the console (a branch without a preview), data masking,
-  removing runner volumes of removed workloads, buckets and sign-in resources in previews, and a
-  branch of a standalone PostgreSQL database.
+- Left for later: branches by hand in the console (a branch without a preview), data masking and a
+  branch of a standalone PostgreSQL database. Removing runner volumes of removed workloads and
+  buckets and sign-in resources in previews followed in the addendum below.
+
+## Addendum: buckets, sign-in and every other resource in previews; runner volumes (2026-12-04)
+
+Previews of applications with a bucket or a sign-in resource were still refused (`422
+preview_unsupported`): both would have been created per pull request and outlived it, and a
+sign-in resource would have registered a client for unreviewed code in the base environment's
+user directory. This addendum gives every resource kind a preview behaviour; no resource refuses a
+preview any more. The records stay in `database_branches` (now one row per branched resource,
+kinds `sqlite`, `postgres`, `bucket` and `oidc`; migration 0134 rebuilds the table for the new
+CHECKs and adds `target_id`, the preview's own directory or bucket).
+
+### Buckets: `branch: empty | copy`
+
+- A preview gets **its own bucket** (`<app>-<preview>-<resource>`) with **its own access key**
+  that reaches only it, made like any environment's at its first deployment (ADR-0063). The
+  preview's bindings and `${<r>-bucket}`, `${<r>-access-key-id}`, `<r>-secret-access-key` name
+  that bucket and key; the base's key is never copied into the preview (bucket keys are generated
+  per environment, not inputs).
+- `empty` (**default**): the bucket starts empty. Same reasoning as `schema` for databases, more
+  so: buckets hold uploads (avatars, documents, invoices, exports), often more personal than rows,
+  and a bucket has no schema a review would need. A `schema`-like mode does not exist for buckets
+  (key prefixes are not a schema; a "keys without contents" copy would leak file names, which are
+  often personal data themselves): `branch: schema` is refused on a bucket.
+- `copy`: before the preview's release step, the control plane copies the base bucket's **current
+  objects** into the preview's bucket **server side** (S3 `CopyObject` with the tenant's console
+  key, ADR-0105; the storage node re-encrypts each object under the preview bucket's data key, no
+  byte passes through the control plane). Content type and metadata come along; earlier versions,
+  delete markers and the base's versioning and lifecycle settings do not (a preview is
+  short-lived). It is not a snapshot: objects listed at `branched_at` are copied one by one; one
+  changed meanwhile arrives in its newer version, one deleted meanwhile is skipped.
+- **Size limit for `copy`: 1 GiB and 10,000 objects**, checked on the listing before the first
+  copy (the branch fails with the sizes and the hint to use `empty` and seed in the release step).
+  A copy reads and writes every byte on the storage nodes that serve production and doubles the
+  bucket's disk use per open pull request; with the quota of 10 branched previews that is at most
+  10 GiB more per application, and at the storage node's throughput a full copy takes seconds to a
+  minute (10,000 requests of a few milliseconds), well inside the 10-minute gate. Larger buckets
+  are what `empty` plus seeding is for, as for PostgreSQL above 5 GiB.
+- Needs `[hosting] backup_endpoint` (the object storage as the control plane reaches it, as for the
+  bucket browser); without it a `copy` branch fails with that message. `empty` needs nothing.
+- **Removal with the preview:** the bucket, its access key and the link are deleted in one
+  transaction; the storage nodes delete the bucket's objects and blobs with the next state
+  (ADR-0061). The key stops working at once.
+
+### Sign-in resources: `branch: empty | shared`
+
+A sign-in resource (`kind: oidc`, ADR-0076) is a web client of a tenant user directory (created
+with the directory when the manifest gives a `domain`), with the component's hosts as redirect
+URIs. A preview runs code nobody has reviewed under a public address; whoever opens the link
+signs in there. Evaluated:
+
+| Option | For | Against |
+|---|---|---|
+| Client of the base directory with the base's redirect URIs (what the code did) | nothing to set up | the preview's code gets the client secret of a client real users trust; redirects go to production, so sign-in does not even work |
+| **Own empty directory per preview** (chosen default) | real people's accounts, sessions, MFA and tokens never reach preview code; tokens carry the preview directory's issuer and audience, so production APIs that check them refuse them | testers create accounts (sign-up as configured in the base) or are invited; federation and SCIM of the base are not copied |
+| Base directory, preview's own client with only preview redirect URIs (offered as `shared`) | staff sign in with their real accounts (company SSO through the base directory) | a person signed in to the base directory is signed in to the preview at once: preview code receives their ID token and, with API scopes, access tokens it can replay against production APIs |
+| Copy of the base directory's people | realistic data | copies password hashes, passkeys and second factors: credentials must never be duplicated, and it is never data-minimal; refused (`branch: copy` on a sign-in resource) |
+
+- `empty` (**default**): the preview's first deployment creates a directory
+  `<directory>-<app>-pr-<n>` (shortened to 100 characters) on the host
+  `pr-<n>-<app>-<first label of the base directory's domain>.<rest>` (shortened to a 63-character
+  label; the application's name keeps two applications sharing a directory apart), so the
+  wildcard DNS record that serves the preview's routes usually serves its sign-in pages too. Sign-up,
+  passwords and the MFA policy follow the base directory; people, groups, organizations, identity
+  providers, SCIM, branding and keys do not. Its domain counts as verified when the base
+  directory's is (a derived name of a proven directory, like the preview's route hosts, which are
+  never verified either); certificates follow as for other directories. Preview directories do
+  not count against the tenant's limit of user directories; the branch quota bounds them (10
+  per application). The client is a web client with the **preview's** route hosts
+  (`pr-<n>-…`) as redirect and sign-out URIs and the manifest's scopes.
+- `shared`: the preview gets its own client in the base directory (named like the application,
+  with the preview's number) whose redirect and sign-out URIs are only the preview's hosts. It is
+  an explicit choice in the manifest, visible in review; the ADR's warning applies.
+- `${<r>-issuer}`, `${<r>-client-id}`, `${<r>-directory-id}` and `<r>-client-secret` of the
+  preview name its directory and client; the base's client secret never reaches the preview.
+- **Removal with the preview:** `empty` deletes the preview's directory with everything in it
+  (people who signed up there, sessions, refresh tokens, clients, keys); `shared` deletes the
+  preview's client (its refresh tokens end). The base directory and its clients are never touched:
+  the control plane only deletes the directory or client recorded in the branch (`target_id`), and
+  never one that is the branch's base (`source_id`).
+
+### Every other kind
+
+| Kind | In a preview | At removal |
+|---|---|---|
+| `sqlite`, `postgres` (run by opngw) | branch, above | above |
+| `kv`, `queue` | own, empty | deleted with the preview's databases |
+| `durable_object` | own storage on the runner, empty. A copy would be meaningless: object ids derive from the namespace's unique key, which contains the environment (ADR-0121), so the same name gives another id in the preview | the environment's `object_storage` and backup records go; its backups (`objects/<tenant>/<app>/<env>/` in the runners' bucket) are deleted after the same 2-minute grace as PostgreSQL's; the runner removes the environment's objects directory (below) |
+| `workflow` | own instances, none at the start | the preview's instances with their steps, events and history are deleted |
+| cron triggers | run in the preview as written, against the preview's own resources | their run records go |
+| email (`triggers.email`, ADR-0111) | a preview receives mail only from a routing rule that names its environment; nothing is set up per preview | rules naming it stay (tenant configuration) and reject mail like any environment without a deployment |
+| `service` | reaches the other application as the base does (the target decides) | nothing to remove |
+| `provider: external`, `postgres` with `database:` | shared with the base, inputs copied (ADR-0100) | nothing to remove |
+
+### Runner volumes of removed workloads
+
+The runner never removed volumes, so a removed preview left its PostgreSQL instance's volume (an
+empty cluster and recycled WAL) and any component volume behind. The runner cannot tell on its own
+which absent workload is gone for good: a sleeping environment's containers are left out of the
+assignment too (ADR-0085), and a database must never lose its volume to a nap.
+
+- The **control plane decides**: when a preview's environment is retired, the volumes of its
+  workloads on each runner and its Durable Objects directory are recorded as retired (table
+  `retired_volumes`, migration 0134). A PostgreSQL instance's volumes are **held** until its
+  backups are deleted (above); only then are they released. Nothing else is ever retired:
+  production and branch environments, standalone PostgreSQL databases and every environment that
+  still has a deployment keep their volumes.
+- The signed assignment carries the released ones as `retired_volumes` (Docker volume names
+  without the `opngw-` prefix) and `retired_objects` (`<tenant>/<application>/<environment>`), so
+  they are covered by the control plane's signature like the workloads. Only runners that report
+  agent **0.1.6** or later get them: older agents refuse unknown fields in an assignment.
+- The runner removes a retired volume only if it carries its `managed` label, no workload of the
+  current assignment mounts it, and no container uses it (Docker refuses that anyway); it removes
+  a retired objects directory only if no workload of the assignment belongs to that environment.
+  Removing what is already gone is a no-op, so entries are simply repeated.
+- An environment that is assigned workloads again (a reopened pull request) is no longer retired:
+  its entries are dropped in the same transaction. Entries are forgotten 7 days after their
+  release; a runner that was offline longer keeps those volumes for an operator to remove.
+
+### Consequences of the addendum
+
+- Every application gets previews; what each resource holds there is said in the manifest and in
+  `GET …/environments` (`databases` for SQLite and PostgreSQL as before, `resources` for buckets
+  and sign-in).
+- A removed preview leaves nothing: no bucket, object or key, no directory or client, no database,
+  backup, workflow instance or volume (with agent 0.1.6 on the runners).
+- Left for later: copying bucket objects in the background beyond the limit; a preview
+  directory's own branding.

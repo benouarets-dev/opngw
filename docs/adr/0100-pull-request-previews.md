@@ -35,7 +35,9 @@ head on `opened`, `reopened` and `synchronize` and removed on `closed` (merged o
   generated secrets, templates and an own PostgreSQL instance (with its own volume) are its own.
   Buckets, SQLite databases and sign-in resources would be created per pull request and outlive
   it, so an application with one of them gets no previews until database branching (M31).
-  ADR-0120 lifts this for SQLite: a preview gets a branch of the base's databases.
+  ADR-0120 lifts this for SQLite: a preview gets a branch of the base's databases; its addendum
+  gives buckets (own bucket, empty or copied) and sign-in resources (own empty user directory, or
+  an own client of the base's) to previews, so no resource blocks previews any more.
 - **Removal.** Closing the pull request (or `DELETE …/applications/{id}/previews/{number}`)
   supersedes the environment's deployments, removes its workloads from the runners and deletes
   its secrets, variables, replica overrides and preview record (`application_previews`, not part
@@ -54,6 +56,7 @@ head on `opened`, `reopened` and `synchronize` and removed on `closed` (merged o
 ## Consequences
 
 - Preview volumes of an own PostgreSQL instance are left to the runner's cleanup of removed
-  workloads; data services with branching follow in M31.
+  workloads; data services with branching follow in M31. (Both done: ADR-0120 and its addendum,
+  where the control plane tells runners which volumes are retired.)
 - Status checks and comments on the pull request (the preview URL) need write permissions and
   are a follow-up.
