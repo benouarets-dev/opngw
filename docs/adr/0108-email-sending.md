@@ -220,3 +220,42 @@ send API and its keys are what the binding uses):
   webhooks, attachments, the `email` binding and SDK methods, the console (domains, plan,
   verification, keys, delivery log, test send), DKIM key rotation, periodic re-verification, and
   domain onboarding shared with M26's routing.
+
+## Addendum 2026-12-04: next to an existing mail provider
+
+Most tenants that onboard a domain already run its mail somewhere else — Microsoft 365, Google
+Workspace — and often let other services send for it on their own subdomains (Cloudflare's
+`cf-bounce`, Amazon SES, SendGrid). opngw works the way Cloudflare Email Sending does there: it
+adds its own names next to them and touches nothing else.
+
+- **Zone plus optional subdomain.** `POST …/email/domains {"zone", "subdomain"?}` (the earlier
+  `{"domain"}` still works; its zone is the domain itself). Without a subdomain opngw sends as the
+  zone, next to its provider: the DKIM key under opngw's random selector and the return path
+  `opngw-bounce.<zone>` are the only new names. With a subdomain (`mail`), From addresses and
+  every opngw record — DKIM, return path, routing MX, DMARC if missing — live under
+  `mail.<zone>`. The domain stores its zone (`email_domains.zone`, migration 0121); the view
+  returns `zone` and `subdomain`. The return path's label and `_` labels are refused as subdomains.
+- **Survey of the zone** (`email::survey`, on create and on every verify, stored in
+  `email_domains.survey`): DNS cannot list a zone, so opngw looks at the names mail providers
+  use — MX and TXT of the zone and the domain, `_dmarc`, the CNAMEs `autodiscover`,
+  `enterpriseenrollment`, `enterpriseregistration`, `selector1/2._domainkey` (Microsoft 365),
+  `s1/s2._domainkey` (SendGrid), `k1._domainkey` (Mailchimp), `zmail._domainkey` (Zoho), the TXT
+  names `google._domainkey`, `cf-bounce`, `cf-bounce._domainkey`, `_amazonses`, and the MX of
+  `cf-bounce`. What it finds is classified by role (`inbound_mx`, `spf`, `dkim`, `dmarc`,
+  `verification`, `autodiscover`, `device_management`, `sending_subdomain`) and provider
+  (`*.mail.protection.outlook.com`, `spf.protection.outlook.com`, `MS=` → Microsoft 365;
+  `aspmx.l.google.com`, `_spf.google.com`, `google._domainkey`, `google-site-verification=` →
+  Google Workspace; `*.mx.cloudflare.net`, `_spf.mx.cloudflare.net` → Cloudflare; and others) and
+  returned as **`existing`: kept, not touched**. A DKIM key behind a CNAME is reported as the
+  CNAME only.
+- **DMARC:** the policy that applies is `_dmarc.<domain>` or, for a subdomain without one, the
+  zone's (`sp`, else `p`). opngw proposes a DMARC record only when neither exists. The view's
+  `dmarc` reports the policy, `adkim`/`aspf` and how opngw's mail meets it: DKIM signs with
+  `d=` the From domain, so it is aligned in both modes and mail passes `p=reject` through DKIM;
+  SPF of the return path aligns under relaxed alignment only.
+- **Only opngw's own records ever change.** The plan contains nothing but names opngw owns.
+  Automatic DNS (later) may update or delete a record only through the provider id it tracked
+  when it created it (`PlannedRecord::managed_id`, `plan::changeable`); records of the survey
+  are never inputs of a change, also not when they sit at a name opngw uses (a conflict there is
+  reported, as for SPF).
+- SPF records are recognised by their first term (`v=spf1`, not `v=spf10…`).

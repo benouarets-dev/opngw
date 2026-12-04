@@ -28,6 +28,7 @@ use crate::auth::{self, Token};
 use crate::clock;
 use crate::domain::{Permission, Surface};
 use crate::email::plan::{self, PlannedRecord};
+use crate::email::survey::{DmarcPolicy, ExistingRecord, Survey};
 use crate::email::{self, Email, Outgoing};
 use crate::store::{EmailDomain, EmailKey, EmailMessage, Enqueued, MessageStatus, StoreError};
 
@@ -77,8 +78,12 @@ fn service(state: &AppStateRef) -> ApiResult<&Email> {
 /// A sending domain with its DNS plan.
 #[derive(Debug, Serialize, ToSchema)]
 pub struct EmailDomainView {
-    /// The domain, lowercase.
+    /// The domain mail is sent from, lowercase: the zone or a subdomain of it.
     pub domain: String,
+    /// The DNS zone the domain is in.
+    pub zone: String,
+    /// The labels in front of the zone (`mail`); empty when the domain is the zone itself.
+    pub subdomain: String,
     /// `pending` until every required record was found, then `verified` (sending enabled).
     pub status: &'static str,
     /// DKIM selector (`s=`).
@@ -88,8 +93,15 @@ pub struct EmailDomainView {
     /// How the records get into DNS. Only `manual` for now: copy them into the domain's DNS
     /// provider, then verify.
     pub dns_mode: &'static str,
-    /// The records to create, with the result of the last check.
+    /// The records to create, with the result of the last check: only names opngw owns.
     pub records: Vec<PlannedRecord>,
+    /// Mail records the zone already has (another provider's MX, SPF, DKIM, DMARC, Autodiscover,
+    /// verification and sending subdomains), as found by the last survey: kept as they are, never
+    /// changed, replaced or deleted by opngw.
+    pub existing: Vec<ExistingRecord>,
+    /// The DMARC policy that applies and how mail from opngw meets it; `null` when there is none
+    /// (then a DMARC record is proposed).
+    pub dmarc: Option<DmarcPolicy>,
     pub checked_at: Option<String>,
     pub verified_at: Option<String>,
     pub created_at: String,
@@ -102,17 +114,74 @@ pub struct EmailDomainPage {
     pub total: i64,
 }
 
-/// A sending domain to add.
+/// A sending domain to add: a zone and, optionally, a subdomain of it. Without a subdomain opngw
+/// sends as the zone itself, next to the zone's existing mail provider; with one (`mail`), From
+/// addresses and every opngw record live under `mail.<zone>`.
 #[derive(Debug, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct EmailDomainInput {
-    /// The domain mail is sent from, e.g. `example.com` or `mail.example.com`.
-    pub domain: String,
+    /// The DNS zone, e.g. `example.com`.
+    #[serde(default)]
+    pub zone: Option<String>,
+    /// Labels in front of the zone, e.g. `mail` for `mail.example.com`; empty or missing for the
+    /// zone itself.
+    #[serde(default)]
+    pub subdomain: Option<String>,
+    /// The full domain instead of `zone` and `subdomain` (its zone is taken to be the domain).
+    #[serde(default)]
+    pub domain: Option<String>,
+}
+
+/// The domain and zone of an input.
+fn domain_and_zone(email: &Email, input: &EmailDomainInput) -> ApiResult<(String, String)> {
+    let (zone, subdomain) = match (&input.zone, &input.domain) {
+        (Some(zone), None) => (domain_name(zone)?, input.subdomain.as_deref().unwrap_or("")),
+        (None, Some(domain)) if input.subdomain.is_none() => {
+            let domain = domain_name(domain)?;
+            return Ok((domain.clone(), domain));
+        }
+        _ => {
+            return Err(ApiError::bad_request(
+                "give zone (and optionally subdomain), or domain",
+            ));
+        }
+    };
+    let subdomain = subdomain.trim().trim_end_matches('.').to_ascii_lowercase();
+    let subdomain = subdomain
+        .strip_suffix(&format!(".{zone}"))
+        .unwrap_or(&subdomain);
+    if subdomain.is_empty() {
+        return Ok((zone.clone(), zone));
+    }
+    if subdomain
+        .split('.')
+        .any(|label| label == email.config.return_path || label.starts_with('_'))
+    {
+        return Err(ApiError::bad_request(format!(
+            "{subdomain} is reserved (the return path or a service label)"
+        )));
+    }
+    let domain = crate::domains::normalize(&format!("{subdomain}.{zone}"))
+        .ok_or_else(|| ApiError::bad_request("not a valid subdomain"))?;
+    Ok((domain, zone))
+}
+
+fn survey_of(d: &EmailDomain) -> Option<Survey> {
+    d.survey
+        .clone()
+        .and_then(|value| serde_json::from_value(value).ok())
 }
 
 fn domain_view(email: &Email, d: EmailDomain) -> EmailDomainView {
     let settings = email.settings();
-    let mut records = plan::plan(&settings, &d.domain, &d.selector, &d.public_key);
+    let survey = survey_of(&d).unwrap_or_default();
+    let mut records = plan::plan(
+        &settings,
+        &d.domain,
+        &d.selector,
+        &d.public_key,
+        survey.dmarc.is_none(),
+    );
     // The statuses of the last check, for records that are still planned the same way.
     let checked: Vec<PlannedRecord> = d
         .last_check
@@ -127,6 +196,13 @@ fn domain_view(email: &Email, d: EmailDomain) -> EmailDomainView {
         }
     }
     EmailDomainView {
+        subdomain: d
+            .domain
+            .strip_suffix(&d.zone)
+            .map_or_else(String::new, |rest| rest.trim_end_matches('.').to_owned()),
+        zone: d.zone,
+        existing: survey.existing,
+        dmarc: survey.dmarc,
         status: if d.verified { "verified" } else { "pending" },
         return_path: plan::return_path(&settings, &d.domain),
         dns_mode: "manual",
@@ -142,19 +218,20 @@ fn domain_view(email: &Email, d: EmailDomain) -> EmailDomainView {
 /// Adds the MX records of email routing (ADR-0111) to the plan of a domain that receives mail.
 async fn with_routing(
     email: &Email,
-    tenant: Uuid,
+    id: Uuid,
     mut view: EmailDomainView,
 ) -> ApiResult<EmailDomainView> {
     if let Some(routing) = &email.routing
         && let Some(found) = routing
             .store
-            .routing_domain(tenant, &view.domain)
+            .routing_domain_of(id)
             .await?
             .filter(|r| r.enabled)
     {
         view.records.extend(super::email_routing::routing_records(
             email,
             routing,
+            &found.domain,
             &view.domain,
             Some(&found),
         ));
@@ -185,7 +262,8 @@ pub async fn domains(
         domains: {
             let mut views = Vec::with_capacity(list.len());
             for d in list {
-                views.push(with_routing(email, tenant, domain_view(email, d)).await?);
+                let id = d.id;
+                views.push(with_routing(email, id, domain_view(email, d)).await?);
             }
             views
         },
@@ -195,6 +273,10 @@ pub async fn domains(
 
 /// Adds a sending domain: generates its DKIM key (sealed in the vault) and returns the DNS plan.
 /// Sending from it starts once `verify` finds the required records.
+///
+/// The domain is a zone and an optional subdomain. The zone's existing mail records (another
+/// provider's MX, SPF, DKIM, DMARC) are surveyed and listed as kept; the plan only adds names
+/// opngw owns.
 #[utoipa::path(post, path = "/api/v1/tenants/{tenant}/email/domains", tag = "email",
     request_body = EmailDomainInput, params(("tenant" = Uuid, Path)),
     responses((status = 201, body = EmailDomainView),
@@ -208,7 +290,7 @@ pub async fn add_domain(
     let (org, scope) = tenant_scope(&state, &authed, tenant).await?;
     authed.require(Permission::ConfigWrite, scope)?;
     let email = service(&state)?;
-    let name = domain_name(&input.domain)?;
+    let (name, zone) = domain_and_zone(email, &input)?;
     super::reserved::check_tenant(&state, tenant, [name.as_str()]).await?;
     let (_, count) = email.store.email_domains(tenant, 0, 1).await?;
     if count >= MAX_DOMAINS {
@@ -228,9 +310,12 @@ pub async fn add_domain(
     // Random, so two tenants adding the same domain never share a selector.
     let id = Uuid::new_v4();
     let selector = format!("opngw{}", &id.simple().to_string()[..8]);
+    let survey = email.survey(&zone, &name).await;
     let domain = EmailDomain {
         id,
         tenant_id: tenant,
+        survey: Some(serde_json::to_value(&survey).map_err(|e| ApiError::internal(&e))?),
+        zone,
         domain: name,
         selector,
         public_key: key.public.clone(),
@@ -250,7 +335,7 @@ pub async fn add_domain(
         "email.domain.create",
         format!("email-domain:{}", domain.domain),
     )
-    .after(serde_json::json!({ "selector": domain.selector }));
+    .after(serde_json::json!({ "selector": domain.selector, "zone": domain.zone }));
     email.store.create_email_domain(&domain, entry).await?;
     Ok((StatusCode::CREATED, Json(domain_view(email, domain))))
 }
@@ -277,7 +362,7 @@ pub async fn domain(
     let email = service(&state)?;
     let found = find_domain(email, tenant, &domain).await?;
     Ok(Json(
-        with_routing(email, tenant, domain_view(email, found)).await?,
+        with_routing(email, found.id, domain_view(email, found)).await?,
     ))
 }
 
@@ -295,15 +380,18 @@ pub async fn verify_domain(
     authed.require(Permission::ConfigWrite, scope)?;
     let email = service(&state)?;
     let mut found = find_domain(email, tenant, &domain).await?;
+    let survey = email.survey(&found.zone, &found.domain).await;
     let mut records = plan::plan(
         &email.settings(),
         &found.domain,
         &found.selector,
         &found.public_key,
+        survey.dmarc.is_none(),
     );
     plan::check(&*email.dns, &mut records).await;
     let verified = plan::verified(&records);
     let check = serde_json::to_value(&records).map_err(|e| ApiError::internal(&e))?;
+    let survey = serde_json::to_value(&survey).map_err(|e| ApiError::internal(&e))?;
     let now = clock::now();
     let entry = audit(
         &authed,
@@ -316,7 +404,7 @@ pub async fn verify_domain(
     .after(serde_json::json!({ "verified": verified }));
     email
         .store
-        .record_email_check(found.id, &check, verified, now, entry)
+        .record_email_check(found.id, &check, &survey, verified, now, entry)
         .await?;
     if verified {
         found.verified_at = found.verified_at.or(Some(now));
@@ -325,9 +413,10 @@ pub async fn verify_domain(
     }
     found.verified = verified;
     found.last_check = Some(check);
+    found.survey = Some(survey);
     found.checked_at = Some(now);
     Ok(Json(
-        with_routing(email, tenant, domain_view(email, found)).await?,
+        with_routing(email, found.id, domain_view(email, found)).await?,
     ))
 }
 

@@ -1,7 +1,15 @@
 //! The DNS plan of a sending domain and its verification (ADR-0108): a DKIM record under a new
 //! selector, SPF (and optionally MX) on a dedicated return-path subdomain, and DMARC only where
-//! the domain has none. Nothing at the apex is required or changed: an existing SPF, MX or DMARC
-//! record of the domain's mail provider stays as it is.
+//! the domain has none (neither at the domain nor, for a subdomain, inherited from its zone).
+//! Nothing at the apex is required or changed: an existing SPF, MX, DKIM or DMARC record of the
+//! domain's mail provider stays as it is ([`super::survey`] lists them as kept).
+//!
+//! **Only opngw's own records may ever change.** The plan holds nothing but names opngw owns: a
+//! DKIM selector it generated, its return-path subdomain, routing MX records and a DMARC record
+//! where none exists. Automatic DNS (a later step) creates exactly these and may update or delete
+//! a record only through the provider id it tracked when it created it
+//! ([`PlannedRecord::managed_id`], [`changeable`]); records found by the survey are never inputs
+//! of a change.
 
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
@@ -69,6 +77,17 @@ pub struct PlannedRecord {
     /// What was found or what to do, for people.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
+    /// The DNS provider's id of this record once automatic DNS created it. Automatic DNS updates
+    /// or deletes a record only through this id: never a record it did not create.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub managed_id: Option<String>,
+}
+
+/// Whether automatic DNS may update or delete `record`: only when opngw created it and tracked
+/// its id. Everything else in the zone, including a record at the same name, is left alone.
+#[must_use]
+pub fn changeable(record: &PlannedRecord) -> bool {
+    record.managed_id.is_some()
 }
 
 /// The operator's part of the plan (`[email]`).
@@ -88,13 +107,15 @@ pub fn return_path(settings: &Settings<'_>, domain: &str) -> String {
     format!("{}.{domain}", settings.return_path)
 }
 
-/// The DNS plan of `domain` with the DKIM key `public` under `selector`, unchecked.
+/// The DNS plan of `domain` with the DKIM key `public` under `selector`, unchecked. A DMARC record
+/// is proposed only with `propose_dmarc` (the domain has no policy of its own or inherited).
 #[must_use]
 pub fn plan(
     settings: &Settings<'_>,
     domain: &str,
     selector: &str,
     public: &str,
+    propose_dmarc: bool,
 ) -> Vec<PlannedRecord> {
     let record = |purpose, kind: &str, name: String, value: String, required| PlannedRecord {
         purpose,
@@ -105,6 +126,7 @@ pub fn plan(
         required,
         status: RecordStatus::Unchecked,
         detail: None,
+        managed_id: None,
     };
     let bounce = return_path(settings, domain);
     let mut records = vec![
@@ -129,18 +151,20 @@ pub fn plan(
             ..record(Purpose::ReturnPathMx, "MX", bounce, mx.to_owned(), false)
         });
     }
-    records.push(record(
-        Purpose::Dmarc,
-        "TXT",
-        format!("_dmarc.{domain}"),
-        "v=DMARC1; p=none".to_owned(),
-        false,
-    ));
+    if propose_dmarc {
+        records.push(record(
+            Purpose::Dmarc,
+            "TXT",
+            format!("_dmarc.{domain}"),
+            "v=DMARC1; p=none".to_owned(),
+            false,
+        ));
+    }
     records
 }
 
 /// Tag values of a `tag=value; …` record, lowercased names, whitespace removed from values.
-fn tags(text: &str) -> Vec<(String, String)> {
+pub(crate) fn tags(text: &str) -> Vec<(String, String)> {
     text.split(';')
         .filter_map(|t| t.split_once('='))
         .map(|(k, v)| {
@@ -213,8 +237,8 @@ fn spf(planned: &str, found: &[String]) -> (RecordStatus, Option<String>) {
     let spf: Vec<&String> = found
         .iter()
         .filter(|f| {
-            f.trim()
-                .get(..6)
+            f.split_whitespace()
+                .next()
                 .is_some_and(|v| v.eq_ignore_ascii_case("v=spf1"))
         })
         .collect();
@@ -276,7 +300,7 @@ mod tests {
 
     #[test]
     fn the_plan_leaves_the_apex_alone() {
-        let records = plan(&SETTINGS, "example.com", "opngw1", "KEY");
+        let records = plan(&SETTINGS, "example.com", "opngw1", "KEY", true);
         let names: Vec<(&str, &str, &str)> = records
             .iter()
             .map(|r| (r.kind.as_str(), r.name.as_str(), r.value.as_str()))
@@ -299,12 +323,19 @@ mod tests {
             ]
         );
         assert!(records.iter().all(|r| r.name != "example.com"));
+        assert!(
+            records.iter().all(|r| !changeable(r)),
+            "nothing is tracked yet"
+        );
+        // A domain with a DMARC policy gets none proposed.
+        let records = plan(&SETTINGS, "example.com", "opngw1", "KEY", false);
+        assert!(records.iter().all(|r| r.purpose != Purpose::Dmarc));
     }
 
     #[tokio::test]
     async fn verification_needs_dkim_and_the_return_path() {
         let dns = StaticDns::default();
-        let mut records = plan(&SETTINGS, "example.com", "opngw1", "KEY");
+        let mut records = plan(&SETTINGS, "example.com", "opngw1", "KEY", true);
         check(&dns, &mut records).await;
         assert!(!verified(&records));
         assert_eq!(records[0].status, RecordStatus::Missing);
@@ -320,6 +351,10 @@ mod tests {
         check(&dns, &mut records).await;
         assert_eq!(records[0].status, RecordStatus::Ok);
         assert_eq!(records[1].status, RecordStatus::Conflict);
+        // `v=spf10` is not an SPF record.
+        dns.set("opngw-bounce.example.com", &["v=spf10 something"]);
+        check(&dns, &mut records).await;
+        assert_eq!(records[1].status, RecordStatus::Missing);
         assert!(!verified(&records));
 
         dns.set(

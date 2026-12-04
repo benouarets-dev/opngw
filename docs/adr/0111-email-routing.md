@@ -300,3 +300,29 @@ resource for receiving: the `email()` handler is the binding. What an applicatio
   messages over 1 MiB to applications, ARC sealing of forwarded mail, a spam score
   (DNSBLs, reputation), automatic MX records through M15's record API, and inbound mail
   for the `email` binding's `allowed_destinations` (M22).
+
+## Addendum 2026-12-04: routing on a subdomain next to another provider
+
+§3 said opngw does not change the apex MX records; it still planned them at the apex, which for a
+domain whose mail Microsoft 365 or Google Workspace receives means "replace your provider". Now:
+
+- **Routing receives at the sending domain or at a subdomain of it.**
+  `PUT …/routing/domains/{domain} {"enabled", "subaddressing"?, "subdomain"?, "takeover_apex"?}`.
+  `subdomain` (`mail`) makes `mail.<domain>` the **address domain**: rules, addresses
+  (`info@mail.<domain>`) and the planned `routing_mx` records live there; `routing_bounce_mx`
+  stays on the sending domain's return path, whose SPF already authorizes the relay. The sending
+  domain's DKIM key and return path serve the subdomain (SRS addresses at
+  `opngw-bounce.<domain>`, replies signed `d=<domain>`, aligned with `From: …@mail.<domain>`
+  under relaxed DKIM alignment). `email_routing_domains.domain` is the address domain,
+  `subdomain` and `takeover_apex` are stored with it (migration 0121).
+- **Foreign MX are never taken over by default.** When the chosen name has MX records that are
+  not the edges' (`[email.routing] mx`), the request is refused with `409 foreign_mx`, naming the
+  hosts and a free subdomain (the first of `mail`, `in`, `inbound`, `inbox`, `route` without MX,
+  TXT or CNAME records). The routing view returns the sending domain's `foreign_mx` and
+  `suggested_subdomain` from its survey (ADR-0108 addendum).
+- **Taking the apex over** stays possible with `takeover_apex: true`: the plan then puts the MX
+  records at the name and the view carries a `warning` that pointing them at opngw replaces the
+  provider for every address. The flag is kept while the name stays the same and dropped when the
+  routing moves. Domains without MX records route at the domain itself as before.
+- Rules and the activity log take either name (`routing_domain` matches the address domain or
+  the sending domain); bounces find their routing through the sending domain of the return path.

@@ -10,6 +10,7 @@ pub mod dkim;
 pub mod plan;
 pub mod routing;
 pub mod service;
+pub mod survey;
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -23,7 +24,6 @@ use tokio::sync::{Notify, watch};
 use uuid::Uuid;
 
 use crate::clock;
-use crate::domains::TxtLookup;
 use crate::mail::{RawTransport, RelayConfig};
 use crate::store::{ClaimedMessage, EmailAttempt, EmailStore};
 
@@ -154,8 +154,8 @@ pub struct Email {
     pub config: EmailConfig,
     /// Domains, keys and the queue.
     pub store: Arc<dyn EmailStore>,
-    /// DNS lookups for verification.
-    pub dns: Arc<dyn TxtLookup>,
+    /// DNS lookups for verification and the survey of a zone's existing mail records.
+    pub dns: Arc<dyn survey::Dns>,
     vault: Arc<Vault>,
     transport: Arc<dyn RawTransport>,
     wake: Notify,
@@ -179,7 +179,7 @@ impl Email {
         config: EmailConfig,
         store: Arc<dyn EmailStore>,
         vault: Arc<Vault>,
-        dns: Arc<dyn TxtLookup>,
+        dns: Arc<dyn survey::Dns>,
         transport: Arc<dyn RawTransport>,
     ) -> Self {
         Self {
@@ -229,6 +229,23 @@ impl Email {
             spf: self.config.spf.trim(),
             bounce_mx: self.config.bounce_mx.as_deref(),
         }
+    }
+
+    /// The names opngw plans itself, which a survey leaves out.
+    #[must_use]
+    pub fn ours(&self) -> survey::Ours<'_> {
+        survey::Ours {
+            return_path: &self.config.return_path,
+            mx: self
+                .routing
+                .as_ref()
+                .map_or(&[], |r| r.config.mx.as_slice()),
+        }
+    }
+
+    /// Looks at the mail records `zone` already has around `domain` (ADR-0108 §1).
+    pub async fn survey(&self, zone: &str, domain: &str) -> survey::Survey {
+        survey::survey(Arc::clone(&self.dns), zone, domain, self.ours()).await
     }
 
     /// Seals a domain's DKIM private key.

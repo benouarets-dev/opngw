@@ -30,7 +30,7 @@
 | [M19 – Data services](#m19--data-services) | 🟡 in progress (8/12) |
 | [M20 – Enterprise SSO for applications](#m20--enterprise-sso-for-applications) | 🟡 in progress (6/7) |
 | [M21 – Usage & billing](#m21--usage--billing) | 🟡 in progress (5/7) |
-| [M22 – Managed DNS & Email Sending](#m22--managed-dns--email-sending) | 🟡 in progress (2/13) |
+| [M22 – Managed DNS & Email Sending](#m22--managed-dns--email-sending) | 🟡 in progress (3/13) |
 | [M23 – Bindings & runtime](#m23--bindings--runtime) | 🟡 in progress (10/12) |
 | [M24 – KV & Queues](#m24--kv--queues) | 🟢 done (4/4) |
 | [M25 – Durable Objects & Workflows](#m25--durable-objects--workflows) | 🟡 in progress (4/6) |
@@ -810,9 +810,14 @@ This milestone adds a mail submission service; the existing SMTP client alone is
   - [x] Manual DNS: copyable records and verification; a foreign SPF record at the return path
     is reported as a conflict, never replaced (ADR-0108)
   - [ ] Automatic DNS through a configured provider (needs M15's provider-neutral record API)
-- [ ] Never edit, replace or delete existing apex MX, Exchange/Autodiscover, SPF, DKIM, DMARC or
+- [x] Never edit, replace or delete existing apex MX, Exchange/Autodiscover, SPF, DKIM, DMARC or
   other mail-provider records. Do not change inbound routing. Delete/rollback only record IDs
-  created and tracked by opngw, after rechecking their contents and ownership.
+  created and tracked by opngw, after rechecking their contents and ownership. (ADR-0108 and
+  ADR-0111 addenda: sending domains are a zone plus an optional subdomain; a survey lists the
+  zone's Microsoft 365, Google Workspace, Cloudflare and other mail records as kept, the plan
+  holds only opngw's own names, DMARC only where none applies; routing next to foreign MX runs on
+  a subdomain, the apex only with `takeover_apex`; automatic DNS may change only records with a
+  tracked `managed_id`; tested against a Microsoft 365 + Cloudflare zone)
 - [ ] Console: sending domains, DNS plan and verification, manual/automatic mode, SMTP/API
   credentials, delivery events and a test-send flow. Distinguish public domain-authentication
   records from the internal `smtp.opngw` service record.

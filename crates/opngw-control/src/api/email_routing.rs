@@ -108,17 +108,33 @@ fn domain_name(input: &str) -> ApiResult<String> {
 /// The routing of a sending domain.
 #[derive(Debug, Serialize, ToSchema)]
 pub struct RoutingDomainView {
+    /// The sending domain (ADR-0108).
     pub domain: String,
+    /// Its DNS zone.
+    pub zone: String,
+    /// Where mail arrives and rules apply: the sending domain or `<subdomain>.<domain>`.
+    pub address_domain: String,
+    /// The labels in front of the sending domain (`mail`); empty for the domain itself.
+    pub subdomain: String,
     /// The sending domain's verification (ADR-0108): routing needs `verified`.
     pub verification: &'static str,
     /// Whether the domain receives mail.
     pub enabled: bool,
     /// `user+tag@` reaches the rule of `user@`.
     pub subaddressing: bool,
+    /// The tenant chose to receive at a name whose MX records pointed at another provider.
+    pub takeover_apex: bool,
     /// `disabled`, `pending` (enabled, MX records not confirmed) or `active`.
     pub status: &'static str,
     /// The MX records to create, with the result of the last check.
     pub records: Vec<PlannedRecord>,
+    /// MX hosts of another provider at the sending domain (from its last survey): it receives the
+    /// domain's mail, so routing belongs on a subdomain unless the tenant takes the domain over.
+    pub foreign_mx: Vec<String>,
+    /// A free subdomain label to receive at, when `foreign_mx` is not empty.
+    pub suggested_subdomain: Option<String>,
+    /// What the current setting means for the existing provider, for people.
+    pub warning: Option<String>,
     /// Address rules and the catch-all.
     pub rules: i64,
     pub checked_at: Option<String>,
@@ -141,16 +157,26 @@ pub struct RoutingDomainInput {
     /// `user+tag@` reaches the rule of `user@` (default `true`).
     #[serde(default)]
     pub subaddressing: Option<bool>,
+    /// Receive at `<subdomain>.<domain>` (e.g. `mail`); empty for the sending domain itself.
+    /// Default: the current setting, else the domain itself.
+    #[serde(default)]
+    pub subdomain: Option<String>,
+    /// Receive at a name whose MX records point at another provider (e.g. Microsoft 365). Without
+    /// it such a name is refused with `409 foreign_mx`: opngw never takes a domain's mail over
+    /// by default.
+    #[serde(default)]
+    pub takeover_apex: Option<bool>,
 }
 
 /// The routing records of a domain with the statuses of its last check.
 pub(crate) fn routing_records(
     email: &Email,
     routing: &Routing,
-    domain: &str,
+    address: &str,
+    sending: &str,
     found: Option<&RoutingDomain>,
 ) -> Vec<PlannedRecord> {
-    let mut records = routing::plan(&routing.config, email, domain);
+    let mut records = routing::plan(&routing.config, email, address, sending);
     let checked: Vec<PlannedRecord> = found
         .and_then(|r| r.last_check.clone())
         .and_then(|value| serde_json::from_value(value).ok())
@@ -164,6 +190,15 @@ pub(crate) fn routing_records(
         }
     }
     records
+}
+
+fn takeover_warning(name: &str, foreign: &[String]) -> String {
+    format!(
+        "{name} receives mail through {} today. Pointing its MX records at opngw replaces that \
+         provider for every address of {name}: mail to addresses without a rule here is rejected. \
+         opngw does not change the records itself.",
+        foreign.join(", ")
+    )
 }
 
 async fn domain_view(
@@ -182,18 +217,42 @@ async fn domain_view(
         }
         None => 0,
     };
+    let survey: crate::email::survey::Survey = d
+        .survey
+        .clone()
+        .and_then(|value| serde_json::from_value(value).ok())
+        .unwrap_or_default();
     let enabled = found.as_ref().is_some_and(|r| r.enabled);
+    let address = found
+        .as_ref()
+        .map_or_else(|| d.domain.clone(), |r| r.domain.clone());
+    let subdomain = found
+        .as_ref()
+        .map_or_else(String::new, |r| r.subdomain.clone());
+    let takeover = found.as_ref().is_some_and(|r| r.takeover_apex);
+    let warning = if takeover && subdomain.is_empty() && !survey.foreign_mx.is_empty() {
+        Some(takeover_warning(&d.domain, &survey.foreign_mx))
+    } else {
+        None
+    };
     Ok(RoutingDomainView {
         domain: d.domain.clone(),
+        zone: d.zone.clone(),
+        records: routing_records(email, routing, &address, &d.domain, found.as_ref()),
+        address_domain: address,
+        subdomain,
         verification: if d.verified { "verified" } else { "pending" },
         enabled,
         subaddressing: found.as_ref().is_none_or(|r| r.subaddressing),
+        takeover_apex: takeover,
         status: match &found {
             Some(r) if r.enabled && r.mx_ok => "active",
             Some(r) if r.enabled => "pending",
             _ => "disabled",
         },
-        records: routing_records(email, routing, &d.domain, found.as_ref()),
+        foreign_mx: survey.foreign_mx,
+        suggested_subdomain: survey.suggested_subdomain,
+        warning,
         rules,
         checked_at: found.as_ref().and_then(|r| r.checked_at).map(clock::format),
         updated_at: found.as_ref().map(|r| clock::format(r.updated_at)),
@@ -226,7 +285,7 @@ pub async fn domains(
     let (list, total) = email.store.email_domains(tenant, offset, limit).await?;
     let mut domains = Vec::with_capacity(list.len());
     for d in list {
-        let found = routing.store.routing_domain(tenant, &d.domain).await?;
+        let found = routing.store.routing_domain_of(d.id).await?;
         domains.push(domain_view(email, routing, &d, found).await?);
     }
     Ok(Json(RoutingDomainPage { domains, total }))
@@ -244,18 +303,44 @@ pub async fn domain(
     tenant_scope(&state, &authed, tenant).await?;
     let (email, routing) = services(&state)?;
     let d = sending_domain(email, tenant, &domain).await?;
-    let found = routing.store.routing_domain(tenant, &d.domain).await?;
+    let found = routing.store.routing_domain_of(d.id).await?;
     Ok(Json(domain_view(email, routing, &d, found).await?))
+}
+
+/// The labels in front of the sending domain, checked.
+fn routing_subdomain(email: &Email, domain: &str, input: &str) -> ApiResult<String> {
+    let sub = input.trim().trim_end_matches('.').to_ascii_lowercase();
+    let sub = sub
+        .strip_suffix(&format!(".{domain}"))
+        .map_or(sub.as_str(), |s| s)
+        .to_owned();
+    if sub.is_empty() || sub == domain {
+        return Ok(String::new());
+    }
+    if sub
+        .split('.')
+        .any(|label| label == email.config.return_path || label.starts_with('_'))
+        || crate::domains::normalize(&format!("{sub}.{domain}")).is_none()
+    {
+        return Err(ApiError::bad_request(format!(
+            "{sub} is not a usable subdomain (a DNS label, not the return path)"
+        )));
+    }
+    Ok(sub)
 }
 
 /// Turns receiving on or off for a verified sending domain. The domain's MX records decide
 /// whether mail arrives; `verify` checks them.
+///
+/// Mail arrives at the domain itself or at a subdomain of it (`subdomain`). A name whose MX records point at another provider (Microsoft 365, Google Workspace, …) is
+/// refused with `409 foreign_mx` and a suggested subdomain, unless `takeover_apex` is set.
 #[utoipa::path(put, path = "/api/v1/tenants/{tenant}/email/routing/domains/{domain}",
     tag = "email-routing", request_body = RoutingDomainInput,
     params(("tenant" = Uuid, Path), ("domain" = String, Path)),
     responses((status = 200, body = RoutingDomainView),
-        (status = 409, description = "another tenant routes the domain"),
+        (status = 409, description = "another tenant routes the name, or another provider receives its mail"),
         (status = 422, description = "the domain is not a verified sending domain")))]
+#[allow(clippy::too_many_lines)]
 pub async fn put_domain(
     State(state): State<AppStateRef>,
     authed: Authed,
@@ -272,19 +357,64 @@ pub async fn put_domain(
             format!("verify {} as a sending domain first", d.domain),
         ));
     }
-    let existing = routing.store.routing_domain(tenant, &d.domain).await?;
+    let existing = routing.store.routing_domain_of(d.id).await?;
+    let subdomain = match &input.subdomain {
+        Some(sub) => routing_subdomain(email, &d.domain, sub)?,
+        None => existing
+            .as_ref()
+            .map_or_else(String::new, |r| r.subdomain.clone()),
+    };
+    let address = if subdomain.is_empty() {
+        d.domain.clone()
+    } else {
+        format!("{subdomain}.{}", d.domain)
+    };
+    let moved = existing.as_ref().is_some_and(|r| r.domain != address);
+    let takeover = input
+        .takeover_apex
+        .unwrap_or_else(|| !moved && existing.as_ref().is_some_and(|r| r.takeover_apex));
+    // Another provider's MX records at the name: never taken over without the explicit opt-in.
+    if input.enabled {
+        let foreign = routing::foreign_mx(&*routing.mx, &routing.config, &address)
+            .await
+            .map_err(|e| ApiError::unavailable(format!("MX lookup of {address}: {e}")))?;
+        if !foreign.is_empty() && !takeover {
+            let suggestion = crate::email::survey::suggest(
+                std::sync::Arc::clone(&email.dns),
+                &d.domain,
+                &email.config.return_path,
+            )
+            .await;
+            let hint = suggestion.as_ref().map_or_else(
+                || "choose a subdomain without MX records".to_owned(),
+                |s| format!("receive at a subdomain such as {s}.{}", d.domain),
+            );
+            return Err(ApiError::new(
+                StatusCode::CONFLICT,
+                "foreign_mx",
+                format!(
+                    "{address} receives mail through {} today; {hint}, or set takeover_apex to \
+                     replace that provider",
+                    foreign.join(", ")
+                ),
+            ));
+        }
+    }
     let now = clock::now();
+    let keep = existing.as_ref().filter(|_| !moved);
     let routed = RoutingDomain {
         domain_id: d.id,
         tenant_id: tenant,
-        domain: d.domain.clone(),
+        domain: address,
+        subdomain,
+        takeover_apex: takeover,
         enabled: input.enabled,
         subaddressing: input
             .subaddressing
             .unwrap_or_else(|| existing.as_ref().is_none_or(|r| r.subaddressing)),
-        mx_ok: existing.as_ref().is_some_and(|r| r.mx_ok),
-        last_check: existing.as_ref().and_then(|r| r.last_check.clone()),
-        checked_at: existing.as_ref().and_then(|r| r.checked_at),
+        mx_ok: keep.is_some_and(|r| r.mx_ok),
+        last_check: keep.and_then(|r| r.last_check.clone()),
+        checked_at: keep.and_then(|r| r.checked_at),
         created_at: existing.as_ref().map_or(now, |r| r.created_at),
         updated_at: now,
     };
@@ -295,12 +425,14 @@ pub async fn put_domain(
         "email.routing.domain.update",
         format!("email-domain:{}", d.domain),
     )
-    .before(
-        existing
-            .as_ref()
-            .map(|r| serde_json::json!({ "enabled": r.enabled, "subaddressing": r.subaddressing })),
-    )
-    .after(serde_json::json!({ "enabled": routed.enabled, "subaddressing": routed.subaddressing }));
+    .before(existing.as_ref().map(|r| {
+        serde_json::json!({ "enabled": r.enabled, "subaddressing": r.subaddressing,
+            "address_domain": r.domain, "takeover_apex": r.takeover_apex })
+    }))
+    .after(
+        serde_json::json!({ "enabled": routed.enabled, "subaddressing": routed.subaddressing,
+        "address_domain": routed.domain, "takeover_apex": routed.takeover_apex }),
+    );
     routing
         .store
         .put_routing_domain(&routed, entry)
@@ -310,13 +442,22 @@ pub async fn put_domain(
                 StatusCode::CONFLICT,
                 "domain_routed_elsewhere",
                 format!(
-                    "{} receives mail for another tenant of this installation",
-                    d.domain
+                    "{} receives mail for another domain or tenant of this installation",
+                    routed.domain
                 ),
             ),
             other => other.into(),
         })?;
-    Ok(Json(domain_view(email, routing, &d, Some(routed)).await?))
+    let mut view = domain_view(email, routing, &d, Some(routed)).await?;
+    if takeover && view.warning.is_none() && input.enabled {
+        let foreign = routing::foreign_mx(&*routing.mx, &routing.config, &view.address_domain)
+            .await
+            .unwrap_or_default();
+        if !foreign.is_empty() {
+            view.warning = Some(takeover_warning(&view.address_domain, &foreign));
+        }
+    }
+    Ok(Json(view))
 }
 
 /// Looks up the domain's MX records: `active` once every planned mail host is there and no other.
@@ -333,13 +474,13 @@ pub async fn verify_domain(
     authed.require(Permission::ConfigWrite, scope)?;
     let (email, routing) = services(&state)?;
     let d = sending_domain(email, tenant, &domain).await?;
-    let Some(mut found) = routing.store.routing_domain(tenant, &d.domain).await? else {
+    let Some(mut found) = routing.store.routing_domain_of(d.id).await? else {
         return Err(unprocessable(
             "routing_not_enabled",
             format!("enable routing for {} first", d.domain),
         ));
     };
-    let mut records = routing::plan(&routing.config, email, &d.domain);
+    let mut records = routing::plan(&routing.config, email, &found.domain, &d.domain);
     routing::check(&*routing.mx, &mut records).await;
     let ok = routing::mx_ok(&records);
     let check = serde_json::to_value(&records).map_err(|e| ApiError::internal(&e))?;
@@ -960,7 +1101,7 @@ pub async fn create_destination(
     for d in &domains {
         if email
             .store
-            .email_domain(tenant, &d.domain)
+            .email_domain(tenant, d.sending_domain())
             .await?
             .is_some_and(|found| found.verified)
         {

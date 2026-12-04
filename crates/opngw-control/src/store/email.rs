@@ -17,6 +17,9 @@ pub struct EmailDomain {
     pub tenant_id: Uuid,
     /// Lowercase, without a trailing dot.
     pub domain: String,
+    /// The DNS zone the domain is in: the domain itself or a parent of it (`example.com` for
+    /// `mail.example.com`).
+    pub zone: String,
     /// DKIM selector (`s=`).
     pub selector: String,
     /// Base64 `SubjectPublicKeyInfo` (`p=`).
@@ -27,6 +30,8 @@ pub struct EmailDomain {
     pub verified: bool,
     /// The result of the last DNS check per record.
     pub last_check: Option<serde_json::Value>,
+    /// The last survey of the zone's existing mail records (`email::survey::Survey`).
+    pub survey: Option<serde_json::Value>,
     pub checked_at: Option<OffsetDateTime>,
     pub verified_at: Option<OffsetDateTime>,
     pub created_at: OffsetDateTime,
@@ -168,11 +173,13 @@ pub trait EmailStore: Send + Sync + std::fmt::Debug {
     /// `Conflict` if the tenant has the domain already.
     async fn create_email_domain(&self, domain: &EmailDomain, audit: AuditEntry)
     -> StoreResult<()>;
-    /// Stores a DNS check; `verified` enables or disables sending from the domain.
+    /// Stores a DNS check and the survey made with it; `verified` enables or disables sending
+    /// from the domain.
     async fn record_email_check(
         &self,
         id: Uuid,
         check: &serde_json::Value,
+        survey: &serde_json::Value,
         verified: bool,
         at: OffsetDateTime,
         audit: AuditEntry,
@@ -239,11 +246,13 @@ struct DomainRow {
     id: String,
     tenant_id: String,
     domain: String,
+    zone: String,
     selector: String,
     public_key: String,
     sealed_key: Vec<u8>,
     status: String,
     last_check: Option<String>,
+    survey: Option<String>,
     checked_at: Option<String>,
     verified_at: Option<String>,
     created_at: String,
@@ -254,6 +263,11 @@ impl DomainRow {
         Ok(EmailDomain {
             id: uuid(&self.id)?,
             tenant_id: uuid(&self.tenant_id)?,
+            zone: if self.zone.is_empty() {
+                self.domain.clone()
+            } else {
+                self.zone
+            },
             domain: self.domain,
             selector: self.selector,
             public_key: self.public_key,
@@ -261,6 +275,11 @@ impl DomainRow {
             verified: self.status == "verified",
             last_check: self
                 .last_check
+                .map(|text| serde_json::from_str(&text))
+                .transpose()
+                .map_err(|e| StoreError::Corrupt(e.to_string()))?,
+            survey: self
+                .survey
                 .map(|text| serde_json::from_str(&text))
                 .transpose()
                 .map_err(|e| StoreError::Corrupt(e.to_string()))?,
@@ -273,8 +292,8 @@ impl DomainRow {
 
 macro_rules! domain_columns {
     () => {
-        "id, tenant_id, domain, selector, public_key, sealed_key, status, \
-    last_check, checked_at, verified_at, created_at"
+        "id, tenant_id, domain, zone, selector, public_key, sealed_key, status, \
+    last_check, survey, checked_at, verified_at, created_at"
     };
 }
 
@@ -419,15 +438,17 @@ impl EmailStore for SqliteStore {
     ) -> StoreResult<()> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         sqlx::query(
-            "INSERT INTO email_domains (id, tenant_id, domain, selector, public_key, sealed_key, \
-             status, created_at) VALUES (?, ?, ?, ?, ?, ?, 'pending', ?)",
+            "INSERT INTO email_domains (id, tenant_id, domain, zone, selector, public_key, \
+             sealed_key, status, survey, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)",
         )
         .bind(domain.id.to_string())
         .bind(domain.tenant_id.to_string())
         .bind(&domain.domain)
+        .bind(&domain.zone)
         .bind(&domain.selector)
         .bind(&domain.public_key)
         .bind(&domain.sealed_key)
+        .bind(domain.survey.as_ref().map(json).transpose()?)
         .bind(clock::format(domain.created_at))
         .execute(&mut *tx)
         .await
@@ -441,6 +462,7 @@ impl EmailStore for SqliteStore {
         &self,
         id: Uuid,
         check: &serde_json::Value,
+        survey: &serde_json::Value,
         verified: bool,
         at: OffsetDateTime,
         audit: AuditEntry,
@@ -448,10 +470,11 @@ impl EmailStore for SqliteStore {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let at = clock::format(at);
         let result = sqlx::query(
-            "UPDATE email_domains SET last_check = ?, checked_at = ?, status = ?, \
+            "UPDATE email_domains SET last_check = ?, survey = ?, checked_at = ?, status = ?, \
              verified_at = CASE WHEN ? THEN COALESCE(verified_at, ?) ELSE NULL END WHERE id = ?",
         )
         .bind(json(check)?)
+        .bind(json(survey)?)
         .bind(&at)
         .bind(if verified { "verified" } else { "pending" })
         .bind(verified)

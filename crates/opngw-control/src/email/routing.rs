@@ -224,10 +224,17 @@ impl Routing {
 
 // ------------------------------------------------------------------------------- DNS plan
 
-/// The routing records of `domain`: MX at the apex for every host of `[email.routing] mx` and, when
-/// the operator runs no bounce host, the same at the return-path subdomain (SRS bounces).
+/// The routing records of a domain: MX at `address` (where mail arrives: the sending domain itself
+/// or a subdomain of it) for every host of `[email.routing] mx` and, when the operator runs no
+/// bounce host, the same at the return-path subdomain of the sending domain `sending` (SRS
+/// bounces).
 #[must_use]
-pub fn plan(config: &RoutingConfig, email: &Email, domain: &str) -> Vec<PlannedRecord> {
+pub fn plan(
+    config: &RoutingConfig,
+    email: &Email,
+    address: &str,
+    sending: &str,
+) -> Vec<PlannedRecord> {
     let settings = email.settings();
     let mut records = Vec::new();
     let mut add = |purpose, name: &str, required| {
@@ -241,18 +248,39 @@ pub fn plan(config: &RoutingConfig, email: &Email, domain: &str) -> Vec<PlannedR
                 required,
                 status: RecordStatus::Unchecked,
                 detail: None,
+                managed_id: None,
             });
         }
     };
-    add(Purpose::RoutingMx, domain, false);
+    add(Purpose::RoutingMx, address, false);
     if settings.bounce_mx.is_none() {
         add(
             Purpose::RoutingBounceMx,
-            &super::plan::return_path(&settings, domain),
+            &super::plan::return_path(&settings, sending),
             false,
         );
     }
     records
+}
+
+/// The MX hosts at `name` that are not the edges' (`[email.routing] mx`): another provider
+/// receives mail there.
+///
+/// # Errors
+///
+/// Returns why the lookup failed.
+pub async fn foreign_mx(
+    lookup: &dyn MxLookup,
+    config: &RoutingConfig,
+    name: &str,
+) -> Result<Vec<String>, String> {
+    Ok(lookup
+        .mx(name)
+        .await?
+        .into_iter()
+        .map(|(_, host)| host)
+        .filter(|host| !config.mx.contains(host))
+        .collect())
 }
 
 /// Looks up the MX records of the plan: `ok` when every planned host is there, `conflict` when
@@ -515,7 +543,7 @@ async fn resolve(email: &Email, routing: &Routing, recipient: &str) -> Result<Re
     let prefix = format!("{}.", email.config.return_path);
     if let Some(base) = domain.strip_prefix(&prefix)
         && let Some(routed) = store
-            .routing_domain_by_name(base)
+            .routing_domain_by_sending(base)
             .await
             .map_err(|e| e.to_string())?
             .filter(|d| d.enabled)
@@ -886,7 +914,7 @@ async fn forward(
                 message,
                 permanent: false,
             })?;
-        let bounce = super::plan::return_path(&email.settings(), &domain.domain);
+        let bounce = super::plan::return_path(&email.settings(), domain.sending_domain());
         srs_encode(key, mail_from, &bounce, today()).unwrap_or_default()
     };
     email.relay(&sender, destinations, raw).await
@@ -1335,7 +1363,9 @@ async fn send_reply(
         state,
         email,
         routed.tenant_id,
-        (id, recipient, domain),
+        // Signed with the sending domain's key (`d=` the zone's domain, aligned under relaxed
+        // DKIM alignment when the address is on a routing subdomain).
+        (id, recipient, routed.sending_domain()),
         &[message.mail_from.to_ascii_lowercase()],
         &content,
     )
@@ -1497,7 +1527,10 @@ pub async fn send_verification(
         .map_err(|e| e.to_string())?;
     let mut sender = None;
     for d in domains {
-        if let Ok(Some(found)) = email.store.email_domain(d.tenant_id, &d.domain).await
+        if let Ok(Some(found)) = email
+            .store
+            .email_domain(d.tenant_id, d.sending_domain())
+            .await
             && found.verified
         {
             sender = Some(found.domain);

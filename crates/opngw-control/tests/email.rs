@@ -476,7 +476,10 @@ async fn domains_are_verified_before_they_send() {
     )
     .await;
     assert_eq!(checked["status"], "verified", "{checked}");
-    assert_eq!(checked["records"][3]["status"], "exists");
+    // The domain's own DMARC record now applies: kept, and no longer proposed.
+    assert_eq!(checked["records"].as_array().unwrap().len(), 3, "{checked}");
+    assert_eq!(checked["dmarc"]["policy"], "quarantine");
+    assert_eq!(checked["dmarc"]["passes"], true);
     assert!(checked["verified_at"].is_string());
 
     // The check is kept with the domain.
@@ -1000,4 +1003,370 @@ async fn person(h: &Harness, email: &str, role: TenantRole) -> (Uuid, String) {
         .await
         .unwrap();
     (u.id, session(&h.store, u.id, Surface::Tenant).await)
+}
+
+/// The DNS of a zone that receives and sends its mail through Microsoft 365, has a Google site
+/// verification, and lets Cloudflare send for it on its own `cf-bounce` subdomain (an anonymised
+/// copy of a real zone).
+fn microsoft_365_zone(dns: &StaticDns) {
+    dns.set(
+        "mx:contoso.example",
+        &["0 contoso-example.mail.protection.outlook.com"],
+    );
+    dns.set(
+        "contoso.example",
+        &[
+            "v=spf1 include:spf.protection.outlook.com -all",
+            "MS=ms12345678",
+            "google-site-verification=Zk3xample",
+        ],
+    );
+    dns.set("_dmarc.contoso.example", &["v=DMARC1; p=reject;"]);
+    for (name, target) in [
+        ("autodiscover", "autodiscover.outlook.com"),
+        (
+            "enterpriseenrollment",
+            "enterpriseenrollment-s.manage.microsoft.com",
+        ),
+        (
+            "enterpriseregistration",
+            "enterpriseregistration.windows.net",
+        ),
+        (
+            "selector1._domainkey",
+            "selector1-contoso-example._domainkey.contoso.onmicrosoft.com",
+        ),
+        (
+            "selector2._domainkey",
+            "selector2-contoso-example._domainkey.contoso.onmicrosoft.com",
+        ),
+    ] {
+        dns.set(&format!("cname:{name}.contoso.example"), &[target]);
+    }
+    // A resolver follows the CNAME for TXT; the survey reports the CNAME only.
+    dns.set(
+        "selector1._domainkey.contoso.example",
+        &["v=DKIM1; k=rsa; p=MSKEY1"],
+    );
+    dns.set(
+        "mx:cf-bounce.contoso.example",
+        &[
+            "10 route1.mx.cloudflare.net",
+            "20 route2.mx.cloudflare.net",
+            "30 route3.mx.cloudflare.net",
+        ],
+    );
+    dns.set(
+        "cf-bounce.contoso.example",
+        &["v=spf1 include:_spf.mx.cloudflare.net ~all"],
+    );
+    dns.set(
+        "cf-bounce._domainkey.contoso.example",
+        &["v=DKIM1; k=rsa; p=CFKEY"],
+    );
+}
+
+/// Publishes the TXT records opngw planned (as a tenant would) and nothing else.
+fn publish(dns: &StaticDns, domain: &Value) {
+    for record in domain["records"].as_array().unwrap() {
+        if record["type"] == "TXT" {
+            dns.set(
+                record["name"].as_str().unwrap(),
+                &[record["value"].as_str().unwrap()],
+            );
+        }
+    }
+}
+
+fn existing(domain: &Value) -> Vec<(String, String, String, String)> {
+    domain["existing"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| {
+            (
+                r["type"].as_str().unwrap().to_owned(),
+                r["name"].as_str().unwrap().to_owned(),
+                r["role"].as_str().unwrap().to_owned(),
+                r["provider"].as_str().unwrap_or("-").to_owned(),
+            )
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn sending_alongside_microsoft_365_touches_nothing_of_it() {
+    let recorder = Arc::new(RawRecorder::default());
+    let h = harness(Some((config(60, 100), recorder.clone()))).await;
+    let t = h.tenant;
+    let owner = Auth::Session(&h.owner);
+    microsoft_365_zone(&h.dns);
+    let foreign_names = [
+        "contoso.example",
+        "_dmarc.contoso.example",
+        "autodiscover.contoso.example",
+        "enterpriseenrollment.contoso.example",
+        "enterpriseregistration.contoso.example",
+        "selector1._domainkey.contoso.example",
+        "selector2._domainkey.contoso.example",
+        "cf-bounce.contoso.example",
+        "cf-bounce._domainkey.contoso.example",
+    ];
+
+    // The zone itself, no subdomain: the default.
+    let (status, domain) = call(
+        &h,
+        "POST",
+        &format!("/api/v1/tenants/{t}/email/domains"),
+        &owner,
+        Some(json!({ "zone": "Contoso.example", "subdomain": "" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{domain}");
+    assert_eq!(
+        (&domain["domain"], &domain["zone"], &domain["subdomain"]),
+        (
+            &json!("contoso.example"),
+            &json!("contoso.example"),
+            &json!("")
+        )
+    );
+    // Only names opngw owns: its DKIM selector and its return path. No DMARC: one exists.
+    let selector = domain["selector"].as_str().unwrap();
+    let planned: Vec<(&str, &str)> = domain["records"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| (r["purpose"].as_str().unwrap(), r["name"].as_str().unwrap()))
+        .collect();
+    let dkim = format!("{selector}._domainkey.contoso.example");
+    assert_eq!(
+        planned,
+        [
+            ("dkim", dkim.as_str()),
+            ("return_path_spf", "opngw-bounce.contoso.example"),
+            ("return_path_mx", "opngw-bounce.contoso.example"),
+        ]
+    );
+    assert!(
+        planned
+            .iter()
+            .all(|(_, name)| !foreign_names.contains(name))
+    );
+    // What is there is recognised and kept.
+    let found = existing(&domain);
+    let has = |kind: &str, name: &str, role: &str, provider: &str| {
+        assert!(
+            found.contains(&(kind.into(), name.into(), role.into(), provider.into())),
+            "{kind} {name} {role} {provider} in {found:#?}"
+        );
+    };
+    has("MX", "contoso.example", "inbound_mx", "microsoft_365");
+    has("TXT", "contoso.example", "spf", "microsoft_365");
+    has("TXT", "contoso.example", "verification", "microsoft_365");
+    has("TXT", "contoso.example", "verification", "google_workspace");
+    has("TXT", "_dmarc.contoso.example", "dmarc", "-");
+    has(
+        "CNAME",
+        "autodiscover.contoso.example",
+        "autodiscover",
+        "microsoft_365",
+    );
+    has(
+        "CNAME",
+        "enterpriseenrollment.contoso.example",
+        "device_management",
+        "microsoft_365",
+    );
+    has(
+        "CNAME",
+        "enterpriseregistration.contoso.example",
+        "device_management",
+        "microsoft_365",
+    );
+    has(
+        "CNAME",
+        "selector1._domainkey.contoso.example",
+        "dkim",
+        "microsoft_365",
+    );
+    has(
+        "CNAME",
+        "selector2._domainkey.contoso.example",
+        "dkim",
+        "microsoft_365",
+    );
+    has(
+        "MX",
+        "cf-bounce.contoso.example",
+        "sending_subdomain",
+        "cloudflare",
+    );
+    has(
+        "TXT",
+        "cf-bounce.contoso.example",
+        "sending_subdomain",
+        "cloudflare",
+    );
+    has(
+        "TXT",
+        "cf-bounce._domainkey.contoso.example",
+        "dkim",
+        "cloudflare",
+    );
+    assert_eq!(found.len(), 15, "{found:#?}");
+    // DMARC p=reject: mail from opngw passes it through DKIM (relaxed alignment).
+    let dmarc = &domain["dmarc"];
+    assert_eq!(dmarc["policy"], "reject");
+    assert_eq!(dmarc["inherited"], false);
+    assert_eq!(
+        (&dmarc["adkim"], &dmarc["aspf"]),
+        (&json!("r"), &json!("r"))
+    );
+    assert_eq!(dmarc["dkim_aligned"], true);
+    assert_eq!(dmarc["passes"], true);
+    assert!(dmarc["detail"].as_str().unwrap().contains("through DKIM"));
+
+    // Publish only opngw's records; verification passes and nothing foreign is flagged.
+    publish(&h.dns, &domain);
+    let (status, verified) = call(
+        &h,
+        "POST",
+        &format!("/api/v1/tenants/{t}/email/domains/contoso.example/verify"),
+        &owner,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{verified}");
+    assert_eq!(verified["status"], "verified", "{verified}");
+    for record in verified["records"].as_array().unwrap() {
+        assert!(
+            record["status"] == "ok" || record["status"] == "skipped",
+            "{record}"
+        );
+    }
+    assert_eq!(
+        existing(&verified),
+        found,
+        "the survey still sees the same records"
+    );
+
+    // Mail goes out signed for the domain, with the envelope sender on opngw's return path.
+    let (status, key) = call(
+        &h,
+        "POST",
+        &format!("/api/v1/tenants/{t}/email/keys"),
+        &owner,
+        Some(json!({ "name": "app", "allowed_from": ["contoso.example"] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{key}");
+    let (status, sent) = call(
+        &h,
+        "POST",
+        &format!("/api/v1/tenants/{t}/email/messages"),
+        &Auth::Bearer(key["secret"].as_str().unwrap()),
+        Some(message("noreply@contoso.example")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{sent}");
+    assert_eq!(h.email.as_ref().unwrap().deliver_due().await, 1);
+    let mail = recorder.take().remove(0);
+    assert!(
+        mail.from.ends_with("@opngw-bounce.contoso.example"),
+        "{}",
+        mail.from
+    );
+    let raw = String::from_utf8(mail.data).unwrap();
+    assert!(raw.contains("d=contoso.example;"), "{raw}");
+    assert!(raw.contains(&format!("s={selector};")), "{raw}");
+}
+
+#[tokio::test]
+async fn sending_from_a_subdomain_keeps_every_record_below_it() {
+    let h = harness(Some((config(60, 100), Arc::new(RawRecorder::default())))).await;
+    let t = h.tenant;
+    let owner = Auth::Session(&h.owner);
+    microsoft_365_zone(&h.dns);
+
+    let (status, domain) = call(
+        &h,
+        "POST",
+        &format!("/api/v1/tenants/{t}/email/domains"),
+        &owner,
+        Some(json!({ "zone": "contoso.example", "subdomain": "Mail" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{domain}");
+    assert_eq!(domain["domain"], "mail.contoso.example");
+    assert_eq!(domain["zone"], "contoso.example");
+    assert_eq!(domain["subdomain"], "mail");
+    assert_eq!(domain["return_path"], "opngw-bounce.mail.contoso.example");
+    for record in domain["records"].as_array().unwrap() {
+        assert!(
+            record["name"]
+                .as_str()
+                .unwrap()
+                .ends_with(".mail.contoso.example"),
+            "{record}"
+        );
+        assert_ne!(record["purpose"], "dmarc", "the zone's policy applies");
+    }
+    // The zone's DMARC policy applies to the subdomain (no `sp`: `p`).
+    assert_eq!(domain["dmarc"]["name"], "_dmarc.contoso.example");
+    assert_eq!(domain["dmarc"]["inherited"], true);
+    assert_eq!(domain["dmarc"]["policy"], "reject");
+    assert_eq!(domain["dmarc"]["passes"], true);
+    // The zone's Microsoft 365 records are still listed as kept.
+    assert!(
+        existing(&domain)
+            .iter()
+            .any(|r| r.0 == "MX" && r.3 == "microsoft_365")
+    );
+
+    publish(&h.dns, &domain);
+    let (_, verified) = call(
+        &h,
+        "POST",
+        &format!("/api/v1/tenants/{t}/email/domains/mail.contoso.example/verify"),
+        &owner,
+        None,
+    )
+    .await;
+    assert_eq!(verified["status"], "verified", "{verified}");
+
+    // A subdomain on the return path's label, or a bad combination of fields, is refused.
+    for body in [
+        json!({ "zone": "contoso.example", "subdomain": "opngw-bounce" }),
+        json!({ "zone": "contoso.example", "domain": "contoso.example" }),
+        json!({ "subdomain": "mail" }),
+        json!({ "zone": "contoso.example", "subdomain": "_dmarc" }),
+    ] {
+        let (status, _) = call(
+            &h,
+            "POST",
+            &format!("/api/v1/tenants/{t}/email/domains"),
+            &owner,
+            Some(body.clone()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    }
+    // A zone without DMARC gets one proposed (at the domain, not the zone).
+    let (_, plain) = call(
+        &h,
+        "POST",
+        &format!("/api/v1/tenants/{t}/email/domains"),
+        &owner,
+        Some(json!({ "zone": "fabrikam.example", "subdomain": "news" })),
+    )
+    .await;
+    assert!(plain["dmarc"].is_null());
+    assert!(
+        plain["records"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["purpose"] == "dmarc" && r["name"] == "_dmarc.news.fabrikam.example")
+    );
 }

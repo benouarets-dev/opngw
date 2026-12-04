@@ -13,11 +13,18 @@ use crate::clock;
 
 /// Routing of a sending domain.
 #[derive(Debug, Clone)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct RoutingDomain {
     /// The sending domain's id.
     pub domain_id: Uuid,
     pub tenant_id: Uuid,
+    /// Where mail arrives: the sending domain or, with [`RoutingDomain::subdomain`], a subdomain
+    /// of it (`mail.example.com`). Rules and addresses live here.
     pub domain: String,
+    /// Labels in front of the sending domain (`mail`); empty for the sending domain itself.
+    pub subdomain: String,
+    /// The tenant chose to receive at a name whose MX records pointed at another provider.
+    pub takeover_apex: bool,
     pub enabled: bool,
     /// `user+tag@` matches the rule of `user@`.
     pub subaddressing: bool,
@@ -28,6 +35,21 @@ pub struct RoutingDomain {
     pub checked_at: Option<OffsetDateTime>,
     pub created_at: OffsetDateTime,
     pub updated_at: OffsetDateTime,
+}
+
+impl RoutingDomain {
+    /// The sending domain (ADR-0108) whose keys and return path routing uses.
+    #[must_use]
+    pub fn sending_domain(&self) -> &str {
+        if self.subdomain.is_empty() {
+            &self.domain
+        } else {
+            self.domain
+                .strip_prefix(&self.subdomain)
+                .and_then(|rest| rest.strip_prefix('.'))
+                .unwrap_or(&self.domain)
+        }
+    }
 }
 
 /// Which recipients a rule takes.
@@ -143,13 +165,19 @@ pub trait EmailRoutingStore: Send + Sync + std::fmt::Debug {
         offset: i64,
         limit: i64,
     ) -> StoreResult<(Vec<RoutingDomain>, i64)>;
+    /// The tenant's routing domain by the name where mail arrives or by its sending domain.
     async fn routing_domain(
         &self,
         tenant: Uuid,
         domain: &str,
     ) -> StoreResult<Option<RoutingDomain>>;
-    /// The routing of a domain, whatever the tenant (inbound mail).
+    /// The routing of a sending domain (by its id).
+    async fn routing_domain_of(&self, domain_id: Uuid) -> StoreResult<Option<RoutingDomain>>;
+    /// The routing of the name where mail arrives, whatever the tenant (inbound mail).
     async fn routing_domain_by_name(&self, domain: &str) -> StoreResult<Option<RoutingDomain>>;
+    /// An enabled routing whose sending domain is `domain`, whatever the tenant (bounces to the
+    /// sending domain's return path).
+    async fn routing_domain_by_sending(&self, domain: &str) -> StoreResult<Option<RoutingDomain>>;
     /// Creates or changes the routing of a domain. `Conflict` if another tenant routes it.
     async fn put_routing_domain(
         &self,
@@ -253,10 +281,13 @@ pub trait EmailRoutingStore: Send + Sync + std::fmt::Debug {
 }
 
 #[derive(FromRow)]
+#[allow(clippy::struct_excessive_bools)]
 struct DomainRow {
     domain_id: String,
     tenant_id: String,
     domain: String,
+    subdomain: String,
+    takeover_apex: bool,
     enabled: bool,
     subaddressing: bool,
     mx_ok: bool,
@@ -272,6 +303,8 @@ impl DomainRow {
             domain_id: uuid(&self.domain_id)?,
             tenant_id: uuid(&self.tenant_id)?,
             domain: self.domain,
+            subdomain: self.subdomain,
+            takeover_apex: self.takeover_apex,
             enabled: self.enabled,
             subaddressing: self.subaddressing,
             mx_ok: self.mx_ok,
@@ -287,8 +320,8 @@ impl DomainRow {
     }
 }
 
-const DOMAIN_COLUMNS: &str = "domain_id, tenant_id, domain, enabled, subaddressing, mx_ok, \
-     last_check, checked_at, created_at, updated_at";
+const DOMAIN_COLUMNS: &str = "domain_id, tenant_id, domain, subdomain, takeover_apex, enabled, \
+     subaddressing, mx_ok, last_check, checked_at, created_at, updated_at";
 
 #[derive(FromRow)]
 struct RuleRow {
@@ -491,9 +524,34 @@ impl EmailRoutingStore for SqliteStore {
         domain: &str,
     ) -> StoreResult<Option<RoutingDomain>> {
         let row: Option<DomainRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-            "SELECT {DOMAIN_COLUMNS} FROM email_routing_domains WHERE tenant_id = ? AND domain = ?"
+            "SELECT {DOMAIN_COLUMNS} FROM email_routing_domains WHERE tenant_id = ?1 \
+             AND (domain = ?2 OR (subdomain <> '' AND domain = subdomain || '.' || ?2)) \
+             ORDER BY domain = ?2 DESC LIMIT 1"
         )))
         .bind(tenant.to_string())
+        .bind(domain)
+        .fetch_optional(&self.pool)
+        .await?;
+        row.map(DomainRow::into_domain).transpose()
+    }
+
+    async fn routing_domain_of(&self, domain_id: Uuid) -> StoreResult<Option<RoutingDomain>> {
+        let row: Option<DomainRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "SELECT {DOMAIN_COLUMNS} FROM email_routing_domains WHERE domain_id = ?"
+        )))
+        .bind(domain_id.to_string())
+        .fetch_optional(&self.pool)
+        .await?;
+        row.map(DomainRow::into_domain).transpose()
+    }
+
+    async fn routing_domain_by_sending(&self, domain: &str) -> StoreResult<Option<RoutingDomain>> {
+        let row: Option<DomainRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "SELECT {DOMAIN_COLUMNS} FROM email_routing_domains WHERE enabled = 1 \
+             AND ((subdomain = '' AND domain = ?1) \
+             OR (subdomain <> '' AND domain = subdomain || '.' || ?1)) \
+             ORDER BY created_at LIMIT 1"
+        )))
         .bind(domain)
         .fetch_optional(&self.pool)
         .await?;
@@ -525,16 +583,25 @@ impl EmailRoutingStore for SqliteStore {
             return Err(StoreError::Conflict);
         }
         sqlx::query(
-            "INSERT INTO email_routing_domains (domain_id, tenant_id, domain, enabled, \
-             subaddressing, mx_ok, created_at, updated_at) VALUES (?, ?, ?, ?, ?, 0, ?, ?) \
-             ON CONFLICT (domain_id) DO UPDATE SET enabled = excluded.enabled, \
-             subaddressing = excluded.subaddressing, updated_at = excluded.updated_at",
+            "INSERT INTO email_routing_domains (domain_id, tenant_id, domain, subdomain, \
+             takeover_apex, enabled, subaddressing, mx_ok, last_check, checked_at, created_at, \
+             updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
+             ON CONFLICT (domain_id) DO UPDATE SET domain = excluded.domain, \
+             subdomain = excluded.subdomain, takeover_apex = excluded.takeover_apex, \
+             enabled = excluded.enabled, subaddressing = excluded.subaddressing, \
+             mx_ok = excluded.mx_ok, last_check = excluded.last_check, \
+             checked_at = excluded.checked_at, updated_at = excluded.updated_at",
         )
         .bind(domain.domain_id.to_string())
         .bind(domain.tenant_id.to_string())
         .bind(&domain.domain)
+        .bind(&domain.subdomain)
+        .bind(domain.takeover_apex)
         .bind(domain.enabled)
         .bind(domain.subaddressing)
+        .bind(domain.mx_ok)
+        .bind(domain.last_check.as_ref().map(json).transpose()?)
+        .bind(domain.checked_at.map(clock::format))
         .bind(clock::format(domain.created_at))
         .bind(clock::format(domain.updated_at))
         .execute(&mut *tx)

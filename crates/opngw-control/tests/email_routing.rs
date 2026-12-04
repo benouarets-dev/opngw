@@ -400,10 +400,7 @@ async fn destination(h: &Harness, address: &str) -> String {
         .find(|m| m.to == vec![address.to_ascii_lowercase()])
         .unwrap();
     let raw = String::from_utf8(mail.data.clone()).unwrap();
-    assert!(
-        raw.contains("From: opngw <opngw-verify@example.com>"),
-        "{raw}"
-    );
+    assert!(raw.contains("From: opngw <opngw-verify@"), "{raw}");
     assert!(raw.contains("DKIM-Signature:"), "signed like any sent mail");
     let text = mail_parser::MessageParser::default()
         .parse(&mail.data)
@@ -1361,4 +1358,199 @@ async fn the_mail_service_wants_an_edge_token() {
         .insert("authorization", "Bearer nope".parse().unwrap());
     let status = service.recipient(request).await.unwrap_err();
     assert_eq!(status.code(), tonic::Code::Unauthenticated);
+}
+
+/// A zone whose mail Microsoft 365 receives (an anonymised copy of a real zone).
+fn microsoft_365_zone(dns: &StaticDns) {
+    dns.set(
+        "mx:contoso.example",
+        &["0 contoso-example.mail.protection.outlook.com"],
+    );
+    dns.set(
+        "contoso.example",
+        &[
+            "v=spf1 include:spf.protection.outlook.com -all",
+            "MS=ms12345678",
+        ],
+    );
+    dns.set("_dmarc.contoso.example", &["v=DMARC1; p=reject;"]);
+    dns.set(
+        "cname:autodiscover.contoso.example",
+        &["autodiscover.outlook.com"],
+    );
+    dns.set(
+        "mx:cf-bounce.contoso.example",
+        &["10 route1.mx.cloudflare.net"],
+    );
+}
+
+#[tokio::test]
+async fn routing_next_to_another_provider_uses_a_subdomain() {
+    let h = harness().await;
+    let t = h.tenant;
+    microsoft_365_zone(&h.dns);
+    // `mail` is in use already; the suggestion skips it.
+    h.dns.set("mail.contoso.example", &["v=spf1 -all"]);
+    verified_domain(&h, "contoso.example").await;
+    let path = format!("/api/v1/tenants/{t}/email/routing/domains/contoso.example");
+
+    let (status, view) = call(&h, "GET", &path, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        view["foreign_mx"],
+        json!(["contoso-example.mail.protection.outlook.com"])
+    );
+    assert_eq!(view["suggested_subdomain"], "in");
+    assert_eq!(view["address_domain"], "contoso.example");
+
+    // The apex receives through Microsoft 365: routing there needs the explicit opt-in.
+    let (status, refused) = call(&h, "PUT", &path, Some(json!({ "enabled": true }))).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+    assert_eq!(refused["error"], "foreign_mx");
+    assert!(
+        refused["message"]
+            .as_str()
+            .unwrap()
+            .contains("in.contoso.example"),
+        "{refused}"
+    );
+
+    // On a subdomain: MX records only there (and the bounce MX on opngw's return path).
+    let (status, routed) = call(
+        &h,
+        "PUT",
+        &path,
+        Some(json!({ "enabled": true, "subdomain": "in" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{routed}");
+    assert_eq!(routed["address_domain"], "in.contoso.example");
+    assert_eq!(routed["subdomain"], "in");
+    assert_eq!(routed["takeover_apex"], false);
+    assert!(routed["warning"].is_null());
+    let records: Vec<(&str, &str)> = routed["records"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| (r["purpose"].as_str().unwrap(), r["name"].as_str().unwrap()))
+        .collect();
+    assert_eq!(
+        records,
+        [
+            ("routing_mx", "in.contoso.example"),
+            ("routing_bounce_mx", "opngw-bounce.contoso.example"),
+        ]
+    );
+    // The sending domain's plan shows the same records, and never one at the apex.
+    let (_, sending) = call(
+        &h,
+        "GET",
+        &format!("/api/v1/tenants/{t}/email/domains/contoso.example"),
+        None,
+    )
+    .await;
+    assert!(
+        sending["records"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|r| r["name"] != "contoso.example"),
+        "{sending}"
+    );
+
+    // Rules live at the subdomain; either name finds the routing domain.
+    let rules = format!("/api/v1/tenants/{t}/email/routing/rules");
+    let token = destination(&h, "me@inbox.example").await;
+    let (status, _) = request(
+        &h,
+        "POST",
+        "/api/v1/email/destinations/confirm",
+        None,
+        Some(json!({ "token": token })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, rule) = call(&h, "POST", &rules, Some(json!({ "domain": "in.contoso.example", "match": "address", "local_part": "info", "action": "forward", "destinations": ["me@inbox.example"] }))).await;
+    assert_eq!(status, StatusCode::CREATED, "{rule}");
+    assert_eq!(rule["address"], "info@in.contoso.example");
+    let (status, rule) = call(
+        &h,
+        "POST",
+        &rules,
+        Some(json!({ "domain": "contoso.example", "match": "catch_all", "action": "drop" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{rule}");
+    assert_eq!(rule["domain"], "in.contoso.example");
+
+    // Mail for the subdomain is routed; the apex stays Microsoft 365's.
+    assert_eq!(ask(&h, "info@in.contoso.example").await.0, 250);
+    assert_eq!(ask(&h, "info@contoso.example").await.0, 550);
+    let outcome = routing::deliver(
+        &h.state,
+        inbound(
+            "alice@sender.example",
+            &["info@in.contoso.example"],
+            RAW,
+            pass(),
+        ),
+    )
+    .await;
+    assert_eq!(codes(&outcome), vec![250]);
+    let sent = h.relay.take();
+    let (local, bounce) = sent[0].from.rsplit_once('@').unwrap();
+    assert!(local.starts_with("SRS0="), "{local}");
+    assert_eq!(
+        bounce, "opngw-bounce.contoso.example",
+        "the sending domain's return path"
+    );
+    // Bounces to that address find the routing domain through its sending domain.
+    let srs = sent[0].from.clone();
+    assert_eq!(ask(&h, &srs).await.0, 250);
+
+    // The MX check of the subdomain.
+    h.dns.set("mx:in.contoso.example", &[&format!("10 {MX}")]);
+    let (_, checked) = call(&h, "POST", &format!("{path}/verify"), None).await;
+    assert_eq!(checked["status"], "active", "{checked}");
+
+    // Taking the apex over is possible, explicitly, with a warning.
+    let (status, apex) = call(
+        &h,
+        "PUT",
+        &path,
+        Some(json!({ "enabled": true, "subdomain": "", "takeover_apex": true })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{apex}");
+    assert_eq!(apex["address_domain"], "contoso.example");
+    assert_eq!(apex["takeover_apex"], true);
+    assert_eq!(apex["status"], "pending", "a new name is checked again");
+    assert!(
+        apex["warning"]
+            .as_str()
+            .unwrap()
+            .contains("mail.protection.outlook.com"),
+        "{apex}"
+    );
+    assert_eq!(apex["records"][0]["name"], "contoso.example");
+    // A later change without the flag keeps the choice; moving away drops it.
+    let (_, kept) = call(&h, "PUT", &path, Some(json!({ "enabled": true }))).await;
+    assert_eq!(kept["takeover_apex"], true, "{kept}");
+    let (_, moved) = call(
+        &h,
+        "PUT",
+        &path,
+        Some(json!({ "enabled": true, "subdomain": "in" })),
+    )
+    .await;
+    assert_eq!(moved["takeover_apex"], false, "{moved}");
+    // The return path is not a routing subdomain.
+    let (status, _) = call(
+        &h,
+        "PUT",
+        &path,
+        Some(json!({ "enabled": true, "subdomain": "opngw-bounce" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
 }
