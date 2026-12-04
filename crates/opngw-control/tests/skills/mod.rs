@@ -344,9 +344,10 @@ fn skills_starters_are_mit() {
                 continue;
             }
             let text = std::fs::read_to_string(&path).unwrap();
-            // JSON and checksums have no comments.
+            // JSON, checksums and generated lockfiles have no comments.
             let marked = text.contains("SPDX-License-Identifier: MIT\n")
                 || path.extension().is_some_and(|e| e == "json" || e == "sum")
+                || path.file_name().is_some_and(|n| n == "uv.lock" || n == "pnpm-lock.yaml")
                 || text.starts_with("MIT License\n");
             assert!(marked, "{}", path.display());
             checked += 1;
