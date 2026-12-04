@@ -11267,6 +11267,36 @@ async fn workflow_bindings_start_and_steer_instances_from_code() {
         (read["name"].as_str(), read["state"].as_str()),
         (Some("order-7"), Some("errored"))
     );
+    // A redeployment runs the workflow again although it had let go of the runner: its rollout
+    // must not wait for a workload the assignment leaves out.
+    let (status, second) = call(
+        app,
+        session,
+        "POST",
+        &format!("{base}/{id}/deployments?api-version=1"),
+        Some(json!({ "environment": "production" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{second}");
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let rollout = loop {
+        let assigned = runner.next().await;
+        if assigned.iter().any(|w| w.component == "checkout") {
+            break assigned;
+        }
+        runner.report(&assigned, "running").await;
+        assert!(Instant::now() < deadline, "the workflow was never assigned");
+    };
+    runner.report(&rollout, "running").await;
+    deployment_status(
+        &control,
+        &format!(
+            "{base}/{id}/deployments/{}?api-version=1",
+            second["id"].as_str().unwrap()
+        ),
+        "succeeded",
+    )
+    .await;
 }
 
 /// ADR-0090: queues deliver batches to their consumer through the runner's invocations, with

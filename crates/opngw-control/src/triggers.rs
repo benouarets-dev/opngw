@@ -75,11 +75,30 @@ pub async fn tick(state: &Arc<AppState>) -> Result<(), String> {
         .live_app_deployments()
         .await
         .map_err(|e| e.to_string())?;
-    let active: std::collections::BTreeSet<(uuid::Uuid, String)> = state
+    let rolling = state
         .hosting
         .active_app_deployments()
         .await
-        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())?;
+    // A rollout runs every component, also the workflows a live version had let go of: their
+    // demand rows would keep them out of the runner's assignment and the rollout would wait
+    // for them forever.
+    for d in &rolling {
+        if state
+            .runners
+            .set_on_demand((d.application_id, &d.environment, d.node_id), &[])
+            .await
+            .map_err(|e| e.to_string())?
+        {
+            state
+                .runners
+                .bump_assignment(d.node_id)
+                .await
+                .map_err(|e| e.to_string())?;
+            state.runner_hub.notify();
+        }
+    }
+    let active: std::collections::BTreeSet<(uuid::Uuid, String)> = rolling
         .into_iter()
         .map(|d| (d.application_id, d.environment))
         .collect();
