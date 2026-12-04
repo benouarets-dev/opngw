@@ -106,12 +106,24 @@ struct Reply {
     next: Next,
 }
 
-fn workflow_settings<'a>(manifest: &'a Manifest, name: &str) -> Option<&'a Workflow> {
-    manifest
+/// Longest call of a workflow without a `workflow:` block (the manifest's default, 15 minutes).
+const DEFAULT_TIMEOUT_SECONDS: u64 = 900;
+
+/// The settings of a deployed workflow component; the defaults when it has no `workflow:` block
+/// (a workflow started by cron or a workflow binding needs none).
+fn workflow_settings(manifest: &Manifest, name: &str) -> Option<Workflow> {
+    let component = manifest
         .components
         .iter()
-        .find(|c| c.name == name && c.kind == ComponentKind::Workflow)
-        .and_then(|c| c.workflow.as_ref())
+        .find(|c| c.name == name && c.kind == ComponentKind::Workflow)?;
+    Some(component.workflow.clone().unwrap_or_else(|| Workflow {
+        entry: String::new(),
+        schedules: Vec::new(),
+        events: Vec::new(),
+        api: false,
+        retries: opngw_core::manifest::DEFAULT_WORKFLOW_RETRIES,
+        timeout_seconds: DEFAULT_TIMEOUT_SECONDS,
+    }))
 }
 
 /// Longest id code may give an instance (Cloudflare's limit).
@@ -277,7 +289,7 @@ pub async fn tick(state: &Arc<AppState>) -> Result<(), String> {
         let Ok(manifest) = opngw_core::manifest::parse(&d.manifest) else {
             continue;
         };
-        let Some(settings) = workflow_settings(&manifest, &instance.workflow).cloned() else {
+        let Some(settings) = workflow_settings(&manifest, &instance.workflow) else {
             state
                 .runners
                 .update_instance(

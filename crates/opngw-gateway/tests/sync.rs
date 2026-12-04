@@ -10992,7 +10992,7 @@ async fn workflow_bindings_start_and_steer_instances_from_code() {
     let base = format!("/api/tenants/{}/applications", control.tenant);
     let image = |c: char| format!("ghcr.io/acme/x@sha256:{}", c.to_string().repeat(64));
     let manifest = format!(
-        "version: 1\nname: shop\ncomponents:\n  api:\n    kind: api\n    image: {}\n    port: 8080\n  checkout:\n    kind: workflow\n    image: {}\n    port: 8080\n    workflow: {{ retries: 1 }}\nresources:\n  flow: {{ kind: workflow, workflow: checkout }}\n",
+        "version: 1\nname: shop\ncomponents:\n  api:\n    kind: api\n    image: {}\n    port: 8080\n  checkout:\n    kind: workflow\n    image: {}\n    port: 8080\nresources:\n  flow: {{ kind: workflow, workflow: checkout }}\n",
         image('a'),
         image('d')
     );
