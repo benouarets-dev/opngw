@@ -266,6 +266,41 @@ resources:
 - Workflows of another application through a workflow binding; workerd's own Workflows engine
   (ADR-0087's engine in the control plane stays the one engine).
 
+### Verified on a real Docker host
+
+`scripts/e2e-devhost.sh` step `objects` (2026-12-04; the development Docker host of ADR-0083:
+Docker 29, x86_64, 2 CPUs, 2 GB; agent reporting 0.1.5; workerd 1.20261113.1): the isolate app
+`rooms` with a `Counter` namespace and a workflow binding `flow` to its workflow `checkout`
+(an isolate as well), behind the gateway with scale to zero (idle 1 m).
+
+- **Object host:** the environment got a workerd container of its own (group
+  `objects-<network>`) next to the tenant's host, with `<tenant>/<application>/<environment>` of the
+  `opngw_objects` volume mounted (created by the runner as user 65532, mode 0777 without
+  `CAP_CHOWN`; workerd writes as 65534).
+- **Storage and single instance:** two counters through the gateway counted 1, 2, 3 and 1 in
+  their SQLite storage; a request with an RPC call to an object took 4 ms (p50, ten requests).
+- **Alarms:** an alarm 2 s ahead fired after 2.1 s. An alarm set while awake and due after the
+  environment had gone to sleep fired 3 ms late in the warm object host, with the environment
+  `idle` and no request.
+- **A new version** (another variable of the isolate): the old object host stopped before the
+  new one started, the deployment succeeded and the counter went on at 4 from the storage.
+- **Workflow from code:** the isolate created `order-<n>` through `env.flow` (`queued`), a second
+  create with the same id threw `InstanceExistsError`; the engine ran `checkout` (an on-demand
+  isolate in the tenant's host) to `waiting`; `pause()` → `paused`, `resume()` → `waiting`;
+  `sendEvent({ type: "approved" })` → `complete` with the approver in the output 0.05 s later;
+  `get("nope")` threw `InstanceNotFoundError`; the management API showed the instance by its id
+  with the steps `reserve` and `approval`. The calls went isolate → bindings proxy socket →
+  gateway (SNI `flow.binding.opngw`) → the control plane's bindings API on `control:8447`.
+- **Memory** after the run (`docker stats`): the object host of `rooms` 16.9 MiB, the tenant's
+  host with its other isolates 18.3 MiB, the runner 15.6 MiB, the bindings proxy 6.8 MiB; the
+  whole run (all steps of the script, three cold starts per application) stayed green.
+- Found and fixed on the way: a redeployment of an environment with an on-demand workflow
+  hung in `rolling_out`, because the live version's demand rows kept the workflow out of the
+  runner's assignment (ADR-0087; active rollouts now clear them); a workflow without a
+  `workflow:` block (started by a binding or cron) failed with "the workflow is no longer
+  deployed" (it now gets the defaults); the runner image needed `/var/lib/opngw-objects` owned by
+  its user for the named volume to be writable.
+
 ## Consequences
 
 - Stateful code written for Durable Objects (SQLite storage, RPC, alarms, hibernating

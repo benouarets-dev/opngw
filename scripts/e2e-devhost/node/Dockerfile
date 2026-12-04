@@ -3,7 +3,7 @@
 # Dockerfile, without compiling on the Docker host. The agent image has no buildctl (no builds).
 FROM busybox:1.37 AS dirs
 RUN mkdir -p /dirs/var/lib/opngw /dirs/shared /dirs/var/lib/opngw-agent /dirs/var/lib/opngw-storage \
-      /dirs/var/lib/opngw-database /dirs/var/lib/opngw-bindings \
+      /dirs/var/lib/opngw-database /dirs/var/lib/opngw-bindings /dirs/var/lib/opngw-objects \
     && chown -R 65532:65532 /dirs
 
 FROM gcr.io/distroless/cc-debian12:nonroot AS base

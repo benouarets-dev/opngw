@@ -19,7 +19,11 @@
 #     proxy's socket, and sleeps and wakes like `hello` (timed E2E_RUNS times as well);
 #   - KV and queues (ADR-0090): `sdk` uses a KV namespace and a queue through the RPC; the isolate
 #     `jobs` uses env.config and env.jobs, consumes its queue, and is woken from sleep by messages
-#     sent through the management API (step kvq).
+#     sent through the management API (step kvq);
+#   - Durable Objects and workflows from code (ADR-0091): the isolate `rooms` keeps a counter per
+#     object in SQLite storage, sets alarms (one fires while the environment sleeps), keeps its
+#     storage across a redeployment of its object host, and starts, pauses, resumes and completes
+#     an instance of its workflow `checkout` through a workflow binding (step objects).
 #
 # Nothing is compiled on the Docker host: x86_64 Linux binaries are cross-compiled here with
 # cargo-zigbuild (brew install zig; cargo install cargo-zigbuild; rustup target add
@@ -33,7 +37,8 @@
 #   E2E_HOST=opngw-dev scripts/e2e-devhost.sh            # everything, then clean up
 #   E2E_HOST=opngw-dev E2E_KEEP=1 scripts/e2e-devhost.sh # leave the installation running
 #   E2E_HOST=opngw-dev scripts/e2e-devhost.sh down       # clean up a kept installation
-#   steps: build prepare images up test kvq coldstart down (default: all of them in this order);
+#   steps: build prepare images up test kvq objects coldstart down (default: all of them in this
+#   order);
 #   `reset` removes the installation but keeps the images (then `up test` again)
 #
 # Settings (environment):
@@ -225,6 +230,13 @@ step_kvq() {
   jq -e .ok "$results/kvq.json" >/dev/null || { compose logs --tail 80 runner control >&2; exit 1; }
 }
 
+step_objects() {
+  mkdir -p "$results"
+  say "Durable Objects and a workflow started from code: isolate rooms"
+  driver objects | tail -n 1 | tee "$results/objects.json"
+  jq -e .ok "$results/objects.json" >/dev/null || { compose logs --tail 80 runner control >&2; exit 1; }
+}
+
 step_coldstart() {
   mkdir -p "$results"
   local app
@@ -281,13 +293,13 @@ step_down() {
 
 steps=("$@")
 if [[ ${#steps[@]} -eq 0 ]]; then
-  steps=(build prepare images up test kvq coldstart)
+  steps=(build prepare images up test kvq objects coldstart)
   # A full run cleans up after itself, also when a step fails (E2E_KEEP=1 keeps everything).
   if [[ "${E2E_KEEP:-0}" != 1 ]]; then trap step_down EXIT; fi
 fi
 for s in "${steps[@]}"; do
   case "$s" in
-    build | prepare | images | up | test | kvq | coldstart | reset | down) "step_$s" ;;
+    build | prepare | images | up | test | kvq | objects | coldstart | reset | down) "step_$s" ;;
     *) echo "unknown step: $s" >&2; exit 1 ;;
   esac
 done

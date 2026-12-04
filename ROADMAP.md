@@ -33,7 +33,7 @@
 | [M22 – Managed DNS & Email Sending](#m22--managed-dns--email-sending) | ⚪ not started (0/13) |
 | [M23 – Bindings & runtime](#m23--bindings--runtime) | 🟡 in progress (8/12) |
 | [M24 – KV & Queues](#m24--kv--queues) | 🟡 in progress (2/4) |
-| [M25 – Durable Objects & Workflows](#m25--durable-objects--workflows) | 🟡 in progress (1/5) |
+| [M25 – Durable Objects & Workflows](#m25--durable-objects--workflows) | 🟡 in progress (2/5) |
 | [M26 – Email Routing](#m26--email-routing) | ⚪ not started (0/6) |
 | [M27 – Realtime & TURN](#m27--realtime--turn) | ⚪ not started (0/4) |
 | [M28 – Browser Run](#m28--browser-run) | ⚪ not started (0/3) |
@@ -828,10 +828,10 @@ through bindings, a common SDK and more load per node.
 
 ## M25 – Durable Objects & Workflows
 
-- [ ] Durable Objects (`kind: durable_object`): one instance per id with SQLite storage,
+- [x] Durable Objects (`kind: durable_object`): one instance per id with SQLite storage,
   run by workerd in an isolate host of their environment, the environment pinned to the runner
   that holds the objects, requests through the environment's Worker, WebSockets with hibernation,
-  alarms (ADR-0091)
+  alarms (ADR-0091; checked on a real Docker host with `scripts/e2e-devhost.sh`, step `objects`)
 - [ ] Backups of Durable Objects to the storage nodes, restore onto another runner (ADR-0091)
 - [x] Workflows from code: `kind: workflow` bindings with `create`, `get`, status, pause, resume,
   terminate, restart and events through the bindings proxy, in the TypeScript and Go SDKs

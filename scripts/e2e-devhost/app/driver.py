@@ -9,6 +9,10 @@
   driver.py isolate             `edge`: routed through the gateway, env.db and env.files
   driver.py kvq                 `jobs` (isolate, ADR-0090): env.config (KV) and env.jobs (queue);
                                 messages sent while it sleeps wake it and are consumed
+  driver.py objects             `rooms` (ADR-0091): a Durable Object counter with SQLite storage and
+                                alarms (also while the environment sleeps), kept across a
+                                redeployment; the workflow `checkout` started, steered and
+                                completed from the isolate through its workflow binding
   driver.py coldstart <app> <runs>  waits for the app to sleep, times the held request, repeats
 
 State (credential key, session) lives in E2E_STATE (a file in a volume the script removes).
@@ -256,6 +260,34 @@ def wait_deployment(state, app_id, deployment, limit=600):
     raise SystemExit(f"deployment {deployment} did not finish: {d}")
 
 
+def rooms_manifest(round_):
+    """The isolate app with a Durable Object namespace and a workflow binding (ADR-0091); a new
+    `round_` changes its isolate's variables, so the object host gets a new generation."""
+    bundle = os.environ["E2E_ISOLATE_IMAGE"]
+    idle = os.environ.get("E2E_IDLE", "1m")
+    return f"""version: 1
+name: rooms
+resources:
+  counters: {{ kind: durable_object, class_name: Counter, component: web }}
+  flow: {{ kind: workflow, workflow: checkout }}
+components:
+  web:
+    kind: isolate
+    image: {bundle}
+    isolate: {{ main: index.js, compatibility_date: 2026-11-01 }}
+    env: {{ ROUND: "{round_}" }}
+    routes:
+      - {{ host: rooms.{DOMAIN}, access: {{ public: true }} }}
+  checkout:
+    kind: workflow
+    image: {bundle}
+    isolate: {{ main: index.js, compatibility_date: 2026-11-01 }}
+environments:
+  production:
+    scale_to_zero: {{ idle: {idle} }}
+"""
+
+
 def deploy():
     state = load_state()
     tenant = state["tenant"]
@@ -323,6 +355,7 @@ environments:
   production:
     scale_to_zero: {{ idle: {idle} }}
 """,
+        "rooms": rooms_manifest(1),
         "jobs": f"""version: 1
 name: jobs
 resources:
@@ -471,6 +504,114 @@ def kvq():
     return result
 
 
+def rooms_get(path):
+    status, body, elapsed = gateway_get(f"rooms.{DOMAIN}", path)
+    try:
+        value = json.loads(body)
+    except ValueError:
+        value = {"body": body.decode(errors="replace")[:300]}
+    return status, value, elapsed
+
+
+def objects():
+    """Durable Objects and workflows from code (ADR-0091) in the isolate app `rooms`."""
+    state = load_state()
+    app = state["apps"]["rooms"]
+    result = {"routed": wait_routed(f"rooms.{DOMAIN}")}
+    run = str(int(time.time()))
+    a, b = f"a-{run}", f"b-{run}"
+    counts = [rooms_get(f"/do/inc?name={a}")[1].get("n") for _ in range(3)]
+    counts.append(rooms_get(f"/do/inc?name={b}")[1].get("n"))
+    timings = [round(rooms_get(f"/do/inc?name={b}")[2] * 1000) for _ in range(10)]
+    result["counter"] = {"a": counts[:3], "b": counts[3], "request_ms_p50": statistics.median(timings)}
+    # An alarm while awake.
+    rooms_get(f"/do/arm?name={a}&ms=2000")
+    deadline, fired = time.time() + 60, None
+    while time.time() < deadline:
+        _, fired, _ = rooms_get(f"/do/state?name={a}")
+        if fired.get("alarms") == 1:
+            break
+        time.sleep(1)
+    result["alarm_awake"] = {"alarms": fired.get("alarms"), "after_s": round(60 - (deadline - time.time()), 1)}
+    # A new version: the object host's next generation starts after the old one stopped; the
+    # storage stays.
+    tenant_api(state, "PUT", f"/tenants/{state['tenant']}/applications/{app}?api-version=1",
+               {"manifest": rooms_manifest(2)})
+    d = tenant_api(state, "POST", f"/tenants/{state['tenant']}/applications/{app}/deployments?api-version=1",
+                   {"environment": "production"})
+    done = wait_deployment(state, app, d["id"])
+    result["redeploy"] = done["status"]
+    deadline, after = time.time() + 60, {}
+    while time.time() < deadline:
+        status, after, _ = rooms_get(f"/do/inc?name={a}")
+        if status == 200 and "n" in after:
+            break
+        time.sleep(0.5)
+    result["after_redeploy"] = after.get("n")
+    result["redeploy_unavailable_s"] = round(60 - (deadline - time.time()), 2)
+    # An alarm due while the environment sleeps fires in the warm host, without a request.
+    status, armed, _ = rooms_get(f"/do/arm?name={b}&ms={(int(os.environ.get('E2E_IDLE_S', '60')) + 120) * 1000}")
+    started_wait = time.time()
+    while scale(state, "rooms")["state"] != "idle":
+        if time.time() - started_wait > 600:
+            result["ok"] = False
+            result["error"] = "rooms never went idle"
+            return result
+        time.sleep(2)
+    slept_at = time.time()
+    alarm_at = armed.get("at") or 0
+    while time.time() * 1000 < alarm_at + 5000:
+        time.sleep(2)
+    asleep = scale(state, "rooms")
+    _, b_state, _ = rooms_get(f"/do/state?name={b}")
+    result["alarm_asleep"] = {
+        "state_before_request": asleep.get("state"),
+        "alarms": b_state.get("alarms"),
+        "fired_while_asleep": bool(b_state.get("last_alarm")) and b_state["last_alarm"] / 1000 < time.time() - 1
+                              and b_state["last_alarm"] / 1000 > slept_at,
+        "late_ms": (b_state.get("last_alarm") or 0) - alarm_at,
+    }
+    # Workflows from code.
+    wid = f"order-{run}"
+    flow = {"created": rooms_get(f"/wf/create?id={wid}")[1]}
+    flow["duplicate"] = rooms_get(f"/wf/create?id={wid}")[1].get("error")
+    deadline = time.time() + 120
+    while time.time() < deadline:
+        flow["waiting"] = rooms_get(f"/wf/status?id={wid}")[1]
+        if flow["waiting"].get("status") == "waiting":
+            break
+        time.sleep(1)
+    flow["paused"] = rooms_get(f"/wf/pause?id={wid}")[1].get("status")
+    flow["resumed"] = rooms_get(f"/wf/resume?id={wid}")[1].get("status")
+    started = time.time()
+    rooms_get(f"/wf/event?id={wid}&by=ann")
+    while time.time() - started < 120:
+        flow["done"] = rooms_get(f"/wf/status?id={wid}")[1]
+        if flow["done"].get("status") in ("complete", "errored"):
+            break
+        time.sleep(0.5)
+    flow["event_to_complete_s"] = round(time.time() - started, 2)
+    flow["missing"] = rooms_get("/wf/status?id=nope")[1].get("error")
+    instance = tenant_api(state, "GET", f"/tenants/{state['tenant']}/applications/{app}/environments/production"
+                          f"/workflows/checkout/instances/{wid}?api-version=1")
+    flow["management"] = {"name": instance.get("name"), "state": instance.get("state"),
+                          "steps": [s["name"] for s in instance.get("steps", [])]}
+    result["workflow"] = flow
+    result["scale"] = {k: scale(state, "rooms").get(k) for k in ("state", "cold_starts")}
+    result["ok"] = (counts == [1, 2, 3, 1] and result["alarm_awake"]["alarms"] == 1
+                    and result["redeploy"] == "succeeded" and result["after_redeploy"] == 4
+                    and result["alarm_asleep"]["alarms"] == 1 and result["alarm_asleep"]["fired_while_asleep"]
+                    and flow["created"].get("status") in ("queued", "running")
+                    and flow["duplicate"] == "InstanceExistsError"
+                    and flow["paused"] in ("paused", "waitingForPause") and flow["resumed"] == "waiting"
+                    and flow["done"].get("status") == "complete"
+                    and flow["done"].get("output", {}).get("by") == "ann"
+                    and flow["done"]["output"].get("instance") == wid
+                    and flow["missing"] == "InstanceNotFoundError"
+                    and flow["management"]["name"] == wid)
+    return result
+
+
 def coldstart(name, runs):
     """Each run: wait until the app is idle, then time one request through the gateway."""
     state = load_state()
@@ -523,6 +664,8 @@ if __name__ == "__main__":
         out = isolate()
     elif step == "kvq":
         out = kvq()
+    elif step == "objects":
+        out = objects()
     elif step == "coldstart":
         out = coldstart(sys.argv[2], int(sys.argv[3]) if len(sys.argv) > 3 else 10)
     else:
