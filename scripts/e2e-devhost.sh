@@ -24,6 +24,12 @@
 #     object in SQLite storage, sets alarms (one fires while the environment sleeps), keeps its
 #     storage across a redeployment of its object host, and starts, pauses, resumes and completes
 #     an instance of its workflow `checkout` through a workflow binding (step objects);
+#   - database branches of previews (ADR-0120, step branches): `shopbranch` (SQLite, a `copy` and
+#     a `schema` branch) and `pgbranch` (PostgreSQL, `copy` through pg_dump/pg_restore) each get a
+#     preview opened through the API; the branches hold the base's rows (the schema branch only
+#     its migration history), rows written in the preview leave the base alone, and closing the
+#     preview deletes the SQLite branches' files on the database node and drops the PostgreSQL
+#     branch from the preview instance's volume;
 #   - backups of Durable Objects and restores (ADR-0092, step restore, after the cold starts: it
 #     replaces the runner): counters written and backed up on request, one more write after the
 #     backup; two restores on the same runner (the first over namespace directories as workerd
@@ -46,7 +52,7 @@
 #   E2E_HOST=opngw-dev scripts/e2e-devhost.sh            # everything, then clean up
 #   E2E_HOST=opngw-dev E2E_KEEP=1 scripts/e2e-devhost.sh # leave the installation running
 #   E2E_HOST=opngw-dev scripts/e2e-devhost.sh down       # clean up a kept installation
-#   steps: build prepare images up test kvq objects coldstart restore down (default: all of them
+#   steps: build prepare images up test kvq objects branches coldstart restore down (default: all of them
 #   in this order);
 #   `reset` removes the installation but keeps the images (then `up test` again)
 #
@@ -246,6 +252,29 @@ step_objects() {
   jq -e .ok "$results/objects.json" >/dev/null || { compose logs --tail 80 runner control >&2; exit 1; }
 }
 
+step_branches() {
+  mkdir -p "$results"
+  say "database branches of previews (ADR-0120): SQLite and PostgreSQL"
+  driver branches | tail -n 1 | tee "$results/branches.json"
+  compose logs --no-log-prefix database 2>/dev/null | grep -E 'branch' \
+    | tail -n 5 | tee "$results/branches-database.log" >&2 || true
+  jq -e .ok "$results/branches.json" >/dev/null || { compose logs --tail 80 database control >&2; exit 1; }
+  say "the SQLite branches' files are gone from the database node"
+  local id left instance volume
+  for id in $(jq -r '.sqlite.branch_ids[]' "$results/branches.json" | tr -d '-'); do
+    left=$(remote "docker run --rm -u 0 --network none -v opngw_database-data:/d --entrypoint sh e2e/app:local -c 'find /d -name \"$id*\"'")
+    echo "$id: ${left:-no files}" | tee -a "$results/branches-files.txt" >&2
+    [[ -z "$left" ]] || { echo "files of a removed branch are left" >&2; exit 1; }
+  done
+  say "the PostgreSQL branch is dropped from the preview instance's volume"
+  instance=$(jq -r '.pg.instance' "$results/branches.json")
+  volume="opngw-${instance%-db}-data"
+  remote "docker run --rm -u 0 --network none -v $volume:/v --entrypoint sh e2e/app:local -c 'ls /v/pgdata/base | wc -l; du -sm /v | cut -f1'" \
+    | tee "$results/branches-volume.txt" >&2
+  # template0, template1 and postgres: the branch's own database is gone.
+  [[ $(head -n 1 "$results/branches-volume.txt") == 3 ]] || { echo "the branch's database is still in $volume" >&2; exit 1; }
+}
+
 step_coldstart() {
   mkdir -p "$results"
   local app
@@ -348,13 +377,13 @@ step_down() {
 
 steps=("$@")
 if [[ ${#steps[@]} -eq 0 ]]; then
-  steps=(build prepare images up test kvq objects coldstart restore)
+  steps=(build prepare images up test kvq objects branches coldstart restore)
   # A full run cleans up after itself, also when a step fails (E2E_KEEP=1 keeps everything).
   if [[ "${E2E_KEEP:-0}" != 1 ]]; then trap step_down EXIT; fi
 fi
 for s in "${steps[@]}"; do
   case "$s" in
-    build | prepare | images | up | test | kvq | objects | coldstart | restore | reset | down) "step_$s" ;;
+    build | prepare | images | up | test | kvq | objects | branches | coldstart | restore | reset | down) "step_$s" ;;
     *) echo "unknown step: $s" >&2; exit 1 ;;
   esac
 done

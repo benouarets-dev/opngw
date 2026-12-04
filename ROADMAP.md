@@ -39,7 +39,7 @@
 | [M28 – Browser Run](#m28--browser-run) | ⚪ not started (0/3) |
 | [M29 – Global network](#m29--global-network) | ⚪ not started (0/8) |
 | [M30 – More platform products](#m30--more-platform-products) | ⚪ not started (0/3) |
-| [M31 – Database platform (Supabase-style)](#m31--database-platform-supabase-style) | ⚪ not started (0/11) |
+| [M31 – Database platform (Supabase-style)](#m31--database-platform-supabase-style) | 🟡 in progress (1/12) |
 | [M32 – Vulnerability scanning & SBOM monitoring (v0.2.1)](#m32--vulnerability-scanning--sbom-monitoring-v021) | ⚪ not started (0/9) |
 | [Later](#later) | ⚪ not started (0/2) |
 
@@ -964,9 +964,11 @@ Functions are workflows (M23, M25), pg_cron and pgmq are cron and Queues (M23, M
 presence are Durable Objects (M25), Supavisor and type generation are M23. PostgREST and
 pg_graphql are not adopted.
 
-- [ ] Database branching: a branch per preview environment (SQLite copy; PostgreSQL from base
-  backup + WAL or schema dump, optional seed), migrations on the branch, merge to the parent,
-  expiry with the environment; manual branches in the console
+- [x] Database branching: a branch per preview environment (SQLite copy on the database node;
+  PostgreSQL by `pg_dump`/`pg_restore` from the base, `branch: schema` by default, seed in the
+  release step), migrations on the branch, merge to the parent through the merged migrations,
+  expiry with the environment (ADR-0120)
+- [ ] Manual database branches in the console (a branch without a preview)
 - [ ] pgvector: vector columns and HNSW/IVFFlat indexes, typed in Strata (opngw's vector search)
 - [ ] Extensions allow-list (PostGIS, pg_trgm, …) through the manifest
 - [ ] Table editor, schema and relation view, RLS policy editor on top of the database editor

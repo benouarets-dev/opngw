@@ -13,6 +13,10 @@
                                 alarms (also while the environment sleeps), kept across a
                                 redeployment; the workflow `checkout` started, steered and
                                 completed from the isolate through its workflow binding
+  driver.py branches            previews with database branches (ADR-0120): `shopbranch` (SQLite,
+                                `copy` and `schema`) and `pgbranch` (PostgreSQL, `copy`) get a
+                                preview each; rows written in the preview leave the base alone; the
+                                branches go with the preview
   driver.py coldstart <app> <runs>  waits for the app to sleep, times the held request, repeats
   driver.py objects-backup      `rooms` (ADR-0092): counters written, a backup requested and
                                 listed, one more write after it (the restore loses it)
@@ -865,6 +869,166 @@ def coldstart(name, runs):
             "idle_wait_s": waits, "scale": scale(state, name)}
 
 
+
+def preview_view(state, app_id, environment):
+    listed = tenant_api(state, "GET", f"/tenants/{state['tenant']}/applications/{app_id}/environments?api-version=1")
+    return next((e for e in listed if e["name"] == environment), None)
+
+
+def sqlite_query(state, database, sql, write=False):
+    return tenant_api(state, "POST", f"/tenants/{state['tenant']}/databases/{database}/editor/query?api-version=1",
+                      {"sql": sql, "write": write})
+
+
+def pg_query(state, instance, sql, write=False):
+    return tenant_api(state, "POST", f"/tenants/{state['tenant']}/postgres/{instance}/editor/query?api-version=1",
+                      {"sql": sql, "write": write, "role": "owner"})
+
+
+def database_ids(state, query):
+    page = tenant_api(state, "GET", f"/tenants/{state['tenant']}/databases?q={query}&limit=100&api-version=1")
+    return {d["name"]: d["id"] for d in page["databases"]}
+
+
+def open_preview(state, app_id, number):
+    """Opens a preview by hand and times its deployment (branches first, then the rollout)."""
+    started = time.time()
+    d = tenant_api(state, "PUT", f"/tenants/{state['tenant']}/applications/{app_id}/previews/{number}?api-version=1",
+                   {"branch": "feature", "title": "e2e branch"})
+    done = wait_deployment(state, app_id, d["id"])
+    return d["environment"], done, round(time.time() - started, 1)
+
+
+def close_preview(state, app_id, number, environment, limit=180):
+    """Removes a preview and waits until its environment is gone; returns the seconds it took."""
+    started = time.time()
+    tenant_api(state, "DELETE", f"/tenants/{state['tenant']}/applications/{app_id}/previews/{number}?api-version=1")
+    while time.time() < started + limit:
+        if preview_view(state, app_id, environment) is None:
+            return round(time.time() - started, 1)
+        time.sleep(2)
+    raise SystemExit(f"preview {environment} still listed after {limit} s")
+
+
+def branches():
+    state = load_state()
+    tenant = state["tenant"]
+    image = os.environ["E2E_APP_IMAGE"]
+    result = {}
+    manifests = {
+        "shopbranch": f"""version: 1
+name: shopbranch
+resources:
+  cache: {{ kind: sqlite, branch: copy }}
+  notes: {{ kind: sqlite }}
+components:
+  web:
+    kind: worker
+    image: {image}
+environments:
+  production: {{}}
+  preview:
+    pull_requests: true
+""",
+        "pgbranch": f"""version: 1
+name: pgbranch
+resources:
+  db: {{ kind: postgres, branch: copy }}
+components:
+  web:
+    kind: worker
+    image: {image}
+    depends_on: [db]
+environments:
+  production: {{}}
+  preview:
+    pull_requests: true
+""",
+    }
+    apps = {}
+    for name, manifest in manifests.items():
+        created = tenant_api(state, "POST", f"/tenants/{tenant}/applications?api-version=1", {"manifest": manifest})
+        d = tenant_api(state, "POST", f"/tenants/{tenant}/applications/{created['id']}/deployments?api-version=1",
+                       {"environment": "production"})
+        done = wait_deployment(state, created["id"], d["id"])
+        if done["status"] != "succeeded":
+            log(json.dumps(done)[:2000])
+            return {"ok": False, name: done["status"]}
+        apps[name] = created["id"]
+    state.setdefault("apps", {}).update(apps)
+    save_state(state)
+
+    # SQLite: rows in the base, a preview, its branches.
+    base = database_ids(state, "shopbranch-production")
+    cache, notes = base["shopbranch-production-cache"], base["shopbranch-production-notes"]
+    sqlite_query(state, cache, "CREATE TABLE users (id INTEGER PRIMARY KEY, email TEXT NOT NULL)", True)
+    sqlite_query(state, cache, "INSERT INTO users (email) VALUES ('a@example.com'), ('b@example.com')", True)
+    sqlite_query(state, notes, "CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT NOT NULL)", True)
+    sqlite_query(state, notes, "CREATE INDEX notes_body ON notes (body)", True)
+    sqlite_query(state, notes, "CREATE TABLE d1_migrations (id INTEGER PRIMARY KEY, name TEXT)", True)
+    sqlite_query(state, notes, "INSERT INTO notes (body) VALUES ('personal data')", True)
+    sqlite_query(state, notes, "INSERT INTO d1_migrations (name) VALUES ('0001_notes.sql')", True)
+    environment, done, seconds = open_preview(state, apps["shopbranch"], 7)
+    view = preview_view(state, apps["shopbranch"], environment)
+    result["sqlite_preview"] = {"status": done["status"], "seconds": seconds, "message": done.get("message"),
+                                "databases": view["databases"] if view else None}
+    if done["status"] != "succeeded":
+        return {"ok": False, **result}
+    branch = database_ids(state, environment)
+    branch_cache = next(i for n, i in branch.items() if n.endswith("-cache"))
+    branch_notes = next(i for n, i in branch.items() if n.endswith("-notes"))
+    users = lambda db: sqlite_query(state, db, "SELECT email FROM users ORDER BY id")["rows"]  # noqa: E731
+    copied = users(branch_cache) == users(cache)
+    schema_rows = sqlite_query(state, branch_notes, "SELECT count(*) FROM notes")["rows"]
+    history = sqlite_query(state, branch_notes, "SELECT name FROM d1_migrations")["rows"]
+    sqlite_query(state, branch_cache, "INSERT INTO users (email) VALUES ('preview@example.com')", True)
+    sqlite_query(state, branch_cache, "DELETE FROM users WHERE id = 1", True)
+    base_after = users(cache)
+    result["sqlite"] = {
+        "copied": copied, "schema_rows": schema_rows, "history": history,
+        "branch_after_write": users(branch_cache), "base_after_write": base_after,
+        "branch_ids": [branch_cache, branch_notes],
+    }
+    closed = close_preview(state, apps["shopbranch"], 7, environment)
+    left = database_ids(state, environment)
+    result["sqlite_removed"] = {"seconds": closed, "databases_left": left,
+                                "base_still": sorted(database_ids(state, "shopbranch-production"))}
+
+    # PostgreSQL: rows in the base instance, a preview, its branch through pg_dump/pg_restore.
+    instances = tenant_api(state, "GET", f"/tenants/{tenant}/postgres?q=pgbranch&limit=100&api-version=1")
+    production = next(i["id"] for i in instances["instances"] if i.get("environment") == "production")
+    pg_query(state, production, "CREATE TABLE items (id serial PRIMARY KEY, name text NOT NULL)", True)
+    pg_query(state, production, "INSERT INTO items (name) SELECT 'item ' || n FROM generate_series(1, 1000) n", True)
+    environment, done, seconds = open_preview(state, apps["pgbranch"], 3)
+    view = preview_view(state, apps["pgbranch"], environment)
+    result["pg_preview"] = {"status": done["status"], "seconds": seconds, "message": done.get("message"),
+                            "databases": view["databases"] if view else None}
+    if done["status"] != "succeeded":
+        return {"ok": False, **result}
+    instances = tenant_api(state, "GET", f"/tenants/{tenant}/postgres?q=pgbranch&limit=100&api-version=1")
+    preview = next(i["id"] for i in instances["instances"] if i.get("environment") == environment)
+    count = lambda instance: pg_query(state, instance, "SELECT count(*), max(name) FROM items")["rows"]  # noqa: E731
+    pg_copied = count(preview) == count(production)
+    pg_query(state, preview, "DELETE FROM items WHERE id <= 500", True)
+    pg_query(state, preview, "INSERT INTO items (name) VALUES ('preview only')", True)
+    result["pg"] = {"copied": pg_copied, "branch_after_write": count(preview),
+                    "base_after_write": count(production), "instance": preview}
+    closed = close_preview(state, apps["pgbranch"], 3, environment)
+    instances = tenant_api(state, "GET", f"/tenants/{tenant}/postgres?q=pgbranch&limit=100&api-version=1")
+    result["pg_removed"] = {"seconds": closed,
+                            "instances_left": [i["id"] for i in instances["instances"]],
+                            "base_after_removal": count(production)}
+    result["ok"] = (
+        copied and schema_rows in ([[0]], [["0"]]) and len(history) == 1
+        and base_after == users(cache) and len(base_after) == 2
+        and not left and pg_copied
+        and str(result["pg"]["base_after_write"][0][0]) == "1000"
+        and str(result["pg"]["branch_after_write"][0][0]) == "501"
+        and preview not in result["pg_removed"]["instances_left"]
+        and str(result["pg_removed"]["base_after_removal"][0][0]) == "1000"
+    )
+    return result
+
 if __name__ == "__main__":
     step = sys.argv[1]
     if step == "setup":
@@ -889,6 +1053,8 @@ if __name__ == "__main__":
         out = objects_runner_gone()
     elif step == "objects-restore":
         out = objects_restore()
+    elif step == "branches":
+        out = branches()
     elif step == "coldstart":
         out = coldstart(sys.argv[2], int(sys.argv[3]) if len(sys.argv) > 3 else 10)
     else:
