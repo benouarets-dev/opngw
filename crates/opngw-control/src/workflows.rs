@@ -13,7 +13,7 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 
 use crate::api::AppState;
-use crate::store::{AppDeployment, InstanceUpdate, WorkflowInstance, WorkflowStep};
+use crate::store::{AppDeployment, InstanceUpdate, RunnerStore, WorkflowInstance, WorkflowStep};
 
 /// Largest params, output or event payload (JSON text).
 pub const MAX_JSON: usize = 1 << 20;
@@ -23,8 +23,20 @@ pub const MAX_STEP_NAME: usize = 256;
 pub const MAX_CALLS: i64 = 8;
 /// Default delay before a retry.
 pub const RETRY_DELAY: time::Duration = time::Duration::seconds(10);
+/// Shortest delay before a retry: a step's delay of 0 (or less) becomes this, so a retry is never
+/// immediate (ADR-0087 addendum "Limits the engine enforces").
+pub const MIN_RETRY_DELAY: time::Duration = time::Duration::seconds(1);
 /// Longest delay between retries.
 pub const MAX_RETRY_DELAY: time::Duration = time::Duration::hours(1);
+/// Most retries of one step, whatever limit the step's own `retries` asks for.
+pub const MAX_STEP_RETRIES: u32 = 100;
+/// Most calls of one instance (since it was created, restarted or retried): an instance that
+/// reached it ends `errored` with `invocation_limit` instead of being called again.
+pub const MAX_INSTANCE_CALLS: u32 = 10_000;
+/// Start of the error of an instance that answered `retry` for a step whose retries are used up.
+pub const RETRIES_EXHAUSTED: &str = "retries_exhausted";
+/// Start of the error of an instance that reached [`MAX_INSTANCE_CALLS`].
+pub const INVOCATION_LIMIT: &str = "invocation_limit";
 /// Default timeout of `waitForEvent`.
 pub const WAIT_TIMEOUT: time::Duration = time::Duration::hours(24);
 /// Longest sleep.
@@ -40,16 +52,20 @@ pub enum Backoff {
     Exponential,
 }
 
-/// The delay before attempt `attempt + 1` (`attempt` ≥ 1 failed so far).
+/// The delay before attempt `attempt + 1` (`attempt` ≥ 1 failed so far): `base` (at least
+/// [`MIN_RETRY_DELAY`]) grown by `backoff`, at most [`MAX_RETRY_DELAY`].
 #[must_use]
 pub fn retry_delay(base: time::Duration, backoff: Backoff, attempt: u32) -> time::Duration {
     let attempt = attempt.max(1);
+    let base = base.clamp(MIN_RETRY_DELAY, MAX_RETRY_DELAY);
     let delay = match backoff {
         Backoff::Constant => base,
-        Backoff::Linear => base * i32::try_from(attempt).unwrap_or(i32::MAX),
-        Backoff::Exponential => base * 2_i32.saturating_pow(attempt.saturating_sub(1).min(30)),
+        Backoff::Linear => base.saturating_mul(i32::try_from(attempt).unwrap_or(i32::MAX)),
+        Backoff::Exponential => {
+            base.saturating_mul(2_i32.saturating_pow(attempt.saturating_sub(1).min(30)))
+        }
     };
-    delay.min(MAX_RETRY_DELAY)
+    delay.clamp(MIN_RETRY_DELAY, MAX_RETRY_DELAY)
 }
 
 /// A finished step in a call's answer.
@@ -246,6 +262,7 @@ pub async fn create(
             finished_at: None,
             paused_at: None,
             lease_until: None,
+            calls: 0,
         })
         .await
         .map_err(|e| match e {
@@ -309,9 +326,7 @@ pub async fn tick(state: &Arc<AppState>) -> Result<(), String> {
         let hold = time::Duration::try_from(timeout).unwrap_or(time::Duration::HOUR)
             + crate::invoke::READY_LIMIT
             + time::Duration::minutes(1);
-        if !state
-            .runners
-            .lease_instance(instance.id, now + hold, now)
+        if !begin(state.runners.as_ref(), &instance, now + hold, now)
             .await
             .map_err(|e| e.to_string())?
         {
@@ -331,6 +346,45 @@ pub async fn tick(state: &Arc<AppState>) -> Result<(), String> {
             .await;
     }
     Ok(())
+}
+
+/// Holds a due instance for a call until `until` and counts the call; an instance that was
+/// called [`MAX_INSTANCE_CALLS`] times ends `errored` (`invocation_limit`) instead. Returns
+/// whether the call may go ahead.
+async fn begin(
+    store: &dyn RunnerStore,
+    instance: &WorkflowInstance,
+    until: OffsetDateTime,
+    now: OffsetDateTime,
+) -> Result<bool, crate::store::StoreError> {
+    if instance.calls >= MAX_INSTANCE_CALLS {
+        // A last check that no call holds it (the update lets go of any lease).
+        if !store.lease_instance(instance.id, until, now).await? {
+            return Ok(false);
+        }
+        store
+            .update_instance(
+                instance.id,
+                &InstanceUpdate {
+                    status: "errored".into(),
+                    error: Some(format!(
+                        "{INVOCATION_LIMIT}: the instance was called {} times, the most one \
+                         instance may be called; retry or restart it to go on",
+                        instance.calls
+                    )),
+                    history: vec![
+                        ("code", json!(INVOCATION_LIMIT)),
+                        ("calls", json!(instance.calls)),
+                        ("limit", json!(MAX_INSTANCE_CALLS)),
+                    ],
+                    ..InstanceUpdate::default()
+                },
+                now,
+            )
+            .await?;
+        return Ok(false);
+    }
+    store.lease_instance(instance.id, until, now).await
 }
 
 /// The step outputs a call replays.
@@ -359,19 +413,14 @@ fn replay(steps: &[WorkflowStep]) -> Map<String, Value> {
     map
 }
 
-/// One call of an instance, and what follows from its answer.
-#[allow(clippy::too_many_lines)]
-async fn run(
-    state: &AppState,
-    d: &AppDeployment,
-    settings: &Workflow,
-    instance: WorkflowInstance,
-    timeout: Duration,
-) -> Result<(), String> {
-    let store = &state.runners;
+/// Resumes what a leased instance waited for and builds the body of its call: its steps and the
+/// body, or `None` when it goes on waiting without a call (woken by an event of another type).
+async fn prepare(
+    store: &dyn RunnerStore,
+    instance: &WorkflowInstance,
+    now: OffsetDateTime,
+) -> Result<Option<(Vec<WorkflowStep>, Value)>, String> {
     let err = |e: crate::store::StoreError| e.to_string();
-    let now = crate::clock::now();
-    // Resume what the instance waited for.
     if let Some(name) = &instance.wait_step {
         let step = |status: &str, output: Option<String>, error: Option<String>| WorkflowStep {
             seq: 0,
@@ -420,7 +469,7 @@ async fn run(
                             )
                             .await
                             .map_err(err)?;
-                        return Ok(());
+                        return Ok(None);
                     }
                 }
             }
@@ -439,6 +488,21 @@ async fn run(
         },
         "steps": replay(&steps),
     });
+    Ok(Some((steps, body)))
+}
+
+/// One call of an instance, and what follows from its answer.
+async fn run(
+    state: &AppState,
+    d: &AppDeployment,
+    settings: &Workflow,
+    instance: WorkflowInstance,
+    timeout: Duration,
+) -> Result<(), String> {
+    let store = state.runners.as_ref();
+    let Some((steps, body)) = prepare(store, &instance, crate::clock::now()).await? else {
+        return Ok(());
+    };
     let answer = crate::invoke::call(
         state,
         d,
@@ -464,6 +528,23 @@ async fn run(
     } else {
         Err(answer.problem().unwrap_or_default())
     };
+    let update = finish(store, &instance, settings, &steps, reply, now).await?;
+    tracing::debug!(instance = %instance.id, status = update.status, "workflow call done");
+    if update.status == "queued" && update.next_at.is_none_or(|at| at <= now) {
+        state.runner_hub.kick();
+    }
+    Ok(())
+}
+
+/// Turns a call's answer (or why there is none) into the instance's new state and stores it.
+async fn finish(
+    store: &dyn RunnerStore,
+    instance: &WorkflowInstance,
+    settings: &Workflow,
+    steps: &[WorkflowStep],
+    reply: Result<Reply, String>,
+    now: OffsetDateTime,
+) -> Result<InstanceUpdate, String> {
     let update = match reply {
         Err(problem) => {
             // The call failed: retried like a step, with the workflow's limit.
@@ -485,7 +566,7 @@ async fn run(
                 }
             }
         }
-        Ok(reply) => match apply(state, &instance, settings, &steps, reply, now).await {
+        Ok(reply) => match apply(store, instance, settings, steps, reply, now).await {
             Ok(update) => update,
             Err(problem) => InstanceUpdate {
                 status: "errored".into(),
@@ -494,15 +575,11 @@ async fn run(
             },
         },
     };
-    tracing::debug!(instance = %instance.id, status = update.status, "workflow call done");
     store
         .update_instance(instance.id, &update, now)
         .await
-        .map_err(err)?;
-    if update.status == "queued" {
-        state.runner_hub.kick();
-    }
-    Ok(())
+        .map_err(|e| e.to_string())?;
+    Ok(update)
 }
 
 fn valid_name(name: &str) -> Result<(), String> {
@@ -515,14 +592,13 @@ fn valid_name(name: &str) -> Result<(), String> {
 /// Records the finished steps of an answer and turns `next` into the instance's new state.
 #[allow(clippy::too_many_lines)]
 async fn apply(
-    state: &AppState,
+    store: &dyn RunnerStore,
     instance: &WorkflowInstance,
     settings: &Workflow,
     steps: &[WorkflowStep],
     reply: Reply,
     now: OffsetDateTime,
 ) -> Result<InstanceUpdate, String> {
-    let store = &state.runners;
     let step = |name: &str, status: &str| WorkflowStep {
         seq: 0,
         name: name.to_owned(),
@@ -537,6 +613,7 @@ async fn apply(
         started_at: now,
         finished_at: None,
     };
+    let mut finished = 0;
     for done in reply.steps {
         valid_name(&done.name)?;
         if steps
@@ -568,6 +645,7 @@ async fn apply(
                 }
                 other => other.to_string(),
             })?;
+        finished += 1;
     }
     let running = |status: &str| InstanceUpdate {
         status: status.into(),
@@ -575,6 +653,12 @@ async fn apply(
         ..InstanceUpdate::default()
     };
     Ok(match reply.next {
+        // An answer that finished nothing made no progress: the next call waits a moment.
+        Next::Continue if finished == 0 => InstanceUpdate {
+            status: "queued".into(),
+            next_at: Some(now + MIN_RETRY_DELAY),
+            ..InstanceUpdate::default()
+        },
         Next::Continue => running("queued"),
         Next::Sleep { name, until } => {
             valid_name(&name)?;
@@ -640,35 +724,15 @@ async fn apply(
             error,
             retries,
         } => {
-            valid_name(&name)?;
-            let failed = step(&name, "failed");
-            let limit = retries.limit.unwrap_or(settings.retries);
-            let exhausted = failed.attempts > limit;
-            store
-                .record_step(
-                    instance.id,
-                    &WorkflowStep {
-                        error: exhausted.then(|| crate::invoke::cut(&error, 4096)),
-                        finished_at: exhausted.then_some(now),
-                        ..failed.clone()
-                    },
-                )
-                .await
-                .map_err(|e| e.to_string())?;
-            if exhausted {
-                // The step throws in the next call; the workflow may catch it.
-                running("queued")
-            } else {
-                let base = retries.delay_ms.map_or(RETRY_DELAY, |ms| {
-                    time::Duration::milliseconds(i64::try_from(ms).unwrap_or(i64::MAX))
-                });
-                InstanceUpdate {
-                    status: "retrying".into(),
-                    next_at: Some(now + retry_delay(base, retries.backoff, failed.attempts)),
-                    error: Some(crate::invoke::cut(&error, 4096)),
-                    ..InstanceUpdate::default()
-                }
-            }
+            retry(
+                store,
+                instance,
+                settings,
+                steps,
+                (name, error, retries),
+                now,
+            )
+            .await?
         }
         Next::Complete { output } => {
             let output = output.to_string();
@@ -689,6 +753,102 @@ async fn apply(
     })
 }
 
+/// A step threw (ADR-0087 addendum "Limits the engine enforces"). The engine counts the
+/// attempts: below the limit the step runs again after its delay (never at once); the attempt
+/// that reaches it records the step as failed for good, and the next call throws its error in the
+/// workflow, which may catch it. A `retry` for a step that failed for good ends the instance
+/// (`retries_exhausted`), whatever the answer asks for.
+async fn retry(
+    store: &dyn RunnerStore,
+    instance: &WorkflowInstance,
+    settings: &Workflow,
+    steps: &[WorkflowStep],
+    (name, error, retries): (String, String, Retries),
+    now: OffsetDateTime,
+) -> Result<InstanceUpdate, String> {
+    valid_name(&name)?;
+    let error = crate::invoke::cut(&error, 4096);
+    let limit = retries
+        .limit
+        .unwrap_or(settings.retries)
+        .min(MAX_STEP_RETRIES);
+    let previous = steps.iter().find(|s| s.name == name);
+    match previous {
+        Some(p) if p.status == "failed" && p.error.is_some() => {
+            return Ok(InstanceUpdate {
+                status: "errored".into(),
+                error: Some(format!(
+                    "{RETRIES_EXHAUSTED}: step {name:?} failed for good after {} attempts and \
+                     was answered with retry again: {error}",
+                    p.attempts
+                )),
+                step: Some(name),
+                history: vec![
+                    ("code", json!(RETRIES_EXHAUSTED)),
+                    ("attempts", json!(p.attempts)),
+                ],
+                ..InstanceUpdate::default()
+            });
+        }
+        Some(p) if p.status == "complete" => {
+            return Err(format!(
+                "step {name:?} finished already and cannot be retried"
+            ));
+        }
+        _ => {}
+    }
+    let attempts = previous.map_or(0, |p| p.attempts) + 1;
+    let exhausted = attempts > limit;
+    store
+        .record_step(
+            instance.id,
+            &WorkflowStep {
+                seq: 0,
+                name: name.clone(),
+                status: "failed".into(),
+                output: None,
+                error: exhausted.then(|| error.clone()),
+                attempts,
+                started_at: now,
+                finished_at: exhausted.then_some(now),
+            },
+        )
+        .await
+        .map_err(|e| match e {
+            crate::store::StoreError::Conflict => {
+                format!("more than {} steps", crate::store::WORKFLOW_MAX_STEPS)
+            }
+            other => other.to_string(),
+        })?;
+    if exhausted {
+        // The step throws in the next call; the workflow may catch it.
+        return Ok(InstanceUpdate {
+            status: "queued".into(),
+            next_at: Some(now),
+            ..InstanceUpdate::default()
+        });
+    }
+    let base = retries.delay_ms.map_or(RETRY_DELAY, |ms| {
+        time::Duration::milliseconds(i64::try_from(ms).unwrap_or(i64::MAX))
+    });
+    let delay = retry_delay(base, retries.backoff, attempts);
+    Ok(InstanceUpdate {
+        status: "retrying".into(),
+        next_at: Some(now + delay),
+        error: Some(error),
+        step: Some(name),
+        history: vec![
+            ("attempts", json!(attempts)),
+            ("limit", json!(limit)),
+            (
+                "delay_ms",
+                json!(i64::try_from(delay.whole_milliseconds()).unwrap_or(i64::MAX)),
+            ),
+        ],
+        ..InstanceUpdate::default()
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -701,6 +861,336 @@ mod tests {
         assert_eq!(retry_delay(base, Backoff::Linear, 3), base * 3);
         assert_eq!(retry_delay(base, Backoff::Constant, 7), base);
         assert_eq!(retry_delay(base, Backoff::Exponential, 40), MAX_RETRY_DELAY);
+    }
+
+    #[test]
+    fn a_retry_is_never_immediate() {
+        let zero = time::Duration::ZERO;
+        let second = time::Duration::SECOND;
+        assert_eq!(retry_delay(zero, Backoff::Constant, 5), MIN_RETRY_DELAY);
+        assert_eq!(retry_delay(zero, Backoff::Linear, 3), second * 3);
+        assert_eq!(retry_delay(zero, Backoff::Exponential, 3), second * 4);
+        assert_eq!(
+            retry_delay(time::Duration::milliseconds(-5), Backoff::Constant, 1),
+            MIN_RETRY_DELAY
+        );
+        assert_eq!(
+            retry_delay(time::Duration::milliseconds(200), Backoff::Exponential, 1),
+            MIN_RETRY_DELAY
+        );
+        // A delay far beyond the cap neither overflows nor exceeds it.
+        let huge = time::Duration::milliseconds(i64::MAX);
+        assert_eq!(retry_delay(huge, Backoff::Exponential, 30), MAX_RETRY_DELAY);
+        assert_eq!(
+            retry_delay(huge, Backoff::Linear, u32::MAX),
+            MAX_RETRY_DELAY
+        );
+    }
+
+    /// The settings of a workflow with `retries`.
+    fn settings(retries: u32) -> Workflow {
+        Workflow {
+            entry: String::new(),
+            schedules: Vec::new(),
+            events: Vec::new(),
+            api: false,
+            retries,
+            timeout_seconds: DEFAULT_TIMEOUT_SECONDS,
+        }
+    }
+
+    async fn queued(store: &dyn RunnerStore, now: OffsetDateTime) -> Uuid {
+        let id = Uuid::new_v4();
+        store
+            .create_instance(&WorkflowInstance {
+                id,
+                name: id.to_string(),
+                tenant: Uuid::new_v4(),
+                application: Uuid::new_v4(),
+                environment: "production".into(),
+                workflow: "checkout".into(),
+                status: "queued".into(),
+                params: "{}".into(),
+                output: None,
+                error: None,
+                attempt: 0,
+                next_at: Some(now),
+                wait_step: None,
+                wait_event: None,
+                created_by: None,
+                created_at: now,
+                updated_at: now,
+                finished_at: None,
+                paused_at: None,
+                lease_until: None,
+                calls: 0,
+            })
+            .await
+            .unwrap();
+        id
+    }
+
+    /// Runs an instance through the engine on a virtual clock until it ends (or `most` calls),
+    /// with `component` answering every call: each call happens exactly when the instance is due,
+    /// so the gaps between calls are the delays the engine chose. Returns when and with which
+    /// body the component was called.
+    async fn drive(
+        store: &dyn RunnerStore,
+        (id, settings): (Uuid, &Workflow),
+        mut now: OffsetDateTime,
+        most: usize,
+        mut component: impl FnMut(&Value) -> Value,
+    ) -> Vec<(OffsetDateTime, Value)> {
+        let mut calls = Vec::new();
+        while calls.len() < most {
+            let current = store.workflow_instance(id).await.unwrap().unwrap();
+            if current.finished() {
+                break;
+            }
+            now = now.max(
+                current
+                    .next_at
+                    .expect("a running instance is due some time"),
+            );
+            let instance = store
+                .due_instances(now, 64)
+                .await
+                .unwrap()
+                .into_iter()
+                .find(|i| i.id == id)
+                .expect("due at next_at");
+            if !begin(store, &instance, now + time::Duration::HOUR, now)
+                .await
+                .unwrap()
+            {
+                continue;
+            }
+            let (steps, body) = prepare(store, &instance, now).await.unwrap().unwrap();
+            let reply: Reply = serde_json::from_value(component(&body)).unwrap();
+            calls.push((now, body));
+            finish(store, &instance, settings, &steps, Ok(reply), now)
+                .await
+                .unwrap();
+        }
+        calls
+    }
+
+    fn gaps(calls: &[(OffsetDateTime, Value)]) -> Vec<i64> {
+        calls
+            .windows(2)
+            .map(|w| i64::try_from((w[1].0 - w[0].0).whole_milliseconds()).unwrap())
+            .collect()
+    }
+
+    async fn history(store: &dyn RunnerStore, id: Uuid) -> Vec<(String, Option<String>, Value)> {
+        store
+            .workflow_history(id, 0, 500)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|e| {
+                let detail = e
+                    .detail
+                    .map_or(Value::Null, |d| serde_json::from_str(&d).unwrap());
+                (e.kind, e.step, detail)
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_component_that_always_answers_retry_ends_errored_after_the_limit() {
+        let store = crate::store::workflow_test_store().await;
+        let store: &dyn RunnerStore = &store;
+        let start = crate::clock::now();
+        let id = queued(store, start).await;
+        let settings = settings(3);
+        // The bug: once the retries were used up, every answer re-queued the instance at once.
+        let calls = drive(store, (id, &settings), start, 100, |_| {
+            json!({ "next": { "kind": "retry", "name": "pay", "error": "card declined",
+                              "retries": { "limit": 3, "delay_ms": 2000 } } })
+        })
+        .await;
+        // Four attempts (1 + 3 retries) after 2, 4 and 8 s; the call that would throw the
+        // recorded error answers retry again and ends the instance.
+        assert_eq!(calls.len(), 5);
+        assert_eq!(gaps(&calls), [2000, 4000, 8000, 0]);
+        assert_eq!(calls[3].1["steps"]["pay"], json!({ "attempts": 3 }));
+        assert_eq!(
+            calls[4].1["steps"]["pay"],
+            json!({ "error": "card declined", "attempts": 4 })
+        );
+        let instance = store.workflow_instance(id).await.unwrap().unwrap();
+        assert_eq!(instance.status, "errored");
+        assert_eq!(instance.calls, 5);
+        let error = instance.error.unwrap();
+        assert!(
+            error.starts_with("retries_exhausted: step \"pay\" failed for good after 4 attempts"),
+            "{error}"
+        );
+        let steps = store.workflow_steps(id).await.unwrap();
+        assert_eq!(steps.len(), 1);
+        assert_eq!((steps[0].status.as_str(), steps[0].attempts), ("failed", 4));
+
+        // The history shows each scheduled retry and why the instance ended.
+        let entries = history(store, id).await;
+        let retries: Vec<&Value> = entries
+            .iter()
+            .filter(|(kind, step, _)| kind == "retrying" && step.as_deref() == Some("pay"))
+            .map(|(_, _, detail)| detail)
+            .collect();
+        assert_eq!(retries.len(), 3);
+        assert_eq!(retries[0]["attempts"], 1);
+        assert_eq!(retries[0]["limit"], 3);
+        assert_eq!(retries[0]["delay_ms"], 2000);
+        assert_eq!(retries[2]["delay_ms"], 8000);
+        let (kind, step, detail) = entries.last().unwrap();
+        assert_eq!((kind.as_str(), step.as_deref()), ("errored", Some("pay")));
+        assert_eq!(detail["code"], "retries_exhausted");
+        assert_eq!(detail["attempts"], 4);
+
+        // A retry through the API runs the step again with fresh attempts and a fresh budget.
+        let later = calls[4].0 + time::Duration::MINUTE;
+        assert_eq!(
+            store.retry_instance(id, later).await.unwrap(),
+            crate::store::WorkflowRetry::Retried(1)
+        );
+        let instance = store.workflow_instance(id).await.unwrap().unwrap();
+        assert_eq!((instance.status.as_str(), instance.calls), ("queued", 0));
+        let again = drive(store, (id, &settings), later, 100, |body| {
+            assert!(
+                body["steps"]
+                    .get("pay")
+                    .is_none_or(|s| s.get("error").is_none())
+            );
+            json!({ "steps": [{ "name": "pay", "output": "paid" }],
+                    "next": { "kind": "complete", "output": null } })
+        })
+        .await;
+        assert_eq!(again.len(), 1);
+        let instance = store.workflow_instance(id).await.unwrap().unwrap();
+        assert_eq!(instance.status, "complete");
+    }
+
+    #[tokio::test]
+    async fn retries_wait_at_least_a_second_and_the_step_limit_is_capped() {
+        let store = crate::store::workflow_test_store().await;
+        let store: &dyn RunnerStore = &store;
+        let start = crate::clock::now();
+
+        // No delay (or 0): one second, growing by the backoff; the workflow's limit applies.
+        let id = queued(store, start).await;
+        let calls = drive(store, (id, &settings(3)), start, 100, |_| {
+            json!({ "next": { "kind": "retry", "name": "pay", "error": "x",
+                              "retries": { "delay_ms": 0, "backoff": "constant" } } })
+        })
+        .await;
+        assert_eq!(gaps(&calls), [1000, 1000, 1000, 0]);
+        let instance = store.workflow_instance(id).await.unwrap().unwrap();
+        assert!(instance.error.unwrap().starts_with("retries_exhausted"));
+
+        // No retries of its own: the default delay of 10 s, exponential.
+        let id = queued(store, start).await;
+        let calls = drive(
+            store,
+            (id, &settings(2)),
+            start,
+            100,
+            |_| json!({ "next": { "kind": "retry", "name": "pay", "error": "x" } }),
+        )
+        .await;
+        assert_eq!(gaps(&calls), [10_000, 20_000, 0]);
+
+        // A step asking for more retries than the engine allows gets MAX_STEP_RETRIES.
+        let id = queued(store, start).await;
+        let calls = drive(store, (id, &settings(3)), start, 1000, |_| {
+            json!({ "next": { "kind": "retry", "name": "pay", "error": "x",
+                              "retries": { "limit": 1_000_000, "delay_ms": 1, "backoff": "constant" } } })
+        })
+        .await;
+        let most = usize::try_from(MAX_STEP_RETRIES).unwrap();
+        assert_eq!(calls.len(), most + 2);
+        assert!(gaps(&calls)[..most].iter().all(|&gap| gap == 1000));
+        let instance = store.workflow_instance(id).await.unwrap().unwrap();
+        assert_eq!(instance.status, "errored");
+    }
+
+    #[tokio::test]
+    async fn a_workflow_may_still_catch_a_step_that_failed_for_good() {
+        let store = crate::store::workflow_test_store().await;
+        let store: &dyn RunnerStore = &store;
+        let start = crate::clock::now();
+        let id = queued(store, start).await;
+        let calls = drive(store, (id, &settings(3)), start, 100, |body| {
+            match body["steps"]["pay"].get("error") {
+                // The SDK throws the recorded error at the step; the workflow catches it.
+                Some(error) => json!({ "steps": [{ "name": "refund", "output": error }],
+                                       "next": { "kind": "complete", "output": "refunded" } }),
+                None => json!({ "next": { "kind": "retry", "name": "pay", "error": "declined",
+                                          "retries": { "limit": 1, "delay_ms": 5000 } } }),
+            }
+        })
+        .await;
+        assert_eq!(gaps(&calls), [5000, 0]);
+        let instance = store.workflow_instance(id).await.unwrap().unwrap();
+        assert_eq!(instance.status, "complete");
+        assert_eq!(instance.error, None);
+
+        // A NonRetryableError (limit 0) throws in the next call; uncaught, the run fails.
+        let id = queued(store, start).await;
+        let calls = drive(store, (id, &settings(3)), start, 100, |body| {
+            if body["steps"]["pay"].get("error").is_some() {
+                json!({ "next": { "kind": "fail", "error": "declined" } })
+            } else {
+                json!({ "next": { "kind": "retry", "name": "pay", "error": "declined",
+                                  "retries": { "limit": 0 } } })
+            }
+        })
+        .await;
+        assert_eq!(calls.len(), 2);
+        let instance = store.workflow_instance(id).await.unwrap().unwrap();
+        assert_eq!(
+            (instance.status.as_str(), instance.error.as_deref()),
+            ("errored", Some("declined"))
+        );
+    }
+
+    #[tokio::test]
+    async fn an_instance_is_called_at_most_max_instance_calls_times() {
+        let store = crate::store::workflow_test_store().await;
+        let store: &dyn RunnerStore = &store;
+        let start = crate::clock::now();
+        let id = queued(store, start).await;
+        let limit = usize::try_from(MAX_INSTANCE_CALLS).unwrap();
+        // A component that never gets anywhere: `continue` without finishing a step.
+        let calls = drive(
+            store,
+            (id, &settings(3)),
+            start,
+            limit + 10,
+            |_| json!({ "next": { "kind": "continue" } }),
+        )
+        .await;
+        assert_eq!(calls.len(), limit);
+        // Without progress the next call waits a second.
+        assert!(gaps(&calls).iter().all(|&gap| gap == 1000));
+        let instance = store.workflow_instance(id).await.unwrap().unwrap();
+        assert_eq!(instance.status, "errored");
+        let error = instance.error.unwrap();
+        assert!(
+            error.starts_with("invocation_limit: the instance was called 10000 times"),
+            "{error}"
+        );
+        let (kind, _, detail) = history(store, id).await.pop().unwrap();
+        assert_eq!(kind, "errored");
+        assert_eq!(
+            (&detail["code"], &detail["calls"], &detail["limit"]),
+            (&json!("invocation_limit"), &json!(10_000), &json!(10_000))
+        );
+        // A restart starts the count again.
+        let later = calls[limit - 1].0 + time::Duration::MINUTE;
+        store.restart_instance(id, later).await.unwrap();
+        let instance = store.workflow_instance(id).await.unwrap().unwrap();
+        assert_eq!((instance.status.as_str(), instance.calls), ("queued", 0));
     }
 
     #[test]

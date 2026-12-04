@@ -112,6 +112,9 @@ pub struct InstanceView {
     pub error: Option<String>,
     /// Failed calls of the current piece of work.
     pub attempt: u32,
+    /// Calls of it so far (since it was created, restarted or retried); at 10,000 it ends
+    /// `errored` with `invocation_limit` (ADR-0087 addendum).
+    pub calls: u32,
     /// When the engine calls it next.
     pub next_at: Option<String>,
     /// The event type it waits for.
@@ -178,7 +181,9 @@ pub struct HistoryView {
     /// The step it concerns.
     pub step: Option<String>,
     /// What else is known, by type: a call's `duration_ms`, `http_status` and `error`; a step's
-    /// `status`, `attempts` and `error`; `next_at`, `event`, `attempt` and `error` of a state; an
+    /// `status`, `attempts` and `error`; `next_at`, `event`, `attempt` and `error` of a state; a
+    /// step retry's `attempts`, `limit` and `delay_ms`; an engine limit's `code`
+    /// (`retries_exhausted` with `attempts`, `invocation_limit` with `calls` and `limit`); an
     /// event's `type`; `by` of `created`; `dropped_steps` of `retried`.
     #[schema(value_type = Option<Object>)]
     pub detail: Option<serde_json::Value>,
@@ -259,6 +264,7 @@ fn view(i: WorkflowInstance, steps: Option<Vec<WorkflowStep>>) -> InstanceView {
         output: json(i.output.as_deref()),
         error: i.error,
         attempt: i.attempt,
+        calls: i.calls,
         next_at: i
             .next_at
             .filter(|_| !matches!(i.status.as_str(), "complete" | "errored" | "terminated"))

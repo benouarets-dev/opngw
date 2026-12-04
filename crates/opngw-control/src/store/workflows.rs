@@ -38,6 +38,9 @@ pub struct WorkflowInstance {
     pub paused_at: Option<OffsetDateTime>,
     /// A call holds it until then.
     pub lease_until: Option<OffsetDateTime>,
+    /// Calls of it so far (since it was created, restarted or retried); at
+    /// [`crate::workflows::MAX_INSTANCE_CALLS`] it ends `errored`.
+    pub calls: u32,
 }
 
 impl WorkflowInstance {
@@ -88,6 +91,10 @@ pub struct InstanceUpdate {
     pub wait_event: Option<String>,
     pub output: Option<String>,
     pub error: Option<String>,
+    /// The step the change is about, for the history (`wait_step` when it waits).
+    pub step: Option<String>,
+    /// More fields of the history entry, e.g. a retry's `attempts` and `delay_ms`.
+    pub history: Vec<(&'static str, serde_json::Value)>,
 }
 
 /// What a retry found.
@@ -176,8 +183,8 @@ pub trait WorkflowStore: Send + Sync + std::fmt::Debug {
         (application, environment): (Uuid, &str),
         now: OffsetDateTime,
     ) -> StoreResult<i64>;
-    /// Holds an instance for a call until `until` unless another call holds it or it ended;
-    /// returns whether this call got it.
+    /// Holds an instance for a call until `until` unless another call holds it or it ended, and
+    /// counts the call; returns whether this call got it.
     async fn lease_instance(
         &self,
         id: Uuid,
@@ -214,6 +221,17 @@ pub trait WorkflowStore: Send + Sync + std::fmt::Debug {
     ) -> StoreResult<Option<String>>;
     /// Removes instances that ended before `before`.
     async fn prune_workflows(&self, before: OffsetDateTime) -> StoreResult<u64>;
+}
+
+/// An in-memory store for the engine's tests: instances without the applications they belong to.
+#[cfg(test)]
+pub(crate) async fn test_store() -> SqliteStore {
+    let store = SqliteStore::open("sqlite::memory:").await.unwrap();
+    sqlx::query("PRAGMA foreign_keys = OFF")
+        .execute(&store.pool)
+        .await
+        .unwrap();
+    store
 }
 
 /// Appends an entry to an instance's history and drops the oldest beyond [`HISTORY_ENTRIES`].
@@ -279,6 +297,7 @@ struct InstanceRow {
     finished_at: Option<String>,
     paused_at: Option<String>,
     lease_until: Option<String>,
+    calls: i64,
 }
 
 impl InstanceRow {
@@ -305,6 +324,7 @@ impl InstanceRow {
             finished_at: self.finished_at.as_deref().map(ts).transpose()?,
             paused_at: self.paused_at.as_deref().map(ts).transpose()?,
             lease_until: self.lease_until.as_deref().map(ts).transpose()?,
+            calls: u32::try_from(self.calls).unwrap_or(u32::MAX),
         })
     }
 }
@@ -315,7 +335,7 @@ macro_rules! instances {
         concat!(
             "SELECT id, name, tenant_id, application_id, environment, workflow, status, params, \
              output, error, attempt, next_at, wait_step, wait_event, created_by, created_at, \
-             updated_at, finished_at, paused_at, lease_until FROM workflow_instances ",
+             updated_at, finished_at, paused_at, lease_until, calls FROM workflow_instances ",
             $rest
         )
     };
@@ -454,7 +474,7 @@ impl WorkflowStore for SqliteStore {
         sqlx::query(
             "UPDATE workflow_instances SET status = 'queued', output = NULL, error = NULL, \
              attempt = 0, next_at = ?1, wait_step = NULL, wait_event = NULL, lease_until = NULL, \
-             paused_at = NULL, finished_at = NULL, updated_at = ?1 WHERE id = ?2",
+             paused_at = NULL, finished_at = NULL, calls = 0, updated_at = ?1 WHERE id = ?2",
         )
         .bind(&now)
         .bind(id.to_string())
@@ -490,7 +510,7 @@ impl WorkflowStore for SqliteStore {
         sqlx::query(
             "UPDATE workflow_instances SET status = 'queued', output = NULL, error = NULL, \
              attempt = 0, next_at = ?1, wait_step = NULL, wait_event = NULL, lease_until = NULL, \
-             paused_at = NULL, finished_at = NULL, updated_at = ?1 WHERE id = ?2",
+             paused_at = NULL, finished_at = NULL, calls = 0, updated_at = ?1 WHERE id = ?2",
         )
         .bind(&now)
         .bind(id.to_string())
@@ -579,7 +599,7 @@ impl WorkflowStore for SqliteStore {
         let rows: Vec<InstanceRow> = sqlx::query_as(listed!(
             "SELECT id, name, tenant_id, application_id, environment, workflow, status, params, \
              output, error, attempt, next_at, wait_step, wait_event, created_by, created_at, \
-             updated_at, finished_at, paused_at, lease_until FROM workflow_instances",
+             updated_at, finished_at, paused_at, lease_until, calls FROM workflow_instances",
             " ORDER BY created_at DESC, id LIMIT ?5 OFFSET ?6"
         ))
         .bind(application.to_string())
@@ -663,9 +683,9 @@ impl WorkflowStore for SqliteStore {
         now: OffsetDateTime,
     ) -> StoreResult<bool> {
         let done = sqlx::query(
-            "UPDATE workflow_instances SET lease_until = ?, updated_at = ? WHERE id = ? \
-             AND status NOT IN ('complete', 'errored', 'terminated') AND paused_at IS NULL \
-             AND (lease_until IS NULL OR lease_until <= ?)",
+            "UPDATE workflow_instances SET lease_until = ?, updated_at = ?, calls = calls + 1 \
+             WHERE id = ? AND status NOT IN ('complete', 'errored', 'terminated') \
+             AND paused_at IS NULL AND (lease_until IS NULL OR lease_until <= ?)",
         )
         .bind(clock::format(until))
         .bind(clock::format(now))
@@ -761,7 +781,7 @@ impl WorkflowStore for SqliteStore {
         .await?;
         // A step finished in the call is in the history already; `queued` only means "go on".
         if done.rows_affected() == 1 && u.status != "queued" {
-            let fields = [
+            let mut fields = vec![
                 ("next_at", serde_json::json!(u.next_at.map(clock::format))),
                 ("event", serde_json::json!(u.wait_event)),
                 (
@@ -770,12 +790,13 @@ impl WorkflowStore for SqliteStore {
                 ),
                 ("error", serde_json::json!(u.error)),
             ];
+            fields.extend(u.history.iter().cloned());
             let mut conn = self.pool.acquire().await?;
             append(
                 &mut conn,
                 id,
                 now,
-                (&u.status, u.wait_step.as_deref()),
+                (&u.status, u.wait_step.as_deref().or(u.step.as_deref())),
                 detail(&fields),
             )
             .await?;

@@ -10932,7 +10932,7 @@ async fn workflows_run_on_demand_through_the_runner() {
             "call",
             "step:reserve",
             "step:pay",
-            "retrying",
+            "retrying:pay",
             "call",
             "step:pay",
             "step:approval",
@@ -10949,6 +10949,10 @@ async fn workflows_run_on_demand_through_the_runner() {
         entries[3]["detail"],
         json!({ "status": "failed", "attempts": 1 })
     );
+    // The step asked for 10 ms; a retry waits at least a second (ADR-0087 addendum).
+    assert_eq!(entries[4]["detail"]["attempts"], 1);
+    assert_eq!(entries[4]["detail"]["limit"], 2);
+    assert_eq!(entries[4]["detail"]["delay_ms"], 1000);
     assert_eq!(entries[9]["detail"]["type"], "approved");
     // Only an errored instance is retried.
     let (status, refused) = call(
@@ -11042,6 +11046,47 @@ async fn workflows_run_on_demand_through_the_runner() {
         .cloned()
         .unwrap();
     assert_eq!(retried_entry["detail"]["dropped_steps"], 1);
+
+    // A component that answers retry again for a step whose retries are used up (instead of
+    // throwing the recorded error) ends the instance: never an endless loop of calls.
+    let (_, third) = call(
+        app,
+        session,
+        "POST",
+        &format!("{workflows}?api-version=1"),
+        Some(json!({ "params": { "order": 9 } })),
+    )
+    .await;
+    let third_url = format!(
+        "{workflows}/{}?api-version=1",
+        third["id"].as_str().unwrap()
+    );
+    let retry_pay = json!({
+        "next": { "kind": "retry", "name": "pay", "error": "card declined",
+                  "retries": { "limit": 0 } }
+    });
+    let (call_id, _) = next_call().await;
+    answer(call_id, retry_pay.clone()).await;
+    let (call_id, body) = next_call().await;
+    assert_eq!(body["steps"]["pay"]["error"], "card declined");
+    answer(call_id, retry_pay).await;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let read = loop {
+        let (_, read) = call(app, session, "GET", &third_url, None).await;
+        if read["status"] == "errored" {
+            break read;
+        }
+        assert!(Instant::now() < deadline, "{read}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    assert!(
+        read["error"]
+            .as_str()
+            .unwrap()
+            .starts_with("retries_exhausted: step \"pay\""),
+        "{read}"
+    );
+    assert_eq!(read["calls"], 2);
 
     // The environment's cron triggers with their next fire.
     let (status, cron) = call(

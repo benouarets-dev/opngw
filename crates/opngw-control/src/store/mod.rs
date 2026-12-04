@@ -79,6 +79,8 @@ pub use transfer::{
     blob_bytes as transfer_blob_bytes,
 };
 pub use triggers::{CronFire, CronOutcome, CronRun, TriggerStore};
+#[cfg(test)]
+pub(crate) use workflows::test_store as workflow_test_store;
 pub use workflows::{
     HISTORY_DAYS as WORKFLOW_HISTORY_DAYS, HISTORY_ENTRIES as WORKFLOW_HISTORY_ENTRIES,
     HistoryEntry as WorkflowHistoryEntry, InstanceUpdate, MAX_STEPS as WORKFLOW_MAX_STEPS,
