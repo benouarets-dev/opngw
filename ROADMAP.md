@@ -514,7 +514,11 @@ DNS) and, for Kubernetes, M16.
   `email`, static assets, `vars`/secrets, compatibility dates and flags as workerd supports
   them), verified by running Cloudflare's own Workers examples and templates unchanged in CI.
   Anything without an opngw equivalent fails the build with a precise message instead of a manual
-  migration step.
+  migration step. Every framework that deploys to Cloudflare Workers deploys the same way to
+  opngw isolates, unchanged: vinext, Next.js (OpenNext), Astro, SvelteKit, Nuxt, Remix/React
+  Router, TanStack Start, Hono, Qwik, Analog and the others Cloudflare documents, each with its
+  own Cloudflare adapter and covered by the CI suite (user, 2026-12-04: "vinext usw soll auch
+  funktionieren und alles andere auch").
 - [ ] Treat Wrangler configuration compatibility and Workers runtime compatibility separately:
   validate Cloudflare-specific APIs against available opngw runtimes/bindings (M19 for storage,
   queues and databases); unsupported behavior is reported before deployment.
