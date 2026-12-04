@@ -54,7 +54,7 @@ pub use email::{
 };
 pub use object_backups::{
     ObjectBackup, ObjectBackupDue, ObjectBackupOutcome, ObjectBackupStore, ObjectRestore,
-    ObjectStorage,
+    ObjectRestoreState, ObjectStorage,
 };
 pub use postgres_instances::{PostgresInstance, PostgresInstanceStore};
 pub use postgres_jobs::{EXPORT_DAYS as POSTGRES_EXPORT_DAYS, PostgresJob, PostgresJobStore};

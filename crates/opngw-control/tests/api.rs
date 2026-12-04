@@ -702,6 +702,13 @@ async fn openapi_document_is_served() {
     assert!(schemas["ResourceView"]["properties"]["reachable_by"].is_object());
     assert!(schemas["ResourceView"]["properties"]["class_name"].is_object());
     assert!(schemas["ComponentView"]["properties"]["reaches"].is_object());
+    // The outcome of a restore of Durable Objects (ADR-0092 addendum).
+    assert!(schemas["ObjectRestoreView"]["properties"]["state"].is_object());
+    assert!(schemas["ObjectRestoreView"]["properties"]["finished_at"].is_object());
+    assert_eq!(
+        schemas["ObjectRestoreState"]["enum"],
+        json!(["pending", "applied", "failed"])
+    );
 }
 
 /// Creates an API, a pool and a route in the tenant; returns the route path prefix.

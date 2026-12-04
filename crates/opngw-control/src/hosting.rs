@@ -1577,6 +1577,40 @@ async fn previous(state: &AppState, d: &AppDeployment) -> Result<Vec<Workload>, 
         .map_or_else(Vec::new, |live| live.services))
 }
 
+/// Why the restore of Durable Objects a deployment carries failed, once the runner reported it
+/// (ADR-0092 addendum): the deployment fails then instead of waiting for its timeout, and the
+/// environment goes back to its live version with the data it had.
+async fn failed_restore(state: &AppState, d: &AppDeployment) -> Result<Option<String>, String> {
+    let Some(carried) = d
+        .services
+        .iter()
+        .find_map(|w| w.env.get(crate::provision::OBJECTS_RESTORE_VARIABLE))
+    else {
+        return Ok(None);
+    };
+    let Some(id) = serde_json::from_str::<serde_json::Value>(carried)
+        .ok()
+        .and_then(|v| v.get("id")?.as_str()?.parse::<Uuid>().ok())
+    else {
+        return Ok(None);
+    };
+    let restore = state
+        .runners
+        .object_storage_info(d.application_id, &d.environment)
+        .await
+        .map_err(|e| e.to_string())?
+        .and_then(|storage| storage.restore);
+    Ok(restore
+        .filter(|r| r.id == id && r.state == crate::store::ObjectRestoreState::Failed)
+        .map(|r| {
+            let error = r.error.unwrap_or_default();
+            let error = error
+                .strip_prefix("restore of Durable Objects: ")
+                .unwrap_or(&error);
+            format!("the restore of Durable Objects failed on the runner: {error}")
+        }))
+}
+
 async fn fail(state: &AppState, d: &AppDeployment, message: &str) -> Result<(), String> {
     let restore = previous(state, d).await?;
     if state
@@ -1671,8 +1705,16 @@ async fn step(state: &AppState, d: &AppDeployment) -> Result<(), String> {
                 assign(state, d, &workloads).await?;
             }
         }
-        DeploymentStatus::Releasing => releasing(state, d, elapsed).await?,
+        DeploymentStatus::Releasing => {
+            if let Some(message) = failed_restore(state, d).await? {
+                return fail(state, d, &message).await;
+            }
+            releasing(state, d, elapsed).await?;
+        }
         DeploymentStatus::RollingOut => {
+            if let Some(message) = failed_restore(state, d).await? {
+                return fail(state, d, &message).await;
+            }
             let containers = containers(state, d).await?;
             match service_progress(&d.services, &containers) {
                 Progress::Done => {

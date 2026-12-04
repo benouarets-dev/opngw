@@ -140,14 +140,16 @@ a reader as 65532 like the runner):
 - **On the runner, before the new generation's container starts**, once per request id: it
   downloads the manifest and every file into a staging directory in the environment's directory
   (checking each file's SHA-256), moves the current namespace directories to
-  `.opngw-replaced/` (replacing an older one there), moves the staged ones in, makes them
+  `.opngw-replaced/` (replacing an older one there; inside the environment's directory since the
+  addendum below), moves the staged ones in, makes them
   writable for workerd (owned by user 65534, or `0777`/`0666` without `CAP_CHOWN`, as ADR-0091), and
   writes the request id to `.opngw-restored` in the environment's directory. The marker lives
   next to the data, not in the runner's state directory: a runner whose state is lost but whose
   objects survived must not restore over newer data, and one whose objects are gone restores again.
 - **A failed restore** (a missing or damaged file, an unreachable bucket) leaves the current data
   untouched and starts no host: the isolates report the error, and the deployment fails; another
-  backup can be requested.
+  backup can be requested. (The runner reports the outcome and the deployment fails at once since
+  the addendum below.)
 - Backups and a restore of the same environment never run at the same time (one lock in the
   runner for the `objects` volume).
 
@@ -169,7 +171,8 @@ Below `/api/v1/tenants/{tenant}/applications/{id}/environments/{environment}/obj
 
 - `GET …/objects` → `{"runner": {"id", "name"?, "available"}, "backup_minutes",
   "last_check_at"?, "last_error"?, "backup_requested_at"?, "restore"?: {"id", "backup",
-  "requested_at"}, "created_at"}`; `404` when the environment never had Durable Objects.
+  "requested_at", "state", "error"?, "finished_at"?}, "created_at"}` (`state` and the outcome
+  since the addendum); `404` when the environment never had Durable Objects.
 - `GET …/objects/backups?limit=&cursor=` → `{"backups": [{"id", "taken_at", "runner",
   "files", "bytes", "uploaded_bytes", "request"?}], "cursor"?}`, newest first (limit 1–100,
   default 50); `files` counts the objects' databases and each namespace's `metadata.sqlite`.
@@ -226,3 +229,83 @@ Docker 29, x86_64, 2 CPUs, 2 GB; opngw 5c8e0e6, agent 1a09ea6 reporting 0.1.5, w
 - An environment's backups stay in the bucket when its runner is gone and no restore follows,
   and when the application is removed (no runner prunes them then); removing them with the
   application is left for later.
+
+## Addendum: a restore on the runner that holds the objects, and its outcome (2026-12-04)
+
+**What went wrong.** A restore in place failed on its first try with `Permission denied (os error
+13)` and the deployment that carried it waited for the rollout timeout (15 minutes) while requests
+to the environment ran into `cold_start_timeout`; the status API kept showing the restore as
+requested. The e2e run only restored onto an empty new runner, so it never met the case:
+
+- workerd (user 65534) creates each namespace directory itself, `0755`. The runner (65532, no
+  capabilities, ADR-0091) could read it but not write it, and **moving a directory into another
+  directory needs write access to the moved directory itself** (its `..` entry changes; Linux and
+  macOS alike). §4's move into `.opngw-replaced/` was such a move. It also could never have
+  removed the replaced files later: deleting a file needs write access to its directory.
+- The runner reported the error only as the isolate's container state, which the rollout does not
+  treat as final (a container may still become ready), and nothing reported the restore itself.
+
+**Decision: the runner makes the namespace directories, and guards them by their mode.**
+
+- Before an object host starts, the runner creates each namespace directory of the plan
+  (`<uniqueKey>`), so workerd only ever creates files in them. Owned by user 65534 when the runner
+  may `chown`; otherwise (the Compose runner) the runner's own with mode **`0577`**: workerd
+  ("others") reads and writes, the runner (the owner, whose bits alone apply to it) only reads and
+  lists. A directory restored from a backup gets the same.
+- With the host stopped and the `objects` lock held, a restore takes a guarded directory back
+  (`chmod 0755`, which an owner may do without any capability), and **moves every namespace only
+  inside the environment's directory**, to `.opngw-replaced.<uniqueKey>` (renaming within one
+  directory needs write access to that directory only). The restored namespaces come in from the
+  staging directory (the runner's), then are guarded. The set an earlier restore replaced is
+  removed first; one the runner cannot remove (a directory workerd made under agent 0.1.5) is
+  renamed to `.opngw-stale-<unix ms>-<n>` once, for an operator to delete. After its first restore
+  every namespace directory of an environment is the runner's, so this happens at most once per
+  namespace. Agent 0.1.5's `.opngw-replaced/` directory is removed the same way. Alarms in
+  replaced namespaces are ignored (directories starting with `.`).
+- **Why the guard:** a read-only SQLite connection on a database in WAL mode creates `-wal` and
+  `-shm` when they are missing and it may write the directory (checked with SQLite 3.54 on the
+  development machine: a read-only connection to a closed WAL database left both files behind; with
+  the directory `0577` it failed instead and created nothing). Created by the runner (65532,
+  `0644`), workerd could not write them and the object would fail its writes. Before this
+  addendum workerd's own `0755` directories prevented that by accident (§1 relies on it for the
+  online backup racing an eviction), and a directory restored with `0777` did not. The rule that
+  the runner never writes into files workerd uses is now enforced by the file system. Its
+  read-only connections also open `-shm` read-only (`readonly_shm=1`) whatever its mode: a
+  restored database is `0666`, and so are the `-wal` and `-shm` workerd creates next to it, which
+  the runner could otherwise open for writing; that keeps §1's measured behaviour.
+
+**Alternatives considered.**
+
+- *Run the swap as workerd's user* (a short-lived container of the workerd image, user 65534, with
+  the environment's directory mounted): the image is distroless without `mv` or a shell, so it
+  would need another image or a mode of the agent binary, and the runner would start containers
+  that run commands on tenants' data. More moving parts and more privilege than renaming files.
+- *A group or default ACL the runner shares with workerd:* workerd creates directories `0755`
+  (Docker cannot set a container's umask, and workerd has no wrapper that could), so a group would
+  get no write bit; default ACLs depend on the file system (ZFS, as on the development Docker host,
+  has them off by default). Giving workerd the runner's group would also widen what workerd may
+  touch.
+- *`0777` namespace directories (as §4 restored them):* the runner could move and remove them,
+  but its read-only connections could create the files described above.
+
+**The outcome is reported** (ADR-0092 §4 said "the deployment fails"; now it does, at once):
+
+- `Runner/ObjectBackups` carries `repeated ObjectRestoreReport restores = 2` (application,
+  environment, restore id, error — empty when applied — and the files put in place). The runner
+  sends it with the next call, which a restore's outcome triggers at once instead of waiting for
+  the 15 s tick, and again after a restart for every applied restore its assignment still carries
+  (read from the marker); the control plane takes each once.
+- Migration 0130: `object_storage.restore_state` (`pending` | `applied` | `failed`; `NULL` from
+  before reads as pending), `restore_error`, `restore_finished_at`. A report counts only from the
+  runner the environment is pinned to and for the current restore; an applied restore stays
+  applied, a failed one can still become applied (a retry that raced the report).
+- **Only a pending restore rides on later deployments.** An applied or failed one stays as the
+  environment's last restore in `GET …/objects` — `"restore": {"id", "backup", "requested_at",
+  "state", "error"?, "finished_at"?}` (schema `ObjectRestoreState` for the state) — until the next
+  request replaces it. A runner whose marker is lost therefore never goes back to an old backup.
+- **A failed restore fails its deployment at once** with `the restore of Durable Objects failed on
+  the runner: <reason>` (the hosting loop runs right after the report), which assigns the live
+  version again: the object host starts with the data it had (a failed restore leaves it
+  untouched). Before, the deployment waited for the rollout timeout with the host stopped.
+- An agent before 0.1.6 reports nothing: its restores stay `pending` and a failed one still ends
+  with the rollout timeout.

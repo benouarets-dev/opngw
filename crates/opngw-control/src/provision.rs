@@ -1140,7 +1140,9 @@ fn in_object_host(workload: &opngw_core::workload::Workload) -> bool {
 }
 
 /// Hands a requested restore of an environment's Durable Objects to the isolates of its object
-/// host (ADR-0092); every later deployment carries it, the runner applies it once.
+/// host (ADR-0092); every later deployment carries it while it is pending, the runner applies it
+/// once. An applied or failed one is not handed on (ADR-0092 addendum): a runner that lost its
+/// marker must not go back to an old backup.
 ///
 /// # Errors
 ///
@@ -1159,7 +1161,8 @@ pub(crate) async fn object_restores(
         .object_storage_info(application, environment)
         .await
         .map_err(|e| e.to_string())?
-        .and_then(|storage| storage.restore);
+        .and_then(|storage| storage.restore)
+        .filter(|r| r.state == crate::store::ObjectRestoreState::Pending);
     let Some(restore) = restore else {
         return Ok(());
     };

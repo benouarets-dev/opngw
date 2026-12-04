@@ -656,6 +656,61 @@ impl RunnerService {
 
 /// A runner's report of an object backup as the store records it, with its application; `None`
 /// when it is malformed.
+impl RunnerService {
+    /// Records the restores a runner applied or failed (ADR-0092 addendum); a failed one makes
+    /// the hosting loop fail the deployment that carries it at once.
+    async fn object_restores(
+        &self,
+        node: &Node,
+        restores: &[opngw_proto::runner::ObjectRestoreReport],
+        now: time::OffsetDateTime,
+    ) -> Result<(), Status> {
+        let mut failed = false;
+        for restore in restores {
+            let (Ok(application), Ok(id)) = (
+                restore.application.parse::<Uuid>(),
+                restore.id.parse::<Uuid>(),
+            ) else {
+                tracing::warn!(node = %node.name, "malformed object restore report");
+                continue;
+            };
+            if restore.environment.is_empty() || restore.environment.len() > 64 {
+                continue;
+            }
+            let error = (!restore.error.is_empty())
+                .then(|| restore.error.chars().take(1000).collect::<String>());
+            let changed = self
+                .runners
+                .record_object_restore(
+                    (node.id, application, &restore.environment),
+                    id,
+                    error.as_deref(),
+                    now,
+                )
+                .await
+                .map_err(|err| {
+                    tracing::error!(error = %err, "cannot record an object restore");
+                    Status::internal("internal error")
+                })?;
+            if !changed {
+                continue;
+            }
+            if let Some(error) = &error {
+                failed = true;
+                tracing::warn!(%application, environment = restore.environment, restore = %id,
+                    error, "restore of Durable Objects failed");
+            } else {
+                tracing::info!(%application, environment = restore.environment, restore = %id,
+                    files = restore.files, "Durable Objects restored");
+            }
+        }
+        if failed {
+            self.hub.kick();
+        }
+        Ok(())
+    }
+}
+
 fn object_backup_outcome(
     node: Uuid,
     report: &opngw_proto::runner::ObjectBackupReport,
@@ -1105,7 +1160,11 @@ impl Runner for RunnerService {
     ) -> Result<Response<ObjectBackupsResponse>, Status> {
         let node = self.authenticate(&request).await?;
         let now = crate::clock::now();
-        for report in request.into_inner().reports {
+        let request = request.into_inner();
+        if !request.restores.is_empty() {
+            self.object_restores(&node, &request.restores, now).await?;
+        }
+        for report in request.reports {
             let Some((application, outcome)) = object_backup_outcome(node.id, &report) else {
                 tracing::warn!(node = %node.name, "malformed object backup report");
                 continue;

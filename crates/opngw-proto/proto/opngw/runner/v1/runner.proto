@@ -65,6 +65,9 @@ service Runner {
 
 message ObjectBackupsRequest {
   repeated ObjectBackupReport reports = 1;
+  // Restores of Durable Objects the runner applied or failed to apply (ADR-0092 addendum); agents
+  // before 0.1.6 send none.
+  repeated ObjectRestoreReport restores = 2;
 }
 
 // The outcome of one due backup.
@@ -400,4 +403,19 @@ message BuildOutputChunk {
 message BuildOutputResponse {
   // The control plane takes no more output for this build (unknown, finished or over its limit).
   bool stop = 1;
+}
+
+// The outcome of a restore of an environment's Durable Objects (OPNGW_OBJECTS_RESTORE), sent
+// with ObjectBackups once the runner tried it before the object host started (ADR-0092
+// addendum). A runner sends an applied one again after a restart; the control plane takes each
+// once.
+message ObjectRestoreReport {
+  string application = 1;
+  string environment = 2;
+  // The restore's id.
+  string id = 3;
+  // Empty when it was applied; otherwise why it failed (the current data is untouched).
+  string error = 4;
+  // Database files put in place.
+  uint64 files = 5;
 }

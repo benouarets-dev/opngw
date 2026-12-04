@@ -285,10 +285,8 @@ pub async fn restore_objects(
         .into_iter()
         .find(|d| d.environment == environment)
         .ok_or_else(|| ApiError::bad_request("the environment has no deployment to restore"))?;
-    let restore = backup.map(|backup| crate::store::ObjectRestore {
-        id: Uuid::new_v4(),
-        backup,
-        requested_at: crate::clock::now(),
+    let restore = backup.map(|backup| {
+        crate::store::ObjectRestore::requested(Uuid::new_v4(), backup, crate::clock::now())
     });
     let entry = audit(
         &authed,

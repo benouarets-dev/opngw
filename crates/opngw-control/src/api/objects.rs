@@ -39,13 +39,41 @@ pub struct ObjectRunnerView {
     pub available: bool,
 }
 
-/// A requested restore, carried by every later deployment and applied once.
+/// The environment's last restore (ADR-0092): carried by every later deployment while it is
+/// pending, applied once; an applied or failed one stays here until the next request.
 #[derive(Debug, Serialize, ToSchema)]
 pub struct ObjectRestoreView {
     pub id: Uuid,
     /// The backup's id.
     pub backup: String,
     pub requested_at: String,
+    pub state: ObjectRestoreStateView,
+    /// Why the runner could not put the backup in place (`failed`).
+    pub error: Option<String>,
+    /// When the runner reported it applied or failed; `null` while pending.
+    pub finished_at: Option<String>,
+}
+
+/// Where a restore of Durable Objects stands: `pending` until the runner reports it, `applied`
+/// once the backup is in place, `failed` when it could not be (the current data is untouched and
+/// the deployment that carried it failed).
+#[derive(Debug, Clone, Copy, Serialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+#[schema(as = ObjectRestoreState)]
+pub enum ObjectRestoreStateView {
+    Pending,
+    Applied,
+    Failed,
+}
+
+impl From<crate::store::ObjectRestoreState> for ObjectRestoreStateView {
+    fn from(state: crate::store::ObjectRestoreState) -> Self {
+        match state {
+            crate::store::ObjectRestoreState::Pending => Self::Pending,
+            crate::store::ObjectRestoreState::Applied => Self::Applied,
+            crate::store::ObjectRestoreState::Failed => Self::Failed,
+        }
+    }
 }
 
 /// An environment's Durable Object storage and the state of its backups.
@@ -60,6 +88,7 @@ pub struct ObjectBackupStatusView {
     pub last_error: Option<String>,
     /// A requested backup the runner has not answered yet.
     pub backup_requested_at: Option<String>,
+    /// The last restore requested, with its outcome.
     pub restore: Option<ObjectRestoreView>,
     pub created_at: String,
 }
@@ -166,6 +195,9 @@ pub async fn storage(
             id: r.id,
             backup: r.backup.to_string(),
             requested_at: format(r.requested_at),
+            state: r.state.into(),
+            error: r.error,
+            finished_at: r.finished_at.map(format),
         }),
         created_at: format(storage.created_at),
     }))

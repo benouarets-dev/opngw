@@ -23,13 +23,64 @@ pub struct ObjectStorage {
     pub restore: Option<ObjectRestore>,
 }
 
-/// A requested restore, carried by every later deployment of the environment.
+/// The environment's last requested restore; carried by every later deployment while it is
+/// pending.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ObjectRestore {
     pub id: Uuid,
     /// The backup's id (unix milliseconds).
     pub backup: i64,
     pub requested_at: OffsetDateTime,
+    pub state: ObjectRestoreState,
+    /// Why it failed.
+    pub error: Option<String>,
+    /// When the runner reported it applied or failed.
+    pub finished_at: Option<OffsetDateTime>,
+}
+
+impl ObjectRestore {
+    /// A new request.
+    #[must_use]
+    pub const fn requested(id: Uuid, backup: i64, at: OffsetDateTime) -> Self {
+        Self {
+            id,
+            backup,
+            requested_at: at,
+            state: ObjectRestoreState::Pending,
+            error: None,
+            finished_at: None,
+        }
+    }
+}
+
+/// Where a restore stands (ADR-0092 addendum).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ObjectRestoreState {
+    /// Requested; the runner applies it before the object host's next generation starts.
+    Pending,
+    /// The backup is in place.
+    Applied,
+    /// The runner could not put it in place; the deployment that carried it failed.
+    Failed,
+}
+
+impl ObjectRestoreState {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Applied => "applied",
+            Self::Failed => "failed",
+        }
+    }
+
+    fn parse(value: Option<&str>) -> Self {
+        match value {
+            Some("applied") => Self::Applied,
+            Some("failed") => Self::Failed,
+            _ => Self::Pending,
+        }
+    }
 }
 
 /// An environment whose backup is due on its runner.
@@ -111,6 +162,16 @@ pub trait ObjectBackupStore: Send + Sync + std::fmt::Debug {
         node: Option<Uuid>,
         audit: AuditEntry,
     ) -> StoreResult<()>;
+    /// Records what the runner `node` reported for the restore `id` of an environment pinned to
+    /// it: applied (`error` `None`) or failed. Ignored for another restore, another runner, or one
+    /// already applied; whether it changed anything.
+    async fn record_object_restore(
+        &self,
+        (node, application, environment): (Uuid, Uuid, &str),
+        id: Uuid,
+        error: Option<&str>,
+        now: OffsetDateTime,
+    ) -> StoreResult<bool>;
 }
 
 type StorageRow = (
@@ -122,6 +183,9 @@ type StorageRow = (
     Option<String>,
     Option<String>,
     Option<i64>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
     Option<String>,
 );
 
@@ -148,14 +212,28 @@ impl ObjectBackupStore for SqliteStore {
     ) -> StoreResult<Option<ObjectStorage>> {
         let row: Option<StorageRow> = sqlx::query_as(
             "SELECT node_id, created_at, backup_request, backup_requested_at, backup_checked_at, \
-             backup_error, restore_id, restore_backup, restore_requested_at \
+             backup_error, restore_id, restore_backup, restore_requested_at, restore_state, \
+             restore_error, restore_finished_at \
              FROM object_storage WHERE application_id = ? AND environment = ?",
         )
         .bind(application.to_string())
         .bind(environment)
         .fetch_optional(&self.pool)
         .await?;
-        let Some((node, created, request, requested, checked, error, restore, backup, at)) = row
+        let Some((
+            node,
+            created,
+            request,
+            requested,
+            checked,
+            error,
+            restore,
+            backup,
+            at,
+            state,
+            restore_error,
+            finished,
+        )) = row
         else {
             return Ok(None);
         };
@@ -168,6 +246,9 @@ impl ObjectBackupStore for SqliteStore {
                 id: uuid(&id)?,
                 backup,
                 requested_at: ts(&at)?,
+                state: ObjectRestoreState::parse(state.as_deref()),
+                error: restore_error,
+                finished_at: finished.as_deref().map(ts).transpose()?,
             }),
             _ => None,
         };
@@ -338,7 +419,8 @@ impl ObjectBackupStore for SqliteStore {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let n = sqlx::query(
             "UPDATE object_storage SET restore_id = ?, restore_backup = ?, \
-             restore_requested_at = ?, node_id = COALESCE(?, node_id), \
+             restore_requested_at = ?, restore_state = ?, restore_error = NULL, \
+             restore_finished_at = NULL, node_id = COALESCE(?, node_id), \
              backup_checked_at = CASE WHEN ? IS NULL THEN backup_checked_at ELSE NULL END, \
              backup_error = CASE WHEN ? IS NULL THEN backup_error ELSE NULL END \
              WHERE application_id = ? AND environment = ?",
@@ -346,6 +428,7 @@ impl ObjectBackupStore for SqliteStore {
         .bind(restore.map(|r| r.id.to_string()))
         .bind(restore.map(|r| r.backup))
         .bind(restore.map(|r| clock::format(r.requested_at)))
+        .bind(restore.map(|r| r.state.as_str()))
         .bind(node.map(|n| n.to_string()))
         .bind(node.map(|n| n.to_string()))
         .bind(node.map(|n| n.to_string()))
@@ -360,5 +443,40 @@ impl ObjectBackupStore for SqliteStore {
         append_audit(&mut tx, audit).await?;
         tx.commit().await?;
         Ok(())
+    }
+
+    async fn record_object_restore(
+        &self,
+        (node, application, environment): (Uuid, Uuid, &str),
+        id: Uuid,
+        error: Option<&str>,
+        now: OffsetDateTime,
+    ) -> StoreResult<bool> {
+        let state = if error.is_some() {
+            ObjectRestoreState::Failed
+        } else {
+            ObjectRestoreState::Applied
+        };
+        // A failed restore can still be applied (a retry raced the report); an applied one stays.
+        let n = sqlx::query(
+            "UPDATE object_storage SET restore_state = ?, restore_error = ?, \
+             restore_finished_at = ? \
+             WHERE application_id = ? AND environment = ? AND node_id = ? AND restore_id = ? \
+             AND COALESCE(restore_state, 'pending') <> 'applied' \
+             AND (COALESCE(restore_state, 'pending') <> ? OR restore_error IS NOT ?)",
+        )
+        .bind(state.as_str())
+        .bind(error)
+        .bind(clock::format(now))
+        .bind(application.to_string())
+        .bind(environment)
+        .bind(node.to_string())
+        .bind(id.to_string())
+        .bind(state.as_str())
+        .bind(error)
+        .execute(&self.pool)
+        .await?
+        .rows_affected();
+        Ok(n > 0)
     }
 }

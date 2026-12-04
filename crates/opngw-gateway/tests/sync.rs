@@ -11289,7 +11289,7 @@ async fn durable_objects_keep_their_environment_on_one_runner() {
 #[tokio::test]
 #[allow(clippy::too_many_lines)] // one scenario
 async fn durable_object_backups_are_scheduled_and_restored_onto_another_runner() {
-    use opngw_proto::runner::{ObjectBackupReport, ObjectBackupsRequest};
+    use opngw_proto::runner::{ObjectBackupReport, ObjectBackupsRequest, ObjectRestoreReport};
 
     let dir = temp_dir("object-backups");
     let control = control(&dir).await;
@@ -11361,7 +11361,13 @@ async fn durable_object_backups_are_scheduled_and_restored_onto_another_runner()
     let ask = async |runner: &mut FakeRunner, reports: Vec<ObjectBackupReport>| {
         runner
             .client
-            .object_backups(bearer(ObjectBackupsRequest { reports }, &runner.token))
+            .object_backups(bearer(
+                ObjectBackupsRequest {
+                    reports,
+                    restores: Vec::new(),
+                },
+                &runner.token,
+            ))
             .await
             .unwrap()
             .into_inner()
@@ -11566,9 +11572,150 @@ async fn durable_object_backups_are_scheduled_and_restored_onto_another_runner()
     assert_eq!(view["runner"]["id"], other_id.to_string(), "{view}");
     assert_eq!(view["runner"]["available"], true, "{view}");
     assert_eq!(view["restore"]["backup"], "1796000900000", "{view}");
+    assert_eq!(view["restore"]["state"], "pending", "{view}");
+    assert!(view["restore"]["finished_at"].is_null(), "{view}");
     // The new runner backs the environment up from now on (due at once after the move).
     let due = ask(&mut other, Vec::new()).await;
     assert_eq!(due.len(), 1, "{due:?}");
+
+    // ADR-0092 addendum: the runner reports the restore applied; it stays as the last restore and
+    // no later deployment carries it.
+    let tell = async |runner: &mut FakeRunner, restores: Vec<ObjectRestoreReport>| {
+        runner
+            .client
+            .object_backups(bearer(
+                ObjectBackupsRequest {
+                    reports: Vec::new(),
+                    restores,
+                },
+                &runner.token,
+            ))
+            .await
+            .unwrap();
+    };
+    let outcome = |restore: &str, error: &str| ObjectRestoreReport {
+        application: id.clone(),
+        environment: "production".into(),
+        id: restore.into(),
+        error: error.into(),
+        files: if error.is_empty() { 3 } else { 0 },
+    };
+    let applied = carried["id"].as_str().unwrap().to_owned();
+    tell(&mut other, vec![outcome(&applied, "")]).await;
+    let view = async || {
+        let (status, view) = call(
+            app,
+            session,
+            "GET",
+            &format!("{objects}?api-version=1"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{view}");
+        view
+    };
+    let first_view = view().await;
+    assert_eq!(first_view["restore"]["state"], "applied", "{first_view}");
+    assert!(first_view["restore"]["error"].is_null(), "{first_view}");
+    let finished = first_view["restore"]["finished_at"].clone();
+    assert!(finished.is_string(), "{first_view}");
+    // Told again (a runner restarted): nothing changes.
+    tell(&mut other, vec![outcome(&applied, "")]).await;
+    assert_eq!(view().await["restore"]["finished_at"], finished);
+    let (status, next) = call(
+        app,
+        session,
+        "POST",
+        &format!("{base}/{id}/deployments?api-version=1"),
+        Some(json!({ "environment": "production" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{next}");
+    let services = loop {
+        let next = other.next().await;
+        if next
+            .iter()
+            .any(|w| w.component == "chat" && !w.env.contains_key("OPNGW_OBJECTS_RESTORE"))
+        {
+            break next;
+        }
+    };
+    other.report_at(&services, "healthy", "127.0.0.1:9").await;
+    deployment_status(
+        &control,
+        &format!(
+            "{base}/{id}/deployments/{}?api-version=1",
+            next["id"].as_str().unwrap()
+        ),
+        "succeeded",
+    )
+    .await;
+
+    // A restore in place that the runner cannot apply: the deployment fails at once with the
+    // runner's reason (not after the rollout's timeout), and the environment goes back to its
+    // live version, without the restore.
+    let (status, restored) = restore(json!({})).await;
+    assert_eq!(status, StatusCode::CREATED, "{restored}");
+    let carried = loop {
+        let next = other.next().await;
+        if let Some(carried) = next
+            .iter()
+            .find(|w| w.component == "chat")
+            .and_then(|w| w.env.get("OPNGW_OBJECTS_RESTORE"))
+        {
+            break serde_json::from_str::<Value>(carried).unwrap();
+        }
+    };
+    let failed = carried["id"].as_str().unwrap().to_owned();
+    assert_ne!(failed, applied);
+    // A report of another restore changes nothing.
+    tell(&mut other, vec![outcome(&applied, "late")]).await;
+    assert_eq!(view().await["restore"]["state"], "pending");
+    tell(
+        &mut other,
+        vec![outcome(
+            &failed,
+            "restore of Durable Objects: backup 1796000900000: rooms/a.sqlite is damaged",
+        )],
+    )
+    .await;
+    let done = deployment_status(
+        &control,
+        &format!(
+            "{base}/{id}/deployments/{}?api-version=1",
+            restored["id"].as_str().unwrap()
+        ),
+        "failed",
+    )
+    .await;
+    assert_eq!(
+        done["message"],
+        "the restore of Durable Objects failed on the runner: backup 1796000900000: rooms/a.sqlite is damaged",
+        "{done}"
+    );
+    let failed_view = view().await;
+    assert_eq!(
+        failed_view["restore"]["id"],
+        failed.as_str(),
+        "{failed_view}"
+    );
+    assert_eq!(failed_view["restore"]["state"], "failed", "{failed_view}");
+    assert_eq!(
+        failed_view["restore"]["error"],
+        "restore of Durable Objects: backup 1796000900000: rooms/a.sqlite is damaged"
+    );
+    let services = loop {
+        let next = other.next().await;
+        if !next.is_empty() {
+            break next;
+        }
+    };
+    assert!(
+        services
+            .iter()
+            .all(|w| !w.env.contains_key("OPNGW_OBJECTS_RESTORE")),
+        "{services:?}"
+    );
 }
 
 /// ADR-0091: a workflow binding starts and steers instances from code. The bindings API (what the
