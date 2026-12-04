@@ -851,7 +851,10 @@ through bindings, a common SDK and more load per node.
   tests against the bindings RPC test server; Rust done: crate `opngw-sdk` (library `opngw`) on
   crates.io from `rust/`, async on tokio/hyper, `Invocations` with a tower layer, contract tests
   against the bindings RPC test server; feature parity of all SDKs checked by `parity.toml` in
-  the gate; .NET and Java open)
+  the gate, strict since every tracked gap is closed: a dev runtime in every language (local
+  bindings, queue consumers with retries and DLQ, workflows, cron, a bindings RPC server for
+  containers), bucket versions (ADR-0107; proxy route in opngw-agent), the `X-Opngw-Identity`
+  verifier (ADR-0011) and an exact `last_row_id` shared with Strata; .NET and Java open)
 - [x] Strata, the opngw ORM (`@opngw/strata`): schema as code for SQLite and PostgreSQL, typed
   queries, generated SQL migrations for the release step (`strata generate`/`strata migrate`),
   tenant context for RLS; in its own repository `opngw-strata` with its own npm release
