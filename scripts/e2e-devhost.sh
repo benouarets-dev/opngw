@@ -30,6 +30,13 @@
 #     its migration history), rows written in the preview leave the base alone, and closing the
 #     preview deletes the SQLite branches' files on the database node and drops the PostgreSQL
 #     branch from the preview instance's volume;
+#   - previews of an application with buckets, a sign-in resource and a volume (ADR-0120 addendum,
+#     step previews): `filesauth` gets a preview opened through the API; its `copy` bucket holds
+#     the base's objects (server-side copies), its `empty` bucket nothing, both with their own keys,
+#     and it has its own user directory whose client redirects to the preview's host; writes in the
+#     preview leave the base alone; after the preview is closed no bucket, key, directory, blob or
+#     volume of it is left (the runner removes the retired volume), and the PostgreSQL branch's
+#     volume of step branches goes once its backups are deleted;
 #   - backups of Durable Objects and restores (ADR-0092, step restore, after the cold starts: it
 #     replaces the runner): counters written and backed up on request, one more write after the
 #     backup; two restores on the same runner (the first over namespace directories as workerd
@@ -52,7 +59,7 @@
 #   E2E_HOST=opngw-dev scripts/e2e-devhost.sh            # everything, then clean up
 #   E2E_HOST=opngw-dev E2E_KEEP=1 scripts/e2e-devhost.sh # leave the installation running
 #   E2E_HOST=opngw-dev scripts/e2e-devhost.sh down       # clean up a kept installation
-#   steps: build prepare images up test kvq objects branches coldstart restore down (default: all of them
+#   steps: build prepare images up test kvq objects branches previews coldstart restore down (default: all of them
 #   in this order);
 #   `reset` removes the installation but keeps the images (then `up test` again)
 #
@@ -275,6 +282,66 @@ step_branches() {
   [[ $(head -n 1 "$results/branches-volume.txt") == 3 ]] || { echo "the branch's database is still in $volume" >&2; exit 1; }
 }
 
+# The storage node's metadata against its blob files: `<objects of the buckets named in $1>
+# <blob files no object, version or part refers to> <blob files>`.
+storage_check() { # comma-separated bucket names
+  local volume
+  volume=$(remote "docker volume ls -q" | grep -E 'storage-data$' | head -n 1)
+  remote "docker run --rm -u 0 --network none -v $volume:/s -e BUCKETS='$1' --entrypoint python e2e/app:local -c '
+import glob, json, os, sqlite3
+meta = glob.glob(\"/s/**/meta.db\", recursive=True)[0]
+db = sqlite3.connect(\"file:\" + meta + \"?mode=ro\", uri=True)
+names = [b for b in os.environ[\"BUCKETS\"].split(\",\") if b]
+rows = sum(db.execute(\"SELECT count(*) FROM objects WHERE bucket = ?\", (b,)).fetchone()[0] for b in names)
+used = set()
+for (blobs,) in db.execute(\"SELECT blobs FROM objects UNION ALL SELECT blobs FROM versions\"):
+    used.update(i.replace(\"-\", \"\") for i, _ in json.loads(blobs))
+used.update(b.replace(\"-\", \"\") for (b,) in db.execute(\"SELECT blob FROM parts\"))
+files = [os.path.basename(f) for f in glob.glob(os.path.dirname(meta) + \"/blobs/*/*\")]
+print(rows, len([f for f in files if f not in used]), len(files))
+'"
+}
+
+# Waits until no managed volume's name matches $1; prints the seconds it took.
+volume_gone() { # pattern limit
+  local started=$SECONDS
+  while (( SECONDS - started < $2 )); do
+    if ! remote "docker volume ls -q --filter label=com.opngw.managed=true" | grep -qE -- "$1"; then
+      echo $(( SECONDS - started )); return 0
+    fi
+    sleep 5
+  done
+  return 1
+}
+
+step_previews() {
+  mkdir -p "$results"
+  local check env seconds instance volume buckets
+  say "previews with buckets, sign-in and a volume (ADR-0120 addendum)"
+  driver previews | tail -n 1 | tee "$results/previews.json"
+  jq -e .ok "$results/previews.json" >/dev/null || { compose logs --tail 80 control storage runner >&2; exit 1; }
+  env=$(jq -r .removed.environment "$results/previews.json")
+  say "the runner removes the preview's retired volume"
+  seconds=$(volume_gone "-$env-" 120) || { remote "docker volume ls" >&2; compose logs --tail 40 runner >&2; exit 1; }
+  echo "volume of $env gone after ${seconds}s" | tee "$results/previews-volume.txt" >&2
+  say "the storage node deleted the preview buckets' objects and blobs"
+  buckets=$(jq -r '.isolation.preview_buckets | join(",")' "$results/previews.json")
+  for _ in $(seq 1 24); do
+    check=$(storage_check "$buckets")
+    [[ "${check% *}" == "0 0" ]] && break
+    sleep 5
+  done
+  echo "objects of $buckets, orphaned blobs, blob files: $check" | tee "$results/previews-blobs.txt" >&2
+  [[ "${check% *}" == "0 0" ]] || { echo "objects or blobs of the removed preview are left" >&2; exit 1; }
+  if [[ -f "$results/branches.json" ]]; then
+    say "the PostgreSQL branch's volume (step branches) goes once its backups are deleted"
+    instance=$(jq -r '.pg.instance' "$results/branches.json")
+    volume="${instance%-db}-data"
+    seconds=$(volume_gone "^opngw-$volume\$" 420) || { echo "opngw-$volume is still there" >&2; exit 1; }
+    echo "opngw-$volume gone ${seconds}s after this check began" | tee -a "$results/previews-volume.txt" >&2
+  fi
+}
+
 step_coldstart() {
   mkdir -p "$results"
   local app
@@ -377,13 +444,13 @@ step_down() {
 
 steps=("$@")
 if [[ ${#steps[@]} -eq 0 ]]; then
-  steps=(build prepare images up test kvq objects branches coldstart restore)
+  steps=(build prepare images up test kvq objects branches previews coldstart restore)
   # A full run cleans up after itself, also when a step fails (E2E_KEEP=1 keeps everything).
   if [[ "${E2E_KEEP:-0}" != 1 ]]; then trap step_down EXIT; fi
 fi
 for s in "${steps[@]}"; do
   case "$s" in
-    build | prepare | images | up | test | kvq | objects | branches | coldstart | restore | reset | down) "step_$s" ;;
+    build | prepare | images | up | test | kvq | objects | branches | previews | coldstart | restore | reset | down) "step_$s" ;;
     *) echo "unknown step: $s" >&2; exit 1 ;;
   esac
 done

@@ -29,7 +29,8 @@ pub struct ContainerState {
 
 #[async_trait]
 pub trait RunnerStore:
-    super::ScaleStore
+    super::RetiredVolumeStore
+    + super::ScaleStore
     + super::TriggerStore
     + super::WorkflowStore
     + super::QueueStore
@@ -167,6 +168,18 @@ impl RunnerStore for SqliteStore {
         .bind(environment)
         .execute(&mut *tx)
         .await?;
+        if !workloads.is_empty() {
+            // An environment that runs again keeps its volumes (ADR-0120 addendum).
+            sqlx::query(
+                "DELETE FROM retired_volumes WHERE node_id = ? AND application_id = ? \
+                 AND environment = ?",
+            )
+            .bind(node.to_string())
+            .bind(application.to_string())
+            .bind(environment)
+            .execute(&mut *tx)
+            .await?;
+        }
         let now = clock::format(clock::now());
         for workload in workloads {
             let spec = serde_json::to_string(workload)

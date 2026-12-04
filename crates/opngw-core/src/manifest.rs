@@ -446,23 +446,30 @@ pub struct ResourceSpec {
     /// The class of a `kind: durable_object` resource (ADR-0091).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub durable_object: Option<DurableObjectClass>,
-    /// What a preview's branch of the database gets (ADR-0120); none: [`BranchMode::Schema`].
+    /// What a preview's branch of the resource gets (ADR-0120 and its addendum); none: see
+    /// [`ResourceSpec::branch_mode`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub branch: Option<BranchMode>,
 }
 
-/// What a preview's branch of a database gets from the base environment (ADR-0120).
+/// What a preview's branch of a resource gets from the base environment (ADR-0120 and its
+/// addendum).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum BranchMode {
-    /// The schema and the rows of migration history tables; no other rows (the default: data
-    /// protection by default, GDPR Art. 25(2)).
+    /// Databases: the schema and the rows of migration history tables; no other rows (their
+    /// default: data protection by default, GDPR Art. 25(2)).
     #[default]
     Schema,
-    /// Every row, consistent at one moment.
+    /// Databases: every row, consistent at one moment. Buckets: the base's current objects,
+    /// copied server side (up to a size limit).
     Copy,
-    /// A new empty database.
+    /// A new empty database, an empty bucket (the default of buckets) or an empty user
+    /// directory of the preview's own (the default of sign-in resources).
     Empty,
+    /// Sign-in resources: an own client of the base's user directory, with the preview's hosts
+    /// as redirect URIs; real accounts sign in to unreviewed code (an explicit choice).
+    Shared,
 }
 
 impl BranchMode {
@@ -473,6 +480,21 @@ impl BranchMode {
             Self::Schema => "schema",
             Self::Copy => "copy",
             Self::Empty => "empty",
+            Self::Shared => "shared",
+        }
+    }
+
+    /// The modes a resource of `kind` may have in a preview, the first being its default; empty
+    /// for kinds that are not branched.
+    #[must_use]
+    pub const fn allowed(kind: ResourceKind) -> &'static [Self] {
+        match kind {
+            ResourceKind::Sqlite | ResourceKind::Postgres => {
+                &[Self::Schema, Self::Copy, Self::Empty]
+            }
+            ResourceKind::Bucket => &[Self::Empty, Self::Copy],
+            ResourceKind::Oidc => &[Self::Empty, Self::Shared],
+            _ => &[],
         }
     }
 }
@@ -650,14 +672,20 @@ impl Owner {
 }
 
 impl ResourceSpec {
-    /// How a preview branches this resource (ADR-0120): SQLite databases and PostgreSQL instances
-    /// opngw runs for the environment; none for everything else.
+    /// How a preview branches this resource (ADR-0120 and its addendum): SQLite databases and
+    /// PostgreSQL instances opngw runs for the environment (default `schema`), opngw's buckets
+    /// (default `empty`) and sign-in resources (default `empty`: an own user directory); none for
+    /// everything else.
     #[must_use]
     pub fn branch_mode(&self) -> Option<BranchMode> {
-        let branched = (self.kind == ResourceKind::Sqlite
-            && self.provider == ResourceProvider::Opngw)
-            || self.runs_postgres();
-        branched.then(|| self.branch.unwrap_or_default())
+        let branched = match self.kind {
+            ResourceKind::Sqlite | ResourceKind::Bucket => self.provider == ResourceProvider::Opngw,
+            ResourceKind::Postgres => self.runs_postgres(),
+            ResourceKind::Oidc => self.sign_in.is_some(),
+            _ => false,
+        };
+        let allowed = BranchMode::allowed(self.kind);
+        branched.then(|| self.branch.unwrap_or(allowed[0]))
     }
 
     /// A PostgreSQL instance opngw runs for the environment.
@@ -2108,18 +2136,32 @@ impl Check {
                     &resource.referenced,
                 );
                 let branch = resource.value.branch.and_then(|b| {
-                    let own_database = (kind == ResourceKind::Sqlite
-                        || (kind == ResourceKind::Postgres && database.is_none()))
-                        && provider == ResourceProvider::Opngw;
-                    if !own_database {
+                    let own = provider == ResourceProvider::Opngw
+                        && !(kind == ResourceKind::Postgres && database.is_some());
+                    let allowed = BranchMode::allowed(kind);
+                    if !own || allowed.is_empty() {
                         self.at(
                             &b.referenced,
                             format!("resources.{name}.branch"),
-                            "only SQLite databases and PostgreSQL instances opngw runs for the \
-                             environment are branched for previews",
+                            "only SQLite databases, PostgreSQL instances opngw runs for the \
+                             environment, buckets and sign-in resources are branched for previews",
                         );
+                        return None;
                     }
-                    own_database.then_some(b.value)
+                    if !allowed.contains(&b.value) {
+                        let names: Vec<&str> = allowed.iter().map(|m| m.as_str()).collect();
+                        self.at(
+                            &b.referenced,
+                            format!("resources.{name}.branch"),
+                            format!(
+                                "a {} resource branches as {} in previews",
+                                format!("{kind:?}").to_lowercase(),
+                                names.join(" or ")
+                            ),
+                        );
+                        return None;
+                    }
+                    Some(b.value)
                 });
                 (
                     name,

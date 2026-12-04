@@ -1,6 +1,6 @@
-//! Database branches of preview environments (ADR-0120): one per SQLite database and PostgreSQL
-//! instance of a preview, made from the base environment's database at the preview's first
-//! deployment and removed with the preview.
+//! Branches of preview environments (ADR-0120 and its addendum): one per SQLite database,
+//! PostgreSQL instance, bucket and sign-in resource of a preview, made from the base environment's
+//! resource at the preview's first deployment and removed with the preview.
 
 use async_trait::async_trait;
 use opngw_core::manifest::BranchMode;
@@ -36,14 +36,19 @@ pub struct DatabaseBranch {
     /// The preview environment.
     pub environment: String,
     pub resource: String,
-    /// `sqlite` or `postgres`.
+    /// `sqlite`, `postgres`, `bucket` or `oidc`.
     pub kind: String,
     pub mode: BranchMode,
     /// The environment it was branched from.
     pub source_environment: String,
-    /// The base's SQLite database id or PostgreSQL workload id; none: the base had no database
-    /// (the branch starts empty).
+    /// The base's SQLite database id, PostgreSQL workload id, bucket name or user directory id;
+    /// none: the base had none (the branch starts empty).
     pub source_id: Option<String>,
+    /// The preview's own bucket name, user directory id (`empty`) or client id (`shared`): what
+    /// the removal deletes.
+    pub target_id: Option<String>,
+    /// Buckets: the last key copied so far (the copy goes on after it).
+    pub cursor: Option<String>,
     /// See [`status`].
     pub status: String,
     pub message: Option<String>,
@@ -88,6 +93,17 @@ pub trait BranchStore: Send + Sync + std::fmt::Debug {
     /// Removes the remaining branch records of an environment (PostgreSQL, once its backups
     /// are gone).
     async fn delete_branches(&self, application: Uuid, environment: &str) -> StoreResult<()>;
+    /// Removes the branch records of one kind of an environment (buckets and sign-in resources,
+    /// once they are deleted).
+    async fn delete_branches_of_kind(
+        &self,
+        application: Uuid,
+        environment: &str,
+        kind: &str,
+    ) -> StoreResult<()>;
+    /// The user directories previews own (sign-in branches `empty` with a directory), of a
+    /// tenant: they do not count against its limit of directories.
+    async fn preview_directories(&self, tenant: Uuid) -> StoreResult<Vec<Uuid>>;
     /// Removes every database linked to an environment (SQLite branches, KV namespaces, queues)
     /// with their tokens and links, and its SQLite branch records; database nodes delete the
     /// files and their backups. Returns the removed database ids.
@@ -119,6 +135,8 @@ struct BranchRow {
     created_at: String,
     branched_at: Option<String>,
     updated_at: String,
+    target_id: Option<String>,
+    cursor: Option<String>,
 }
 
 macro_rules! columns {
@@ -126,7 +144,7 @@ macro_rules! columns {
         "application_id, (SELECT tenant_id FROM applications a WHERE a.id = application_id) \
          AS tenant_id, environment, resource, kind, mode, source_environment, \
          source_id, status, message, export_job, import_job, drop_job, bytes, created_at, \
-         branched_at, updated_at"
+         branched_at, updated_at, target_id, cursor"
     };
 }
 
@@ -135,6 +153,7 @@ fn mode(text: &str) -> StoreResult<BranchMode> {
         "schema" => Ok(BranchMode::Schema),
         "copy" => Ok(BranchMode::Copy),
         "empty" => Ok(BranchMode::Empty),
+        "shared" => Ok(BranchMode::Shared),
         other => Err(StoreError::Corrupt(format!("branch mode {other}"))),
     }
 }
@@ -150,6 +169,8 @@ impl BranchRow {
             mode: mode(&self.mode)?,
             source_environment: self.source_environment,
             source_id: self.source_id,
+            target_id: self.target_id,
+            cursor: self.cursor,
             status: self.status,
             message: self.message,
             export_job: opt_uuid(self.export_job.as_deref())?,
@@ -190,7 +211,7 @@ impl BranchStore for SqliteStore {
             let inserted = sqlx::query(
                 "INSERT INTO database_branches (application_id, environment, resource, kind, \
                  mode, source_environment, source_id, status, message, created_at, branched_at, \
-                 updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
+                 updated_at, target_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
                  ON CONFLICT (application_id, environment, resource) DO NOTHING",
             )
             .bind(b.application_id.to_string())
@@ -205,6 +226,7 @@ impl BranchStore for SqliteStore {
             .bind(&now)
             .bind(b.branched_at.map(clock::format))
             .bind(&now)
+            .bind(&b.target_id)
             .execute(&mut *tx)
             .await?
             .rows_affected();
@@ -221,7 +243,8 @@ impl BranchStore for SqliteStore {
             } else {
                 sqlx::query(
                     "UPDATE database_branches SET status = 'pending', message = NULL, \
-                     export_job = NULL, import_job = NULL, updated_at = ? \
+                     export_job = NULL, import_job = NULL, cursor = NULL, bytes = NULL, \
+                     updated_at = ? \
                      WHERE application_id = ? AND environment = ? AND resource = ? \
                      AND status = 'failed'",
                 )
@@ -275,8 +298,9 @@ impl BranchStore for SqliteStore {
     async fn update_branch(&self, b: &DatabaseBranch) -> StoreResult<()> {
         sqlx::query(
             "UPDATE database_branches SET status = ?, message = ?, export_job = ?, \
-             import_job = ?, drop_job = ?, bytes = ?, branched_at = ?, updated_at = ? \
-             WHERE application_id = ? AND environment = ? AND resource = ?",
+             import_job = ?, drop_job = ?, bytes = ?, branched_at = ?, updated_at = ?, \
+             target_id = ?, cursor = ? WHERE application_id = ? AND environment = ? \
+             AND resource = ?",
         )
         .bind(&b.status)
         .bind(&b.message)
@@ -286,6 +310,8 @@ impl BranchStore for SqliteStore {
         .bind(b.bytes.and_then(|b| i64::try_from(b).ok()))
         .bind(b.branched_at.map(clock::format))
         .bind(clock::format(clock::now()))
+        .bind(&b.target_id)
+        .bind(&b.cursor)
         .bind(b.application_id.to_string())
         .bind(&b.environment)
         .bind(&b.resource)
@@ -313,6 +339,37 @@ impl BranchStore for SqliteStore {
             .execute(&self.pool)
             .await?;
         Ok(())
+    }
+
+    async fn delete_branches_of_kind(
+        &self,
+        application: Uuid,
+        environment: &str,
+        kind: &str,
+    ) -> StoreResult<()> {
+        sqlx::query(
+            "DELETE FROM database_branches WHERE application_id = ? AND environment = ? \
+             AND kind = ?",
+        )
+        .bind(application.to_string())
+        .bind(environment)
+        .bind(kind)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    async fn preview_directories(&self, tenant: Uuid) -> StoreResult<Vec<Uuid>> {
+        let ids: Vec<String> = sqlx::query_scalar(
+            "SELECT b.target_id FROM database_branches b \
+             JOIN applications a ON a.id = b.application_id \
+             WHERE a.tenant_id = ? AND b.kind = 'oidc' AND b.mode = 'empty' \
+             AND b.target_id IS NOT NULL",
+        )
+        .bind(tenant.to_string())
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(ids.iter().filter_map(|id| id.parse().ok()).collect())
     }
 
     async fn remove_environment_databases(

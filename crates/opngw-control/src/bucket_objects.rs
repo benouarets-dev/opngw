@@ -270,6 +270,79 @@ impl BucketClient {
         })
     }
 
+    /// Objects of a bucket in key order after `after` (all of them, no folders), up to `limit`.
+    ///
+    /// # Errors
+    ///
+    /// The object storage refused or is not reachable.
+    pub async fn list_after(
+        &self,
+        bucket: &str,
+        after: Option<&str>,
+        limit: u32,
+    ) -> Result<BucketListing, ObjectError> {
+        let mut query = format!("list-type=2&max-keys={limit}");
+        if let Some(after) = after {
+            let _ = write!(
+                query,
+                "&start-after={}",
+                sigv4::uri_encode(after.as_bytes(), true)
+            );
+        }
+        let (_, body) = self
+            .call(
+                Method::GET,
+                &Self::path(bucket, ""),
+                &query,
+                &[],
+                Bytes::new(),
+            )
+            .await?;
+        let page = opngw_storage::xml::parse(&body)
+            .map_err(|_| ObjectError::Unreachable("invalid listing".into()))?;
+        let objects = page
+            .all("Contents")
+            .filter_map(|c| {
+                Some(BucketObjectEntry {
+                    key: c.text_of("Key")?.to_owned(),
+                    size: c.text_of("Size").and_then(|s| s.parse().ok()).unwrap_or(0),
+                    etag: c.text_of("ETag").unwrap_or("").trim_matches('"').to_owned(),
+                    last_modified: c.text_of("LastModified").unwrap_or("").to_owned(),
+                })
+            })
+            .collect();
+        let next_token = (page.text_of("IsTruncated") == Some("true")).then(String::new);
+        Ok(BucketListing {
+            folders: Vec::new(),
+            objects,
+            next_token,
+        })
+    }
+
+    /// Copies an object into another bucket on the storage node (`CopyObject`, its content type
+    /// and metadata along); `false` when the source is gone meanwhile.
+    ///
+    /// # Errors
+    ///
+    /// The object storage refused or is not reachable.
+    pub async fn copy(&self, source: &str, key: &str, target: &str) -> Result<bool, ObjectError> {
+        let from = Self::path(source, key);
+        match self
+            .call(
+                Method::PUT,
+                &Self::path(target, key),
+                "",
+                &[("x-amz-copy-source", &from)],
+                Bytes::new(),
+            )
+            .await
+        {
+            Ok(_) => Ok(true),
+            Err(ObjectError::NotFound) => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
     /// Counts a bucket's objects and bytes (up to [`MAX_USAGE_OBJECTS`] objects).
     ///
     /// # Errors

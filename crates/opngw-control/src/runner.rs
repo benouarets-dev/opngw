@@ -752,21 +752,39 @@ fn object_backup_outcome(
     ))
 }
 
-/// Signs the runner's current assignment.
+/// The first agent release that removes retired volumes; older ones refuse an assignment with
+/// fields they do not know (ADR-0120 addendum).
+pub const RETIRED_VOLUMES_AGENT: &str = "0.1.6";
+
+/// Signs the runner's current assignment; runners from [`RETIRED_VOLUMES_AGENT`] on also get the
+/// volumes and objects directories of removed workloads to remove.
 async fn signed(
     runners: &dyn RunnerStore,
     signer: &Signer,
     node: Uuid,
+    software_version: &str,
 ) -> Result<SignedAssignment, Status> {
+    let internal = |err: StoreError| {
+        tracing::error!(error = %err, "cannot read the assignment");
+        Status::internal("internal error")
+    };
     let (version, workloads) = runners.assignment(node).await.map_err(|err| match err {
         StoreError::NotFound => Status::unauthenticated("node removed"),
-        err => {
-            tracing::error!(error = %err, "cannot read the assignment");
-            Status::internal("internal error")
-        }
+        err => internal(err),
     })?;
-    let bytes = serde_json::to_vec(&Assignment { version, workloads })
-        .map_err(|_| Status::internal("internal error"))?;
+    let (retired_volumes, retired_objects) =
+        if crate::hosting::version_at_least(Some(software_version), RETIRED_VOLUMES_AGENT) {
+            runners.retired_on(node).await.map_err(internal)?
+        } else {
+            (Vec::new(), Vec::new())
+        };
+    let bytes = serde_json::to_vec(&Assignment {
+        version,
+        workloads,
+        retired_volumes,
+        retired_objects,
+    })
+    .map_err(|_| Status::internal("internal error"))?;
     Ok(SignedAssignment {
         version,
         signature: signer.sign_message(&bytes),
@@ -1508,7 +1526,14 @@ impl Runner for RunnerService {
         tokio::spawn(async move {
             let mut sent = request.known_version;
             loop {
-                match signed(runners.as_ref(), &signer, node.id).await {
+                match signed(
+                    runners.as_ref(),
+                    &signer,
+                    node.id,
+                    &request.software_version,
+                )
+                .await
+                {
                     Ok(assignment) if assignment.version > sent => {
                         sent = assignment.version;
                         if tx.send(Ok(assignment)).await.is_err() {

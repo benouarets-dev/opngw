@@ -1089,7 +1089,7 @@ async fn report_all(h: &Harness, node: Uuid, containers: &[(&str, &str, &str)]) 
 #[allow(clippy::too_many_lines)] // one scenario
 async fn previews_branch_their_postgres_instances() {
     use opngw_control::storage::BackupBucket;
-    use opngw_control::store::{BranchStore as _, DatabaseStore as _};
+    use opngw_control::store::{BranchStore as _, DatabaseStore as _, RetiredVolumeStore as _};
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!("http://{}", listener.local_addr().unwrap());
@@ -1398,6 +1398,16 @@ async fn previews_branch_their_postgres_instances() {
             .ok_or_else(|| format!("{listed}"))
     })
     .await;
+    // The instance's volume is retired but held while its backups exist (ADR-0120 addendum).
+    let retired = h.store.retired_of(app_id, "preview-pr-3").await.unwrap();
+    assert!(
+        retired.iter().any(|r| r.kind == "volume"
+            && r.name.contains("-preview-pr-3-")
+            && r.released_at.is_none()),
+        "{retired:?}"
+    );
+    let (held, _) = h.store.retired_on(node).await.unwrap();
+    assert!(held.is_empty(), "{held:?}");
     // The branch instance's backups go after a grace period; production's stay.
     opngw_control::branches::maintain_at(&h.state, clock::now() + time::Duration::minutes(3))
         .await
@@ -1406,4 +1416,319 @@ async fn previews_branch_their_postgres_instances() {
     assert!(bucket.get(&production_key).await.unwrap().is_some());
     assert_eq!(h.store.app_branches(app_id).await.unwrap().len(), 0);
     assert!(h.store.database_state().await.unwrap().branches.is_empty());
+    // Then the runner may remove the volume; production's is never retired.
+    let (released, _) = h.store.retired_on(node).await.unwrap();
+    assert!(
+        !released.is_empty() && released.iter().all(|v| v.contains("-preview-pr-3-")),
+        "{released:?}"
+    );
+    assert_eq!(
+        h.store
+            .retired_of(app_id, "production")
+            .await
+            .unwrap()
+            .len(),
+        0
+    );
+    // A preview opened again with the same number keeps its volumes while it runs.
+    h.store
+        .assign(
+            node,
+            h.tenant,
+            app_id,
+            "preview-pr-3",
+            std::slice::from_ref(&started),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        h.store
+            .retired_of(app_id, "preview-pr-3")
+            .await
+            .unwrap()
+            .len(),
+        0
+    );
+}
+
+/// ADR-0120 addendum: a preview gets its own buckets (one copied server side from the base, one
+/// empty) with its own keys, and its own empty user directory with a client for its hosts; writes
+/// in the preview leave the base alone, and removing the preview deletes the buckets, their
+/// objects' bucket records, the keys and the directory, never the base's.
+#[tokio::test]
+#[allow(clippy::too_many_lines)] // one scenario
+async fn previews_get_their_own_buckets_and_sign_in() {
+    use opngw_control::store::{BranchStore as _, StorageStore as _};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let h = harness_storage(endpoint.clone()).await;
+    storage_node(h.store.clone(), listener).await;
+    let base = format!("/api/v1/tenants/{}", h.tenant);
+    let manifest = format!(
+        "version: 1\nname: shop\nenvironments:\n  production: {{}}\n  preview:\n    \
+         pull_requests: true\nresources:\n  files: {{ kind: bucket, branch: copy }}\n  \
+         uploads: {{ kind: bucket }}\n  auth: {{ kind: oidc, directory: Shop, domain: \
+         id.shop.example }}\ncomponents:\n  web:\n    kind: application\n    image: \
+         ghcr.io/acme/web@sha256:{}\n    port: 3000\n    routes:\n      - {{ host: \
+         shop.example, access: {{ public: true }} }}\n",
+        "a".repeat(64)
+    );
+    let (status, runner) = call(
+        &h.app,
+        "POST",
+        "/api/v1/nodes",
+        Some(&h.admin),
+        Some(json!({ "name": "runner-1", "role": "runner" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{runner}");
+    let (status, app) = call(
+        &h.app,
+        "POST",
+        &format!("{base}/applications"),
+        Some(&h.admin),
+        Some(json!({ "manifest": manifest })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{app}");
+    let app_id = Uuid::parse_str(app["id"].as_str().unwrap()).unwrap();
+    let (status, deployed) = call(
+        &h.app,
+        "POST",
+        &format!("{base}/applications/{app_id}/deployments"),
+        Some(&h.admin),
+        Some(json!({ "environment": "production" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{deployed}");
+    let bucket_of = |env: &'static str, resource: &'static str| {
+        let store = Arc::clone(&h.store);
+        async move {
+            store
+                .app_bucket(app_id, env, resource)
+                .await
+                .unwrap()
+                .unwrap()
+        }
+    };
+    let production_files = bucket_of("production", "files").await;
+    let objects = |bucket: String| {
+        let base = base.clone();
+        let h = &h;
+        async move {
+            let (_, page) = call(
+                &h.app,
+                "GET",
+                &format!("{base}/storage/buckets/{bucket}/objects?prefix=docs/"),
+                Some(&h.admin),
+                None,
+            )
+            .await;
+            let mut keys: Vec<String> = page["objects"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default()
+                .iter()
+                .map(|o| o["key"].as_str().unwrap_or_default().to_owned())
+                .collect();
+            keys.sort();
+            keys
+        }
+    };
+    for key in ["docs/a.txt", "docs/b.txt", "docs/c.txt"] {
+        let (status, _, body) = eventually(|| async {
+            let answer = raw(
+                &h,
+                "PUT",
+                &format!(
+                    "{base}/storage/buckets/{}/object?key={key}",
+                    production_files.bucket
+                ),
+                format!("content of {key}").into_bytes(),
+            )
+            .await;
+            if answer.0 == StatusCode::CREATED {
+                Ok(answer)
+            } else {
+                Err(format!(
+                    "{}: {}",
+                    answer.0,
+                    String::from_utf8_lossy(&answer.2)
+                ))
+            }
+        })
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::CREATED,
+            "{}",
+            String::from_utf8_lossy(&body)
+        );
+    }
+    let (_stop, stop) = tokio::sync::watch::channel(false);
+    tokio::spawn(opngw_control::hosting::run(Arc::clone(&h.state), stop));
+
+    // The preview: its buckets and its directory are its own.
+    let previews = format!("{base}/applications/{app_id}/previews/5");
+    let (status, deployment) = call(
+        &h.app,
+        "PUT",
+        &previews,
+        Some(&h.admin),
+        Some(json!({ "branch": "feature" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{deployment}");
+    let environments = format!("{base}/applications/{app_id}/environments");
+    let view = until(|| async {
+        let (_, listed) = call(&h.app, "GET", &environments, Some(&h.admin), None).await;
+        let view = listed
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["name"] == "preview-pr-5")
+            .cloned()
+            .ok_or_else(|| format!("{listed}"))?;
+        let ready = view["resources"]
+            .as_array()
+            .is_some_and(|r| r.len() == 3 && r.iter().all(|b| b["status"] == "ready"));
+        ready
+            .then_some(view.clone())
+            .ok_or_else(|| format!("{view}"))
+    })
+    .await;
+    assert!(view["databases"].as_array().unwrap().is_empty(), "{view}");
+    let resource = |name: &str| {
+        view["resources"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["resource"] == name)
+            .unwrap()
+            .clone()
+    };
+    let (files, uploads, auth) = (resource("files"), resource("uploads"), resource("auth"));
+    assert_eq!(files["kind"], "bucket");
+    assert_eq!(files["mode"], "copy");
+    assert_eq!(files["bytes"], 3 * "content of docs/a.txt".len());
+    assert!(files["branched_at"].is_string(), "{files}");
+    assert_eq!(uploads["mode"], "empty");
+    assert_eq!(auth["kind"], "oidc");
+    assert_eq!(auth["mode"], "empty");
+    let preview_files = bucket_of("preview-pr-5", "files").await;
+    let preview_uploads = bucket_of("preview-pr-5", "uploads").await;
+    assert_eq!(files["target"], preview_files.bucket.as_str());
+    assert_ne!(preview_files.bucket, production_files.bucket);
+    assert_ne!(preview_files.key_id, production_files.key_id);
+    assert_eq!(
+        objects(preview_files.bucket.clone()).await,
+        objects(production_files.bucket.clone()).await
+    );
+    assert_eq!(objects(preview_files.bucket.clone()).await.len(), 3);
+    assert_eq!(objects(preview_uploads.bucket.clone()).await.len(), 0);
+    // Writes in the preview leave the base alone.
+    let (status, ..) = raw(
+        &h,
+        "PUT",
+        &format!(
+            "{base}/storage/buckets/{}/object?key=docs/preview.txt",
+            preview_files.bucket
+        ),
+        b"preview only".to_vec(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(objects(production_files.bucket.clone()).await.len(), 3);
+
+    // Sign-in: an own directory next to the base's, a client for the preview's hosts.
+    let realms = format!("{base}/realms");
+    let (_, list) = call(&h.app, "GET", &realms, Some(&h.admin), None).await;
+    let list = list.as_array().unwrap().clone();
+    assert_eq!(list.len(), 2, "{list:?}");
+    let base_directory = list.iter().find(|r| r["name"] == "Shop").unwrap();
+    let own = list.iter().find(|r| r["name"] == "Shop-shop-pr-5").unwrap();
+    assert_eq!(own["domain"], "pr-5-shop-id.shop.example");
+    assert_eq!(auth["target"], own["id"]);
+    let clients = |realm: &serde_json::Value| {
+        let realms = realms.clone();
+        let id = realm["id"].as_str().unwrap().to_owned();
+        let h = &h;
+        async move {
+            call(
+                &h.app,
+                "GET",
+                &format!("{realms}/{id}/clients"),
+                Some(&h.admin),
+                None,
+            )
+            .await
+            .1
+        }
+    };
+    let preview_clients = clients(own).await;
+    assert_eq!(
+        preview_clients[0]["redirect_uris"],
+        json!(["https://pr-5-shop.example/auth/callback"]),
+        "{preview_clients}"
+    );
+    assert_eq!(preview_clients[0]["name"], "shop #5");
+    let base_clients = clients(base_directory).await;
+    assert_eq!(base_clients.as_array().unwrap().len(), 1);
+    assert_eq!(
+        base_clients[0]["redirect_uris"],
+        json!(["https://shop.example/auth/callback"])
+    );
+
+    // Removal: the preview's buckets, keys and directory go; the base's stay.
+    let (status, _) = call(&h.app, "DELETE", &previews, Some(&h.admin), None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (_, listed) = call(&h.app, "GET", &environments, Some(&h.admin), None).await;
+    assert!(
+        !listed
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["name"] == "preview-pr-5"),
+        "{listed}"
+    );
+    let state = h.store.storage_state().await.unwrap();
+    let names: Vec<&str> = state.buckets.iter().map(|b| b.name.as_str()).collect();
+    assert!(!names.contains(&preview_files.bucket.as_str()), "{names:?}");
+    assert!(
+        !names.contains(&preview_uploads.bucket.as_str()),
+        "{names:?}"
+    );
+    assert!(
+        names.contains(&production_files.bucket.as_str()),
+        "{names:?}"
+    );
+    let keys: Vec<&str> = state.keys.iter().map(|k| k.id.as_str()).collect();
+    assert!(
+        !keys.contains(&preview_files.key_id.as_deref().unwrap()),
+        "{keys:?}"
+    );
+    assert!(
+        keys.contains(&production_files.key_id.as_deref().unwrap()),
+        "{keys:?}"
+    );
+    let (_, list) = call(&h.app, "GET", &realms, Some(&h.admin), None).await;
+    assert_eq!(list.as_array().unwrap().len(), 1, "{list}");
+    assert_eq!(list[0]["name"], "Shop");
+    assert_eq!(clients(base_directory).await.as_array().unwrap().len(), 1);
+    assert_eq!(h.store.app_branches(app_id).await.unwrap().len(), 0);
+    // The storage node lets go of the bucket: its objects are gone with it.
+    eventually(|| async {
+        let (status, ..) = raw(
+            &h,
+            "GET",
+            &format!("{base}/storage/buckets/{}/objects", preview_files.bucket),
+            Vec::new(),
+        )
+        .await;
+        (status == StatusCode::NOT_FOUND)
+            .then_some(())
+            .ok_or_else(|| format!("{status}"))
+    })
+    .await;
 }

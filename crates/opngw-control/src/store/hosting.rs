@@ -385,7 +385,8 @@ pub trait HostingStore: Send + Sync + std::fmt::Debug {
     /// Records a preview or its new head.
     async fn upsert_app_preview(&self, preview: &AppPreview, audit: AuditEntry) -> StoreResult<()>;
     /// Removes an environment: its deployments are superseded; its secrets, variables, replica
-    /// overrides and preview record are deleted. Returns the runners its deployments ran on.
+    /// overrides, preview record, bindings, workflow instances, cron runs and Durable Object
+    /// records are deleted. Returns the runners its deployments ran on.
     async fn retire_environment(
         &self,
         application: Uuid,
@@ -1313,6 +1314,19 @@ impl HostingStore for SqliteStore {
             "DELETE FROM application_variables WHERE application_id = ? AND environment = ?",
             "DELETE FROM application_replicas WHERE application_id = ? AND environment = ?",
             "DELETE FROM application_previews WHERE application_id = ? AND environment = ?",
+            // What else the environment had (ADR-0120 addendum): bindings, sleep state, demand,
+            // cron runs, workflow instances (their steps, events and history cascade), Durable
+            // Object storage and backup records, queue deliveries, restore requests.
+            "DELETE FROM environment_bindings WHERE application_id = ? AND environment = ?",
+            "DELETE FROM environment_scale WHERE application_id = ? AND environment = ?",
+            "DELETE FROM component_demand WHERE application_id = ? AND environment = ?",
+            "DELETE FROM cron_runs WHERE application_id = ? AND environment = ?",
+            "DELETE FROM workflow_instances WHERE application_id = ? AND environment = ?",
+            "DELETE FROM object_storage WHERE application_id = ? AND environment = ?",
+            "DELETE FROM object_backups WHERE application_id = ? AND environment = ?",
+            "DELETE FROM queue_deliveries WHERE application_id = ? AND environment = ?",
+            "DELETE FROM application_postgres_restores WHERE application_id = ? \
+             AND environment = ?",
         ] {
             sqlx::query(statement)
                 .bind(application.to_string())

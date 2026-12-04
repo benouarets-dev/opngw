@@ -272,15 +272,48 @@ pub(crate) async fn new_realm(
     input: RealmInput,
     audit: impl FnOnce(Uuid) -> crate::audit::AuditEntry,
 ) -> ApiResult<Realm> {
+    create_realm(state, tenant, input, None, audit).await
+}
+
+/// Creates a preview's own user directory (ADR-0120 addendum): outside the tenant's limit of
+/// directories (the branch quota bounds them), its domain verified when the base directory's is.
+pub(crate) async fn new_preview_realm(
+    state: &AppState,
+    tenant: Uuid,
+    input: RealmInput,
+    verified: bool,
+    audit: impl FnOnce(Uuid) -> crate::audit::AuditEntry,
+) -> ApiResult<Realm> {
+    create_realm(state, tenant, input, Some(verified), audit).await
+}
+
+async fn create_realm(
+    state: &AppState,
+    tenant: Uuid,
+    input: RealmInput,
+    preview: Option<bool>,
+    audit: impl FnOnce(Uuid) -> crate::audit::AuditEntry,
+) -> ApiResult<Realm> {
     if !state.login.enabled {
         return Err(ApiError::bad_request(
             "sign-in pages need [login] in control.toml",
         ));
     }
-    if state.realms.realms(tenant).await?.len() >= MAX_REALMS {
-        return Err(ApiError::bad_request(format!(
-            "at most {MAX_REALMS} user directories per tenant"
-        )));
+    if preview.is_none() {
+        // Previews' own directories do not count (ADR-0120 addendum).
+        let previews = state.databases.preview_directories(tenant).await?;
+        let own = state
+            .realms
+            .realms(tenant)
+            .await?
+            .iter()
+            .filter(|r| !previews.contains(&r.id))
+            .count();
+        if own >= MAX_REALMS {
+            return Err(ApiError::bad_request(format!(
+                "at most {MAX_REALMS} user directories per tenant"
+            )));
+        }
     }
     let name = name(&input.name)?;
     check_name(state, tenant, &name, None).await?;
@@ -292,8 +325,11 @@ pub(crate) async fn new_realm(
     let id = Uuid::now_v7();
     let now = clock::now();
     let domain_token = crate::sso::oidc::random();
-    let verified =
-        crate::realm::is_localhost(&domain) || org_verified(state, tenant, &domain).await?;
+    let verified = crate::realm::is_localhost(&domain)
+        || match preview {
+            Some(true) => true,
+            Some(false) | None => org_verified(state, tenant, &domain).await?,
+        };
     let realm = Realm {
         id,
         tenant_id: tenant,

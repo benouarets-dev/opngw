@@ -40,6 +40,7 @@ import struct
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 from cryptography.hazmat.primitives import hashes, serialization
@@ -1029,6 +1030,139 @@ environments:
     )
     return result
 
+def put_object(state, bucket, key, data):
+    """Stores an object through the bucket browser's API (the tenant's console key)."""
+    url = (f"http://127.0.0.1:8080/api/v1/tenants/{state['tenant']}/storage/buckets/{bucket}"
+           f"/object?key={urllib.parse.quote(key)}&api-version=1")
+    req = urllib.request.Request(url, data=data, method="PUT", headers={
+        "content-type": "application/octet-stream", "origin": TENANT_ORIGIN,
+        "cookie": state["tenant_cookie"], "accept": "application/json"})
+    with urllib.request.urlopen(req, timeout=60) as resp:
+        return resp.status
+
+
+def bucket_keys(state, bucket):
+    status, _, page = call("GET", f"http://127.0.0.1:8080/api/v1/tenants/{state['tenant']}/storage/"
+                           f"buckets/{bucket}/objects?prefix=docs/&limit=1000&api-version=1",
+                           None, TENANT_ORIGIN, state["tenant_cookie"])
+    if status == 404:
+        return None
+    return sorted(o["key"] for o in page["objects"])
+
+
+def previews():
+    """A preview of an application with buckets, a sign-in resource and a volume (ADR-0120
+    addendum): its own buckets (one copied, one empty) and keys, its own user directory with a
+    client for its hosts; writes in the preview leave the base alone; removal leaves nothing."""
+    state = load_state()
+    tenant = state["tenant"]
+    image = os.environ["E2E_APP_IMAGE"]
+    result = {}
+    manifest = f"""version: 1
+name: filesauth
+resources:
+  files: {{ kind: bucket, branch: copy }}
+  uploads: {{ kind: bucket }}
+  auth: {{ kind: oidc, directory: Files, domain: id.{DOMAIN} }}
+components:
+  web:
+    kind: application
+    image: {image}
+    port: 8080
+    health: {{ path: /, interval: 10s, timeout: 2s }}
+    volumes: [{{ name: data, path: /data }}]
+    routes:
+      - {{ host: files.{DOMAIN}, access: {{ public: true }} }}
+environments:
+  production: {{}}
+  preview:
+    pull_requests: true
+"""
+    created = tenant_api(state, "POST", f"/tenants/{tenant}/applications?api-version=1", {"manifest": manifest})
+    app_id = created["id"]
+    d = tenant_api(state, "POST", f"/tenants/{tenant}/applications/{app_id}/deployments?api-version=1",
+                   {"environment": "production"})
+    done = wait_deployment(state, app_id, d["id"])
+    if done["status"] != "succeeded":
+        return {"ok": False, "production": done}
+    state.setdefault("apps", {})["filesauth"] = app_id
+    save_state(state)
+
+    def buckets(query):
+        page = tenant_api(state, "GET", f"/tenants/{tenant}/storage/buckets?q={query}&limit=100&api-version=1")
+        return sorted(b["name"] for b in page["buckets"])
+
+    def keys(query):
+        page = tenant_api(state, "GET", f"/tenants/{tenant}/storage/keys?q={query}&limit=100&api-version=1")
+        return sorted(k["name"] for k in page["keys"])
+
+    def realms():
+        return tenant_api(state, "GET", f"/tenants/{tenant}/realms?api-version=1")
+
+    base_files = next(b for b in buckets("filesauth-production") if b.endswith("-files"))
+    contents = {f"docs/{n}.txt": f"document {n} ".encode() * 1000 for n in range(1, 26)}
+    for key, data in contents.items():
+        put_object(state, base_files, key, data)
+    base_keys = bucket_keys(state, base_files)
+    result["base"] = {"bucket": base_files, "objects": len(base_keys),
+                      "bytes": sum(len(v) for v in contents.values()),
+                      "realms": [r["name"] for r in realms()]}
+
+    environment, done, seconds = open_preview(state, app_id, 11)
+    view = preview_view(state, app_id, environment)
+    result["preview"] = {"status": done["status"], "seconds": seconds, "message": done.get("message"),
+                         "resources": view["resources"] if view else None}
+    if done["status"] != "succeeded":
+        return {"ok": False, **result}
+    resources = {r["resource"]: r for r in view["resources"]}
+    preview_files = resources["files"]["target"]
+    preview_uploads = next(b for b in buckets(environment) if b.endswith("-uploads"))
+    copied = bucket_keys(state, preview_files)
+    put_object(state, preview_files, "docs/preview-only.txt", b"written in the preview")
+    put_object(state, preview_uploads, "docs/upload.txt", b"an upload in the preview")
+    own = next((r for r in realms() if r["name"] == f"Files-filesauth-pr-11"), None)
+    clients = tenant_api(state, "GET", f"/tenants/{tenant}/realms/{own['id']}/clients?api-version=1") if own else []
+    base_realm = next(r for r in realms() if r["name"] == "Files")
+    base_clients = tenant_api(state, "GET", f"/tenants/{tenant}/realms/{base_realm['id']}/clients?api-version=1")
+    result["isolation"] = {
+        "files_mode": resources["files"]["mode"], "files_bytes": resources["files"]["bytes"],
+        "uploads_mode": resources["uploads"]["mode"], "auth_mode": resources["auth"]["mode"],
+        "copied_equal": copied == base_keys, "copied": len(copied or []),
+        "base_after_preview_writes": len(bucket_keys(state, base_files)),
+        "preview_buckets": buckets(environment), "preview_keys": keys(environment),
+        "own_directory": own and {"name": own["name"], "domain": own["domain"]},
+        "own_client_redirects": [c["redirect_uris"] for c in clients],
+        "base_client_redirects": [c["redirect_uris"] for c in base_clients],
+    }
+    closed = close_preview(state, app_id, 11, environment)
+    result["removed"] = {
+        "seconds": closed,
+        "preview_buckets_left": buckets(environment),
+        "preview_keys_left": keys(environment),
+        "preview_bucket_answers": bucket_keys(state, preview_files),
+        "realms_left": sorted(r["name"] for r in realms()),
+        "base_objects": len(bucket_keys(state, base_files) or []),
+        "base_clients": len(tenant_api(state, "GET", f"/tenants/{tenant}/realms/{base_realm['id']}/clients?api-version=1")),
+        "environment": environment,
+    }
+    iso = result["isolation"]
+    result["ok"] = (
+        iso["files_mode"] == "copy" and iso["uploads_mode"] == "empty" and iso["auth_mode"] == "empty"
+        and iso["copied_equal"] and iso["copied"] == 25 and iso["base_after_preview_writes"] == 25
+        and iso["files_bytes"] == result["base"]["bytes"]
+        and len(iso["preview_buckets"]) == 2 and len(iso["preview_keys"]) == 2
+        and iso["own_directory"] is not None
+        and iso["own_directory"]["domain"] == f"pr-11-filesauth-id.{DOMAIN}"
+        and iso["own_client_redirects"] == [[f"https://pr-11-files.{DOMAIN}/auth/callback"]]
+        and iso["base_client_redirects"] == [[f"https://files.{DOMAIN}/auth/callback"]]
+        and not result["removed"]["preview_buckets_left"] and not result["removed"]["preview_keys_left"]
+        and result["removed"]["preview_bucket_answers"] is None
+        and result["removed"]["realms_left"] == sorted(result["base"]["realms"])
+        and result["removed"]["base_objects"] == 25 and result["removed"]["base_clients"] == 1
+    )
+    return result
+
+
 if __name__ == "__main__":
     step = sys.argv[1]
     if step == "setup":
@@ -1055,6 +1189,8 @@ if __name__ == "__main__":
         out = objects_restore()
     elif step == "branches":
         out = branches()
+    elif step == "previews":
+        out = previews()
     elif step == "coldstart":
         out = coldstart(sys.argv[2], int(sys.argv[3]) if len(sys.argv) > 3 else 10)
     else:

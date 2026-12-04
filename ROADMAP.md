@@ -39,7 +39,7 @@
 | [M28 – Browser Run](#m28--browser-run) | ⚪ not started (0/3) |
 | [M29 – Global network](#m29--global-network) | ⚪ not started (0/8) |
 | [M30 – More platform products](#m30--more-platform-products) | ⚪ not started (0/3) |
-| [M31 – Database platform (Supabase-style)](#m31--database-platform-supabase-style) | 🟡 in progress (1/12) |
+| [M31 – Database platform (Supabase-style)](#m31--database-platform-supabase-style) | 🟡 in progress (2/13) |
 | [M32 – Vulnerability scanning & SBOM monitoring (v0.2.1)](#m32--vulnerability-scanning--sbom-monitoring-v021) | ⚪ not started (0/9) |
 | [Later](#later) | ⚪ not started (0/2) |
 
@@ -581,8 +581,12 @@ DNS) and, for Kubernetes, M16.
   - [x] Environments by branch; a push to the default branch deploys production
     (`api::hosting::deploy_push`, ADR-0054)
   - [x] Previews per pull request with own hostnames: `<env>-pr-<n>` on `pr-<n>-<host>`, deployed
-    from the head on pull request events, removed on close; no forks; not yet for apps with
-    buckets, SQLite or sign-in resources (ADR-0100)
+    from the head on pull request events, removed on close; no forks (ADR-0100)
+  - [x] Previews for every application: database branches (ADR-0120), own buckets (`branch:
+    empty | copy`) and own user directory or client (`branch: empty | shared`), every other
+    resource its own; nothing left after removal (ADR-0120 addendum)
+  - [x] Runners remove volumes and Durable Object directories of removed workloads, as the
+    control plane retires them in the signed assignment (ADR-0120 addendum, agent 0.1.6)
 - [x] Rolling updates gated by health checks, rollback by image digest, deploy history in the audit log
   (release step, drain, `opngw app deploy --wait`, [guide](https://developers.opngw.com/developers/applications/deployments))
 - [ ] Build and runtime logs and metrics streamed to the console
@@ -968,6 +972,9 @@ pg_graphql are not adopted.
   PostgreSQL by `pg_dump`/`pg_restore` from the base, `branch: schema` by default, seed in the
   release step), migrations on the branch, merge to the parent through the merged migrations,
   expiry with the environment (ADR-0120)
+- [x] Buckets and sign-in resources in previews: own bucket per preview, empty or a server-side
+  copy (1 GiB, 10,000 objects), own empty user directory by default; runner volumes of removed
+  previews removed (ADR-0120 addendum)
 - [ ] Manual database branches in the console (a branch without a preview)
 - [ ] pgvector: vector columns and HNSW/IVFFlat indexes, typed in Strata (opngw's vector search)
 - [ ] Extensions allow-list (PostGIS, pg_trgm, …) through the manifest

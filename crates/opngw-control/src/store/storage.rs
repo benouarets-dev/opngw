@@ -137,6 +137,16 @@ pub trait StorageStore: Send + Sync + std::fmt::Debug {
         key: &StorageKey,
         audit: AuditEntry,
     ) -> StoreResult<()>;
+    /// Removes the buckets of an environment's resources (a removed preview's, ADR-0120
+    /// addendum) with their access keys and links, in one transaction; storage nodes delete the
+    /// objects with the next state. Only the tenant's own buckets go. Returns their names.
+    async fn remove_environment_buckets(
+        &self,
+        tenant: Uuid,
+        application: Uuid,
+        environment: &str,
+        audit: AuditEntry,
+    ) -> StoreResult<Vec<String>>;
     /// The sealed seed of the backup bucket and key, if created.
     async fn backup_seed(&self) -> StoreResult<Option<Vec<u8>>>;
     /// Stores the sealed seed unless one exists (another instance may have been first).
@@ -475,6 +485,52 @@ impl StorageStore for SqliteStore {
         append_audit(&mut tx, audit).await?;
         tx.commit().await?;
         Ok(())
+    }
+
+    async fn remove_environment_buckets(
+        &self,
+        tenant: Uuid,
+        application: Uuid,
+        environment: &str,
+        audit: AuditEntry,
+    ) -> StoreResult<Vec<String>> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let linked: Vec<(String, String)> = sqlx::query_as(
+            "SELECT bucket_id, key_id FROM application_buckets \
+             WHERE application_id = ? AND environment = ?",
+        )
+        .bind(application.to_string())
+        .bind(environment)
+        .fetch_all(&mut *tx)
+        .await?;
+        let mut removed = Vec::new();
+        for (bucket, key) in linked {
+            sqlx::query("DELETE FROM storage_keys WHERE id = ? AND tenant_id = ?")
+                .bind(&key)
+                .bind(tenant.to_string())
+                .execute(&mut *tx)
+                .await?;
+            let name: Option<String> = sqlx::query_scalar(
+                "DELETE FROM storage_buckets WHERE id = ? AND tenant_id = ? RETURNING name",
+            )
+            .bind(&bucket)
+            .bind(tenant.to_string())
+            .fetch_optional(&mut *tx)
+            .await?;
+            removed.extend(name);
+        }
+        sqlx::query("DELETE FROM application_buckets WHERE application_id = ? AND environment = ?")
+            .bind(application.to_string())
+            .bind(environment)
+            .execute(&mut *tx)
+            .await?;
+        if !removed.is_empty() {
+            let audit =
+                audit.after(serde_json::json!({ "environment": environment, "buckets": removed }));
+            append_audit(&mut tx, audit).await?;
+        }
+        tx.commit().await?;
+        Ok(removed)
     }
 
     async fn backup_seed(&self) -> StoreResult<Option<Vec<u8>>> {

@@ -969,20 +969,48 @@ fn previews_branch_own_databases_with_the_schema_by_default() {
         manifest.resources["blank"].branch_mode(),
         Some(BranchMode::Empty)
     );
-    assert_eq!(manifest.resources["files"].branch_mode(), None);
+    // Buckets start empty in a preview unless the manifest asks for a copy (ADR-0120 addendum).
+    assert_eq!(
+        manifest.resources["files"].branch_mode(),
+        Some(BranchMode::Empty)
+    );
     // The setting survives the stored form.
     let stored: Manifest =
         serde_json::from_str(&serde_json::to_string(&manifest).unwrap()).unwrap();
     assert_eq!(stored.resources["db"].branch, Some(BranchMode::Copy));
+    let copied = parse(&text("  files: { kind: bucket, branch: copy }\n")).unwrap();
+    assert_eq!(
+        copied.resources["files"].branch_mode(),
+        Some(BranchMode::Copy)
+    );
+    let kv = parse(&text("  config: { kind: kv }\n")).unwrap();
+    assert_eq!(kv.resources["config"].branch_mode(), None);
     for resource in [
-        "  files: { kind: bucket, branch: copy }\n",
         "  db: { kind: postgres, provider: external, branch: copy }\n",
         "  db: { kind: postgres, database: shared, branch: schema }\n",
+        "  files: { kind: bucket, provider: external, branch: copy }\n",
+        "  config: { kind: kv, branch: empty }\n",
     ] {
         let found = problems(&text(resource));
         assert!(
             found.iter().any(|p| p.contains("branch")
-                && p.contains("only SQLite databases and PostgreSQL instances")),
+                && p.contains("only SQLite databases, PostgreSQL instances")),
+            "{resource}: {found:#?}"
+        );
+    }
+    for (resource, expected) in [
+        (
+            "  files: { kind: bucket, branch: schema }\n",
+            "a bucket resource branches as empty or copy",
+        ),
+        (
+            "  cache: { kind: sqlite, branch: shared }\n",
+            "a sqlite resource branches as schema or copy or empty",
+        ),
+    ] {
+        let found = problems(&text(resource));
+        assert!(
+            found.iter().any(|p| p.contains(expected)),
             "{resource}: {found:#?}"
         );
     }
@@ -990,7 +1018,7 @@ fn previews_branch_own_databases_with_the_schema_by_default() {
     assert!(
         found
             .iter()
-            .any(|p| p.contains("expected one of schema, copy, empty")),
+            .any(|p| p.contains("expected one of schema, copy, empty, shared")),
         "{found:#?}"
     );
 }
@@ -2002,4 +2030,32 @@ fn durable_object_namespaces() {
             "{resources}: {found:?}"
         );
     }
+}
+
+#[test]
+fn sign_in_resources_get_an_own_directory_in_previews_unless_shared() {
+    let text = |branch: &str| {
+        format!(
+            "version: 1\nname: shop\nresources:\n  auth: {{ kind: oidc{branch} }}\ncomponents:\n  web:\n    kind: application\n    image: ghcr.io/acme/web:1\n    port: 3000\n    routes:\n      - {{ host: shop.example.com, access: {{ public: true }} }}\n"
+        )
+    };
+    let plain = parse(&text("")).unwrap();
+    assert_eq!(plain.resources["auth"].branch, None);
+    assert_eq!(
+        plain.resources["auth"].branch_mode(),
+        Some(BranchMode::Empty)
+    );
+    let shared = parse(&text(", branch: shared")).unwrap();
+    assert_eq!(
+        shared.resources["auth"].branch_mode(),
+        Some(BranchMode::Shared)
+    );
+    // Copying people would copy their credentials.
+    let found = problems(&text(", branch: copy"));
+    assert!(
+        found
+            .iter()
+            .any(|p| p.contains("a oidc resource branches as empty or shared")),
+        "{found:#?}"
+    );
 }

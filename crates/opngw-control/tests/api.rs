@@ -129,7 +129,16 @@ async fn harness_registry(
     backup_endpoint: Option<String>,
     registry: Option<opngw_control::config::RegistryConfig>,
 ) -> Harness {
-    harness_inner(setup_done, github, backup_endpoint, registry, None, None).await
+    harness_inner(
+        setup_done,
+        github,
+        backup_endpoint,
+        registry,
+        None,
+        None,
+        false,
+    )
+    .await
 }
 
 /// Harness with bindings (ADR-0083): the database node's query API at `database`.
@@ -141,7 +150,7 @@ async fn harness_bindings(database: String) -> Harness {
         control: Some("control:8447".into()),
         control_listen: None,
     };
-    harness_inner(true, None, None, None, None, Some(bindings)).await
+    harness_inner(true, None, None, None, None, Some(bindings), false).await
 }
 
 /// Harness with in-dashboard updates (ADR-0079): `[updates]` and the running version.
@@ -153,8 +162,15 @@ async fn harness_updates(config: opngw_control::config::UpdatesConfig, current: 
         None,
         Some((config, current.to_owned())),
         None,
+        false,
     )
     .await
+}
+
+/// Harness whose applications' buckets live in the object storage at `endpoint`, which the
+/// control plane reaches there too (ADR-0120 addendum: previews with buckets).
+async fn harness_storage(endpoint: String) -> Harness {
+    harness_inner(true, None, Some(endpoint), None, None, None, true).await
 }
 
 async fn harness_inner(
@@ -164,6 +180,7 @@ async fn harness_inner(
     registry: Option<opngw_control::config::RegistryConfig>,
     updates: Option<(opngw_control::config::UpdatesConfig, String)>,
     bindings: Option<opngw_control::config::BindingsConfig>,
+    app_buckets: bool,
 ) -> Harness {
     let registry = registry.map(|c| opngw_control::registry::Registry::new(&c).unwrap());
     let store = Arc::new(SqliteStore::open("sqlite::memory:").await.unwrap());
@@ -238,7 +255,8 @@ async fn harness_inner(
                 opngw_control::config::HostingConfig {
                     build_registry: "registry:5000".into(),
                     pull_registry: "localhost:5000".into(),
-                    storage_endpoint: None,
+                    // Buckets of applications at the same object storage.
+                    storage_endpoint: backup_endpoint.clone().filter(|_| app_buckets),
                     database_endpoint: None,
                     backup_endpoint: backup_endpoint.clone(),
                     storage_quota_bytes: None,

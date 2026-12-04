@@ -6,7 +6,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use opngw_core::manifest::{Generate, Manifest, ResourceKind, ResourceProvider};
+use opngw_core::manifest::{BranchMode, Generate, Manifest, ResourceKind, ResourceProvider};
 use uuid::Uuid;
 
 use crate::api::AppState;
@@ -859,18 +859,24 @@ fn binding_names(resource: &str) -> (String, String) {
 }
 
 /// Redirect, sign-out and home addresses of a sign-in resource: the component's route hosts
-/// (wildcard hosts cannot be exact redirect URIs).
+/// (wildcard hosts cannot be exact redirect URIs); in the preview of pull request `preview`, its
+/// preview hosts (ADR-0100).
 fn sign_in_addresses(
     manifest: &Manifest,
     sign_in: &opngw_core::manifest::SignIn,
+    preview: Option<u64>,
 ) -> (Vec<String>, Vec<String>) {
-    let mut hosts: Vec<&str> = manifest
+    let mut hosts: Vec<String> = manifest
         .components
         .iter()
         .filter(|c| c.name == sign_in.component)
         .flat_map(|c| c.routes.iter())
         .map(|r| r.host.as_str())
         .filter(|h| !h.starts_with("*."))
+        .filter_map(|h| match preview {
+            Some(number) => opngw_core::manifest::preview_host(h, number),
+            None => Some(h.to_owned()),
+        })
         .collect();
     hosts.sort_unstable();
     hosts.dedup();
@@ -888,6 +894,11 @@ fn sign_in_addresses(
 /// else a new web client whose redirect URIs are the component's hosts. The client's secret is
 /// stored like an application secret (a bound client without it gets a new one). Returns the
 /// issuer, the `client_id` and the directory's id.
+///
+/// A preview (ADR-0120 addendum) gets its own empty user directory (`branch: empty`, the
+/// default) or its own client of the base's directory (`branch: shared`), with the preview's
+/// hosts as redirect URIs; what it got is recorded for its removal.
+#[allow(clippy::too_many_lines)] // directory, client, secret and variables, in that order
 async fn sign_in(
     state: &AppState,
     (tenant, application, environment): (Uuid, Uuid, &str),
@@ -915,9 +926,15 @@ async fn sign_in(
         .filter(|(env, ..)| env == environment)
         .map(|(_, name, value)| (name, value))
         .collect();
+    let preview = opngw_core::manifest::preview_of(environment).map(|(_, number)| number);
     for (resource, spec) in resources {
         let (directory_var, client_var) = binding_names(resource);
         let bound = |name: &str| stored.get(name).and_then(|v| Uuid::parse_str(v).ok());
+        let mode = manifest
+            .resources
+            .get(resource)
+            .and_then(opngw_core::manifest::ResourceSpec::branch_mode)
+            .unwrap_or(BranchMode::Empty);
         let realm = match bound(&directory_var) {
             Some(id) => state
                 .realms
@@ -927,11 +944,22 @@ async fn sign_in(
                 .filter(|r| r.tenant_id == tenant),
             None => None,
         };
-        let realm = match realm {
-            Some(realm) => realm,
-            None => directory(state, tenant, resource, spec, audit).await?,
+        let realm = match (realm, preview) {
+            (Some(realm), _) => realm,
+            (None, Some(number)) if mode == BranchMode::Empty => {
+                own_directory(
+                    state,
+                    (tenant, application, environment),
+                    (&manifest.name, resource),
+                    spec,
+                    number,
+                    audit,
+                )
+                .await?
+            }
+            (None, _) => directory(state, tenant, resource, spec, audit).await?,
         };
-        let (redirect_uris, logout_uris) = sign_in_addresses(manifest, spec);
+        let (redirect_uris, logout_uris) = sign_in_addresses(manifest, spec, preview);
         let client = match bound(&client_var) {
             Some(id) => state
                 .realms
@@ -953,8 +981,17 @@ async fn sign_in(
             )
             .await?
         } else {
-            let input = client_input(&manifest.name, resource, spec, redirect_uris, logout_uris)?;
-            crate::api::realms::new_client(state, &realm, input, audit).await?
+            let shared = (preview.is_some() && mode == BranchMode::Shared).then_some((
+                tenant,
+                application,
+                environment,
+            ));
+            let name = match preview {
+                Some(number) => format!("{} #{number}", manifest.name),
+                None => manifest.name.clone(),
+            };
+            let input = client_input(&name, resource, spec, redirect_uris, logout_uris)?;
+            new_client(state, &realm, input, (shared, resource), audit).await?
         };
         if let Some(secret) = secret {
             crate::hosting::store_secret(
@@ -989,6 +1026,30 @@ async fn sign_in(
         variables.insert(directory_var, realm.id.to_string());
     }
     Ok(variables)
+}
+
+/// Registers the client of a sign-in resource; a preview's own client of the base directory
+/// (`shared`, given its tenant, application and environment) is recorded for its removal
+/// (ADR-0120 addendum).
+async fn new_client(
+    state: &AppState,
+    realm: &crate::realm::Realm,
+    input: crate::realm::ClientInput,
+    (shared, resource): (Option<(Uuid, Uuid, &str)>, &str),
+    audit: &(dyn Fn(&'static str) -> crate::audit::AuditEntry + Sync),
+) -> Result<(crate::realm::Client, Option<String>), PrepareError> {
+    let (client, secret) = crate::api::realms::new_client(state, realm, input, audit).await?;
+    if let Some((tenant, application, environment)) = shared {
+        crate::branches::record_sign_in(
+            state,
+            (tenant, application),
+            (environment, resource),
+            (BranchMode::Shared, Some(realm.id), client.id),
+        )
+        .await
+        .map_err(|e| PrepareError::Internal(e.to_string()))?;
+    }
+    Ok((client, secret))
 }
 
 /// A bound client: the component's hosts and the manifest's scopes are added (nothing is
@@ -1091,6 +1152,116 @@ async fn directory(
         require_mfa: None,
     };
     Ok(crate::api::realms::new_realm(state, tenant, input, |_| audit("realm.create")).await?)
+}
+
+/// The host of a preview's own user directory (ADR-0120 addendum): `pr-<n>-<app>-` before the
+/// first label of the base directory's domain, shortened to a 63-character label, so the
+/// wildcard record that serves the preview's routes usually serves it too.
+fn preview_directory_host(base: &str, application: &str, number: u64) -> Option<String> {
+    let (first, rest) = base.split_once('.')?;
+    let raw = format!("pr-{number}-{application}-{first}");
+    let mut label = String::new();
+    for c in raw.chars() {
+        let c = c.to_ascii_lowercase();
+        let c = if c.is_ascii_lowercase() || c.is_ascii_digit() {
+            c
+        } else {
+            '-'
+        };
+        if !(c == '-' && label.ends_with('-')) {
+            label.push(c);
+        }
+    }
+    label.truncate(63);
+    let label = label.trim_end_matches('-');
+    (!label.is_empty()).then(|| format!("{label}.{rest}"))
+}
+
+/// A preview's own user directory, made and recorded for its removal (ADR-0120 addendum).
+async fn own_directory(
+    state: &AppState,
+    (tenant, application, environment): (Uuid, Uuid, &str),
+    (app_name, resource): (&str, &str),
+    spec: &opngw_core::manifest::SignIn,
+    number: u64,
+    audit: &(dyn Fn(&'static str) -> crate::audit::AuditEntry + Sync),
+) -> Result<crate::realm::Realm, PrepareError> {
+    let (base, realm) =
+        preview_directory(state, tenant, (app_name, resource), spec, number, audit).await?;
+    crate::branches::record_sign_in(
+        state,
+        (tenant, application),
+        (environment, resource),
+        (BranchMode::Empty, base, realm.id),
+    )
+    .await
+    .map_err(|e| PrepareError::Internal(e.to_string()))?;
+    Ok(realm)
+}
+
+/// Creates a preview's own user directory (ADR-0120 addendum) next to the base directory the
+/// manifest names: `<directory>-<app>-pr-<n>` on [`preview_directory_host`] of the base's domain
+/// (else of the manifest's `domain`), with the base's sign-up, password and MFA settings and its
+/// domain verification. Returns the base directory's id (if it exists) and the new directory.
+async fn preview_directory(
+    state: &AppState,
+    tenant: Uuid,
+    (application, resource): (&str, &str),
+    spec: &opngw_core::manifest::SignIn,
+    number: u64,
+    audit: &(dyn Fn(&'static str) -> crate::audit::AuditEntry + Sync),
+) -> Result<(Option<Uuid>, crate::realm::Realm), PrepareError> {
+    let base = state
+        .realms
+        .realms(tenant)
+        .await
+        .map_err(|e| PrepareError::Internal(e.to_string()))?
+        .into_iter()
+        .find(|r| r.name == spec.directory);
+    let Some(base_domain) = base
+        .as_ref()
+        .map(|r| r.domain.clone())
+        .or_else(|| spec.domain.clone())
+    else {
+        return Err(PrepareError::Refused(format!(
+            "resources.{resource}: a preview's own user directory takes its host from the \
+             directory “{}”, which does not exist yet, or from `domain`; deploy the base \
+             environment first or set `domain`",
+            spec.directory
+        )));
+    };
+    let domain = preview_directory_host(&base_domain, application, number).ok_or_else(|| {
+        PrepareError::Refused(format!(
+            "resources.{resource}: no preview host can be made from {base_domain}"
+        ))
+    })?;
+    let mut name = format!("{}-{application}-pr-{number}", spec.directory);
+    if name.chars().count() > 100 {
+        name = name
+            .chars()
+            .rev()
+            .take(100)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
+    }
+    let input = crate::api::realms::RealmInput {
+        name,
+        domain: Some(domain),
+        audience: None,
+        sign_up: base.as_ref().is_some_and(|b| b.sign_up),
+        passwords: base.as_ref().is_none_or(|b| b.passwords),
+        require_mfa: base.as_ref().map(|b| b.require_mfa),
+    };
+    let verified = base
+        .as_ref()
+        .is_some_and(|b| b.domain_verified_at.is_some());
+    let realm = crate::api::realms::new_preview_realm(state, tenant, input, verified, |_| {
+        audit("realm.create")
+    })
+    .await?;
+    Ok((base.map(|b| b.id), realm))
 }
 
 /// Hands requested PostgreSQL restores of an environment to its instances' workloads (ADR-0070).

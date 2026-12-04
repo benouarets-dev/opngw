@@ -13,6 +13,8 @@ use serde::{Deserialize, Serialize};
 pub const MAX_WORKLOADS: usize = 512;
 /// Most replicas of one workload.
 pub const MAX_REPLICAS: u32 = 100;
+/// Most retired volumes and objects directories one assignment may carry.
+pub const MAX_RETIRED: usize = 512;
 
 /// Everything one runner should run.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -21,6 +23,16 @@ pub struct Assignment {
     /// Increases with every change; the runner reports the version it applied.
     pub version: u64,
     pub workloads: Vec<Workload>,
+    /// Volumes of workloads removed for good (a removed preview's, ADR-0120 addendum), by their
+    /// [`Mount::name`]: the runner removes each one no assigned workload mounts. Sent only to
+    /// runners from agent 0.1.6 on (older ones refuse unknown fields).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub retired_volumes: Vec<String>,
+    /// Durable Object directories of removed environments (`<tenant>/<application>/<environment>`
+    /// in the runner's objects volume): removed when no assigned workload belongs to that
+    /// environment.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub retired_objects: Vec<String>,
 }
 
 /// What a workload is for.
@@ -330,6 +342,12 @@ impl Workload {
     }
 }
 
+/// `<tenant>/<application>/<environment>` of the objects volume: three DNS labels.
+fn objects_directory(path: &str) -> bool {
+    let parts: Vec<&str> = path.split('/').collect();
+    parts.len() == 3 && parts.iter().all(|p| label(p, 63))
+}
+
 impl Assignment {
     /// Parses and checks an assignment.
     ///
@@ -341,6 +359,21 @@ impl Assignment {
         let assignment: Self = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
         if assignment.workloads.len() > MAX_WORKLOADS {
             return Err(format!("more than {MAX_WORKLOADS} workloads"));
+        }
+        if assignment.retired_volumes.len() + assignment.retired_objects.len() > MAX_RETIRED {
+            return Err(format!("more than {MAX_RETIRED} retired volumes"));
+        }
+        if let Some(bad) = assignment.retired_volumes.iter().find(|v| !label(v, 63)) {
+            return Err(format!("retired volume {bad:?} is not a DNS label"));
+        }
+        if let Some(bad) = assignment
+            .retired_objects
+            .iter()
+            .find(|d| !objects_directory(d))
+        {
+            return Err(format!(
+                "retired objects directory {bad:?} is not tenant/application/environment"
+            ));
         }
         let mut ids = std::collections::BTreeSet::new();
         for workload in &assignment.workloads {
@@ -440,6 +473,7 @@ mod tests {
         let assignment = Assignment {
             version: 3,
             workloads: vec![web(), web()],
+            ..Assignment::default()
         };
         let bytes = serde_json::to_vec(&assignment).unwrap();
         assert!(
@@ -454,6 +488,47 @@ mod tests {
         other.command = vec!["web".into(), "--verbose".into()];
         assert_ne!(web().fingerprint(), other.fingerprint());
         assert_eq!(web().fingerprint(), web().fingerprint());
+    }
+
+    /// ADR-0120 addendum: retired volumes ride in the signed assignment only when there are any,
+    /// so assignments without them stay readable by agents that refuse unknown fields.
+    #[test]
+    fn assignments_carry_retired_volumes_only_when_there_are_any() {
+        let plain = Assignment {
+            version: 1,
+            workloads: vec![web()],
+            ..Assignment::default()
+        };
+        let text = String::from_utf8(serde_json::to_vec(&plain).unwrap()).unwrap();
+        assert!(!text.contains("retired"), "{text}");
+        let retired = Assignment {
+            version: 2,
+            workloads: vec![web()],
+            retired_volumes: vec!["w-0123456789ab-preview-pr-7-db-data".into()],
+            retired_objects: vec!["t/a/preview-pr-7".into()],
+        };
+        let parsed = Assignment::from_json(&serde_json::to_vec(&retired).unwrap()).unwrap();
+        assert_eq!(parsed, retired);
+        for (volumes, objects) in [
+            (vec!["../etc".to_owned()], vec![]),
+            (vec!["Data".to_owned()], vec![]),
+            (vec![], vec!["t/a".to_owned()]),
+            (vec![], vec!["t/a/../b".to_owned()]),
+            (vec![], vec!["/t/a/b".to_owned()]),
+        ] {
+            let bad = Assignment {
+                version: 3,
+                workloads: Vec::new(),
+                retired_volumes: volumes,
+                retired_objects: objects,
+            };
+            assert!(
+                Assignment::from_json(&serde_json::to_vec(&bad).unwrap())
+                    .unwrap_err()
+                    .contains("retired"),
+                "{bad:?}"
+            );
+        }
     }
 
     /// ADR-0086, warm isolate hosts: only isolates sleep loaded, and sleeping changes neither the

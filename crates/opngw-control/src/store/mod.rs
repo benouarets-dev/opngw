@@ -34,6 +34,7 @@ mod realm_org;
 mod realm_sso;
 mod registry;
 mod retention;
+mod retired;
 mod runners;
 mod scale;
 mod scim;
@@ -86,6 +87,7 @@ pub use realm_sso::{
     audit_subject as sso_audit_subject,
 };
 pub use registry::{RegistryLogin, RegistryStore};
+pub use retired::{RETIRED_DAYS, RetiredVolume, RetiredVolumeStore};
 pub use runners::{ContainerState, RunnerStore};
 pub use scale::{EnvironmentScale, ScaleConfig, ScaleState, ScaleStore};
 pub use scim::{AccountChange, GroupFilter, ScimAccount, ScimStore, ScimToken, UserFilter};

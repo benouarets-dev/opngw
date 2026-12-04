@@ -10,7 +10,7 @@ use axum::http::StatusCode;
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::routing::get;
 use axum::{Json, Router};
-use opngw_core::manifest::{ComponentKind, Manifest, ResourceKind, SecretSource};
+use opngw_core::manifest::{ComponentKind, Manifest, SecretSource};
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 use uuid::Uuid;
@@ -460,21 +460,6 @@ impl<'a> PullRequest<'a> {
     }
 }
 
-/// Resources a preview cannot have yet: they would be created per pull request and outlive it.
-/// SQLite databases are branched (ADR-0120).
-fn preview_blocker(manifest: &Manifest) -> Option<String> {
-    manifest.resources.iter().find_map(|(name, spec)| {
-        let own = spec.provider == opngw_core::manifest::ResourceProvider::Opngw;
-        let blocked = matches!(spec.kind, ResourceKind::Bucket | ResourceKind::Oidc);
-        (own && blocked).then(|| {
-            format!(
-                "resource {name} ({}) is not available in previews yet",
-                format!("{:?}", spec.kind).to_lowercase()
-            )
-        })
-    })
-}
-
 /// Handles a pull request event: opened, reopened and synchronized pull requests deploy their
 /// preview, closed ones remove it (ADR-0100). Applications follow when their source has
 /// automatic deployment for the repository and the pull request's base branch, and their
@@ -660,13 +645,6 @@ async fn open(
     let Some(base) = manifest.previews() else {
         return Ok(None);
     };
-    if let Some(problem) = preview_blocker(manifest) {
-        return Err(ApiError::new(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "preview_unsupported",
-            problem,
-        ));
-    }
     let environment = opngw_core::manifest::preview_environment(&base.name, input.number);
     // The databases come from the environment the base branch deploys (ADR-0120).
     let source = manifest
@@ -817,17 +795,23 @@ pub struct EnvironmentView {
     /// The runner that holds the environment's Durable Objects (ADR-0091); recorded at its first
     /// deployment with a `durable_object` resource, none before.
     pub object_storage: Option<ObjectStorageView>,
-    /// A preview's database branches (ADR-0120); empty for other environments.
+    /// A preview's database branches (ADR-0120): SQLite databases and PostgreSQL instances;
+    /// empty for other environments.
     pub databases: Vec<DatabaseBranchView>,
+    /// A preview's buckets (`kind` `bucket`, mode `empty` or `copy`) and sign-in resources
+    /// (`kind` `oidc`, mode `empty`: an own user directory, `shared`: an own client of the
+    /// base's) (ADR-0120 addendum); empty for other environments.
+    pub resources: Vec<DatabaseBranchView>,
 }
 
-/// A preview's branch of one database (ADR-0120): "branched from production at 14:02".
+/// A preview's branch of one resource (ADR-0120 and its addendum): "branched from production at
+/// 14:02".
 #[derive(Debug, Serialize, ToSchema)]
 pub struct DatabaseBranchView {
     pub resource: String,
-    /// `sqlite` or `postgres`.
+    /// `sqlite`, `postgres`, `bucket` or `oidc`.
     pub kind: String,
-    /// `schema`, `copy` or `empty` (the manifest's `branch`).
+    /// `schema`, `copy`, `empty` or `shared` (the manifest's `branch`).
     pub mode: &'static str,
     /// `pending`, `copying`, `ready`, `failed` or `removing`.
     pub status: String,
@@ -839,8 +823,10 @@ pub struct DatabaseBranchView {
     pub branched_at: Option<String>,
     /// Progress, or why it failed or started empty.
     pub message: Option<String>,
-    /// Size of the copied dump (PostgreSQL).
+    /// Size of the copied dump (PostgreSQL), bytes copied (buckets).
     pub bytes: Option<u64>,
+    /// The preview's own bucket (buckets) or user directory or client (sign-in), once made.
+    pub target: Option<String>,
 }
 
 impl From<crate::store::DatabaseBranch> for DatabaseBranchView {
@@ -855,6 +841,7 @@ impl From<crate::store::DatabaseBranch> for DatabaseBranchView {
             branched_at: b.branched_at.map(crate::clock::format),
             message: b.message,
             bytes: b.bytes,
+            target: b.target_id,
         }
     }
 }
@@ -992,16 +979,17 @@ pub async fn environments(
             live: live(&e.name),
             object_storage: None,
             databases: Vec::new(),
+            resources: Vec::new(),
         })
         .collect();
     let mut branches = crate::branches::by_environment(&state, id).await?;
     for p in state.hosting.app_previews(id).await? {
-        let databases = branches
+        let (databases, resources): (Vec<DatabaseBranchView>, Vec<DatabaseBranchView>) = branches
             .remove(&p.environment)
             .unwrap_or_default()
             .into_iter()
-            .map(Into::into)
-            .collect();
+            .map(DatabaseBranchView::from)
+            .partition(|b| matches!(b.kind.as_str(), "sqlite" | "postgres"));
         // A preview runs its pull request's manifest.
         let own =
             newest(&p.environment).and_then(|d| opngw_core::manifest::parse(&d.manifest).ok());
@@ -1020,6 +1008,7 @@ pub async fn environments(
             }),
             object_storage: None,
             databases,
+            resources,
         });
     }
     let names: Vec<&str> = views.iter().map(|v| v.name.as_str()).collect();
@@ -1055,7 +1044,7 @@ pub struct PreviewOpenInput {
     params(("tenant" = Uuid, Path), ("id" = Uuid, Path), ("number" = u64, Path)),
     request_body = PreviewOpenInput,
     responses((status = 201, body = super::hosting::DeploymentView),
-        (status = 422, description = "the manifest takes no previews, a resource blocks them, or `branch_quota`")))]
+        (status = 422, description = "the manifest takes no previews, old database nodes cannot copy a SQLite branch, or `branch_quota`")))]
 pub async fn open_preview(
     State(state): State<AppStateRef>,
     authed: Authed,
@@ -1663,24 +1652,6 @@ mod tests {
         fork["pull_request"]["head"]["repo"]["full_name"] = "mallory/shop".into();
         assert!(PullRequest::from_event(&fork).unwrap().fork);
         assert!(PullRequest::from_event(&serde_json::json!({ "action": "opened" })).is_none());
-    }
-
-    #[test]
-    fn previews_refuse_resources_that_would_outlive_them() {
-        let base = "version: 1\nname: shop\ncomponents:\n  web:\n    kind: application\n    image: nginx@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n    port: 80\n";
-        let plain = opngw_core::manifest::parse(base).unwrap();
-        assert!(preview_blocker(&plain).is_none());
-        let bucket = opngw_core::manifest::parse(&format!(
-            "{base}resources:\n  files: {{ kind: bucket }}\n"
-        ))
-        .unwrap();
-        assert!(preview_blocker(&bucket).unwrap().contains("files"));
-        // SQLite databases and PostgreSQL instances are branched (ADR-0120).
-        let databases = opngw_core::manifest::parse(&format!(
-            "{base}resources:\n  cache: {{ kind: sqlite }}\n  db: {{ kind: postgres }}\n"
-        ))
-        .unwrap();
-        assert!(preview_blocker(&databases).is_none());
     }
 
     #[test]
