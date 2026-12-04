@@ -40,6 +40,7 @@
 | [M29 – Global network](#m29--global-network) | ⚪ not started (0/8) |
 | [M30 – More platform products](#m30--more-platform-products) | ⚪ not started (0/3) |
 | [M31 – Database platform (Supabase-style)](#m31--database-platform-supabase-style) | ⚪ not started (0/11) |
+| [M32 – Vulnerability scanning & SBOM monitoring (v0.2.1)](#m32--vulnerability-scanning--sbom-monitoring-v021) | ⚪ not started (0/6) |
 | [Later](#later) | ⚪ not started (0/2) |
 
 Legend: ⚪ not started · 🟡 in progress · 🟢 done. Counts are top-level items (outcome included);
@@ -48,8 +49,9 @@ struck items (`~~…~~`, superseded or redundant) are left out.
 ## Scope of v0.2.0
 
 v0.2.0 ships every open item of this roadmap that is not struck through, except the items marked
-`(target: 1.0, not 0.2.0)`. Items marked `(needs: …)` depend on resources outside the code (servers,
-accounts, a cluster) and are verified once those are available.
+`(target: 1.0, not 0.2.0)` and milestone M32, which is the scope of v0.2.1. Items marked
+`(needs: …)` depend on resources outside the code (servers, accounts, a cluster) and are verified
+once those are available.
 
 ---
 
@@ -948,6 +950,28 @@ pg_graphql are not adopted.
 - [ ] Read replicas in other regions
 - [ ] Advisors (security and performance) and query logs
 - [ ] **Outcome:** the database experience of Supabase on opngw's own infrastructure
+
+## M32 – Vulnerability scanning & SBOM monitoring (v0.2.1)
+
+Every deployment is scanned for known vulnerabilities before it goes live, and the SBOMs of
+running deployments keep being checked so tenants are warned when a new vulnerability affects
+something already deployed (requested 2026-12-04; target: 0.2.1, not 0.2.0). Builds on the image
+SBOMs and attestations of the release pipeline (ADR-0004, ADR-0026) and on M18's builds.
+
+- [ ] Scan every image before it is deployed, built ones and external images alike, with a pluggable
+  scanner (e.g. Trivy or Grype) and a vulnerability database that can be mirrored for offline
+  installations; the scan runs on the builder or runner, never with control plane secrets
+- [ ] Policy per tenant and environment: block, warn or allow by severity (and fix availability);
+  a blocked deployment says which findings stopped it; exceptions with reason and expiry, audited
+- [ ] SBOM (SPDX or CycloneDX) for every deployed image: generated during the build or taken from the
+  image's attestation, stored per deployment and downloadable
+- [ ] Continuous monitoring: stored SBOMs of running deployments are checked again whenever the
+  vulnerability database updates; new findings raise alerts (console, e-mail through M22, webhooks)
+- [ ] Console: findings per deployment and application, a tenant overview of affected applications,
+  SBOM download, policy and exceptions; API and SDK access to the same data
+- [ ] **Outcome:** a deployment with a critical vulnerability is stopped or flagged before it goes
+  live, and a vulnerability published later in a running application's dependencies alerts its
+  tenant without a new deployment
 
 ## Later
 
