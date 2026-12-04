@@ -224,6 +224,7 @@ async fn control_full(
         realm_orgs: store.clone(),
         realm_attributes: store.clone(),
         realm_federation: store.clone(),
+        realm_sso: store.clone(),
         realm_ceremonies: api::login::Ceremonies::default(),
         login: api::login::LoginSettings {
             enabled: true,

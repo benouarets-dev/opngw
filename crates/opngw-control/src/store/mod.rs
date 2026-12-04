@@ -28,6 +28,7 @@ mod realm;
 mod realm_attributes;
 mod realm_federation;
 mod realm_org;
+mod realm_sso;
 mod registry;
 mod retention;
 mod runners;
@@ -67,6 +68,10 @@ pub use realm::{
 pub use realm_attributes::RealmAttributeStore;
 pub use realm_federation::{FederationRequest, RealmFederationStore};
 pub use realm_org::RealmOrgStore;
+pub use realm_sso::{
+    RealmSsoStore, ScimGroupRow, ScimLookup, ScimPerson, SsoAccount, SsoRequest, SsoSignIn,
+    audit_subject as sso_audit_subject,
+};
 pub use registry::{RegistryLogin, RegistryStore};
 pub use runners::{ContainerState, RunnerStore};
 pub use scale::{EnvironmentScale, ScaleConfig, ScaleState, ScaleStore};

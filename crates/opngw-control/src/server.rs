@@ -192,6 +192,7 @@ pub async fn state(config: &ControlConfig) -> Result<States, StartError> {
             realm_orgs: store.clone(),
             realm_attributes: store.clone(),
             realm_federation: store.clone(),
+            realm_sso: store.clone(),
             realm_ceremonies: api::login::Ceremonies::default(),
             login: login_settings(config),
             mail: mail.clone(),

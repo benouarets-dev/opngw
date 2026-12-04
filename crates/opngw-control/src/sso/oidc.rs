@@ -77,6 +77,8 @@ pub struct Identity {
     pub name: Option<String>,
     /// Groups of the person; `None` if the token does not say (no such claim).
     pub groups: Option<Vec<String>>,
+    /// Other claims or attributes as text (attribute mapping, ADR-0109).
+    pub attributes: std::collections::BTreeMap<String, Vec<String>>,
 }
 
 /// Random value for `state`, `nonce` and the PKCE verifier (256 bit, base64url).
@@ -334,7 +336,33 @@ pub fn validate(
         verified_email: c["email_verified"].as_bool() == Some(true) && email.is_some(),
         name,
         groups: groups(&c[config.groups_claim.as_str()]),
+        attributes: claim_texts(c),
     })
+}
+
+/// Claims that are text, numbers, Booleans or lists of them, as text (at most 100 claims).
+fn claim_texts(claims: &serde_json::Value) -> std::collections::BTreeMap<String, Vec<String>> {
+    let text = |value: &serde_json::Value| match value {
+        serde_json::Value::String(s) => Some(s.chars().take(500).collect()),
+        serde_json::Value::Number(n) => Some(n.to_string()),
+        serde_json::Value::Bool(b) => Some(b.to_string()),
+        _ => None,
+    };
+    claims
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter_map(|(name, value)| {
+            let values: Vec<String> = match value {
+                serde_json::Value::Array(items) => {
+                    items.iter().take(100).filter_map(text).collect()
+                }
+                other => text(other).into_iter().collect(),
+            };
+            (!values.is_empty()).then(|| (name.clone(), values))
+        })
+        .take(100)
+        .collect()
 }
 
 #[cfg(test)]

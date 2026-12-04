@@ -8,6 +8,7 @@ pub(super) mod mailed;
 pub(super) mod oauth;
 pub(super) mod org;
 mod signin;
+mod sso;
 mod totp;
 
 use axum::Router;
@@ -131,6 +132,7 @@ pub fn router(state: AppStateRef) -> Router {
         )
         .route("/login/v1/assets/{owner}/{kind}", get(signin::asset))
         .merge(organizations())
+        .merge(enterprise_sso())
         .layer(DefaultBodyLimit::max(64 * 1024))
         .layer(middleware::from_fn(no_store))
         .with_state(state)
@@ -154,6 +156,33 @@ fn organizations() -> Router<AppStateRef> {
             "/login/v1/organizations/{org}/members/{member}",
             put(org::set_roles).delete(org::remove),
         )
+}
+
+fn enterprise_sso() -> Router<AppStateRef> {
+    Router::new()
+        .route("/login/v1/sso/discover", post(sso::discover))
+        .route("/login/v1/sso/test", get(sso::test))
+        .route("/login/v1/sso/callback", get(sso::callback))
+        .route("/login/v1/sso/saml/acs", post(sso::acs))
+        .route("/login/v1/sso/continue", get(sso::resume))
+        .route("/login/v1/sso-setup", get(sso::setup_view))
+        .route("/login/v1/sso-setup/connection", put(sso::setup_save))
+        .route("/login/v1/sso-setup/domains", post(sso::setup_add_domain))
+        .route(
+            "/login/v1/sso-setup/domains/{domain}",
+            delete(sso::setup_remove_domain),
+        )
+        .route(
+            "/login/v1/sso-setup/domains/{domain}/verify",
+            post(sso::setup_verify_domain),
+        )
+        .route("/login/v1/sso-setup/test", post(sso::setup_test))
+        .route(
+            "/login/v1/sso-setup/scim-tokens",
+            post(sso::setup_scim_token),
+        )
+        // SAML responses with certificates and many groups are larger than other requests.
+        .layer(DefaultBodyLimit::max(512 * 1024))
 }
 
 async fn no_store(request: axum::extract::Request, next: Next) -> Response {

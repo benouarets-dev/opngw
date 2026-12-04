@@ -43,6 +43,8 @@ mod privacy;
 mod realm_attributes;
 mod realm_federation;
 mod realm_orgs;
+mod realm_scim;
+mod realm_sso;
 pub(crate) mod realms;
 mod registry;
 mod retention;
@@ -143,6 +145,8 @@ pub struct AppState {
     pub realm_attributes: Arc<dyn crate::store::RealmAttributeStore>,
     /// External providers of user directories.
     pub realm_federation: Arc<dyn crate::store::RealmFederationStore>,
+    /// Enterprise SSO of directory organizations (ADR-0109).
+    pub realm_sso: Arc<dyn crate::store::RealmSsoStore>,
     /// Pending passkey ceremonies of user directories.
     pub realm_ceremonies: login::Ceremonies,
     /// Sign-in pages of user directories.
@@ -518,6 +522,10 @@ async fn require_api_version(request: Request, next: Next) -> Response {
         realm_orgs::remove_member, realms::sign_out_user, realms::export_user, realms::recover_user, realms::remove_totp,
         realms::delete_user, realms::invitations, realms::invite, realms::withdraw, sso::save_tenant_idp, sso::delete_tenant_idp,
         sso::bind_tenant, sso::unbind_tenant, sso::finish, sso::finish_saml,
+        realm_sso::connections, realm_sso::view, realm_sso::save, realm_sso::remove,
+        realm_sso::add_domain, realm_sso::verify_domain, realm_sso::remove_domain, realm_sso::test,
+        realm_sso::create_setup_link, realm_sso::delete_setup_link, realm_sso::create_scim_token,
+        realm_sso::delete_scim_token, realm_sso::audit,
         pki::status, pki::setup, pki::root_offline, pki::root_online, pki::ca_pem, pki::crl, pki::ocsp_post, pki::ocsp_get, pki::certificates, pki::issue, pki::revoke,
         infrastructure::list, infrastructure::create, infrastructure::update, infrastructure::delete, infrastructure::catalog,
         secrets::list, secrets::create, secrets::replace, secrets::delete,
@@ -1159,6 +1167,7 @@ pub fn router(state: AppStateRef) -> Router {
         .merge(realm_orgs::routes())
         .merge(realm_attributes::routes())
         .merge(realm_federation::routes())
+        .merge(realm_sso::routes())
         .merge(applications::routes())
         .merge(hosting::routes())
         .merge(workflows::routes())
@@ -1208,6 +1217,8 @@ pub fn router(state: AppStateRef) -> Router {
         router = router.merge(crate::acme_server::router());
         // Identity providers of tenants provision people and groups (SCIM).
         router = router.merge(scim::router());
+        // Identity providers of directory organizations do the same (ADR-0109).
+        router = router.merge(realm_scim::router());
         // Push and installation events of the GitHub App (signed, no session).
         router = router.merge(github::webhook_router());
         // Optional unauthenticated self-hosted developer portal pages.

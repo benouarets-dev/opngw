@@ -178,6 +178,12 @@ impl SamlConfig {
             groups: assertion
                 .values(&self.groups_attribute)
                 .map(|v| v.into_iter().map(str::to_owned).collect()),
+            attributes: assertion
+                .attributes
+                .iter()
+                .take(100)
+                .map(|(name, values)| (name.clone(), values.iter().take(100).cloned().collect()))
+                .collect(),
         }
     }
 }

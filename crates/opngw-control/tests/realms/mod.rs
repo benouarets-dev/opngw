@@ -14,6 +14,7 @@ mod federation;
 mod mail;
 mod org;
 mod people;
+mod sso;
 
 const VERIFIER: &str = "a-verifier-of-more-than-forty-three-characters-0123456789";
 const PASSWORD: &str = "correct horse battery";

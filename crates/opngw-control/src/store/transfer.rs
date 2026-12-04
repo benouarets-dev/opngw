@@ -147,6 +147,20 @@ pub const TABLES: &[TableSpec] = &[
         ..t("realm_providers", REALM)
     },
     t("realm_federated_identities", REALM),
+    TableSpec {
+        sealed: &[("client_secret", "realm-sso-secret:{id}")],
+        ..t("realm_sso_connections", REALM)
+    },
+    TableSpec {
+        // A domain is verified again on the target.
+        reset: &[("verified_at", "")],
+        ..t("realm_sso_domains", REALM)
+    },
+    t("realm_sso_identities", REALM),
+    t("realm_scim_tokens", REALM),
+    t("realm_scim_users", REALM),
+    t("realm_scim_groups", REALM),
+    t("realm_scim_group_members", REALM),
     t("developer_portals", TENANT),
     t("applications", TENANT),
     TableSpec {
@@ -304,6 +318,11 @@ pub const EXCLUDED: &[(&str, &str)] = &[
     ("realm_requests", "sign-ins in progress"),
     ("realm_links", "pending invitations and recoveries"),
     ("realm_federation_requests", "sign-ins in progress"),
+    ("realm_sso_requests", "sign-ins in progress"),
+    (
+        "realm_sso_setup_links",
+        "links handed out by the source installation",
+    ),
 ];
 
 /// One row: column → value. Blobs are `{"$b": "<base64>"}`.

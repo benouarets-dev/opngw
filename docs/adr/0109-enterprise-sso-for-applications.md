@@ -91,7 +91,7 @@ Then the person becomes (or stays) a member of the organization, and the connect
 - **Roles:** `default_roles` (organization roles by name) for every member, plus the roles of
   each mapped group the person has (`group_roles`: group name or id as the provider sends it →
   role names; all matching entries count). If the provider does not send groups, existing roles
-  stay; if SCIM provisions groups for the organization, those groups count instead.
+  stay; groups provisioned by SCIM set the roles whenever SCIM changes them.
 - **Attributes:** `attributes` maps directory attribute keys (ADR-0048 profile schema) to provider
   attributes or claims; values are converted to the key's type and written at every sign-in.
   The name is updated as well.

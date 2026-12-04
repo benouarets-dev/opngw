@@ -33,6 +33,7 @@ pub(super) struct RequestQuery {
 
 /// What a page shows.
 #[derive(Debug, Serialize)]
+#[allow(clippy::struct_excessive_bools)] // flags of the page, as the page reads them
 pub(super) struct Context {
     realm: String,
     passwords: bool,
@@ -48,6 +49,8 @@ pub(super) struct Context {
     /// Address of the signed-in person.
     user: Option<String>,
     providers: Vec<ProviderOption>,
+    /// Whether organizations of the directory sign in by SSO (ADR-0109).
+    sso: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -152,7 +155,15 @@ pub(super) async fn view(
             sign_up: provider.sign_up && realm.sign_up,
         })
         .collect();
+    let sso = state
+        .realm_sso
+        .sso_connections(realm.id, 0, 200)
+        .await?
+        .0
+        .iter()
+        .any(|c| c.enabled);
     Ok(Context {
+        sso,
         realm: realm.name.clone(),
         passwords: realm.passwords,
         sign_up: realm.sign_up && state.mail.is_some(),
@@ -231,6 +242,10 @@ pub(super) async fn complete(
     if user.disabled_at.is_some() {
         return Err(refused());
     }
+    // People of an organization that enforces SSO sign in through it only (ADR-0109).
+    if method != Method::Sso {
+        super::sso::check_enforcement(state, realm, &user.email).await?;
+    }
     // A session of somebody else in this browser ends, so it cannot be mixed up.
     let mut replaces = None;
     if let Some((old, _)) = session(state, realm, headers).await? {
@@ -295,6 +310,9 @@ pub(super) async fn password(
         return Err(refused());
     }
     let email = normalize_email(&body.email);
+    if let Some(email) = &email {
+        super::sso::check_enforcement(&state, &realm, email).await?;
+    }
     let user = match &email {
         Some(email) => state.realms.realm_user_by_email(realm.id, email).await?,
         None => None,

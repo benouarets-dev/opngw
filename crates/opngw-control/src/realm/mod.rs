@@ -7,6 +7,7 @@ pub mod federation;
 pub mod mail;
 pub mod org;
 pub mod password;
+pub mod sso;
 pub mod token;
 pub mod totp;
 
@@ -360,6 +361,8 @@ pub enum Method {
     FederatedTotp,
     /// One-time recovery code.
     Recovery,
+    /// The SSO connection of the person's organization (ADR-0109).
+    Sso,
 }
 
 impl Method {
@@ -368,7 +371,7 @@ impl Method {
     pub const fn is_mfa(self) -> bool {
         matches!(
             self,
-            Self::Passkey | Self::PasswordTotp | Self::FederatedTotp
+            Self::Passkey | Self::PasswordTotp | Self::FederatedTotp | Self::Sso
         )
     }
 
@@ -382,6 +385,7 @@ impl Method {
             Self::Federated => &[],
             Self::FederatedTotp => &["otp", "mfa"],
             Self::Recovery => &["otp"],
+            Self::Sso => &["fed"],
         }
     }
 }

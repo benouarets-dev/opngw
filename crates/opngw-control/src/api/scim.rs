@@ -37,7 +37,7 @@ const MAX_USERS: usize = 20_000;
 /// Groups per identity provider.
 const MAX_GROUPS: usize = 1_000;
 /// Largest request (groups with many members).
-const MAX_BODY: usize = 1024 * 1024;
+pub(super) const MAX_BODY: usize = 1024 * 1024;
 
 /// Routes of the SCIM server.
 pub(super) fn router() -> Router<AppStateRef> {
@@ -68,26 +68,26 @@ pub(super) fn router() -> Router<AppStateRef> {
 
 /// An error answer of RFC 7644 §3.12.
 #[derive(Debug)]
-struct ScimError {
-    status: StatusCode,
-    kind: Option<&'static str>,
-    detail: String,
+pub(super) struct ScimError {
+    pub(super) status: StatusCode,
+    pub(super) kind: Option<&'static str>,
+    pub(super) detail: String,
 }
 
-type ScimResult<T> = Result<T, ScimError>;
+pub(super) type ScimResult<T> = Result<T, ScimError>;
 
 impl ScimError {
-    fn new(status: StatusCode, detail: impl Into<String>) -> Self {
+    pub(super) fn new(status: StatusCode, detail: impl Into<String>) -> Self {
         Self {
             status,
             kind: None,
             detail: detail.into(),
         }
     }
-    fn not_found() -> Self {
+    pub(super) fn not_found() -> Self {
         Self::new(StatusCode::NOT_FOUND, "no such resource")
     }
-    fn uniqueness(detail: &str) -> Self {
+    pub(super) fn uniqueness(detail: &str) -> Self {
         Self {
             status: StatusCode::CONFLICT,
             kind: Some("uniqueness"),
@@ -144,7 +144,7 @@ impl IntoResponse for ScimError {
     }
 }
 
-fn answer(status: StatusCode, body: &Value) -> Response {
+pub(super) fn answer(status: StatusCode, body: &Value) -> Response {
     let mut response = (status, body.to_string()).into_response();
     let headers = response.headers_mut();
     headers.insert(
@@ -165,11 +165,11 @@ fn answer(status: StatusCode, body: &Value) -> Response {
     response
 }
 
-fn ok(body: &Value) -> Response {
+pub(super) fn ok(body: &Value) -> Response {
     answer(StatusCode::OK, body)
 }
 
-fn body(bytes: &Bytes) -> ScimResult<Value> {
+pub(super) fn body(bytes: &Bytes) -> ScimResult<Value> {
     serde_json::from_slice(bytes).map_err(|_| ScimError {
         status: StatusCode::BAD_REQUEST,
         kind: Some("invalidSyntax"),
@@ -177,7 +177,7 @@ fn body(bytes: &Bytes) -> ScimResult<Value> {
     })
 }
 
-fn id(text: &str) -> ScimResult<Uuid> {
+pub(super) fn id(text: &str) -> ScimResult<Uuid> {
     text.parse().map_err(|_| ScimError::not_found())
 }
 
@@ -295,8 +295,8 @@ async fn schemas(
 /// Query of a list.
 #[derive(Debug, Default, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
-struct ListQuery {
-    filter: Option<String>,
+pub(super) struct ListQuery {
+    pub(super) filter: Option<String>,
     start_index: Option<i64>,
     count: Option<i64>,
     excluded_attributes: Option<String>,
@@ -304,14 +304,14 @@ struct ListQuery {
 
 impl ListQuery {
     /// 1-based start and page size (RFC 7644 §3.4.2.4).
-    fn page(&self) -> (i64, i64) {
+    pub(super) fn page(&self) -> (i64, i64) {
         let max = i64::try_from(scim::MAX_RESULTS).unwrap_or(i64::MAX);
         (
             self.start_index.unwrap_or(1).max(1),
             self.count.unwrap_or(max).clamp(0, max),
         )
     }
-    fn with_members(&self) -> bool {
+    pub(super) fn with_members(&self) -> bool {
         !self.excluded_attributes.as_deref().is_some_and(|e| {
             e.split(',')
                 .any(|a| a.trim().eq_ignore_ascii_case("members"))
@@ -319,7 +319,7 @@ impl ListQuery {
     }
 }
 
-fn list(resources: &[Value], total: usize, start: i64) -> Response {
+pub(super) fn list(resources: &[Value], total: usize, start: i64) -> Response {
     ok(&scim::list_json(
         resources,
         total,
