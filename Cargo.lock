@@ -2674,6 +2674,7 @@ dependencies = [
  "opngw-saml",
  "opngw-storage 0.1.1",
  "opngw-waf",
+ "opngw-wrangler",
  "percent-encoding",
  "rcgen",
  "ring",
@@ -2945,6 +2946,17 @@ dependencies = [
  "ring",
  "serde_json",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "opngw-wrangler"
+version = "0.1.12"
+dependencies = [
+ "opngw-core",
+ "serde",
+ "serde-saphyr",
+ "serde_json",
+ "toml",
 ]
 
 [[package]]

@@ -1,0 +1,1238 @@
+//! Translates the Wrangler configuration of a Cloudflare Workers project into an `opngw.yaml`
+//! and the Dockerfile of its build (ADR-0122). No I/O: the control plane, the CLI and tests pass
+//! the files' contents.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use serde::Serialize;
+use serde_json::{Map, Value};
+
+mod frameworks;
+mod jsonc;
+
+pub use frameworks::{Framework, detect as detect_framework};
+
+/// Wrangler's configuration files in the order Wrangler looks for them.
+pub const CONFIG_FILES: [&str; 3] = ["wrangler.json", "wrangler.jsonc", "wrangler.toml"];
+/// Every file the translator reads, relative to the project directory.
+pub const READ_FILES: [&str; 5] = [
+    "wrangler.json",
+    "wrangler.jsonc",
+    "wrangler.toml",
+    "package.json",
+    ".dev.vars.example",
+];
+/// The compatibility date of the workerd release opngw's runners ship (`opngw-workerd`).
+pub const WORKERD_DATE: &str = "2026-11-13";
+/// Where the catalog's codes are explained.
+pub const DOCS: &str = "https://developers.opngw.com/reference/wrangler";
+/// The component every translated Worker becomes.
+pub const COMPONENT: &str = "worker";
+
+/// Compatibility flags of the shipped workerd: `name -` or `name x` (experimental).
+const FLAGS: &str = include_str!("flags.txt");
+
+/// How serious a diagnostic is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Level {
+    Error,
+    Warning,
+    Info,
+}
+
+/// One finding of the translation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Diagnostic {
+    pub level: Level,
+    /// Key path in Wrangler's notation (`d1_databases[0].binding`); empty for the whole file.
+    pub path: String,
+    /// The catalog's code (ADR-0122 §8).
+    pub code: &'static str,
+    pub message: String,
+    /// The catalog entry.
+    pub docs: String,
+}
+
+impl std::fmt::Display for Diagnostic {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.path.is_empty() {
+            write!(f, "{} ({})", self.message, self.docs)
+        } else {
+            write!(f, "{}: {} ({})", self.path, self.message, self.docs)
+        }
+    }
+}
+
+/// What to translate.
+#[derive(Debug, Clone, Default)]
+pub struct Input {
+    /// File contents by path relative to the project directory ([`READ_FILES`]).
+    pub files: BTreeMap<String, String>,
+    /// The route's host when the configuration has none (the stand-in for `workers.dev`).
+    pub host: Option<String>,
+}
+
+/// The result: the manifest and Dockerfiles, or the errors.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Translation {
+    /// The Wrangler file read; `None` when there is none.
+    pub source: Option<String>,
+    pub framework: Option<Framework>,
+    pub ok: bool,
+    /// `opngw.yaml` text (`None` with errors).
+    pub manifest: Option<String>,
+    /// Dockerfile per built component (`None` with errors).
+    pub dockerfiles: Option<BTreeMap<String, String>>,
+    pub diagnostics: Vec<Diagnostic>,
+}
+
+impl Translation {
+    /// The error diagnostics, one per line.
+    #[must_use]
+    pub fn errors(&self) -> String {
+        self.diagnostics
+            .iter()
+            .filter(|d| d.level == Level::Error)
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+}
+
+/// The Wrangler file of a directory listing, in Wrangler's order.
+#[must_use]
+pub fn config_file<'a>(present: impl Fn(&str) -> bool + 'a) -> Option<&'static str> {
+    CONFIG_FILES.into_iter().find(|f| present(f))
+}
+
+struct Out {
+    diagnostics: Vec<Diagnostic>,
+}
+
+impl Out {
+    fn push(
+        &mut self,
+        level: Level,
+        path: impl Into<String>,
+        code: &'static str,
+        message: impl Into<String>,
+    ) {
+        self.diagnostics.push(Diagnostic {
+            level,
+            path: path.into(),
+            code,
+            message: message.into(),
+            docs: format!("{DOCS}#{code}"),
+        });
+    }
+    fn error(&mut self, path: impl Into<String>, code: &'static str, message: impl Into<String>) {
+        self.push(Level::Error, path, code, message);
+    }
+    fn warn(&mut self, path: impl Into<String>, code: &'static str, message: impl Into<String>) {
+        self.push(Level::Warning, path, code, message);
+    }
+    fn info(&mut self, path: impl Into<String>, code: &'static str, message: impl Into<String>) {
+        self.push(Level::Info, path, code, message);
+    }
+}
+
+/// Keys without an effect on opngw (info `no_effect`).
+const NO_EFFECT: [&str; 17] = [
+    "observability",
+    "logpush",
+    "placement",
+    "usage_model",
+    "account_id",
+    "send_metrics",
+    "keep_vars",
+    "upload_source_maps",
+    "dev",
+    "$schema",
+    "workers_dev",
+    "preview_urls",
+    "compliance_region",
+    "first_party_worker",
+    "legacy_env",
+    "zone_id",
+    "streaming_tail_consumers",
+];
+
+/// Keys Wrangler handles while bundling in the build (ADR-0122 §4).
+const BUILD_KEYS: [&str; 14] = [
+    "main",
+    "rules",
+    "no_bundle",
+    "find_additional_modules",
+    "base_dir",
+    "preserve_file_names",
+    "minify",
+    "keep_names",
+    "define",
+    "alias",
+    "tsconfig",
+    "jsx_factory",
+    "jsx_fragment",
+    "build",
+];
+
+/// Bindings without an opngw equivalent, with what to use instead.
+const UNSUPPORTED: [(&str, &str); 18] = [
+    (
+        "ai",
+        "opngw has no Workers AI; call a model provider's HTTP API with a secret",
+    ),
+    (
+        "vectorize",
+        "opngw has no vector index; use PostgreSQL with pgvector (hyperdrive binding)",
+    ),
+    ("browser", "opngw has no Browser Rendering"),
+    ("images", "opngw has no Images binding"),
+    (
+        "analytics_engine_datasets",
+        "opngw has no Analytics Engine; write to SQLite or a queue",
+    ),
+    (
+        "dispatch_namespaces",
+        "opngw has no Workers for Platforms dispatch namespaces",
+    ),
+    (
+        "mtls_certificates",
+        "opngw has no mTLS certificate binding; use a route with mtls access instead",
+    ),
+    ("pipelines", "opngw has no Pipelines; use a queue"),
+    (
+        "secrets_store_secrets",
+        "opngw has no Secrets Store binding; use secrets.required",
+    ),
+    (
+        "ratelimits",
+        "opngw has no rate limiting binding; set rate limits on the route",
+    ),
+    (
+        "containers",
+        "Cloudflare Containers are not translated; describe the container in opngw.yaml",
+    ),
+    (
+        "send_email",
+        "the email sending binding (ADR-0108) is not built yet; use opngw's send API with a secret",
+    ),
+    (
+        "version_metadata",
+        "opngw has no version metadata binding yet",
+    ),
+    ("worker_loaders", "opngw has no Worker Loader binding"),
+    (
+        "vpc_services",
+        "opngw has no VPC services; use a service binding to an opngw application",
+    ),
+    ("media", "opngw has no Media Transformations binding"),
+    (
+        "tail_consumers",
+        "tail Workers are not supported; read logs with opngw logs",
+    ),
+    ("unsafe", "unsafe bindings are Cloudflare internals"),
+];
+
+/// Every other top-level key Wrangler knows (handled below).
+const HANDLED: [&str; 24] = [
+    "name",
+    "compatibility_date",
+    "compatibility_flags",
+    "vars",
+    "secrets",
+    "routes",
+    "route",
+    "triggers",
+    "d1_databases",
+    "kv_namespaces",
+    "r2_buckets",
+    "queues",
+    "durable_objects",
+    "migrations",
+    "workflows",
+    "services",
+    "hyperdrive",
+    "assets",
+    "env",
+    "limits",
+    "site",
+    "node_compat",
+    "wasm_modules",
+    "text_blobs",
+];
+
+/// A DNS label from any name: lower case, `[^a-z0-9-]` → `-`, starting with a letter.
+fn label(name: &str) -> String {
+    let mut out: String = name
+        .to_ascii_lowercase()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_lowercase() || c.is_ascii_digit() {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    while out.contains("--") {
+        out = out.replace("--", "-");
+    }
+    let mut out = out.trim_matches('-').to_owned();
+    if !out.starts_with(|c: char| c.is_ascii_lowercase()) {
+        out.insert_str(0, "w-");
+    }
+    out.truncate(63);
+    out.trim_end_matches('-').to_owned()
+}
+
+fn is_identifier(name: &str) -> bool {
+    !name.is_empty()
+        && !name.starts_with(|c: char| c.is_ascii_digit())
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'$')
+}
+
+/// Parses the configuration text by its file name.
+fn parse(file: &str, text: &str) -> Result<Value, String> {
+    if std::path::Path::new(file)
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("toml"))
+    {
+        let value: toml::Value = toml::from_str(text).map_err(|e| e.to_string())?;
+        serde_json::to_value(value).map_err(|e| e.to_string())
+    } else {
+        serde_json::from_str(&jsonc::strip(text)).map_err(|e| e.to_string())
+    }
+}
+
+/// A binding of the Worker, as opngw resources describe it.
+#[derive(Debug, Clone)]
+struct Binding {
+    /// Name in `env`.
+    name: String,
+    /// The resource's YAML (kind and settings).
+    resource: Map<String, Value>,
+    /// Preferred resource name.
+    resource_name: String,
+    /// Where it was declared.
+    path: String,
+}
+
+fn kind_of(b: &Binding) -> &str {
+    b.resource.get("kind").and_then(Value::as_str).unwrap_or("")
+}
+
+/// Bindings of one configuration level (top level or an `env.<name>` section).
+#[allow(clippy::too_many_lines)]
+fn bindings(
+    level: &Map<String, Value>,
+    at: &str,
+    out: &mut Out,
+    workflows: &mut Vec<(String, String, String)>,
+) -> Vec<Binding> {
+    let mut found = Vec::new();
+    let list = |key: &str| -> Vec<(usize, Map<String, Value>)> {
+        level
+            .get(key)
+            .and_then(Value::as_array)
+            .map_or_else(Vec::new, |a| {
+                a.iter()
+                    .enumerate()
+                    .filter_map(|(i, v)| v.as_object().map(|o| (i, o.clone())))
+                    .collect()
+            })
+    };
+    let text =
+        |o: &Map<String, Value>, key: &str| o.get(key).and_then(Value::as_str).map(str::to_owned);
+    let mut add = |name: Option<String>,
+                   path: String,
+                   resource: Value,
+                   resource_name: String,
+                   out: &mut Out| {
+        let Some(name) = name.filter(|n| is_identifier(n)) else {
+            out.error(
+                path,
+                "invalid_config",
+                "a binding needs a name that is a JavaScript identifier",
+            );
+            return;
+        };
+        let Value::Object(resource) = resource else {
+            return;
+        };
+        found.push(Binding {
+            name,
+            resource,
+            resource_name: label(&resource_name),
+            path,
+        });
+    };
+    for (i, d) in list("d1_databases") {
+        let path = format!("{at}d1_databases[{i}]");
+        let name = text(&d, "binding");
+        let resource_name = text(&d, "database_name")
+            .or_else(|| name.clone())
+            .unwrap_or_default();
+        add(
+            name,
+            path,
+            serde_json::json!({ "kind": "sqlite" }),
+            resource_name,
+            out,
+        );
+    }
+    for (i, k) in list("kv_namespaces") {
+        let name = text(&k, "binding");
+        let resource_name = name.clone().unwrap_or_default();
+        add(
+            name,
+            format!("{at}kv_namespaces[{i}]"),
+            serde_json::json!({ "kind": "kv" }),
+            resource_name,
+            out,
+        );
+    }
+    for (i, r) in list("r2_buckets") {
+        let path = format!("{at}r2_buckets[{i}]");
+        if r.contains_key("jurisdiction") {
+            out.warn(
+                format!("{path}.jurisdiction"),
+                "not_enforced",
+                "opngw stores the bucket on its own storage nodes; the jurisdiction does not apply",
+            );
+        }
+        let name = text(&r, "binding");
+        let resource_name = text(&r, "bucket_name")
+            .or_else(|| name.clone())
+            .unwrap_or_default();
+        add(
+            name,
+            path,
+            serde_json::json!({ "kind": "bucket" }),
+            resource_name,
+            out,
+        );
+    }
+    if let Some(queues) = level.get("queues").and_then(Value::as_object) {
+        for (i, p) in queues
+            .get("producers")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .enumerate()
+        {
+            let Some(p) = p.as_object() else { continue };
+            let path = format!("{at}queues.producers[{i}]");
+            let mut resource = serde_json::json!({ "kind": "queue" });
+            if let Some(delay) = p
+                .get("delivery_delay")
+                .and_then(Value::as_u64)
+                .filter(|d| *d > 0)
+            {
+                resource["delivery_delay"] = Value::from(format!("{delay}s"));
+            }
+            let queue = text(p, "queue").unwrap_or_default();
+            add(text(p, "binding"), path, resource, queue, out);
+        }
+    }
+    for (i, d) in list("hyperdrive") {
+        let name = text(&d, "binding");
+        let resource_name = name.clone().unwrap_or_default();
+        add(
+            name,
+            format!("{at}hyperdrive[{i}]"),
+            serde_json::json!({ "kind": "postgres" }),
+            resource_name,
+            out,
+        );
+    }
+    for (i, s) in list("services") {
+        let path = format!("{at}services[{i}]");
+        if s.contains_key("entrypoint") {
+            out.error(format!("{path}.entrypoint"), "named_entrypoint", "service bindings reach the target's default fetch handler; named entrypoints are not supported");
+            continue;
+        }
+        let Some(service) = text(&s, "service") else {
+            out.error(path, "invalid_config", "a service binding needs service");
+            continue;
+        };
+        let mut resource = serde_json::json!({ "kind": "service", "application": label(&service), "component": COMPONENT });
+        if let Some(env) = text(&s, "environment") {
+            resource["environment"] = Value::from(label(&env));
+        }
+        let name = text(&s, "binding");
+        let resource_name = name.clone().unwrap_or_default();
+        add(name, path, resource, resource_name, out);
+    }
+    if let Some(objects) = level.get("durable_objects").and_then(Value::as_object) {
+        for (i, o) in objects
+            .get("bindings")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .enumerate()
+        {
+            let Some(o) = o.as_object() else { continue };
+            let path = format!("{at}durable_objects.bindings[{i}]");
+            if o.contains_key("script_name") {
+                out.error(format!("{path}.script_name"), "cross_script_object", "a Durable Object class of another Worker cannot be bound; on opngw a namespace belongs to the application that exports its class");
+                continue;
+            }
+            if o.contains_key("environment") {
+                out.error(
+                    format!("{path}.environment"),
+                    "named_entrypoint",
+                    "a Durable Object of another environment cannot be bound",
+                );
+                continue;
+            }
+            let Some(class) = text(o, "class_name") else {
+                out.error(
+                    path,
+                    "invalid_config",
+                    "a Durable Object binding needs class_name",
+                );
+                continue;
+            };
+            let name = text(o, "name");
+            let resource_name = name.clone().unwrap_or_default();
+            add(
+                name,
+                path,
+                serde_json::json!({ "kind": "durable_object", "class_name": class, "component": COMPONENT }),
+                resource_name,
+                out,
+            );
+        }
+    }
+    for (i, w) in list("workflows") {
+        let path = format!("{at}workflows[{i}]");
+        if w.contains_key("script_name") {
+            out.error(format!("{path}.script_name"), "cross_script_object", "a workflow class of another Worker cannot be bound; on opngw a workflow belongs to the application that exports its class");
+            continue;
+        }
+        let (Some(name), Some(class)) = (text(&w, "name"), text(&w, "class_name")) else {
+            out.error(
+                path,
+                "invalid_config",
+                "a workflow needs name and class_name",
+            );
+            continue;
+        };
+        let component = label(&name);
+        workflows.push((component.clone(), class, path.clone()));
+        let binding = text(&w, "binding");
+        let resource_name = binding.clone().unwrap_or_default();
+        add(
+            binding,
+            path,
+            serde_json::json!({ "kind": "workflow", "workflow": component }),
+            resource_name,
+            out,
+        );
+    }
+    found
+}
+
+/// A route pattern as host and path prefix.
+fn route(pattern: &str) -> Result<(String, String), String> {
+    let pattern = pattern
+        .trim_start_matches("https://")
+        .trim_start_matches("http://");
+    let (host, path) = pattern
+        .split_once('/')
+        .map_or((pattern, ""), |(h, p)| (h, p));
+    let host_ok = host
+        .strip_prefix("*.")
+        .unwrap_or(host)
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.')
+        && !host.is_empty();
+    if !host_ok {
+        return Err(format!("host {host} is not a host name or *.<domain>"));
+    }
+    let prefix = format!("/{}", path.strip_suffix('*').unwrap_or(path));
+    if prefix.contains('*') {
+        return Err("a * is allowed only as *.<domain> or at the end of the path".into());
+    }
+    Ok((host.to_ascii_lowercase(), prefix))
+}
+
+/// Checks the compatibility date and flags against the shipped workerd.
+fn compatibility(config: &Map<String, Value>, out: &mut Out) -> Option<(String, Vec<String>)> {
+    let Some(date) = config.get("compatibility_date").and_then(Value::as_str) else {
+        out.error(
+            "compatibility_date",
+            "missing_compatibility_date",
+            "Wrangler requires a compatibility_date (YYYY-MM-DD)",
+        );
+        return None;
+    };
+    let valid = date.len() == 10
+        && date.bytes().enumerate().all(|(i, b)| {
+            if i == 4 || i == 7 {
+                b == b'-'
+            } else {
+                b.is_ascii_digit()
+            }
+        });
+    if !valid {
+        out.error(
+            "compatibility_date",
+            "invalid_config",
+            format!("{date} is not a date (YYYY-MM-DD)"),
+        );
+        return None;
+    }
+    if date > WORKERD_DATE {
+        out.warn("compatibility_date", "compatibility_date_clamped", format!("{date} is newer than opngw's workerd ({WORKERD_DATE}); the Worker runs with workerd's behaviour of {WORKERD_DATE}"));
+    }
+    let known: BTreeMap<&str, bool> = FLAGS
+        .lines()
+        .filter_map(|l| l.split_once(' ').map(|(n, x)| (n, x == "x")))
+        .collect();
+    let mut flags = Vec::new();
+    for (i, flag) in config
+        .get("compatibility_flags")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .enumerate()
+    {
+        let path = format!("compatibility_flags[{i}]");
+        let Some(flag) = flag.as_str() else {
+            out.error(path, "invalid_config", "a flag is a string");
+            continue;
+        };
+        match known.get(flag) {
+            None => out.error(path, "unknown_compatibility_flag", format!("{flag} is not a flag of opngw's workerd ({WORKERD_DATE})")),
+            Some(true) => out.error(path, "experimental_compatibility_flag", format!("{flag} is experimental; workerd runs it only with --experimental, which opngw does not use")),
+            Some(false) => flags.push(flag.to_owned()),
+        }
+    }
+    Some((date.to_owned(), flags))
+}
+
+/// Translates a project directory's files (ADR-0122).
+#[must_use]
+#[allow(clippy::too_many_lines)]
+pub fn translate(input: &Input) -> Translation {
+    let mut out = Out {
+        diagnostics: Vec::new(),
+    };
+    let framework = frameworks::detect(input.files.get("package.json").map(String::as_str));
+    let Some(source) = config_file(|f| input.files.contains_key(f)) else {
+        out.error(
+            "",
+            "no_wrangler_config",
+            "no opngw.yaml and no wrangler.json, wrangler.jsonc or wrangler.toml",
+        );
+        return finish(None, framework, out, None);
+    };
+    let config = match parse(source, &input.files[source]) {
+        Ok(Value::Object(config)) => config,
+        Ok(_) => {
+            out.error("", "invalid_config", format!("{source} is not an object"));
+            return finish(Some(source), framework, out, None);
+        }
+        Err(e) => {
+            out.error("", "invalid_config", format!("{source}: {e}"));
+            return finish(Some(source), framework, out, None);
+        }
+    };
+    let built = translate_config(&config, source, input, framework.as_ref(), &mut out);
+    finish(Some(source), framework, out, built)
+}
+
+fn finish(
+    source: Option<&str>,
+    framework: Option<Framework>,
+    mut out: Out,
+    built: Option<(String, BTreeMap<String, String>)>,
+) -> Translation {
+    out.diagnostics.sort_by_key(|d| d.level);
+    let ok = !out.diagnostics.iter().any(|d| d.level == Level::Error) && built.is_some();
+    let (manifest, dockerfiles) = match built {
+        Some((m, d)) if ok => (Some(m), Some(d)),
+        _ => (None, None),
+    };
+    Translation {
+        source: source.map(str::to_owned),
+        framework,
+        ok,
+        manifest,
+        dockerfiles,
+        diagnostics: out.diagnostics,
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+fn translate_config(
+    config: &Map<String, Value>,
+    source: &str,
+    input: &Input,
+    framework: Option<&Framework>,
+    out: &mut Out,
+) -> Option<(String, BTreeMap<String, String>)> {
+    // Keys: classify every top-level key.
+    for key in config.keys() {
+        let key = key.as_str();
+        if let Some((_, instead)) = UNSUPPORTED.iter().find(|(k, _)| *k == key) {
+            out.error(key, "unsupported_binding", *instead);
+        } else if NO_EFFECT.contains(&key) {
+            out.info(key, "no_effect", "has no effect on opngw");
+        } else if !HANDLED.contains(&key) && !BUILD_KEYS.contains(&key) {
+            out.warn(
+                key,
+                "unknown_key",
+                "not a key opngw knows from Wrangler; ignored",
+            );
+        }
+    }
+    if config.contains_key("site") {
+        out.error("site", "workers_sites", "Workers Sites is deprecated on Cloudflare too; serve the directory with assets: { directory }");
+    }
+    if config.get("node_compat").and_then(Value::as_bool) == Some(true) {
+        out.error(
+            "node_compat",
+            "node_compat_legacy",
+            "use compatibility_flags: [\"nodejs_compat\"] instead",
+        );
+    }
+    for key in ["wasm_modules", "text_blobs", "data_blobs"] {
+        if config.contains_key(key) {
+            out.error(key, "service_worker_format", "only service-worker Workers use it; opngw runs ES modules (export default { fetch })");
+        }
+    }
+    if let Some(limits) = config.get("limits").and_then(Value::as_object) {
+        if limits.contains_key("cpu_ms") {
+            out.warn("limits.cpu_ms", "not_enforced", "workerd has no per-request CPU limit; the runner replaces a host that stops answering for 10 s");
+        }
+        if limits.contains_key("subrequests") {
+            out.info("limits.subrequests", "no_effect", "has no effect on opngw");
+        }
+    }
+    if let Some(migrations) = config.get("migrations").and_then(Value::as_array) {
+        for (i, m) in migrations.iter().enumerate() {
+            for key in ["renamed_classes", "transferred_classes"] {
+                if m.get(key)
+                    .and_then(Value::as_array)
+                    .is_some_and(|a| !a.is_empty())
+                {
+                    out.error(format!("migrations[{i}].{key}"), "durable_object_migration", "Durable Object storage cannot follow a renamed or transferred class yet (ADR-0091); the class would start empty");
+                }
+            }
+        }
+    }
+    let name = config.get("name").and_then(Value::as_str).map(label);
+    if name.is_none() {
+        out.error("name", "invalid_config", "the Worker needs a name");
+    }
+    let compat = compatibility(config, out);
+    let main = config.get("main").and_then(Value::as_str);
+    if main.is_some_and(|m| {
+        std::path::Path::new(m)
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("py"))
+    }) {
+        out.error("main", "python_worker", "Python Workers are not supported yet; opngw runs JavaScript and WebAssembly isolates (Python runs as a container: add an opngw.yaml)");
+    }
+    let assets = config.get("assets").and_then(Value::as_object);
+    if main.is_none() && assets.is_none() {
+        out.error("main", "invalid_config", "the Worker needs main or assets");
+    }
+    if let Some(assets) = assets {
+        if let Some(b) = assets.get("binding").and_then(Value::as_str)
+            && !is_identifier(b)
+        {
+            out.error(
+                "assets.binding",
+                "invalid_config",
+                "a binding name is a JavaScript identifier",
+            );
+        }
+        for (key, allowed) in [
+            (
+                "html_handling",
+                &[
+                    "auto-trailing-slash",
+                    "force-trailing-slash",
+                    "drop-trailing-slash",
+                    "none",
+                ][..],
+            ),
+            (
+                "not_found_handling",
+                &["none", "404-page", "single-page-application"][..],
+            ),
+        ] {
+            if let Some(v) = assets.get(key).and_then(Value::as_str)
+                && !allowed.contains(&v)
+            {
+                out.error(
+                    format!("assets.{key}"),
+                    "invalid_config",
+                    format!("{v} is not one of {}", allowed.join(", ")),
+                );
+            }
+        }
+    }
+
+    // Variables, secrets.
+    let mut env: BTreeMap<String, String> = BTreeMap::new();
+    let mut json_vars: Vec<String> = Vec::new();
+    let vars = |level: &Map<String, Value>,
+                at: &str,
+                out: &mut Out|
+     -> (BTreeMap<String, String>, Vec<String>) {
+        let mut found = BTreeMap::new();
+        let mut json = Vec::new();
+        for (k, v) in level
+            .get("vars")
+            .and_then(Value::as_object)
+            .into_iter()
+            .flatten()
+        {
+            if !is_identifier(k) || k.starts_with("OPNGW") {
+                out.error(
+                    format!("{at}vars.{k}"),
+                    "invalid_config",
+                    "a variable name is a JavaScript identifier not starting with OPNGW",
+                );
+                continue;
+            }
+            match v {
+                Value::String(s) => {
+                    found.insert(k.clone(), s.clone());
+                }
+                other => {
+                    found.insert(k.clone(), other.to_string());
+                    json.push(k.clone());
+                }
+            }
+        }
+        (found, json)
+    };
+    let (top_vars, top_json) = vars(config, "", out);
+    env.extend(top_vars);
+    json_vars.extend(top_json);
+    let mut secrets: BTreeMap<String, Value> = BTreeMap::new();
+    let mut secret_refs: BTreeMap<String, String> = BTreeMap::new();
+    for (i, s) in config
+        .get("secrets")
+        .and_then(|s| s.get("required"))
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .enumerate()
+    {
+        match s.as_str().filter(|s| is_identifier(s) && s.len() <= 64) {
+            Some(s) => {
+                secrets.insert(s.to_owned(), serde_json::json!({ "description": format!("{s} of the Worker (secrets.required in {source})") }));
+                secret_refs.insert(s.to_owned(), s.to_owned());
+            }
+            None => out.error(
+                format!("secrets.required[{i}]"),
+                "invalid_config",
+                "a secret name is a JavaScript identifier of at most 64 characters",
+            ),
+        }
+    }
+    if let Some(example) = input.files.get(".dev.vars.example") {
+        let names: Vec<&str> = example
+            .lines()
+            .filter_map(|l| l.split_once('=').map(|(k, _)| k.trim()))
+            .filter(|k| is_identifier(k) && !secret_refs.contains_key(*k) && !env.contains_key(*k))
+            .collect();
+        if !names.is_empty() {
+            out.info(".dev.vars.example", "secret_names", format!("set these with opngw app secret set (or list them in secrets.required to have them asked for): {}", names.join(", ")));
+        }
+    }
+
+    // Routes and triggers.
+    let mut routes = Vec::new();
+    let mut patterns: Vec<(String, Value)> = Vec::new();
+    if let Some(r) = config.get("route") {
+        patterns.push(("route".into(), r.clone()));
+    }
+    for (i, r) in config
+        .get("routes")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .enumerate()
+    {
+        patterns.push((format!("routes[{i}]"), r.clone()));
+    }
+    for (path, r) in patterns {
+        let pattern = r
+            .as_str()
+            .or_else(|| r.get("pattern").and_then(Value::as_str));
+        let Some(pattern) = pattern else {
+            out.error(path, "route_pattern", "a route is a pattern or { pattern }");
+            continue;
+        };
+        match route(pattern) {
+            Ok((host, prefix)) => {
+                let mut route = serde_json::json!({ "host": host, "access": { "public": true }, "websocket": true });
+                if prefix != "/" {
+                    route["prefix"] = Value::from(prefix);
+                }
+                routes.push(route);
+            }
+            Err(e) => out.error(path, "route_pattern", e),
+        }
+    }
+    if routes.is_empty() {
+        match input.host.as_deref() {
+            Some(host) => routes.push(serde_json::json!({ "host": host.to_ascii_lowercase(), "access": { "public": true }, "websocket": true })),
+            None => out.warn("routes", "no_route", "no routes and no host: the Worker is reachable only through service bindings until a host is set"),
+        }
+    }
+    let crons: Vec<String> = config
+        .get("triggers")
+        .and_then(|t| t.get("crons"))
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|c| c.as_str().map(str::to_owned))
+        .collect();
+    if crons.len() > opngw_core::manifest::MAX_CRON {
+        out.error(
+            "triggers.crons",
+            "too_many",
+            format!("at most {} cron triggers", opngw_core::manifest::MAX_CRON),
+        );
+    }
+
+    // Bindings: the top level, then every environment's (a union by binding name).
+    let mut workflows = Vec::new();
+    let mut all = bindings(config, "", out, &mut workflows);
+    let mut environments: BTreeMap<String, Value> = BTreeMap::new();
+    let envs = config.get("env").and_then(Value::as_object);
+    for (env_name, section) in envs.into_iter().flatten() {
+        let Some(section) = section.as_object() else {
+            continue;
+        };
+        let at = format!("env.{env_name}.");
+        let mut env_workflows = Vec::new();
+        for b in bindings(section, &at, out, &mut env_workflows) {
+            let existing = all
+                .iter()
+                .find(|a| a.name == b.name)
+                .map(|a| (kind_of(a).to_owned(), a.path.clone()));
+            match existing {
+                Some((kind, path)) if kind != kind_of(&b) => out.error(
+                    b.path.clone(),
+                    "binding_conflict",
+                    format!(
+                        "{} is a {kind} binding at {path} and a {} binding here",
+                        b.name,
+                        kind_of(&b)
+                    ),
+                ),
+                Some(_) => {}
+                None => all.push(b),
+            }
+        }
+        for w in env_workflows {
+            if !workflows.iter().any(|(c, _, _)| *c == w.0) {
+                workflows.push(w);
+            }
+        }
+        let (env_vars, env_json) = vars(section, &at, out);
+        if !env_json.is_empty() {
+            out.warn(format!("{at}vars"), "not_enforced", "JSON values of an environment's vars arrive as JSON text; only the top level's become JSON bindings");
+        }
+        let mut entry = serde_json::json!({ "branch": env_name });
+        if !env_vars.is_empty() {
+            entry["components"] = serde_json::json!({ COMPONENT: { "env": env_vars } });
+        }
+        environments.insert(label(env_name), entry);
+    }
+    // Two bindings of one name.
+    let mut seen = BTreeSet::new();
+    for b in &all {
+        if !seen.insert(b.name.clone()) {
+            out.error(
+                b.path.clone(),
+                "binding_conflict",
+                format!("binding name {} is used twice", b.name),
+            );
+        }
+        if env.contains_key(&b.name) {
+            out.error(
+                b.path.clone(),
+                "binding_conflict",
+                format!("{} is a variable as well", b.name),
+            );
+        }
+    }
+    if all
+        .iter()
+        .filter(|b| kind_of(b) == "durable_object")
+        .count()
+        > 16
+    {
+        out.error(
+            "durable_objects",
+            "too_many",
+            "at most 16 Durable Object namespaces",
+        );
+    }
+
+    // Queue consumers.
+    let mut consumers = Vec::new();
+    let mut consumed_queues = Vec::new();
+    if let Some(list) = config
+        .get("queues")
+        .and_then(|q| q.get("consumers"))
+        .and_then(Value::as_array)
+    {
+        for (i, c) in list.iter().enumerate() {
+            let path = format!("queues.consumers[{i}]");
+            let Some(queue) = c.get("queue").and_then(Value::as_str) else {
+                out.error(path, "invalid_config", "a consumer needs queue");
+                continue;
+            };
+            consumed_queues.push(label(queue));
+            if c.get("type").and_then(Value::as_str) == Some("http_pull") {
+                continue;
+            }
+            let mut consumer = serde_json::json!({ "queue": label(queue) });
+            let n = |k: &str| c.get(k).and_then(Value::as_u64);
+            if let Some(v) = n("max_batch_size") {
+                consumer["batch_size"] = v.into();
+            }
+            if let Some(v) = n("max_batch_timeout") {
+                consumer["max_wait"] = format!("{v}s").into();
+            }
+            if let Some(v) = n("max_retries") {
+                consumer["retries"] = v.into();
+            }
+            if let Some(v) = n("retry_delay") {
+                consumer["retry_delay"] = format!("{v}s").into();
+            }
+            if let Some(v) = n("max_concurrency") {
+                consumer["concurrency"] = v.min(10).into();
+            }
+            if let Some(dl) = c.get("dead_letter_queue").and_then(Value::as_str) {
+                consumer["dead_letter"] = label(dl).into();
+                consumed_queues.push(label(dl));
+            }
+            consumers.push(consumer);
+        }
+    }
+
+    // Resources: binding names stay Cloudflare's; resource names are labels, unique, and never a
+    // component's name.
+    let mut components: BTreeMap<String, Value> = BTreeMap::new();
+    let mut taken: BTreeSet<String> = std::iter::once(COMPONENT.to_owned())
+        .chain(workflows.iter().map(|w| w.0.clone()))
+        .collect();
+    let mut resources: BTreeMap<String, Value> = BTreeMap::new();
+    for b in &all {
+        // Producers of one queue share the resource (a queue is one resource).
+        if kind_of(b) == "queue"
+            && resources
+                .get(&b.resource_name)
+                .is_some_and(|r| r["kind"] == "queue" && r.get("binding").is_none())
+        {
+            continue;
+        }
+        let mut name = b.resource_name.clone();
+        let mut n = 2;
+        while taken.contains(&name) || name.starts_with("opngw") {
+            name = format!("{}-{n}", b.resource_name);
+            n += 1;
+        }
+        taken.insert(name.clone());
+        let mut resource = b.resource.clone();
+        resource.insert("binding".into(), Value::from(b.name.clone()));
+        resources.insert(name, Value::Object(resource));
+    }
+    for queue in consumed_queues {
+        let produced = resources
+            .iter()
+            .any(|(n, r)| *n == queue && r["kind"] == "queue");
+        if !produced {
+            if taken.contains(&queue) {
+                out.error(
+                    "queues.consumers",
+                    "binding_conflict",
+                    format!("queue {queue} has the name of another resource"),
+                );
+                continue;
+            }
+            taken.insert(queue.clone());
+            resources.insert(queue, serde_json::json!({ "kind": "queue" }));
+        }
+    }
+
+    // Build arguments of the wrangler preset (ADR-0122 §4).
+    let mut args: BTreeMap<String, String> = BTreeMap::new();
+    args.insert("WRANGLER_CONFIG".into(), source.to_owned());
+    if let Some(main) = main {
+        args.insert("WRANGLER_MAIN".into(), main.to_owned());
+    }
+    if let Some(assets) = assets {
+        args.insert(
+            "WRANGLER_ASSETS".into(),
+            Value::Object(assets.clone()).to_string(),
+        );
+    }
+    if let Some(envs) = envs {
+        args.insert(
+            "WRANGLER_ENVS".into(),
+            envs.keys().cloned().collect::<Vec<_>>().join(","),
+        );
+    }
+    let d1: Vec<Value> = config
+        .get("d1_databases")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|d| {
+            let binding = d.get("binding")?.as_str()?;
+            Some(serde_json::json!({
+                "binding": binding,
+                "dir": d.get("migrations_dir").and_then(Value::as_str).unwrap_or("migrations"),
+                "table": d.get("migrations_table").and_then(Value::as_str).unwrap_or("d1_migrations"),
+            }))
+        })
+        .collect();
+    if !d1.is_empty() {
+        args.insert("WRANGLER_D1".into(), Value::from(d1).to_string());
+    }
+
+    let (date, flags) = compat?;
+    let name = name?;
+    if out.diagnostics.iter().any(|d| d.level == Level::Error) {
+        return None;
+    }
+    let mut isolate = serde_json::json!({ "main": "index.js", "compatibility_date": date.as_str().min(WORKERD_DATE) });
+    if !flags.is_empty() {
+        isolate["compatibility_flags"] = flags.clone().into();
+    }
+    let mut build = serde_json::json!({ "context": ".", "args": args });
+    if let Some(command) = framework.and_then(|f| f.build) {
+        build["command"] = command.into();
+    }
+    let mut worker_env = env.clone();
+    if !json_vars.is_empty() {
+        worker_env.insert("OPNGW_JSON_VARS".into(), json_vars.join(","));
+    }
+    let mut worker = serde_json::json!({
+        "kind": "isolate",
+        "preset": "wrangler",
+        "build": build.clone(),
+        "isolate": isolate.clone(),
+    });
+    if !worker_env.is_empty() {
+        worker["env"] = serde_json::to_value(&worker_env).unwrap_or_default();
+    }
+    if !secret_refs.is_empty() {
+        worker["secrets"] = serde_json::to_value(&secret_refs).unwrap_or_default();
+    }
+    if !routes.is_empty() {
+        worker["routes"] = routes.into();
+    }
+    let mut triggers = Map::new();
+    if !crons.is_empty() {
+        triggers.insert("cron".into(), crons.into());
+    }
+    if !consumers.is_empty() {
+        triggers.insert("queues".into(), consumers.into());
+    }
+    if main.is_some() {
+        // Cloudflare calls email() of any Worker that routing rules name; opngw asks for the flag.
+        triggers.insert("email".into(), Value::Bool(true));
+    }
+    if !triggers.is_empty() {
+        worker["triggers"] = Value::Object(triggers);
+    }
+    components.insert(COMPONENT.to_owned(), worker);
+    for (component, class, _) in &workflows {
+        let mut wf_env = env.clone();
+        wf_env.insert("OPNGW_WORKFLOW_CLASS".into(), class.clone());
+        let mut wf = serde_json::json!({
+            "kind": "workflow",
+            "preset": "wrangler",
+            "build": build.clone(),
+            "isolate": isolate.clone(),
+            "env": wf_env,
+            "workflow": { "api": true },
+        });
+        if !secret_refs.is_empty() {
+            wf["secrets"] = serde_json::to_value(&secret_refs).unwrap_or_default();
+        }
+        components.insert(component.clone(), wf);
+    }
+    let mut manifest = serde_json::json!({ "version": 1, "name": name, "components": components });
+    if !resources.is_empty() {
+        manifest["resources"] = serde_json::to_value(&resources).unwrap_or_default();
+    }
+    if !secrets.is_empty() {
+        manifest["secrets"] = serde_json::to_value(&secrets).unwrap_or_default();
+    }
+    if !environments.is_empty() {
+        environments.insert("production".into(), serde_json::json!({}));
+        manifest["environments"] = serde_json::to_value(&environments).unwrap_or_default();
+    }
+    let yaml = match serde_saphyr::to_string(&manifest) {
+        Ok(yaml) => yaml,
+        Err(e) => {
+            out.error(
+                "",
+                "translation_failed",
+                format!("the manifest could not be written: {e}"),
+            );
+            return None;
+        }
+    };
+    let text = format!(
+        "# Generated from {source} by opngw (ADR-0122) on every deployment; {source} is the \
+         source.\n# Add an opngw.yaml to the repository to take over.\n{yaml}"
+    );
+    if let Err(problems) = opngw_core::manifest::parse(&text) {
+        for p in problems {
+            out.error(
+                "",
+                "translation_failed",
+                format!("the translated manifest is invalid: {p}"),
+            );
+        }
+        return None;
+    }
+    let mut dockerfile = opngw_core::manifest::Preset::Wrangler
+        .dockerfile(build.get("command").and_then(Value::as_str), None)
+        .unwrap_or_default();
+    // The build arguments as defaults, so the Dockerfile builds on its own (the CLI, CI); the
+    // control plane passes the same values. A value with a single quote stays an argument only.
+    for (name, value) in build
+        .get("args")
+        .and_then(Value::as_object)
+        .into_iter()
+        .flatten()
+    {
+        if let Some(value) = value
+            .as_str()
+            .filter(|v| !v.contains('\'') && !v.contains('\n'))
+        {
+            dockerfile = dockerfile.replace(
+                &format!("ARG {name}=\"\"\n"),
+                &format!("ARG {name}='{value}'\n"),
+            );
+        }
+    }
+    let dockerfiles = std::iter::once(COMPONENT.to_owned())
+        .chain(workflows.iter().map(|w| w.0.clone()))
+        .map(|c| (c, dockerfile.clone()))
+        .collect();
+    Some((text, dockerfiles))
+}
+
+#[cfg(test)]
+mod tests;

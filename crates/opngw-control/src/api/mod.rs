@@ -14,6 +14,7 @@ mod objects;
 mod queues;
 pub mod workflow_bindings;
 mod workflows;
+mod wrangler;
 pub(crate) use config::republish;
 pub(crate) use hosting::redeploy_environment;
 mod bucket_objects;
@@ -208,6 +209,8 @@ pub struct ApiError {
     status: StatusCode,
     code: &'static str,
     message: String,
+    /// Findings that come with the error (the Wrangler translation's, ADR-0122).
+    diagnostics: Option<Box<serde_json::Value>>,
 }
 
 #[derive(Serialize, ToSchema)]
@@ -216,6 +219,11 @@ struct ErrorBody {
     error: &'static str,
     /// Human-readable message.
     message: String,
+    /// Findings behind the error (`wrangler_unsupported`: the translation's diagnostics,
+    /// ADR-0122 §2).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = Option<Object>)]
+    diagnostics: Option<serde_json::Value>,
 }
 
 impl ApiError {
@@ -234,7 +242,14 @@ impl ApiError {
             status,
             code,
             message: message.into(),
+            diagnostics: None,
         }
+    }
+
+    /// The error with findings in its body (`diagnostics`).
+    pub(crate) fn with_diagnostics(mut self, diagnostics: serde_json::Value) -> Self {
+        self.diagnostics = Some(Box::new(diagnostics));
+        self
     }
     fn bad_request(message: impl Into<String>) -> Self {
         Self::new(StatusCode::BAD_REQUEST, "bad_request", message)
@@ -309,6 +324,7 @@ impl IntoResponse for ApiError {
         let body = ErrorBody {
             error: self.code,
             message: self.message,
+            diagnostics: self.diagnostics.map(|d| *d),
         };
         (self.status, axum::Json(body)).into_response()
     }
@@ -553,7 +569,7 @@ async fn require_api_version(request: Request, next: Next) -> Response {
         hosting::set_variable, hosting::delete_variable,
         hosting::source, hosting::set_source, hosting::delete_source, hosting::import,
         environments::replicas, environments::set_replicas, environments::openapi,
-        environments::environments, environments::open_preview, environments::delete_preview, environments::detect,
+        environments::environments, environments::open_preview, environments::delete_preview, environments::detect, wrangler::translate,
         environments::logs_stream, environments::deployment_events, environments::metrics,
         workflows::create, workflows::instances, workflows::instance, workflows::event,
         workflows::terminate, workflows::pause, workflows::resume, workflows::restart,

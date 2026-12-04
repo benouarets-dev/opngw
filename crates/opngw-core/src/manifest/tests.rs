@@ -2076,3 +2076,40 @@ fn sign_in_resources_get_an_own_directory_in_previews_unless_shared() {
         "{found:#?}"
     );
 }
+
+#[test]
+fn binding_names_and_the_wrangler_preset() {
+    let text = "version: 1\nname: edge\ncomponents:\n  worker:\n    kind: isolate\n    preset: wrangler\n    build: { context: . }\n    isolate: { compatibility_date: 2026-01-01 }\n    env: { OPNGW_JSON_VARS: LIMITS, LIMITS: '{}' }\nresources:\n  my-db: { kind: sqlite, binding: DB }\n  cache: { kind: kv, binding: CACHE }\n";
+    let manifest = parse(text).unwrap();
+    assert_eq!(manifest.resources["my-db"].binding.as_deref(), Some("DB"));
+    assert_eq!(manifest.components[0].preset, Some(Preset::Wrangler));
+    let dockerfile = Preset::Wrangler.dockerfile(None, None).unwrap();
+    assert!(dockerfile.contains("ARG WRANGLER_CONFIG=\"\""));
+    assert!(dockerfile.ends_with("COPY --from=build /out/opngw /opngw\n"));
+
+    let bad = text
+        .replace("binding: CACHE", "binding: DB")
+        .replace("OPNGW_JSON_VARS", "OPNGW_OTHER");
+    let problems: Vec<String> = parse(&bad)
+        .unwrap_err()
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+    assert!(
+        problems
+            .iter()
+            .any(|p| p.contains("binding name DB is taken")),
+        "{problems:#?}"
+    );
+    assert!(
+        problems
+            .iter()
+            .any(|p| p.contains("OPNGW_ prefix is reserved")),
+        "{problems:#?}"
+    );
+    let bad = text.replace("binding: DB", "binding: 9db");
+    assert!(parse(&bad).is_err());
+    // Other components keep refusing the preset.
+    let bad = text.replace("kind: isolate", "kind: api");
+    assert!(parse(&bad).is_err());
+}

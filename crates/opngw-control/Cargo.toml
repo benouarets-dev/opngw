@@ -33,6 +33,7 @@ opngw-database.workspace = true
 percent-encoding.workspace = true
 opngw-proto.workspace = true
 opngw-storage.workspace = true
+opngw-wrangler.workspace = true
 ring.workspace = true
 rsa.workspace = true
 rustls.workspace = true

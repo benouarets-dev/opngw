@@ -40,6 +40,10 @@ pub(super) fn routes() -> Router<AppStateRef> {
             axum::routing::post(detect),
         )
         .route(
+            "/tenants/{tenant}/applications/translate",
+            axum::routing::post(super::wrangler::translate),
+        )
+        .route(
             "/tenants/{tenant}/applications/{id}/logs/stream",
             get(logs_stream),
         )
@@ -583,23 +587,33 @@ async fn deploy_preview(
     } else {
         format!("{path}/opngw.yaml")
     };
-    let text = repository_file(state, source, pr.head, &file)
-        .await?
-        .ok_or_else(|| {
-            ApiError::new(
-                StatusCode::UNPROCESSABLE_ENTITY,
-                "no_manifest",
-                format!("{file} not found on {}", pr.head),
-            )
-        })?;
-    let manifest = opngw_core::manifest::parse(&text).map_err(|problems| {
-        let lines: Vec<String> = problems.iter().map(ToString::to_string).collect();
-        ApiError::new(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "invalid_manifest",
-            lines.join("\n"),
-        )
-    })?;
+    let (text, manifest) =
+        if let Some(text) = repository_file(state, source, pr.head, &file).await? {
+            let manifest = opngw_core::manifest::parse(&text).map_err(|problems| {
+                let lines: Vec<String> = problems.iter().map(ToString::to_string).collect();
+                ApiError::new(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "invalid_manifest",
+                    lines.join("\n"),
+                )
+            })?;
+            (text, manifest)
+        } else {
+            // A Workers project's Wrangler file, translated (ADR-0122).
+            let read = |name: String| {
+                let file = join_path(path, &name);
+                async move { repository_file(state, source, pr.head, &file).await }
+            };
+            super::wrangler::project_manifest(read, None, Some(&app.manifest))
+                .await?
+                .ok_or_else(|| {
+                    ApiError::new(
+                        StatusCode::UNPROCESSABLE_ENTITY,
+                        "no_manifest",
+                        format!("{file} not found on {}", pr.head),
+                    )
+                })?
+        };
     let preview = PreviewInput {
         number: pr.number,
         base: Some(pr.base),
@@ -1176,8 +1190,15 @@ pub struct DetectView {
     pub kind: Option<String>,
     /// Port of the generated image.
     pub port: Option<u16>,
-    /// A starter `opngw.yaml` with the preset (none when the repository has a manifest).
+    /// A starter `opngw.yaml` with the preset (none when the repository has a manifest); for a
+    /// Workers project (preset `wrangler`) the translation of its Wrangler file (ADR-0122).
     pub starter: Option<String>,
+    /// The framework of a Workers project.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub framework: Option<super::wrangler::FrameworkView>,
+    /// What the translation of a Workers project found (ADR-0122 §8).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub diagnostics: Vec<super::wrangler::DiagnosticView>,
 }
 
 /// An application name from a repository name: a DNS label.
@@ -1263,6 +1284,29 @@ pub async fn detect(
             kind: None,
             port: None,
             starter: None,
+            framework: None,
+            diagnostics: Vec::new(),
+        }));
+    }
+    // A Workers project: the isolate is the target, the Wrangler file the source (ADR-0122).
+    let project = super::wrangler::read_project(|file| read(&file)).await?;
+    if opngw_wrangler::config_file(|f| project.contains_key(f)).is_some() {
+        let t = opngw_wrangler::translate(&opngw_wrangler::Input {
+            files: project,
+            host: None,
+        });
+        return Ok(Json(DetectView {
+            manifest: false,
+            preset: Some(opngw_core::manifest::Preset::Wrangler.as_str().to_owned()),
+            kind: Some(ComponentKind::Isolate.as_str().to_owned()),
+            port: None,
+            starter: t.manifest,
+            framework: t.framework.as_ref().map(super::wrangler::framework_view),
+            diagnostics: t
+                .diagnostics
+                .into_iter()
+                .map(super::wrangler::diagnostic_view)
+                .collect(),
         }));
     }
     let mut files = BTreeMap::new();
@@ -1282,6 +1326,8 @@ pub async fn detect(
         kind: preset.map(|p| p.kind().as_str().to_owned()),
         port: preset.and_then(opngw_core::manifest::Preset::port),
         starter,
+        framework: None,
+        diagnostics: Vec::new(),
     }))
 }
 

@@ -519,6 +519,10 @@ pub struct SourceInput {
     /// Deploy on every push to the branch (only with an installation).
     #[serde(default)]
     pub auto_deploy: bool,
+    /// The route's host of a Workers project whose Wrangler file has no routes (ADR-0122); kept
+    /// by later deployments.
+    #[serde(default)]
+    pub host: Option<String>,
 }
 
 impl std::fmt::Debug for SourceInput {
@@ -1323,9 +1327,16 @@ pub(super) async fn start_at(
     let builds = if unbuilt.is_empty() {
         Vec::new()
     } else {
-        builds(state, app, &manifest, &unbuilt, (id, node_id), reference)
-            .await
-            .map_err(invalid)?
+        builds(
+            state,
+            app,
+            &manifest,
+            &unbuilt,
+            (id, node_id),
+            (reference, &input.environment),
+        )
+        .await
+        .map_err(invalid)?
     };
     // With builds, the workloads follow once the images exist (the driver builds them then).
     let (releases, services) = if builds.is_empty() {
@@ -1405,7 +1416,7 @@ async fn builds(
     manifest: &opngw_core::manifest::Manifest,
     unbuilt: &[String],
     (deployment, node): (Uuid, Uuid),
-    reference: Option<&str>,
+    (reference, environment): (Option<&str>, &str),
 ) -> Result<Vec<crate::store::AppBuild>, Vec<String>> {
     let required = || {
         unbuilt
@@ -1454,7 +1465,18 @@ async fn builds(
             component.name,
             &tag[tag.len() - 12..]
         );
-        match crate::hosting::build_spec(component, &source, image) {
+        let spec = crate::hosting::build_spec(component, &source, image).map(|mut spec| {
+            // The Wrangler environment a Workers project builds for: a preview builds as its
+            // base environment (ADR-0122 §4).
+            if component.preset == Some(opngw_core::manifest::Preset::Wrangler) {
+                let target = opngw_core::manifest::preview_of(environment)
+                    .map_or(environment, |(base, _)| base);
+                spec.args
+                    .insert("OPNGW_ENVIRONMENT".to_owned(), target.to_owned());
+            }
+            spec
+        });
+        match spec {
             Ok(spec) if !spec.dockerfile_text.is_empty() && !generates => problems.push(format!(
                 "components.{}: building preset {} needs a runner from agent {} on; update the \
                  runner or add build.dockerfile",
@@ -2090,8 +2112,10 @@ async fn synced(
         token,
         installation_id: source.installation_id,
         auto_deploy: source.auto_deploy,
+        host: None,
     };
-    let (text, manifest) = read_manifest(state, &input, source.installation_id).await?;
+    let (text, manifest) =
+        read_manifest(state, &input, source.installation_id, Some(&app.manifest)).await?;
     if text == app.manifest {
         return Ok(app);
     }
@@ -2115,6 +2139,7 @@ async fn read_manifest(
     state: &AppStateRef,
     input: &SourceInput,
     installation_id: Option<i64>,
+    previous: Option<&str>,
 ) -> ApiResult<(String, opngw_core::manifest::Manifest)> {
     let repository = crate::github::Repository::parse(&input.repository).ok_or_else(|| {
         ApiError::bad_request(
@@ -2142,20 +2167,44 @@ async fn read_manifest(
     };
     let token = input.token.as_deref().filter(|t| !t.is_empty());
     let read_token = installation_token.as_deref().or(token);
-    let text = crate::github::GitHub::new(api)
+    let github = crate::github::GitHub::new(api);
+    let text = github
         .file(&repository, &input.branch, &file, read_token)
         .await
-        .map_err(|e| ApiError::new(StatusCode::BAD_GATEWAY, "repository_unreachable", e))?
-        .ok_or_else(|| {
-            ApiError::new(
-                StatusCode::UNPROCESSABLE_ENTITY,
-                "no_manifest",
-                format!(
-                    "{file} not found on {} (a private repository needs a token)",
-                    input.branch
-                ),
-            )
-        })?;
+        .map_err(|e| ApiError::new(StatusCode::BAD_GATEWAY, "repository_unreachable", e))?;
+    let Some(text) = text else {
+        // No opngw.yaml: a Workers project's Wrangler file, translated (ADR-0122).
+        let read = |name: String| {
+            let (github, repository, branch, file) = (
+                &github,
+                &repository,
+                &input.branch,
+                super::environments::join_path(path, &name),
+            );
+            async move {
+                github
+                    .file(repository, branch, &file, read_token)
+                    .await
+                    .map_err(|e| {
+                        ApiError::new(StatusCode::BAD_GATEWAY, "repository_unreachable", e)
+                    })
+            }
+        };
+        return super::wrangler::project_manifest(read, input.host.as_deref(), previous)
+            .await?
+            .ok_or_else(|| {
+                ApiError::new(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "no_manifest",
+                    format!(
+                        "neither {file} nor a Wrangler configuration (wrangler.json, \
+                         wrangler.jsonc, wrangler.toml) found on {} (a private repository needs \
+                         a token)",
+                        input.branch
+                    ),
+                )
+            });
+    };
     let manifest = opngw_core::manifest::parse(&text).map_err(|problems| {
         let lines: Vec<String> = problems.iter().map(ToString::to_string).collect();
         ApiError::new(
@@ -2182,7 +2231,7 @@ pub async fn import(
     authed.require(Permission::ConfigWrite, scope)?;
     checked_source(&input)?;
     let installation_id = checked_installation(&state, &authed, tenant, &input, None).await?;
-    let (text, manifest) = read_manifest(&state, &input, installation_id).await?;
+    let (text, manifest) = read_manifest(&state, &input, installation_id, None).await?;
     super::reserved::check_manifest(&state, tenant, &manifest).await?;
     let path = input.path.trim_matches('/');
     let token = input.token.as_deref().filter(|t| !t.is_empty());

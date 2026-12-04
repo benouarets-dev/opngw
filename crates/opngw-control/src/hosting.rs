@@ -965,6 +965,14 @@ fn bindings_description(
                     })
                 }
             };
+            // The name isolates see it under in `env` (ADR-0122).
+            let mut value = value;
+            if let (Some(binding), Some(object)) = (&spec.binding, value.as_object_mut()) {
+                object.insert(
+                    "binding".to_owned(),
+                    serde_json::Value::from(binding.clone()),
+                );
+            }
             (name.clone(), value)
         })
         .collect();

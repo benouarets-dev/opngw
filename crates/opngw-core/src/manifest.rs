@@ -118,6 +118,8 @@ pub enum Preset {
     Python,
     /// TypeScript (workflow).
     Typescript,
+    /// A Workers project: Wrangler's dry-run deploy packed for an isolate (ADR-0122).
+    Wrangler,
 }
 
 impl Preset {
@@ -136,6 +138,7 @@ impl Preset {
             Self::Express => "express",
             Self::Python => "python",
             Self::Typescript => "typescript",
+            Self::Wrangler => "wrangler",
         }
     }
 
@@ -148,13 +151,16 @@ impl Preset {
             }
             Self::Go | Self::Fastapi | Self::Hono | Self::Express => ComponentKind::Api,
             Self::Python | Self::Typescript => ComponentKind::Workflow,
+            Self::Wrangler => ComponentKind::Isolate,
         }
     }
 
     /// Whether the preset can build a component of `kind`; workers use the API runtimes.
     #[must_use]
     pub fn fits(self, kind: ComponentKind) -> bool {
-        self.kind() == kind || (kind == ComponentKind::Worker && self.kind() == ComponentKind::Api)
+        self.kind() == kind
+            || (kind == ComponentKind::Worker && self.kind() == ComponentKind::Api)
+            || (kind == ComponentKind::Workflow && self == Self::Wrangler)
     }
 
     /// Port the generated image listens on (`None` for workflows).
@@ -166,7 +172,7 @@ impl Preset {
             Self::Angular => Some(4000),
             Self::Static | Self::Go => Some(8080),
             Self::Fastapi => Some(8000),
-            Self::Python | Self::Typescript => None,
+            Self::Python | Self::Typescript | Self::Wrangler => None,
         }
     }
 }
@@ -240,9 +246,56 @@ impl Preset {
                 ),
                 shell_cmd(start.unwrap_or("uvicorn main:app --host 0.0.0.0 --port 8000"))
             ),
+            Self::Wrangler => wrangler_dockerfile(build),
             Self::Python | Self::Typescript => return None,
         })
     }
+}
+
+/// Variables the Wrangler translator sets for the runner (ADR-0122 §5): the `WorkflowEntrypoint`
+/// class of a workflow component and the variables that are JSON values.
+pub const TRANSLATED_VARIABLES: [&str; 2] = ["OPNGW_WORKFLOW_CLASS", "OPNGW_JSON_VARS"];
+
+/// Packs Wrangler's dry-run output for an isolate (ADR-0122 §4).
+const WRANGLER_PACK: &str = include_str!("manifest/wrangler-pack.mjs");
+
+/// Build arguments the `wrangler` preset's Dockerfile reads (ADR-0122 §4); the control plane
+/// adds `OPNGW_ENVIRONMENT`.
+pub const WRANGLER_ARGS: [&str; 6] = [
+    "OPNGW_ENVIRONMENT",
+    "WRANGLER_CONFIG",
+    "WRANGLER_MAIN",
+    "WRANGLER_ENVS",
+    "WRANGLER_ASSETS",
+    "WRANGLER_D1",
+];
+
+/// The `wrangler` preset's Dockerfile: install, the framework's build (`build`, else the `build`
+/// script unless it deploys with Wrangler itself), Wrangler's dry run and the pack script; the
+/// image holds `/worker` and `/opngw` only. Debian, not Alpine: framework builds may run workerd
+/// (prerendering), which needs glibc.
+fn wrangler_dockerfile(build: Option<&str>) -> String {
+    use base64::Engine as _;
+    let pack = base64::engine::general_purpose::STANDARD.encode(WRANGLER_PACK);
+    let args = WRANGLER_ARGS.iter().fold(String::new(), |mut out, a| {
+        out.push_str("ARG ");
+        out.push_str(a);
+        out.push_str("=\"\"\n");
+        out
+    });
+    let script = "if node -e 'const s = require(\"./package.json\").scripts?.build; \
+                  process.exit(s && !/wrangler\\s+deploy/.test(s) ? 0 : 1)'; then \
+                  if [ -f pnpm-lock.yaml ]; then pnpm run build; \
+                  elif [ -f yarn.lock ]; then yarn run build; else npm run build; fi; fi";
+    let build = build.unwrap_or(script);
+    format!(
+        "FROM node:22-bookworm-slim AS build\nWORKDIR /app\nCOPY . .\n{NODE_INSTALL}{args}\
+         RUN case \",$WRANGLER_ENVS,\" in *\",$OPNGW_ENVIRONMENT,\"*) \
+         if [ -n \"$OPNGW_ENVIRONMENT\" ]; then export CLOUDFLARE_ENV=\"$OPNGW_ENVIRONMENT\"; fi;; esac \
+         && {build}\n\
+         RUN echo '{pack}' | base64 -d > /opngw-pack.mjs && node /opngw-pack.mjs\n\
+         FROM scratch\nCOPY --from=build /out/worker /worker\nCOPY --from=build /out/opngw /opngw\n"
+    )
 }
 
 /// Files [`detect_preset`] looks at, relative to the build context.
@@ -450,6 +503,10 @@ pub struct ResourceSpec {
     /// [`ResourceSpec::branch_mode`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub branch: Option<BranchMode>,
+    /// The name isolates see the resource under in `env` (a JavaScript identifier such as `DB`,
+    /// ADR-0122); none: the resource's name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binding: Option<String>,
 }
 
 /// What a preview's branch of a resource gets from the base environment (ADR-0120 and its
@@ -1713,6 +1770,7 @@ struct RawResource {
     workflow: Option<Spanned<String>>,
     class_name: Option<Spanned<String>>,
     branch: Option<Spanned<BranchMode>>,
+    binding: Option<Spanned<String>>,
 }
 
 /// The sign-in fields of a resource, taken apart from the rest.
@@ -2223,6 +2281,24 @@ impl Check {
                     }
                     Some(b.value)
                 });
+                let binding = resource.value.binding.and_then(|b| {
+                    let refused = if matches!(kind, ResourceKind::Oidc | ResourceKind::Mysql)
+                        || provider == ResourceProvider::External
+                    {
+                        Some("only resources isolates reach as bindings have a binding name")
+                    } else if !is_class_name(&b.value) || b.value.len() > 128 {
+                        Some("a binding name is a JavaScript identifier of at most 128 characters")
+                    } else if b.value.starts_with("OPNGW") {
+                        Some("binding names starting with OPNGW are reserved")
+                    } else {
+                        None
+                    };
+                    if let Some(message) = refused {
+                        self.at(&b.referenced, format!("resources.{name}.binding"), message);
+                        return None;
+                    }
+                    Some(b)
+                });
                 (
                     name,
                     ResourceSpec {
@@ -2238,8 +2314,30 @@ impl Check {
                         workflow,
                         durable_object,
                         branch,
+                        binding: None,
                     },
+                    binding,
                 )
+            })
+            .collect::<Vec<_>>();
+        // A binding name is a name in `env`: one resource per name.
+        let mut taken: BTreeMap<String, String> = BTreeMap::new();
+        let resources = resources
+            .into_iter()
+            .map(|(name, mut spec, binding)| {
+                if let Some(b) = binding {
+                    if let Some(other) = taken.get(&b.value) {
+                        self.at(
+                            &b.referenced,
+                            format!("resources.{name}.binding"),
+                            format!("binding name {} is taken by resources.{other}", b.value),
+                        );
+                    } else {
+                        taken.insert(b.value.clone(), name.clone());
+                        spec.binding = Some(b.value);
+                    }
+                }
+                (name, spec)
             })
             .collect::<BTreeMap<_, _>>();
         self.bound_workflows = resources
@@ -3554,8 +3652,11 @@ impl Check {
             ),
             (
                 "preset",
-                raw.preset.as_ref().map(|v| &v.referenced),
-                "no preset builds isolates yet; build the bundle into /worker with a Dockerfile",
+                raw.preset
+                    .as_ref()
+                    .filter(|p| p.value != Preset::Wrangler)
+                    .map(|v| &v.referenced),
+                "isolates are built by the wrangler preset or a Dockerfile that bundles into /worker",
             ),
             (
                 "workflow",
@@ -3999,7 +4100,9 @@ impl Check {
                 format!("{path}.{key}"),
                 "variable names use letters, digits and '_' and do not start with a digit",
             );
-        } else if key.to_ascii_uppercase().starts_with("OPNGW_") {
+        } else if key.to_ascii_uppercase().starts_with("OPNGW_")
+            && !TRANSLATED_VARIABLES.contains(&key)
+        {
             self.at(
                 at,
                 format!("{path}.{key}"),

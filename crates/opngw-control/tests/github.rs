@@ -458,7 +458,10 @@ async fn fake_github(pem: String, public_key: Vec<u8>, manifest: Arc<Mutex<Strin
                         .replace("name: shop", &format!("name: {repo}"));
                     async move {
                         let token = bearer(&headers);
-                        if (owner == "acme" && token == "ghs_org")
+                        if repo == "edge" {
+                            // A Workers project: no opngw.yaml (ADR-0122).
+                            (StatusCode::NOT_FOUND, String::new())
+                        } else if (owner == "acme" && token == "ghs_org")
                             || (owner == "dev" && token == "ghs_dev")
                         {
                             (StatusCode::OK, manifest)
@@ -469,11 +472,43 @@ async fn fake_github(pem: String, public_key: Vec<u8>, manifest: Arc<Mutex<Strin
                 },
             ),
         );
+    let app = app.route(
+        "/repos/{owner}/{repo}/contents/{file}",
+        get(
+            |AxumPath((owner, repo, file)): AxumPath<(String, String, String)>,
+             headers: HeaderMap| async move {
+                match (
+                    owner.as_str(),
+                    repo.as_str(),
+                    file.as_str(),
+                    bearer(&headers).as_str(),
+                ) {
+                    ("acme", "edge", "wrangler.jsonc", "ghs_org") => {
+                        (StatusCode::OK, WRANGLER.to_owned())
+                    }
+                    ("acme", "edge", "package.json", "ghs_org") => (
+                        StatusCode::OK,
+                        r#"{"devDependencies": {"wrangler": "4"}}"#.to_owned(),
+                    ),
+                    _ => (StatusCode::NOT_FOUND, String::new()),
+                }
+            },
+        ),
+    );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     format!("http://{addr}")
 }
+
+/// A Workers project's configuration (ADR-0122).
+const WRANGLER: &str = r#"{
+  // Cloudflare's D1 template, trimmed.
+  "name": "edge",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-11-01",
+  "d1_databases": [{ "binding": "DB", "database_name": "edge-db", "database_id": "x" }],
+}"#;
 
 /// Signs a webhook body like GitHub (`sha256=<hex>`).
 fn signature(body: &str) -> String {
@@ -1392,4 +1427,105 @@ async fn github_actions_exchange_their_id_token_for_a_deploy_token_of_one_applic
     assert_eq!(status, StatusCode::NO_CONTENT);
     let (status, _) = with_bearer(&h.tenant_app, "GET", &app_path, &deploy, None).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn workers_projects_are_imported_and_translated_without_opngw_yaml() {
+    let (pem, public_key) = rsa_key();
+    let github = fake_github(pem, public_key, Arc::new(Mutex::new(MANIFEST.into()))).await;
+    let h = harness(&github).await;
+    let tenant = format!("/api/v1/tenants/{}", h.tenant);
+
+    // The dry run, with the files themselves and from the repository.
+    let (status, t) = call(
+        &h.tenant_app,
+        "POST",
+        &format!("{tenant}/applications/translate"),
+        Some(&h.owner),
+        Some(
+            json!({ "files": { "wrangler.jsonc": WRANGLER, "notes.txt": "ignored" },
+                     "host": "edge.example.com" }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{t}");
+    assert_eq!(t["ok"], true, "{t}");
+    assert_eq!(t["source"], "wrangler.jsonc");
+    assert!(
+        t["manifest"].as_str().unwrap().contains("binding: DB"),
+        "{t}"
+    );
+    assert!(
+        t["dockerfiles"]["worker"]
+            .as_str()
+            .unwrap()
+            .starts_with("FROM node:22")
+    );
+    let (status, t) = call(
+        &h.tenant_app,
+        "POST",
+        &format!("{tenant}/applications/translate"),
+        Some(&h.owner),
+        Some(json!({ "repository": "https://github.com/acme/edge", "token": "ghs_org" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{t}");
+    assert_eq!(t["ok"], true, "{t}");
+    assert_eq!(t["diagnostics"][0]["code"], "no_route", "{t}");
+    let (status, t) = call(
+        &h.tenant_app,
+        "POST",
+        &format!("{tenant}/applications/translate"),
+        Some(&h.owner),
+        Some(json!({ "files": { "wrangler.json": "{\"name\": \"x\", \"main\": \"a.js\", \"compatibility_date\": \"2026-01-01\", \"ai\": {\"binding\": \"AI\"}}" } })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{t}");
+    assert_eq!(t["ok"], false);
+    assert!(t["manifest"].is_null());
+    assert_eq!(t["diagnostics"][0]["path"], "ai");
+    assert_eq!(
+        t["diagnostics"][0]["docs"],
+        "https://developers.opngw.com/reference/wrangler#unsupported_binding"
+    );
+    let (status, _) = call(
+        &h.tenant_app,
+        "POST",
+        &format!("{tenant}/applications/translate"),
+        Some(&h.owner),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // Imported as it is: the Wrangler file is translated, the host kept as its route.
+    let (status, app) = call(
+        &h.tenant_app,
+        "POST",
+        &format!("{tenant}/applications/import"),
+        Some(&h.owner),
+        Some(
+            json!({ "repository": "https://github.com/acme/edge", "branch": "main",
+                     "token": "ghs_org", "host": "edge.example.com" }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{app}");
+    assert_eq!(app["name"], "edge");
+    let (status, app) = call(
+        &h.tenant_app,
+        "GET",
+        &format!("{tenant}/applications/{}", app["id"].as_str().unwrap()),
+        Some(&h.owner),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{app}");
+    let manifest = app["manifest"].as_str().unwrap_or_default();
+    assert!(
+        manifest.starts_with("# Generated from wrangler.jsonc"),
+        "{app}"
+    );
+    assert!(manifest.contains("preset: wrangler"), "{app}");
+    assert!(manifest.contains("host: edge.example.com"), "{app}");
 }

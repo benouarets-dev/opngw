@@ -40,8 +40,12 @@ a message that names the key and the reason.
   when there is no `opngw.yaml`, in Wrangler's order `wrangler.json`, `wrangler.jsonc`,
   `wrangler.toml`. `opngw.yaml` always wins (the escape hatch). The translation runs again on
   every deployment, so the Wrangler file stays the source; the stored manifest carries a header
-  comment naming it. Errors refuse the deployment with `422 wrangler_unsupported` and every error
-  diagnostic, one per line (`<key path>: <message> (<docs link>)`).
+  comment naming it. Errors refuse the deployment with `422 wrangler_unsupported`: the message
+  has every error diagnostic, one per line (`<key path>: <message> (<docs link>)`), and the body
+  carries them all under `diagnostics` (the shape of §2) next to `error` and `message`.
+- **The host.** Import (`POST …/applications/import`) takes an optional `host`: the route of a
+  Worker whose file has no `routes`. Later translations keep the stored manifest's route host
+  (no migration: the stored manifest is the memory).
 - **Dry run:** `POST /api/v1/tenants/{tenant}/applications/translate` (`config:read`), below.
 
 ### 2. The dry-run endpoint
@@ -141,10 +145,14 @@ The component's build uses the preset `wrangler` (newly allowed on `kind: isolat
    (a service-worker format bundle, Workers Sites);
 5. copies `/out/worker` to `/worker` and `/out/opngw` to `/opngw` of a `scratch` stage.
 
-The control plane passes `OPNGW_ENVIRONMENT` as a build argument, so step 3 uses `--env` only
+The translator's build arguments (`WRANGLER_CONFIG`, `WRANGLER_MAIN`, `WRANGLER_ENVS`,
+`WRANGLER_ASSETS`, `WRANGLER_D1`; `OPNGW_` is reserved in manifests) are also the defaults of the
+generated Dockerfile's `ARG`s, so it builds on its own (CLI, CI). The control plane passes
+`OPNGW_ENVIRONMENT` as a build argument, so step 3 uses `--env` only
 for an environment the Wrangler file declares. `build.command` replaces step 2 as for every
-preset. Runners from the agent release that knows `/opngw` copy it with `/worker`; older runners
-refuse the image's assets with a message (assets need the new runner).
+preset. A preset build already needs a runner from agent 0.1.6 (`PRESET_RUNNER`, ADR-0101); that
+release is the one that copies `/opngw` with `/worker`, so a build never lands on a runner that
+would drop the assets.
 
 ### 5. Runtime: what the runner adds
 
@@ -233,6 +241,7 @@ Errors refuse the translation; warnings and infos are shown. Codes (each with a 
 | `unsupported_binding` | error | `ai`, `vectorize`, `browser`, `images`, `analytics_engine_datasets`, `dispatch_namespaces`, `mtls_certificates`, `pipelines`, `secrets_store_secrets`, `ratelimits`, `containers`, `send_email` (until ADR-0108's binding exists), `version_metadata`, `worker_loaders`, `vpc_services`, `media`, `tail_consumers`, `unsafe` — each message names what opngw has instead, if anything |
 | `service_worker_format` | error | `wasm_modules`, `text_blobs`, `data_blobs`, or a bundle without `export default` |
 | `workers_sites` | error | `site` (deprecated on Cloudflare; use `assets`) |
+| `python_worker` | error | `main` is a Python module (Python Workers; Python runs as a container with `opngw.yaml`) |
 | `node_compat_legacy` | error | `node_compat: true` (use the `nodejs_compat` flag) |
 | `cross_script_object` | error | `durable_objects.bindings[].script_name` of another Worker |
 | `durable_object_migration` | error | `renamed_classes`, `transferred_classes` (no storage key across a rename yet, ADR-0091) |
