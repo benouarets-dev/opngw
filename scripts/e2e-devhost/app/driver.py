@@ -680,6 +680,84 @@ def objects_backup():
     return result
 
 
+def wait_counter(name, limit=120):
+    """The counter of object `name` once `rooms` answers again (its object host restarts)."""
+    deadline, answer = time.time() + limit, {}
+    while time.time() < deadline:
+        status, answer, _ = rooms_get(f"/do/state?name={name}")
+        if status == 200 and "n" in answer:
+            return answer["n"]
+        time.sleep(0.5)
+    return None
+
+
+def restore_outcome(base, limit=60):
+    """The environment's last restore once the runner reported it (state not pending)."""
+    state = load_state()
+    deadline, restore = time.time() + limit, {}
+    while time.time() < deadline:
+        restore = tenant_api(state, "GET", f"{base}?api-version=1").get("restore") or {}
+        if restore.get("state") not in (None, "pending"):
+            break
+        time.sleep(0.5)
+    return restore
+
+
+def objects_restore_here():
+    """A restore on the runner that holds the objects (ADR-0092 addendum): in place, the counters
+    go back to the backup's and the status reports the restore applied."""
+    state = load_state()
+    check = state["restore_check"]
+    base = objects_path(state)
+    app = state["apps"]["rooms"]
+    result = {"a_before": rooms_get(f"/do/state?name={check['a']}")[1].get("n")}
+    started = time.time()
+    d = tenant_api(state, "POST", f"{base}/restore?api-version=1", {"backup": check["backup"]})
+    done = wait_deployment(state, app, d["id"])
+    result["deployment"] = done["status"]
+    result["message"] = done.get("message")
+    result["request_to_deployed_s"] = round(time.time() - started, 1)
+    result["a"] = wait_counter(check["a"])
+    result["request_to_first_answer_s"] = round(time.time() - started, 1)
+    result["b"] = rooms_get(f"/do/state?name={check['b']}")[1].get("n")
+    restore = restore_outcome(base)
+    result["request_to_applied_s"] = round(time.time() - started, 1)
+    result["restore"] = restore
+    # A write after the restore goes on from the backup's value.
+    result["a_inc"] = rooms_get(f"/do/inc?name={check['a']}")[1].get("n")
+    result["ok"] = (done["status"] == "succeeded" and result["a"] == 3 and result["b"] == 1
+                    and restore.get("state") == "applied" and restore.get("backup") == check["backup"]
+                    and restore.get("finished_at") is not None and result["a_inc"] == 4)
+    return result
+
+
+def objects_restore_fails():
+    """A restore the runner cannot apply (the backup bucket is unreachable): the deployment fails
+    at once with the runner's reason, the status shows the restore failed, and `rooms` serves the
+    data it had again (ADR-0092 addendum)."""
+    state = load_state()
+    check = state["restore_check"]
+    base = objects_path(state)
+    app = state["apps"]["rooms"]
+    result = {"a_before": rooms_get(f"/do/state?name={check['a']}")[1].get("n")}
+    started = time.time()
+    d = tenant_api(state, "POST", f"{base}/restore?api-version=1", {"backup": check["backup"]})
+    done = wait_deployment(state, app, d["id"])
+    result["deployment"] = done["status"]
+    result["message"] = done.get("message")
+    result["request_to_failed_s"] = round(time.time() - started, 1)
+    restore = restore_outcome(base, limit=10)
+    result["restore"] = restore
+    result["a"] = wait_counter(check["a"])
+    result["request_to_first_answer_s"] = round(time.time() - started, 1)
+    result["ok"] = (done["status"] == "failed"
+                    and "restore of Durable Objects failed on the runner" in (done.get("message") or "")
+                    and result["request_to_failed_s"] < 120
+                    and restore.get("state") == "failed" and bool(restore.get("error"))
+                    and result["a"] == result["a_before"])
+    return result
+
+
 def objects_runner_gone():
     """The runner that holds the objects is removed: deployments of `rooms` are refused."""
     state = load_state()
@@ -709,7 +787,7 @@ def objects_restore():
     while time.time() < deadline:
         nodes = platform_api(cookie, "GET", "/nodes")
         fresh = next((n for n in nodes if n["role"] == "runner" and n["approved"] and n["id"] != check["runner"]
-                      and (n.get("software_version") or "").startswith("0.1.5")), None)
+                      and n.get("software_version")), None)
         if fresh:
             break
         time.sleep(2)
@@ -718,22 +796,18 @@ def objects_restore():
     result = {"new_runner": fresh["id"]}
     app = state["apps"]["rooms"]
     started = time.time()
-    d = tenant_api(state, "POST", f"{base}/restore?api-version=1", {})
+    # The backup by id: a scheduled one may have been taken since (with later writes).
+    d = tenant_api(state, "POST", f"{base}/restore?api-version=1", {"backup": check["backup"]})
     done = wait_deployment(state, app, d["id"])
     result["deployment"] = done["status"]
     result["request_to_deployed_s"] = round(time.time() - started, 1)
-    deadline, answer = time.time() + 120, {}
-    while time.time() < deadline:
-        status, answer, _ = rooms_get(f"/do/state?name={check['a']}")
-        if status == 200 and "n" in answer:
-            break
-        time.sleep(0.5)
+    result["a"] = wait_counter(check["a"])
     result["request_to_first_answer_s"] = round(time.time() - started, 1)
-    result["a"] = answer.get("n")
     result["b"] = rooms_get(f"/do/state?name={check['b']}")[1].get("n")
     result["a_inc"] = rooms_get(f"/do/inc?name={check['a']}")[1].get("n")
+    restore = restore_outcome(base)
     storage = tenant_api(state, "GET", f"{base}?api-version=1")
-    result["storage"] = {"runner": storage["runner"], "restore": storage.get("restore")}
+    result["storage"] = {"runner": storage["runner"], "restore": restore}
     # The new runner backs the environment up from now on (due at once after the move).
     deadline, own = time.time() + 120, None
     while time.time() < deadline:
@@ -746,7 +820,7 @@ def objects_restore():
     result["ok"] = (done["status"] == "succeeded" and result["a"] == 3 and result["b"] == 1
                     and result["a_inc"] == 4 and storage["runner"]["id"] == fresh["id"]
                     and storage["runner"]["available"] is True
-                    and (storage.get("restore") or {}).get("backup") == check["backup"]
+                    and restore.get("backup") == check["backup"] and restore.get("state") == "applied"
                     and own is not None)
     return result
 
@@ -807,6 +881,10 @@ if __name__ == "__main__":
         out = objects()
     elif step == "objects-backup":
         out = objects_backup()
+    elif step == "objects-restore-here":
+        out = objects_restore_here()
+    elif step == "objects-restore-fails":
+        out = objects_restore_fails()
     elif step == "objects-runner-gone":
         out = objects_runner_gone()
     elif step == "objects-restore":

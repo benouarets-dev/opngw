@@ -251,7 +251,8 @@ requested. The e2e run only restored onto an empty new runner, so it never met t
   (`<uniqueKey>`), so workerd only ever creates files in them. Owned by user 65534 when the runner
   may `chown`; otherwise (the Compose runner) the runner's own with mode **`0577`**: workerd
   ("others") reads and writes, the runner (the owner, whose bits alone apply to it) only reads and
-  lists. A directory restored from a backup gets the same.
+  lists. (The group is the runner's own; no other process of the host uses it.) A directory
+  restored from a backup gets the same.
 - With the host stopped and the `objects` lock held, a restore takes a guarded directory back
   (`chmod 0755`, which an owner may do without any capability), and **moves every namespace only
   inside the environment's directory**, to `.opngw-replaced.<uniqueKey>` (renaming within one
@@ -309,3 +310,24 @@ requested. The e2e run only restored onto an empty new runner, so it never met t
   untouched). Before, the deployment waited for the rollout timeout with the host stopped.
 - An agent before 0.1.6 reports nothing: its restores stay `pending` and a failed one still ends
   with the rollout timeout.
+
+**Verified on a real Docker host** (`scripts/e2e-devhost.sh`, step `restore`, 2026-12-04; opngw
+HEAD 715801b with this change, agent 734332b reporting 0.1.6-dev, workerd 1.20261113.1,
+`E2E_RUNS=3`; the whole run green):
+
+- Backup on request listed 10.5 s later (5 files, 72 KiB); one increment after it (4).
+- **Same runner, over workerd's own directories:** the namespace directory set to user 65534,
+  `0755` first (as agent 0.1.5 left it). The restore in place: deployment succeeded 2.0 s after the
+  request, the counters were the backup's (3 and 1), `restore.state` `applied` 2.0 s after the
+  request (runner: 5 files in 8 ms); workerd's directory sat in `.opngw-replaced.<uniqueKey>`
+  (65534, `0755`), the restored one was the runner's `dr-xrwxrwx` (`0577`) and workerd wrote to it
+  (the next increment gave 4).
+- **Same runner again:** the same result (2.1 s to `applied`); workerd's old directory could not
+  be removed and went to `.opngw-stale-<ms>-0`, the runner's replaced set was its own `0755`.
+- **Failed restore:** with the storage node stopped, the deployment failed 2.0 s after the
+  request with `the restore of Durable Objects failed on the runner: client error (Connect)`,
+  `restore.state` `failed` with that error, and `rooms` answered again 3.1 s after the request
+  with the data it had (4).
+- **Onto a new runner** (as before): deployment succeeded 4.0 s after the request, counters 3 and
+  1, `restore.state` `applied`; the new runner's first backup uploaded nothing new (all 5 files
+  shared). Host cleaned afterwards (only `strata-test-pg` and its volume and image left).

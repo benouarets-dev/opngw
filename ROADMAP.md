@@ -854,8 +854,9 @@ through bindings, a common SDK and more load per node.
   run by workerd in an isolate host of their environment, the environment pinned to the runner
   that holds the objects, requests through the environment's Worker, WebSockets with hibernation,
   alarms (ADR-0091; checked on a real Docker host with `scripts/e2e-devhost.sh`, step `objects`)
-- [x] Backups of Durable Objects to the storage nodes, restore onto another runner (ADR-0092;
-  checked on a real Docker host with `scripts/e2e-devhost.sh`, step `restore`)
+- [x] Backups of Durable Objects to the storage nodes, restore in place and onto another runner,
+  its outcome in the API and the console (ADR-0092 and addendum; checked on a real Docker host
+  with `scripts/e2e-devhost.sh`, step `restore`)
 - [x] Workflows from code: `kind: workflow` bindings with `create`, `get`, status, pause, resume,
   terminate, restart and events through the bindings proxy, in the TypeScript and Go SDKs
   (ADR-0091)

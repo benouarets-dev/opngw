@@ -24,12 +24,15 @@
 #     object in SQLite storage, sets alarms (one fires while the environment sleeps), keeps its
 #     storage across a redeployment of its object host, and starts, pauses, resumes and completes
 #     an instance of its workflow `checkout` through a workflow binding (step objects);
-#   - backups of Durable Objects and a restore onto another runner (ADR-0092, step restore, after
-#     the cold starts: it replaces the runner): counters written and backed up on request, one
-#     more write after the backup; then the runner, its state volume and its objects volume are
-#     removed and its node deleted (deployments of `rooms` fail with object_storage_unavailable);
-#     a new runner joins with an empty disk, the restore moves `rooms` there, and the counters
-#     are the backup's.
+#   - backups of Durable Objects and restores (ADR-0092, step restore, after the cold starts: it
+#     replaces the runner): counters written and backed up on request, one more write after the
+#     backup; two restores on the same runner (the first over namespace directories as workerd
+#     made them under agent 0.1.5, user 65534 and 0755) put the backup's counters back and the
+#     status reports them applied; a restore while the backup bucket is unreachable fails its
+#     deployment at once and `rooms` serves the data it had; then the runner, its state volume and
+#     its objects volume are removed and its node deleted (deployments of `rooms` fail with
+#     object_storage_unavailable); a new runner joins with an empty disk, the restore moves
+#     `rooms` there, and the counters are the backup's.
 #
 # Nothing is compiled on the Docker host: x86_64 Linux binaries are cross-compiled here with
 # cargo-zigbuild (brew install zig; cargo install cargo-zigbuild; rustup target add
@@ -63,7 +66,7 @@
 #   OPNGW_AGENT_DIR     opngw-agent repository (default: ../opngw-agent)
 #   E2E_AGENT_REF       its commit to build (default: HEAD)
 #   E2E_AGENT_VERSION   version the built agent reports, for an unreleased one (the control plane
-#                       places isolates only on runners from agent 0.1.5 on), e.g. 0.1.5
+#                       places isolates only on runners from agent 0.1.5 on), e.g. 0.1.6-dev
 #   E2E_KEEP=1          skip `down` at the end of a full run
 #
 # `down` removes the compose project, containers, networks and volumes the runner created
@@ -264,6 +267,22 @@ step_restore() {
   jq -e .ok "$results/objects-backup.json" >/dev/null || { compose logs --tail 80 runner control >&2; exit 1; }
   compose logs --no-log-prefix runner 2>/dev/null | grep -E 'Durable Objects backed up|object backup failed' \
     | tail -n 5 | tee "$results/objects-backup-runner.log" >&2 || true
+  say "same runner: namespace directories as workerd made them (agent 0.1.5), then a restore in place"
+  objects_volume "for d in /o/*/*/*/*/; do chown 65534:65534 \"\$d\"; chmod 0755 \"\$d\"; done" >/dev/null
+  driver objects-restore-here | tail -n 1 | tee "$results/objects-restore-here.json"
+  objects_volume "ls -lan /o/*/*/*/" | tee "$results/objects-restore-here-dirs.txt" >&2
+  jq -e .ok "$results/objects-restore-here.json" >/dev/null || { compose logs --tail 80 runner control >&2; exit 1; }
+  say "same runner again: what the first restore replaced cannot be removed and is moved aside"
+  driver objects-restore-here | tail -n 1 | tee "$results/objects-restore-again.json"
+  objects_volume "ls -lan /o/*/*/*/" | tee "$results/objects-restore-again-dirs.txt" >&2
+  jq -e .ok "$results/objects-restore-again.json" >/dev/null || { compose logs --tail 80 runner control >&2; exit 1; }
+  say "a restore while the backup bucket is unreachable fails its deployment at once"
+  compose stop storage >&2
+  driver objects-restore-fails | tail -n 1 | tee "$results/objects-restore-fails.json" || true
+  compose start storage >&2
+  compose logs --no-log-prefix runner 2>/dev/null | grep -E 'Durable Objects restored|restore of Durable Objects' \
+    | tail -n 5 | tee "$results/objects-restore-here-runner.log" >&2 || true
+  jq -e .ok "$results/objects-restore-fails.json" >/dev/null || { compose logs --tail 80 runner control >&2; exit 1; }
   say "runner loss: the runner, its state and its objects volume are gone, its node is removed"
   compose stop runner >&2
   compose rm -f runner >&2
@@ -277,6 +296,12 @@ step_restore() {
   compose logs --no-log-prefix runner 2>/dev/null | grep -E 'Durable Objects (restored|backed up)|restore of Durable Objects' \
     | tail -n 5 | tee "$results/objects-restore-runner.log" >&2 || true
   jq -e .ok "$results/objects-restore.json" >/dev/null || { compose logs --tail 80 runner control >&2; exit 1; }
+}
+
+# Runs a shell command as root over the runner's objects volume (mounted at /o), with the test
+# application's image (it has a shell; the runner's has none).
+objects_volume() { # command
+  remote "docker run --rm -u 0 --network none -v opngw_objects:/o --entrypoint sh e2e/app:local -c '$1'"
 }
 
 # The installation's containers, networks and volumes, and the runner's (images stay).
