@@ -714,7 +714,10 @@ pub fn workloads(
         // The SDK endpoint of the bindings (ADR-0083) and, for PostgreSQL, the application
         // role's password as `OPNGW_BINDING_<NAME>_PASSWORD`; runners pass these `OPNGW_`
         // variables.
-        if let Some(description) = bindings_description(manifest, variables) {
+        // Workflows run on demand; Durable Objects would put them into their environment's
+        // object host, whose every change restarts the objects (ADR-0091).
+        let objects = component.kind != ComponentKind::Workflow;
+        if let Some(description) = bindings_description(manifest, variables, objects) {
             vars.insert(
                 "OPNGW_BINDINGS_URL".to_owned(),
                 "http://opngw-bindings".to_owned(),
@@ -875,13 +878,24 @@ pub fn binding_password_variable(name: &str) -> String {
 fn bindings_description(
     manifest: &Manifest,
     variables: &BTreeMap<String, String>,
+    objects: bool,
 ) -> Option<String> {
     let map: serde_json::Map<String, serde_json::Value> = manifest
         .resources
         .iter()
-        .filter(|(_, spec)| spec.is_binding() || spec.runs_postgres())
+        .filter(|(_, spec)| {
+            spec.is_binding()
+                || spec.runs_postgres()
+                || (objects && spec.kind == opngw_core::manifest::ResourceKind::DurableObject)
+        })
         .map(|(name, spec)| {
             let value = match spec.kind {
+                // The runner builds the namespace in the environment's object host (ADR-0091).
+                opngw_core::manifest::ResourceKind::DurableObject => serde_json::json!({
+                    "kind": "durable_object",
+                    "class_name": spec.durable_object.as_ref().map(|o| &o.class_name),
+                    "component": spec.durable_object.as_ref().map(|o| &o.component),
+                }),
                 opngw_core::manifest::ResourceKind::Bucket => {
                     serde_json::json!({ "kind": "bucket" })
                 }

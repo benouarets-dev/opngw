@@ -200,6 +200,7 @@ const fn kind_name(kind: ResourceKind) -> &'static str {
         ResourceKind::Kv => "kv",
         ResourceKind::Queue => "queue",
         ResourceKind::Workflow => "workflow",
+        ResourceKind::DurableObject => "durable_object",
     }
 }
 

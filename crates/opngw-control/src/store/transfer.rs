@@ -221,6 +221,10 @@ pub const EXCLUDED: &[(&str, &str)] = &[
         "environment_bindings",
         "recorded again by the next deployment of each environment",
     ),
+    (
+        "object_storage",
+        "Durable Objects live on a runner of this installation (ADR-0091)",
+    ),
     ("quota_usage", "counters"),
     ("version_usage", "counters"),
     ("traffic_log", "operational log"),

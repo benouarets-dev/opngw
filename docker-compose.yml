@@ -193,11 +193,16 @@ services:
       # How long a tenant's isolate host stays warm after all its isolates went to sleep
       # (ADR-0086, warm isolate hosts); they wake in milliseconds meanwhile.
       OPNGW_ISOLATE_HOST_IDLE: ${OPNGW_ISOLATE_HOST_IDLE:-30m}
+      # Durable Objects (ADR-0091): the volume below by its Docker name; each environment's
+      # object host mounts its <tenant>/<application>/<environment> directory.
+      OPNGW_OBJECTS_VOLUME: opngw_objects
+      OPNGW_OBJECTS_DIR: /var/lib/opngw-objects
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
       - shared:/shared:ro
       - runner-data:/var/lib/opngw-agent
       - bindings:/var/lib/opngw-bindings
+      - objects:/var/lib/opngw-objects
       - ./.opngw/runner:/etc/opngw:ro
 
   bindings:
@@ -338,6 +343,7 @@ volumes:
   shared:
   runner-data:
   bindings:
+  objects:
   registry-data:
   buildkit-data:
   storage-data:

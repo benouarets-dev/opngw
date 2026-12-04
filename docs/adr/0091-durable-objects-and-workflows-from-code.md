@@ -108,7 +108,9 @@ components:
   same manifest). Two resources may not name the same class of the same component; at most 16
   namespaces per manifest; `provider: external` and the other resource settings are refused.
   A class the module does not export fails the isolate's generation with workerd's message.
-- **Every isolate component of the environment gets `env.<resource>`**, the workerd namespace
+- **Every isolate component of the environment gets `env.<resource>`** (except `kind: workflow`
+  components: they run on demand, and each run would change the object host, which restarts
+  its objects), the workerd namespace
   binding (`idFromName`, `newUniqueId`, `idFromString`, `get`, `getByName`, stubs with `fetch` and
   RPC methods). The binding is described in `OPNGW_BINDINGS` as `{"kind": "durable_object",
   "class_name", "component"}`, so the runner builds the namespace from the workloads it already
@@ -146,8 +148,8 @@ components:
 
 - **Local SQLite on the runner**, as workerd and Cloudflare store objects: the runner's volume
   `objects` holds `<tenant>/<application>/<environment>/<uniqueKey>/`, and only that environment's
-  object host mounts its directory (read-write, owned by user 65534), at
-  `/var/lib/opngw-objects`. A storage operation is a local SQLite call (microseconds); writes are
+  object host mounts its directory (read-write, owned by user 65534, or writable for everyone
+  when the runner has no `CAP_CHOWN`, as in the Compose file), at `/var/lib/opngw-objects`. A storage operation is a local SQLite call (microseconds); writes are
   committed before the object's response leaves it (workerd's output gate).
 - **Not a database node:** every storage call would cross the network (about 1 ms through proxy
   and gateway, ADR-0090), and workerd's storage needs local files; serving objects from a

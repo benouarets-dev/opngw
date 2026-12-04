@@ -10680,6 +10680,105 @@ async fn workflows_run_on_demand_through_the_runner() {
     assert_eq!(runs["total"], 0);
 }
 
+/// ADR-0091: a Durable Object namespace reaches the environment's isolates in `OPNGW_BINDINGS`
+/// (the runner builds the namespace from it), and the environment stays on the runner that holds
+/// its objects: the first deployment records it, later ones go there, and a deployment after that
+/// runner was removed is refused instead of starting with empty storage elsewhere.
+#[tokio::test]
+#[allow(clippy::too_many_lines)] // one scenario
+async fn durable_objects_keep_their_environment_on_one_runner() {
+    let dir = temp_dir("durable-objects");
+    let control = control(&dir).await;
+    let (app, session) = (&control.app, control.session.as_str());
+    let (_stop, stop_rx) = watch::channel(false);
+    tokio::spawn(opngw_control::hosting::run(
+        Arc::clone(&control.state),
+        stop_rx,
+    ));
+    let mut runner = FakeRunner::join_as(&dir, &control, "0.1.5").await;
+    let base = format!("/api/tenants/{}/applications", control.tenant);
+    let manifest = format!(
+        "version: 1\nname: chat\ncomponents:\n  chat:\n    kind: isolate\n    image: ghcr.io/acme/chat@sha256:{0}\n    isolate: {{ main: index.js, compatibility_date: 2026-11-01 }}\n  digest:\n    kind: workflow\n    image: ghcr.io/acme/chat@sha256:{0}\n    isolate: {{ main: index.js, compatibility_date: 2026-11-01 }}\n    workflow: {{ api: true }}\nresources:\n  rooms: {{ kind: durable_object, class_name: ChatRoom, component: chat }}\n",
+        "c".repeat(64)
+    );
+    let (status, created) = call(
+        app,
+        session,
+        "POST",
+        &format!("{base}?api-version=1"),
+        Some(json!({ "manifest": manifest })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let id = created["id"].as_str().unwrap().to_owned();
+    let application: Uuid = id.parse().unwrap();
+    let deploy = async || {
+        call(
+            app,
+            session,
+            "POST",
+            &format!("{base}/{id}/deployments?api-version=1"),
+            Some(json!({ "environment": "production" })),
+        )
+        .await
+    };
+    let (status, first) = deploy().await;
+    assert_eq!(status, StatusCode::CREATED, "{first}");
+    let services = runner.next().await;
+    assert_eq!(services.len(), 2);
+    let chat = services.iter().find(|w| w.component == "chat").unwrap();
+    let described: Value = serde_json::from_str(&chat.env["OPNGW_BINDINGS"]).unwrap();
+    assert_eq!(
+        described["rooms"],
+        json!({ "kind": "durable_object", "class_name": "ChatRoom", "component": "chat" })
+    );
+    // A workflow runs on demand and stays out of the environment's object host.
+    let digest = services.iter().find(|w| w.component == "digest").unwrap();
+    assert!(
+        digest
+            .env
+            .get("OPNGW_BINDINGS")
+            .is_none_or(|b| !b.contains("durable_object")),
+        "{digest:?}"
+    );
+    runner.report_at(&services, "healthy", "127.0.0.1:9").await;
+    deployment_status(
+        &control,
+        &format!(
+            "{base}/{id}/deployments/{}?api-version=1",
+            first["id"].as_str().unwrap()
+        ),
+        "succeeded",
+    )
+    .await;
+    let hosting = &control.state.hosting;
+    let live = hosting
+        .live_app_deployment(application, "production")
+        .await
+        .unwrap()
+        .unwrap();
+    let pinned = hosting
+        .object_storage(application, "production")
+        .await
+        .unwrap();
+    assert_eq!(pinned, Some(live.node_id));
+    // Durable Objects are no binding of the proxy.
+    let routes = control.state.databases.binding_routes().await.unwrap();
+    assert!(routes.iter().all(|r| r.name != "rooms"), "{routes:?}");
+
+    // The runner that holds the objects is gone: the environment does not move elsewhere.
+    control
+        .state
+        .config
+        .delete_node(live.node_id, AuditEntry::new(None, "node.delete", "test"))
+        .await
+        .unwrap();
+    let _other = FakeRunner::join_as(&dir, &control, "0.1.5").await;
+    let (status, refused) = deploy().await;
+    assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+    assert_eq!(refused["error"], "object_storage_unavailable");
+}
+
 /// ADR-0091: a workflow binding starts and steers instances from code. The bindings API (what the
 /// proxy reaches through the gateways) takes the environment's workflows token, creates an
 /// instance with the id code gave it, reports Cloudflare's statuses, pauses, resumes, takes

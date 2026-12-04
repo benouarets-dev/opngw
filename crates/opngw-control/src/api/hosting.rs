@@ -747,9 +747,52 @@ fn prepare_error(error: crate::hosting::PrepareError) -> ApiError {
     }
 }
 
+/// The runner of an environment. With Durable Objects (ADR-0091) it is the runner that holds
+/// their storage, recorded at the first such deployment; otherwise see [`choose_runner`].
+async fn runner(
+    state: &AppStateRef,
+    (tenant, app): (Uuid, Uuid),
+    environment: &str,
+    (isolates, objects): (bool, bool),
+) -> ApiResult<Uuid> {
+    if !objects {
+        return choose_runner(state, app, environment, isolates).await;
+    }
+    if let Some(node) = state.hosting.object_storage(app, environment).await? {
+        let found = state
+            .config
+            .nodes()
+            .await?
+            .into_iter()
+            .find(|n| n.id == node && n.role == NodeRole::Runner && n.approved);
+        return match found {
+            Some(n) if hosts_isolates(n.software_version.as_deref()) => Ok(node),
+            Some(_) => Err(ApiError::new(
+                StatusCode::CONFLICT,
+                "no_isolate_runner",
+                format!(
+                    "isolate components need a runner from agent {ISOLATE_RUNNER} on; update the runner that holds the environment's Durable Objects"
+                ),
+            )),
+            None => Err(ApiError::new(
+                StatusCode::CONFLICT,
+                "object_storage_unavailable",
+                format!(
+                    "the runner {node} that holds the environment's Durable Objects is not an approved runner any more; restore the objects onto another runner"
+                ),
+            )),
+        };
+    }
+    let chosen = choose_runner(state, app, environment, true).await?;
+    Ok(state
+        .hosting
+        .pin_object_storage((tenant, app, environment), chosen)
+        .await?)
+}
+
 /// The runner of an environment: the live deployment's, else an approved runner with the
 /// fewest workloads. With `isolates`, only a runner that hosts them (ADR-0086).
-async fn runner(
+async fn choose_runner(
     state: &AppStateRef,
     app: Uuid,
     environment: &str,
@@ -1055,7 +1098,17 @@ pub(super) async fn start_at(
         .components
         .iter()
         .any(|c| c.kind == opngw_core::manifest::ComponentKind::Isolate);
-    let node_id = runner(state, app.id, &input.environment, isolates).await?;
+    let objects = manifest
+        .resources
+        .values()
+        .any(|r| r.kind == opngw_core::manifest::ResourceKind::DurableObject);
+    let node_id = runner(
+        state,
+        (app.tenant_id, app.id),
+        &input.environment,
+        (isolates, objects),
+    )
+    .await?;
     let now = crate::clock::now();
     let id = Uuid::now_v7();
     let builds = if unbuilt.is_empty() {

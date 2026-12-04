@@ -1886,3 +1886,70 @@ fn workflow_bindings() {
         );
     }
 }
+
+/// ADR-0091: Durable Object namespaces name a class an isolate component exports.
+#[test]
+fn durable_object_namespaces() {
+    let base = "version: 1\nname: chat\ncomponents:\n  chat:\n    kind: isolate\n    image: chat\n    isolate: { compatibility_date: 2026-11-01 }\n  api:\n    kind: api\n    image: api\n    port: 8080\nresources:\n";
+    let manifest = parse(&format!(
+        "{base}  rooms: {{ kind: durable_object, class_name: ChatRoom, component: chat }}\n  limits: {{ kind: durable_object, class_name: $Limiter_2, component: chat }}\n"
+    ))
+    .unwrap_or_else(|e| panic!("{e:?}"));
+    let rooms = &manifest.resources["rooms"];
+    assert_eq!(rooms.kind, ResourceKind::DurableObject);
+    assert_eq!(
+        rooms.durable_object,
+        Some(DurableObjectClass {
+            class_name: "ChatRoom".into(),
+            component: "chat".into(),
+        })
+    );
+    // Not a binding of the proxy: workerd holds the namespace.
+    assert!(!rooms.is_binding());
+    assert!(rooms.variables().is_empty() && rooms.secrets().is_empty());
+    assert_eq!(
+        serde_json::to_value(ResourceKind::DurableObject).unwrap(),
+        "durable_object"
+    );
+
+    for (resources, expected) in [
+        (
+            "  rooms: { kind: durable_object, component: chat }\n",
+            "required: the class",
+        ),
+        (
+            "  rooms: { kind: durable_object, class_name: Room }\n",
+            "required: the isolate component",
+        ),
+        (
+            "  rooms: { kind: durable_object, class_name: 1Room, component: chat }\n",
+            "a JavaScript class name",
+        ),
+        (
+            "  rooms: { kind: durable_object, class_name: Room, component: api }\n",
+            "api is not an isolate component",
+        ),
+        (
+            "  rooms: { kind: durable_object, class_name: Room, component: nope }\n",
+            "nope is not an isolate component",
+        ),
+        (
+            "  rooms: { kind: durable_object, class_name: Room, component: chat }\n  again: { kind: durable_object, class_name: Room, component: chat }\n",
+            "already is the namespace of chat.Room",
+        ),
+        (
+            "  rooms: { kind: kv, class_name: Room }\n",
+            "only Durable Object namespaces",
+        ),
+        (
+            "  rooms: { kind: durable_object, class_name: Room, component: chat, provider: external }\n",
+            "always opngw's",
+        ),
+    ] {
+        let found = problems(&format!("{base}{resources}"));
+        assert!(
+            found.iter().any(|p| p.contains(expected)),
+            "{resources}: {found:?}"
+        );
+    }
+}

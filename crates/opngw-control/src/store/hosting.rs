@@ -326,6 +326,19 @@ pub trait HostingStore: Send + Sync + std::fmt::Debug {
     ) -> StoreResult<Option<AppDeployment>>;
     /// The live deployment of every application environment.
     async fn live_app_deployments(&self) -> StoreResult<Vec<AppDeployment>>;
+    /// The runner that holds an environment's Durable Object storage (ADR-0091).
+    async fn object_storage(
+        &self,
+        application: Uuid,
+        environment: &str,
+    ) -> StoreResult<Option<Uuid>>;
+    /// Records the runner of an environment's Durable Object storage unless one is recorded;
+    /// returns the recorded runner.
+    async fn pin_object_storage(
+        &self,
+        (tenant, application, environment): (Uuid, Uuid, &str),
+        node: Uuid,
+    ) -> StoreResult<Uuid>;
     /// Stored routing of live application environments: application, environment, tenant and
     /// the JSON of `gateway::TenantRouting`.
     async fn application_routing(&self) -> StoreResult<Vec<(Uuid, String, Uuid, String)>>;
@@ -1009,6 +1022,42 @@ impl HostingStore for SqliteStore {
         .fetch_all(&self.pool)
         .await?;
         deployments(rows)
+    }
+
+    async fn object_storage(
+        &self,
+        application: Uuid,
+        environment: &str,
+    ) -> StoreResult<Option<Uuid>> {
+        let node: Option<String> = sqlx::query_scalar(
+            "SELECT node_id FROM object_storage WHERE application_id = ? AND environment = ?",
+        )
+        .bind(application.to_string())
+        .bind(environment)
+        .fetch_optional(&self.pool)
+        .await?;
+        node.as_deref().map(uuid).transpose()
+    }
+
+    async fn pin_object_storage(
+        &self,
+        (tenant, application, environment): (Uuid, Uuid, &str),
+        node: Uuid,
+    ) -> StoreResult<Uuid> {
+        sqlx::query(
+            "INSERT INTO object_storage (application_id, environment, tenant_id, node_id, \
+             created_at) VALUES (?, ?, ?, ?, ?) ON CONFLICT DO NOTHING",
+        )
+        .bind(application.to_string())
+        .bind(environment)
+        .bind(tenant.to_string())
+        .bind(node.to_string())
+        .bind(crate::clock::format(crate::clock::now()))
+        .execute(&self.pool)
+        .await?;
+        self.object_storage(application, environment)
+            .await?
+            .ok_or(StoreError::NotFound)
     }
 
     async fn application_routing(&self) -> StoreResult<Vec<(Uuid, String, Uuid, String)>> {

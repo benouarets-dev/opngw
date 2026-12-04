@@ -357,6 +357,11 @@ pub enum ResourceKind {
     /// A workflow of this manifest (`kind: workflow` component) started and steered from code
     /// through the bindings RPC (ADR-0091).
     Workflow,
+    /// A Durable Object namespace: a class an isolate component exports, run by workerd with
+    /// SQLite storage on the runner; every isolate of the environment gets it in `env`
+    /// (ADR-0091).
+    #[serde(rename = "durable_object")]
+    DurableObject,
 }
 
 /// Who provides a resource.
@@ -389,7 +394,7 @@ impl ResourceKind {
             Self::Mysql => &MYSQL_VARIABLES,
             Self::Oidc => &OIDC_VARIABLES,
             Self::Service => &SERVICE_VARIABLES,
-            Self::Kv | Self::Queue | Self::Workflow => &[],
+            Self::Kv | Self::Queue | Self::Workflow | Self::DurableObject => &[],
         }
     }
 
@@ -402,7 +407,7 @@ impl ResourceKind {
             Self::Postgres => &POSTGRES_SECRETS,
             Self::Mysql => &MYSQL_SECRETS,
             Self::Oidc => &[OIDC_SECRET],
-            Self::Service | Self::Kv | Self::Queue | Self::Workflow => &[],
+            Self::Service | Self::Kv | Self::Queue | Self::Workflow | Self::DurableObject => &[],
         }
     }
 }
@@ -438,7 +443,22 @@ pub struct ResourceSpec {
     /// The workflow component a `kind: workflow` resource binds (ADR-0091).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workflow: Option<String>,
+    /// The class of a `kind: durable_object` resource (ADR-0091).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub durable_object: Option<DurableObjectClass>,
 }
+
+/// The class behind a Durable Object namespace (ADR-0091).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DurableObjectClass {
+    /// The exported class (a JavaScript identifier).
+    pub class_name: String,
+    /// The isolate component whose main module exports it.
+    pub component: String,
+}
+
+/// Longest Durable Object class name.
+pub const MAX_CLASS_NAME: usize = 128;
 
 /// Settings of a queue (ADR-0090).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -602,7 +622,7 @@ impl ResourceSpec {
                 | ResourceKind::Queue
                 | ResourceKind::Workflow => true,
                 ResourceKind::Postgres => self.database.is_some(),
-                ResourceKind::Mysql | ResourceKind::Oidc => false,
+                ResourceKind::Mysql | ResourceKind::Oidc | ResourceKind::DurableObject => false,
             }
     }
 
@@ -851,7 +871,8 @@ fn external_secrets(
             | ResourceKind::Service
             | ResourceKind::Kv
             | ResourceKind::Queue
-            | ResourceKind::Workflow => {}
+            | ResourceKind::Workflow
+            | ResourceKind::DurableObject => {}
         }
     }
 }
@@ -1520,6 +1541,7 @@ struct RawResource {
     delivery_delay: Option<Spanned<String>>,
     retention: Option<Spanned<String>>,
     workflow: Option<Spanned<String>>,
+    class_name: Option<Spanned<String>>,
 }
 
 /// The sign-in fields of a resource, taken apart from the rest.
@@ -1799,7 +1821,7 @@ impl Check {
         let environments = self.environments(raw.environments, &components);
         self.sign_in_component(&mut resources, &components, &raw.components.referenced);
         self.queue_consumers(&resources, &components, &raw.components.referenced);
-        self.workflow_bindings(&resources, &components, &raw.components.referenced);
+        self.component_targets(&resources, &components, &raw.components.referenced);
         let mut variables = self.declared_variables(raw.variables);
         self.external_variables(&resources, &mut variables, &raw.components.referenced);
         let mut components = components;
@@ -1899,9 +1921,14 @@ impl Check {
                              external database",
                             ),
                             (
-                                ResourceKind::Kv | ResourceKind::Queue | ResourceKind::Workflow,
+                                ResourceKind::Kv
+                                | ResourceKind::Queue
+                                | ResourceKind::Workflow
+                                | ResourceKind::DurableObject,
                                 ResourceProvider::External,
-                            ) => Some("KV namespaces, queues and workflows are always opngw's"),
+                            ) => Some(
+                                "KV namespaces, queues, workflows and Durable Objects are always opngw's",
+                            ),
                             _ => None,
                         };
                         if let Some(message) = refused {
@@ -1953,11 +1980,17 @@ impl Check {
                     }
                     o.value
                 });
-                let (service_component, sign_in_component) = if kind == ResourceKind::Service {
-                    (resource.value.component, None)
-                } else {
-                    (None, resource.value.component)
+                let (service_component, object_component, sign_in_component) = match kind {
+                    ResourceKind::Service => (resource.value.component, None, None),
+                    ResourceKind::DurableObject => (None, resource.value.component, None),
+                    _ => (None, None, resource.value.component),
                 };
+                let durable_object = self.durable_object(
+                    &name,
+                    kind,
+                    (resource.value.class_name, object_component),
+                    &resource.referenced,
+                );
                 let service = self.service_target(
                     &name,
                     (kind, provider_at),
@@ -2001,6 +2034,7 @@ impl Check {
                         service,
                         queue,
                         workflow,
+                        durable_object,
                     },
                 )
             })
@@ -2010,6 +2044,66 @@ impl Check {
             .filter_map(|spec| spec.workflow.clone())
             .collect();
         resources
+    }
+
+    /// The class of a `kind: durable_object` resource (ADR-0091); `class_name` is refused on
+    /// other kinds.
+    fn durable_object(
+        &mut self,
+        name: &str,
+        kind: ResourceKind,
+        (class_name, component): (Option<Spanned<String>>, Option<Spanned<String>>),
+        at: &Location,
+    ) -> Option<DurableObjectClass> {
+        let path = |field: &str| format!("resources.{name}.{field}");
+        if kind != ResourceKind::DurableObject {
+            if let Some(class_name) = class_name {
+                self.at(
+                    &class_name.referenced,
+                    path("class_name"),
+                    "only Durable Object namespaces (kind: durable_object) have it",
+                );
+            }
+            return None;
+        }
+        let class_name = match class_name {
+            Some(c) if is_class_name(&c.value) => Some(c.value),
+            Some(c) => {
+                self.at(
+                    &c.referenced,
+                    path("class_name"),
+                    format!("a JavaScript class name (letters, digits, _ and $; at most {MAX_CLASS_NAME})"),
+                );
+                None
+            }
+            None => {
+                self.at(
+                    at,
+                    path("class_name"),
+                    "required: the class the component exports",
+                );
+                None
+            }
+        };
+        let component = match component {
+            Some(c) if is_label(&c.value) => Some(c.value),
+            Some(c) => {
+                self.at(&c.referenced, path("component"), LABEL);
+                None
+            }
+            None => {
+                self.at(
+                    at,
+                    path("component"),
+                    "required: the isolate component (kind: isolate) that exports the class",
+                );
+                None
+            }
+        };
+        Some(DurableObjectClass {
+            class_name: class_name?,
+            component: component?,
+        })
     }
 
     /// The workflow a `kind: workflow` resource binds (ADR-0091); refused on other kinds.
@@ -3113,6 +3207,59 @@ impl Check {
         }
     }
 
+    /// Resources that name a component of the manifest: workflow bindings and Durable Object
+    /// namespaces (ADR-0091).
+    fn component_targets(
+        &mut self,
+        resources: &BTreeMap<String, ResourceSpec>,
+        components: &[Component],
+        at: &Location,
+    ) {
+        self.workflow_bindings(resources, components, at);
+        self.object_namespaces(resources, components, at);
+    }
+
+    /// Durable Object namespaces name an isolate component of the manifest, one namespace per
+    /// class (ADR-0091).
+    fn object_namespaces(
+        &mut self,
+        resources: &BTreeMap<String, ResourceSpec>,
+        components: &[Component],
+        at: &Location,
+    ) {
+        let mut classes: BTreeMap<(&str, &str), &str> = BTreeMap::new();
+        for (name, spec) in resources {
+            let Some(object) = &spec.durable_object else {
+                continue;
+            };
+            if !components
+                .iter()
+                .any(|c| c.name == object.component && c.kind == ComponentKind::Isolate)
+            {
+                self.at(
+                    at,
+                    format!("resources.{name}.component"),
+                    format!(
+                        "{} is not an isolate component (kind: isolate) of this manifest",
+                        object.component
+                    ),
+                );
+            } else if let Some(other) = classes.insert(
+                (object.component.as_str(), object.class_name.as_str()),
+                name.as_str(),
+            ) {
+                self.at(
+                    at,
+                    format!("resources.{name}.class_name"),
+                    format!(
+                        "{other} already is the namespace of {}.{}",
+                        object.component, object.class_name
+                    ),
+                );
+            }
+        }
+    }
+
     /// Workflow bindings name a workflow component of the manifest (ADR-0091).
     fn workflow_bindings(
         &mut self,
@@ -4072,6 +4219,16 @@ fn civil_date(days: u64) -> String {
     let month = if mp < 10 { mp + 3 } else { mp - 9 };
     let year = yoe + era * 400 + i64::from(month <= 2);
     format!("{year:04}-{month:02}-{day:02}")
+}
+
+/// A JavaScript class name: letters, digits, `_` and `$`, not starting with a digit.
+fn is_class_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= MAX_CLASS_NAME
+        && !name.starts_with(|c: char| c.is_ascii_digit())
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'$')
 }
 
 fn is_label(name: &str) -> bool {
