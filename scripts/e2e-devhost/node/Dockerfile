@@ -1,12 +1,13 @@
 # Images of control, gateway and agent from prebuilt x86_64 binaries (scripts/e2e-devhost.sh):
-# the same runtime image, user and directories as deploy/docker/Dockerfile and opngw-agent's
-# Dockerfile, without compiling on the Docker host. The agent image has no buildctl (no builds).
+# the same user and directories as deploy/docker/Dockerfile and opngw-agent's Dockerfile, on
+# distroless Debian 13 (the binaries are built natively on the Debian 13 Docker host with
+# devbuild). The agent image has no buildctl (no builds).
 FROM busybox:1.37 AS dirs
 RUN mkdir -p /dirs/var/lib/opngw /dirs/shared /dirs/var/lib/opngw-agent /dirs/var/lib/opngw-storage \
       /dirs/var/lib/opngw-database /dirs/var/lib/opngw-bindings /dirs/var/lib/opngw-objects \
     && chown -R 65532:65532 /dirs
 
-FROM gcr.io/distroless/cc-debian12:nonroot AS base
+FROM gcr.io/distroless/cc-debian13:nonroot AS base
 COPY --from=dirs /dirs/ /
 USER nonroot
 

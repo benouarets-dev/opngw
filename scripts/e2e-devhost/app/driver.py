@@ -1419,6 +1419,122 @@ def matrix():
     return result
 
 
+def sleepy_manifest():
+    """One Go class host in an environment that sleeps (ADR-0121 §2)."""
+    images = json.loads(os.environ["E2E_MATRIX_IMAGES"])
+    idle = os.environ.get("E2E_IDLE", "1m")
+    return f"""version: 1
+name: sleepy
+resources:
+  counters: {{ kind: durable_object, class_name: GoCounter, component: go }}
+components:
+  go:
+    kind: api
+    image: {images["go"]}
+    port: 8080
+    health: {{ path: /healthz, interval: 10s, timeout: 2s }}
+    routes:
+      - {{ host: go.sleepy.{DOMAIN}, access: {{ public: true }} }}
+environments:
+  production:
+    scale_to_zero: {{ idle: {idle} }}
+"""
+
+
+def seconds(text):
+    """`1m`, `90s` or `2h` in seconds."""
+    units = {"s": 1, "m": 60, "h": 3600}
+    return int(text[:-1]) * units[text[-1]] if text[-1] in units else int(text)
+
+
+def matrix_sleep():
+    """Class hosts of sleeping environments (ADR-0121 §2): the environment falls asleep and its
+    class host stops after the runner's idle time; it starts again for an alarm (which fires
+    while the environment sleeps) and stops again; a request wakes the environment and the
+    object's storage is what it was."""
+    state = load_state()
+    tenant = state["tenant"]
+    result = {}
+    app = state.get("apps", {}).get("sleepy")
+    if app:
+        tenant_api(state, "PUT", f"/tenants/{tenant}/applications/{app}?api-version=1",
+                   {"manifest": sleepy_manifest()})
+    else:
+        app = tenant_api(state, "POST", f"/tenants/{tenant}/applications?api-version=1",
+                         {"manifest": sleepy_manifest()})["id"]
+    state.setdefault("apps", {})["sleepy"] = app
+    save_state(state)
+    d = tenant_api(state, "POST", f"/tenants/{tenant}/applications/{app}/deployments?api-version=1",
+                   {"environment": "production"})
+    done = wait_deployment(state, app, d["id"])
+    result["deploy"] = done["status"]
+    result["app"] = app
+    hosts_path = (f"/tenants/{tenant}/applications/{app}/environments/production/objects/hosts"
+                  "?api-version=1")
+
+    def host_state():
+        hosts = tenant_api(state, "GET", hosts_path)["hosts"]
+        return hosts[0]["state"] if hosts else None
+
+    def wait_for(check, limit):
+        deadline = time.time() + limit
+        while time.time() < deadline:
+            if check():
+                return True
+            time.sleep(1)
+        return False
+
+    def call(method, *args):
+        query = "?args=" + urllib.parse.quote(json.dumps(list(args))) if args else ""
+        status, body, elapsed = gateway_get(f"go.sleepy.{DOMAIN}",
+                                            f"/call/counters/{name}/{method}{query}", 120)
+        try:
+            return json.loads(body).get("result"), elapsed
+        except (ValueError, AttributeError):
+            return {"status": status, "body": body.decode(errors="replace")[:300]}, elapsed
+
+    if not wait_for(lambda: host_state() == "running", 180):
+        result["ok"] = False
+        result["error"] = f"class host not running: {host_state()}"
+        return result
+    name = f"sleepy-{int(time.time())}"
+    before = [call("increment", 1)[0], call("increment", 1)[0]]
+    idle = seconds(os.environ.get("E2E_IDLE", "1m"))
+    # Due well after the environment fell asleep and its class host stopped.
+    armed, _ = call("arm", (idle + 120) * 1000)
+    alarm_at = armed / 1000 if isinstance(armed, (int, float)) else time.time() + idle + 120
+    result["before"] = before
+    asleep_env = wait_for(lambda: scale(state, "sleepy")["state"] == "idle", idle + 120)
+    slept_at = time.time()
+    stopped = wait_for(lambda: host_state() == "asleep", 120)
+    result["class_host_stopped_after_env_idle_s"] = round(time.time() - slept_at, 1)
+    result["stopped_before_alarm_s"] = round(alarm_at - time.time(), 1)
+    # Started for the alarm while the environment still sleeps, and stopped again after it.
+    seen_running = None
+    while time.time() < alarm_at + 30:
+        if host_state() == "running" and scale(state, "sleepy")["state"] == "idle":
+            seen_running = round(time.time() - alarm_at, 1)
+            break
+        time.sleep(1)
+    result["class_host_running_for_alarm_s"] = seen_running
+    asleep_again = wait_for(lambda: host_state() == "asleep", 120)
+    result["asleep_again"] = asleep_again
+    env_still_idle = scale(state, "sleepy")["state"] == "idle"
+    # A request wakes the environment: the object's storage is what it was, the alarm fired once.
+    started = time.time()
+    after, _ = call("increment", 1)
+    result["wake_request_ms"] = round((time.time() - started) * 1000)
+    alarms, _ = call("alarms")
+    result["after"] = after
+    result["alarms"] = alarms
+    result["ok"] = (
+        done["status"] == "succeeded" and before == [1, 2] and asleep_env and stopped
+        and seen_running is not None and asleep_again and env_still_idle
+        and after == 3 and alarms == 1
+    )
+    return result
+
+
 def matrix_restore(state, app, run):
     base = f"/tenants/{state['tenant']}/applications/{app}/environments/production/objects"
     name = f"keep-{run}"
@@ -1487,6 +1603,8 @@ if __name__ == "__main__":
         out = previews()
     elif step == "matrix":
         out = matrix()
+    elif step == "matrix-sleep":
+        out = matrix_sleep()
     elif step == "coldstart":
         out = coldstart(sys.argv[2], int(sys.argv[3]) if len(sys.argv) > 3 else 10)
     else:

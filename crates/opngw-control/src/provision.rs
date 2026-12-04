@@ -1358,6 +1358,13 @@ fn in_object_host(workload: &opngw_core::workload::Workload) -> bool {
     })
 }
 
+/// Whether a container workload hosts Durable Object classes of its environment (its class host,
+/// ADR-0121 §2): it stays assigned, asleep, while its environment sleeps.
+#[must_use]
+pub(crate) fn hosts_classes(workload: &opngw_core::workload::Workload) -> bool {
+    workload.isolate.is_none() && in_object_host(workload)
+}
+
 /// Hands a requested restore of an environment's Durable Objects to the isolates of its object
 /// host (ADR-0092); every later deployment carries it while it is pending, the runner applies it
 /// once. An applied or failed one is not handed on (ADR-0092 addendum): a runner that lost its

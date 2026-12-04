@@ -55,14 +55,15 @@
 #     object_storage_unavailable); a new runner joins with an empty disk, the restore moves
 #     `rooms` there, and the counters are the backup's.
 #
-# Nothing is compiled on the Docker host: x86_64 Linux binaries are cross-compiled here with
-# cargo-zigbuild (brew install zig; cargo install cargo-zigbuild; rustup target add
-# x86_64-unknown-linux-gnu) for glibc 2.36 (the distroless Debian 12 runtime image), and the images
-# are assembled on the host from them (scripts/e2e-devhost/node/Dockerfile). The binaries are built
-# from committed sources (E2E_OPNGW_REF, E2E_AGENT_REF; other sessions' uncommitted changes stay
-# out); this script, install.sh, the compose file and the test applications come from the checkout.
-# The workerd image is built on the host from the agent's Dockerfile (it downloads the pinned
-# release binary).
+# Nothing heavy is built on this machine: the sources are staged here (git archives, small) and
+# built on the Docker host with devbuild (~/.local/bin/devbuild: /srv/build/<E2E_BUILD_NAME>,
+# behind one of its heavy-build slots), natively for the host (Debian 13, hence the distroless
+# Debian 13 runtime images); the images are built there from the binaries behind the slot
+# /srv/build/.heavy.1.lock (scripts/e2e-devhost/node/Dockerfile). The binaries are built from
+# committed sources (E2E_OPNGW_REF, E2E_AGENT_REF; other sessions' uncommitted changes stay out);
+# this script, install.sh, the compose file and the test applications come from the checkout. The
+# workerd image is built on the host from the agent's Dockerfile (it downloads the pinned release
+# binary). `devbuild --clean <E2E_BUILD_NAME>` removes the host's build directory afterwards.
 #
 #   E2E_HOST=opngw-dev scripts/e2e-devhost.sh            # everything, then clean up
 #   E2E_HOST=opngw-dev E2E_KEEP=1 scripts/e2e-devhost.sh # leave the installation running
@@ -82,7 +83,11 @@
 #   E2E_RUNS            cold starts to time per application (default: 10)
 #   E2E_COLDSTART_APPS  applications to time (default: "hello edge")
 #   E2E_IDLE            idle period of the test environments (default: 1m, the minimum)
-#   E2E_TARGET_DIR      cargo target directory of the cross build (default: target/e2e-devhost)
+#   E2E_CLASS_HOST_IDLE the runner's OPNGW_CLASS_HOST_IDLE (default: 10s; step matrix waits for
+#                       class hosts of a sleeping environment to stop)
+#   E2E_BUILD_NAME      devbuild name of the build on the host (default: e2e; /srv/build/<name>)
+#   E2E_STAGE           local staging directory of the sources and results, outside any Git
+#                       checkout (default: $TMPDIR/opngw-e2e)
 #   E2E_OPNGW_REF       commit of this repository to build (default: HEAD)
 #   OPNGW_AGENT_DIR     opngw-agent repository (default: ../opngw-agent)
 #   E2E_AGENT_REF       its commit to build (default: HEAD)
@@ -108,14 +113,19 @@ dir=${E2E_DIR:-/root/opngw-e2e}
 domain=${E2E_DOMAIN:-e2e.test}
 runs=${E2E_RUNS:-10}
 idle=${E2E_IDLE:-1m}
-target_dir=${E2E_TARGET_DIR:-$ROOT/target/e2e-devhost}
+stage=${E2E_STAGE:-${TMPDIR:-/tmp}/opngw-e2e}
+stage=${stage%/}
+build_name=${E2E_BUILD_NAME:-e2e}
+devbuild=${DEVBUILD:-$HOME/.local/bin/devbuild}
 agent_repo=${OPNGW_AGENT_DIR:-$ROOT/../opngw-agent}
 sdk_repo=${OPNGW_SDK_DIR:-$ROOT/../opngw-sdk}
 matrix_apps=(go py rs ts edge)
-src="$target_dir/src"
-triple=x86_64-unknown-linux-gnu
+src="$stage/e2e-src"
+# Where devbuild puts the staged sources and the binaries on the host.
+remote_src=/srv/build/$build_name/e2e-src
+remote_bin=/srv/build/$build_name/target/e2e-src/release
 registry=opngw-e2e
-results=${E2E_RESULTS:-$target_dir/results}
+results=${E2E_RESULTS:-$stage/results}
 
 remote() { ssh -o BatchMode=yes "$host" "$@"; }
 dk() { docker --context "$context" "$@"; }
@@ -127,8 +137,8 @@ public_address() {
 compose() { remote "cd '$dir' && docker compose $*"; }
 
 step_build() {
-  say "sources: opngw ${E2E_OPNGW_REF:-HEAD}, opngw-agent ${E2E_AGENT_REF:-HEAD}"
-  rm -rf "$src" && mkdir -p "$src/opngw" "$src/agent"
+  say "sources: opngw ${E2E_OPNGW_REF:-HEAD}, opngw-agent ${E2E_AGENT_REF:-HEAD} (staged in $src)"
+  rm -rf "$src" && mkdir -p "$src/opngw" "$src/agent" "$src/e2e"
   git -C "$ROOT" archive "${E2E_OPNGW_REF:-HEAD}" | tar -x -C "$src/opngw"
   git -C "$agent_repo" archive "${E2E_AGENT_REF:-HEAD}" | tar -x -C "$src/agent"
   if [[ -n "${E2E_AGENT_VERSION:-}" ]]; then
@@ -137,34 +147,40 @@ step_build() {
     awk -v v="$E2E_AGENT_VERSION" '/^name = "opngw-agent"$/ {print; getline; print "version = \"" v "\""; next} {print}' \
       "$src/agent/Cargo.lock" >"$src/agent/Cargo.lock.new" && mv "$src/agent/Cargo.lock.new" "$src/agent/Cargo.lock"
   fi
-  say "cross-compiling x86_64 Linux binaries (cargo zigbuild, target $triple.2.36)"
-  export CARGO_TARGET_DIR="$target_dir" CARGO_PROFILE_RELEASE_LTO=false CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16
-  (cd "$src/opngw" && cargo zigbuild --release --locked --target "$triple.2.36" -p opngw-control -p opngw-gateway)
-  (cd "$src/agent" && cargo zigbuild --release --locked --target "$triple.2.36" -p opngw-agent)
-  if [[ $with_matrix == 1 ]]; then build_matrix; fi
+  # The image contexts of this checkout (the node Dockerfile and the test applications).
+  cp -R "$ROOT/scripts/e2e-devhost/node" "$ROOT/scripts/e2e-devhost/app" "$ROOT/scripts/e2e-devhost/isolate" "$src/e2e/"
+  local script='set -e
+    export CARGO_PROFILE_RELEASE_LTO=false CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16
+    (cd opngw && cargo build -q --release --locked -p opngw-control -p opngw-gateway)
+    (cd agent && cargo build -q --release --locked -p opngw-agent)'
+  if [[ $with_matrix == 1 ]]; then
+    stage_matrix
+    script+='
+    (cd sdk/js && pnpm install --frozen-lockfile --silent && cd sdk && pnpm -s build)
+    mkdir -p matrix/ts/node_modules/@opngw/sdk
+    cp -R sdk/js/sdk/dist sdk/js/sdk/package.json matrix/ts/node_modules/@opngw/sdk/
+    rm -rf matrix/py/opngw && cp -R sdk/python/src/opngw matrix/py/opngw
+    (cd matrix/go && go mod edit -replace "github.com/benouarets-dev/opngw-sdk=$PWD/../../sdk" \
+      -replace "github.com/benouarets-dev/opngw-sdk/objects=$PWD/../../sdk/objects" \
+      && GOFLAGS=-mod=mod CGO_ENABLED=0 go build -trimpath -o matrix-go .)
+    (cd matrix/rs && sed -i "s#__SDK__#$PWD/../../sdk/rust#" Cargo.toml && cargo build -q --release)
+    cp "$CARGO_TARGET_DIR/release/matrix-rs" matrix/rs/matrix-rs
+    (cd matrix/edge && npm install --silent --no-audit --no-fund \
+      && npx esbuild index.js --bundle --format=esm --platform=neutral --conditions=workerd,worker \
+        "--external:cloudflare:*" "--external:node:*" --outfile=dist/index.js --log-level=warning)'
+  fi
+  say "building on $host with devbuild ($remote_src, behind the host's build lock)"
+  "$devbuild" -n "$build_name" "$src" -- "$script"
 }
 
-# The matrix applications (ADR-0121) against the SDK's committed sources: Go and Rust
-# cross-compiled here, the SDK's TypeScript build and Python package copied into their images,
-# the isolate bundled with esbuild.
-build_matrix() {
+# The matrix applications (ADR-0121) against the SDK's committed sources, staged for the host's
+# build: Go and Rust are compiled there, the SDK's TypeScript build and Python package go into
+# their images, the isolate is bundled with esbuild.
+stage_matrix() {
   say "matrix applications against opngw-sdk ${E2E_SDK_REF:-HEAD}"
-  rm -rf "$src/sdk" "$src/matrix" && mkdir -p "$src/sdk"
+  mkdir -p "$src/sdk"
   git -C "$sdk_repo" archive "${E2E_SDK_REF:-HEAD}" | tar -x -C "$src/sdk"
   cp -R "$ROOT/scripts/e2e-devhost/matrix" "$src/matrix"
-  (cd "$src/sdk/js" && pnpm install --frozen-lockfile --silent && cd sdk && pnpm -s build)
-  mkdir -p "$src/matrix/ts/node_modules/@opngw/sdk"
-  cp -R "$src/sdk/js/sdk/dist" "$src/sdk/js/sdk/package.json" "$src/matrix/ts/node_modules/@opngw/sdk/"
-  cp -R "$src/sdk/python/src/opngw" "$src/matrix/py/opngw"
-  (cd "$src/matrix/go" && go mod edit -replace "github.com/benouarets-dev/opngw-sdk=$src/sdk" \
-    -replace "github.com/benouarets-dev/opngw-sdk/objects=$src/sdk/objects" \
-    && GOFLAGS=-mod=mod GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -o matrix-go .)
-  (cd "$src/matrix/rs" && sed -i.bak "s#__SDK__#$src/sdk/rust#" Cargo.toml \
-    && cargo zigbuild --release --target "$triple.2.36")
-  cp "$target_dir/$triple/release/matrix-rs" "$src/matrix/rs/matrix-rs"
-  (cd "$src/matrix/edge" && npm install --silent --no-audit --no-fund \
-    && npx esbuild index.js --bundle --format=esm --platform=neutral --conditions=workerd,worker \
-      '--external:cloudflare:*' '--external:node:*' --outfile=dist/index.js)
 }
 
 step_prepare() {
@@ -180,30 +196,24 @@ step_prepare() {
 }
 
 step_images() {
-  local bin="$target_dir/$triple/release" ctx
-  ctx=$(mktemp -d)
-  trap 'rm -rf "$ctx"' RETURN
-  cp "$ROOT/scripts/e2e-devhost/node/Dockerfile" "$bin/opngw-control" "$bin/opngw-gateway" "$bin/opngw-agent" "$ctx/"
-  for name in control gateway agent; do
-    say "image $registry/$name:local"
-    dk build -q --target "$name" -t "$registry/$name:local" "$ctx" >/dev/null
-  done
-  # workerd (ADR-0086): the agent's Dockerfile needs only itself and the NOTICE for this target.
-  say "image $registry/workerd:local"
-  local workerd
-  workerd=$(mktemp -d)
-  cp "$src/agent/Dockerfile" "$src/agent/NOTICE.workerd" "$workerd/"
-  dk build -q --target workerd -t "$registry/workerd:local" "$workerd" >/dev/null
-  rm -rf "$workerd"
-  say "test application and isolate bundle images"
-  dk build -q -t e2e/app:local "$ROOT/scripts/e2e-devhost/app" >/dev/null
-  dk build -q -t e2e/isolate:local "$ROOT/scripts/e2e-devhost/isolate" >/dev/null
-  if [[ $with_matrix == 1 ]]; then
-    say "matrix application images (ADR-0121)"
-    for app in "${matrix_apps[@]}"; do
-      dk build -q -t "e2e/matrix-$app:local" "$src/matrix/$app" >/dev/null
+  # Built on the host from what step build left there, one build at a time with other agents'.
+  say "images $registry/{control,gateway,agent,workerd}:local and the test applications (on $host)"
+  remote "flock -w 7200 /srv/build/.heavy.1.lock bash -c '
+    set -e; cd $remote_src
+    rm -rf ctx workerd && mkdir ctx workerd
+    cp e2e/node/Dockerfile $remote_bin/opngw-control $remote_bin/opngw-gateway $remote_bin/opngw-agent ctx/
+    for name in control gateway agent; do
+      docker build -q --target \$name -t $registry/\$name:local ctx >/dev/null
     done
-  fi
+    # workerd (ADR-0086): the agent Dockerfile needs only itself and the NOTICE for this target.
+    cp agent/Dockerfile agent/NOTICE.workerd workerd/
+    docker build -q --target workerd -t $registry/workerd:local workerd >/dev/null
+    docker build -q -t e2e/app:local e2e/app >/dev/null
+    docker build -q -t e2e/isolate:local e2e/isolate >/dev/null
+    if [ $with_matrix = 1 ]; then
+      for app in ${matrix_apps[*]}; do docker build -q -t e2e/matrix-\$app:local matrix/\$app >/dev/null; done
+    fi
+    rm -rf ctx workerd'"
 }
 
 step_up() {
@@ -214,6 +224,8 @@ step_up() {
     ./install.sh --non-interactive --configure-only --domain '$domain' \
     --no-console-letsencrypt --no-platform-letsencrypt --acme-staging \
     --registry '$registry' --tag local --sync-host '$address'" >&2
+  # Class hosts of sleeping environments stop soon, so step matrix sees them stop and start.
+  remote "printf 'OPNGW_CLASS_HOST_IDLE=%s\n' '${E2E_CLASS_HOST_IDLE:-10s}' >> '$dir/.env'"
   say "starting control, registry, storage, database, gateway, bindings, runner"
   compose up -d --no-deps control registry storage database gateway bindings runner >&2
   for _ in $(seq 1 60); do
@@ -320,6 +332,13 @@ step_matrix() {
   remote "docker ps --filter label=com.opngw.class-host --format '{{.Names}} {{.Status}}'" \
     | tee "$results/matrix-class-hosts.txt" >&2
   jq -e .ok "$results/matrix.json" >/dev/null || { compose logs --tail 120 runner bindings control >&2; exit 1; }
+  say "class hosts of a sleeping environment (ADR-0121 §2): idle stop, an alarm, a request"
+  driver matrix-sleep | tail -n 1 | tee "$results/matrix-sleep.json"
+  # Cold starts of class hosts as the runner logged them (created → classes registered).
+  compose logs --no-log-prefix runner 2>/dev/null | grep -E 'class host ready|class host of a sleeping|idle while its environment sleeps' \
+    | jq -c '{t: .timestamp, msg: .fields.message, workload: .fields.workload, reason: .fields.reason, cold_start_ms: .fields.cold_start_ms}' 2>/dev/null \
+    | tee "$results/matrix-class-host-starts.txt" | tail -n 8 >&2 || true
+  jq -e .ok "$results/matrix-sleep.json" >/dev/null || { compose logs --tail 120 runner bindings control >&2; exit 1; }
 }
 
 step_branches() {

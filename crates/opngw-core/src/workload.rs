@@ -104,8 +104,10 @@ pub struct Workload {
     /// compute the fingerprint with it appended.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub isolate: Option<crate::manifest::Isolate>,
-    /// An isolate of a sleeping environment (ADR-0086, warm isolate hosts): the runner keeps it
-    /// loaded but it gets no traffic. Only on isolates; not part of the fingerprint.
+    /// A workload of a sleeping environment, not part of the fingerprint: an isolate stays loaded
+    /// in its warm host but gets no traffic (ADR-0086, warm isolate hosts); a container that hosts
+    /// Durable Object classes runs no replicas, only its class host while that is needed (an
+    /// alarm, an object event; ADR-0121 §2).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub asleep: bool,
 }
@@ -267,8 +269,8 @@ impl Workload {
         }
         if let Some(isolate) = &self.isolate {
             check_isolate(self, isolate)?;
-        } else if self.asleep {
-            return Err("only an isolate sleeps loaded".into());
+        } else if self.asleep && self.kind == WorkloadKind::Release {
+            return Err("a release does not sleep".into());
         } else if self.publish && self.port.is_none_or(|p| p == 0) {
             return Err("a published workload needs a port".into());
         }
@@ -531,13 +533,25 @@ mod tests {
         }
     }
 
-    /// ADR-0086, warm isolate hosts: only isolates sleep loaded, and sleeping changes neither the
-    /// fingerprint nor the JSON of an awake workload.
+    /// ADR-0086, warm isolate hosts, and ADR-0121 §2, class hosts: isolates and containers
+    /// sleep (releases do not), and sleeping changes neither the fingerprint nor the JSON of an
+    /// awake workload.
     #[test]
-    fn only_isolates_sleep_and_sleeping_keeps_the_fingerprint() {
+    fn workloads_sleep_and_sleeping_keeps_the_fingerprint() {
         let mut container = web();
         container.asleep = true;
-        assert!(container.check().unwrap_err().contains("isolate"));
+        assert_eq!(container.check(), Ok(()));
+        assert_eq!(container.fingerprint(), web().fingerprint());
+        let release = Workload {
+            kind: WorkloadKind::Release,
+            publish: false,
+            port: None,
+            health: None,
+            replicas: 1,
+            asleep: true,
+            ..web()
+        };
+        assert_eq!(release.check(), Err("a release does not sleep".into()));
         let edge = Workload {
             port: None,
             replicas: 1,

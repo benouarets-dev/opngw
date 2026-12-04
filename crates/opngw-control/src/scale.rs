@@ -25,7 +25,9 @@ pub const START_LIMIT: time::Duration = time::Duration::minutes(5);
 
 /// The services of an environment while it is idle: everything but the participants, except
 /// that participating isolates stay, marked asleep, so their warm host keeps them loaded and a
-/// wake needs no new generation (ADR-0086, warm isolate hosts).
+/// wake needs no new generation (ADR-0086, warm isolate hosts), and participating containers
+/// that host Durable Object classes stay, marked asleep, so the runner runs none of their
+/// replicas but can start their class host for an alarm or an object event (ADR-0121 §2).
 #[must_use]
 pub fn while_idle(services: &[Workload], participants: &[String]) -> Vec<Workload> {
     services
@@ -33,7 +35,7 @@ pub fn while_idle(services: &[Workload], participants: &[String]) -> Vec<Workloa
         .filter_map(|w| {
             if !participants.contains(&w.component) {
                 Some(w.clone())
-            } else if w.isolate.is_some() {
+            } else if w.isolate.is_some() || crate::provision::hosts_classes(w) {
                 Some(Workload {
                     asleep: true,
                     ..w.clone()
@@ -524,6 +526,20 @@ mod tests {
         assert_eq!(kept.len(), 2);
         assert_eq!((kept[0].component.as_str(), kept[0].asleep), ("web", true));
         assert_eq!((kept[1].component.as_str(), kept[1].asleep), ("api", false));
+        // A container that hosts classes stays for its class host (ADR-0121 §2); one whose
+        // bindings only use the classes of others does not.
+        d.services[0].isolate = None;
+        d.services[0].env.insert(
+            "OPNGW_BINDINGS".into(),
+            r#"{"counters":{"kind":"durable_object","class_name":"Counter","component":"web","runtime":"container"}}"#.into(),
+        );
+        let kept = while_idle(&d.services, &["web".to_owned()]);
+        assert_eq!(kept.len(), 2);
+        assert_eq!((kept[0].component.as_str(), kept[0].asleep), ("web", true));
+        d.services[0].component = "worker".into();
+        let kept = while_idle(&d.services, &["worker".to_owned()]);
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].component, "api");
     }
 
     #[test]

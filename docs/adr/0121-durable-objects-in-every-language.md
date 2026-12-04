@@ -143,13 +143,35 @@ an application skip work a class host does not need).
   checked by shared contract tests.
 
 **Lifecycle (runner):** the class host runs while its component's workload is assigned to the
-runner (also while the environment sleeps, so alarms fire and held WebSockets reach their objects),
-and its generations **never overlap**: on a new fingerprint the old one is stopped (`SIGTERM`, at
-most 20 s, then killed) before the new one starts (ADR-0091 §1), and before workerd's object host
-of the environment starts, so a restore of ADR-0092 finds every host of the environment stopped;
-the first host that starts applies the restore, once. Stopping an idle class host while its
-environment sleeps (and starting it 5 s before an alarm, as for workerd's hosts) is left for later:
-it saves the component's memory, at the cost of a cold start of the language runtime.
+runner, and its generations **never overlap**: on a new fingerprint the old one is stopped
+(`SIGTERM`, at most 20 s, then killed) before the new one starts (ADR-0091 §1), and before
+workerd's object host of the environment starts, so a restore of ADR-0092 finds every host of the
+environment stopped; the first host that starts applies the restore, once.
+
+**While the environment sleeps** (ADR-0085), a participating component that hosts classes stays
+in the assignment marked `asleep` (as isolates do, ADR-0086; not part of the fingerprint): the
+runner runs none of its replicas, and its class host only while it is needed, as workerd's object
+hosts:
+
+- it keeps running for the runner's **class host idle time** (`OPNGW_CLASS_HOST_IDLE`, default
+  30 min, at least 10 s after it started) after its last activity: the environment fell asleep,
+  it started, or the proxy delivered an event to it; then the runner stops it (reported `asleep`,
+  with the language and classes it had registered);
+- it **starts again** 15 s before an alarm of its objects is due (the runner reads
+  `<uniqueKey>/metadata.sqlite`, §5, §8), and when the proxy has an event for one of its objects
+  (a call from a component that does not sleep, a held WebSocket's message): the proxy holds the
+  event (at most 30 s) and asks the runner over a datagram socket in their shared directory
+  (`object-wake.sock`, like the queue signal of ADR-0090), the runner passes at once and starts
+  it; events for a running class host of a sleeping environment tell the runner too (at most
+  every 5 s), so it is not stopped while used;
+- a request through the gateway wakes the environment as before (ADR-0085): the workload is
+  assigned awake, the replicas and, if it was stopped, the class host start side by side; the
+  proxy holds object events until the class host has registered its classes (the runner passes
+  at its fast pace meanwhile).
+
+The proxy's configuration lists a sleeping or starting class host without an address
+(`asleep` for the former), so it knows to wait. Runners before agent 0.1.6 never get a sleeping
+container: deployments with class hosts are refused on them (422).
 
 ### 3. Routing and the single-instance guarantee
 
@@ -320,8 +342,9 @@ keeps a timer per object from `x-opngw-alarm` and the host's alarm list, and del
 an event of the object's queue when it is due. A throwing `alarm()` is retried as workerd does
 (2 s, 4 s, 8 s, … at most 6 times, `retryCount` and `isRetry`); a delivered alarm is cleared by
 the SDK before `alarm()` runs, unless the handler sets a new one. The runner keeps a host up (or
-starts it 5 s early) for an alarm due within its idle time, reading `metadata.sqlite` for both
-kinds (ADR-0091 §6). An alarm due while no host ran fires when it comes up.
+starts it early: workerd's 5 s, a class host's 15 s, §2) for an alarm due within its idle time,
+reading `metadata.sqlite` for both kinds (ADR-0091 §6). An alarm due while no host ran fires
+when it comes up.
 
 ### 9. `blockConcurrencyWhile`
 

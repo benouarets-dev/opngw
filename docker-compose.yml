@@ -193,6 +193,10 @@ services:
       # How long a tenant's isolate host stays warm after all its isolates went to sleep
       # (ADR-0086, warm isolate hosts); they wake in milliseconds meanwhile.
       OPNGW_ISOLATE_HOST_IDLE: ${OPNGW_ISOLATE_HOST_IDLE:-30m}
+      # How long the class host of a container component with Durable Object classes keeps
+      # running while its environment sleeps (ADR-0121 §2); it starts again for the next event of
+      # its objects and shortly before an alarm (agent 0.1.6 on; older agents ignore it).
+      OPNGW_CLASS_HOST_IDLE: ${OPNGW_CLASS_HOST_IDLE:-30m}
       # Durable Objects (ADR-0091): the volume below by its Docker name; each environment's
       # object host mounts its <tenant>/<application>/<environment> directory.
       OPNGW_OBJECTS_VOLUME: opngw_objects
