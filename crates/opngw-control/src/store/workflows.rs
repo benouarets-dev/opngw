@@ -90,6 +90,32 @@ pub struct InstanceUpdate {
     pub error: Option<String>,
 }
 
+/// What a retry found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Retry {
+    /// Queued again; this many steps that failed for good were dropped.
+    Retried(u64),
+    /// Only an errored instance is retried.
+    NotErrored,
+    NotFound,
+}
+
+/// One entry of an instance's history (ADR-0087 addendum).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HistoryEntry {
+    pub seq: i64,
+    pub at: OffsetDateTime,
+    /// `created`, `call`, `step`, `sleeping`, `waiting`, `retrying`, `complete`, `errored`,
+    /// `terminated`, `paused`, `resumed`, `restarted`, `retried` or `event`.
+    pub kind: String,
+    pub step: Option<String>,
+    /// JSON.
+    pub detail: Option<String>,
+}
+
+/// Entries of an instance's history that are kept (the newest).
+pub const HISTORY_ENTRIES: i64 = 2000;
+
 /// Most steps of one instance.
 pub const MAX_STEPS: u32 = 1024;
 /// How long finished instances are kept.
@@ -112,6 +138,24 @@ pub trait WorkflowStore: Send + Sync + std::fmt::Debug {
     async fn resume_instance(&self, id: Uuid, now: OffsetDateTime) -> StoreResult<bool>;
     /// Starts an instance again from its first step with its params, unless a call holds it.
     async fn restart_instance(&self, id: Uuid, now: OffsetDateTime) -> StoreResult<Restart>;
+    /// Queues an errored instance again with its finished steps: the steps that failed for good
+    /// after its last finished step are dropped, so they run again with fresh attempts.
+    async fn retry_instance(&self, id: Uuid, now: OffsetDateTime) -> StoreResult<Retry>;
+    /// Appends to an instance's history.
+    async fn record_history(
+        &self,
+        instance: Uuid,
+        at: OffsetDateTime,
+        (kind, step): (&str, Option<&str>),
+        detail: Option<&serde_json::Value>,
+    ) -> StoreResult<()>;
+    /// An instance's history after entry `after`, oldest first.
+    async fn workflow_history(
+        &self,
+        instance: Uuid,
+        after: i64,
+        limit: i64,
+    ) -> StoreResult<Vec<HistoryEntry>>;
     /// Instances of an environment's workflow, newest first, optionally of one status.
     async fn workflow_instances(
         &self,
@@ -170,6 +214,47 @@ pub trait WorkflowStore: Send + Sync + std::fmt::Debug {
     ) -> StoreResult<Option<String>>;
     /// Removes instances that ended before `before`.
     async fn prune_workflows(&self, before: OffsetDateTime) -> StoreResult<u64>;
+}
+
+/// Appends an entry to an instance's history and drops the oldest beyond [`HISTORY_ENTRIES`].
+async fn append(
+    conn: &mut sqlx::SqliteConnection,
+    instance: Uuid,
+    at: OffsetDateTime,
+    (kind, step): (&str, Option<&str>),
+    detail: Option<String>,
+) -> StoreResult<()> {
+    sqlx::query(
+        "INSERT INTO workflow_history (instance_id, seq, at, type, step, detail) \
+         SELECT ?1, COALESCE(MAX(seq), 0) + 1, ?2, ?3, ?4, ?5 FROM workflow_history \
+         WHERE instance_id = ?1",
+    )
+    .bind(instance.to_string())
+    .bind(clock::format(at))
+    .bind(kind)
+    .bind(step)
+    .bind(detail)
+    .execute(&mut *conn)
+    .await?;
+    sqlx::query(
+        "DELETE FROM workflow_history WHERE instance_id = ?1 AND seq <= \
+         (SELECT MAX(seq) FROM workflow_history WHERE instance_id = ?1) - ?2",
+    )
+    .bind(instance.to_string())
+    .bind(HISTORY_ENTRIES)
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
+}
+
+/// JSON of the fields of `detail` that are set; `None` without any.
+fn detail(fields: &[(&str, serde_json::Value)]) -> Option<String> {
+    let map: serde_json::Map<String, serde_json::Value> = fields
+        .iter()
+        .filter(|(_, v)| !v.is_null())
+        .map(|(k, v)| ((*k).to_owned(), v.clone()))
+        .collect();
+    (!map.is_empty()).then(|| serde_json::Value::Object(map).to_string())
 }
 
 #[derive(sqlx::FromRow)]
@@ -282,7 +367,15 @@ impl WorkflowStore for SqliteStore {
         .execute(&self.pool)
         .await
         .map_err(map_conflict)?;
-        Ok(())
+        let by = serde_json::json!(i.created_by);
+        append(
+            &mut *self.pool.acquire().await?,
+            i.id,
+            i.created_at,
+            ("created", None),
+            detail(&[("by", by)]),
+        )
+        .await
     }
 
     async fn workflow_instance_named(
@@ -311,7 +404,12 @@ impl WorkflowStore for SqliteStore {
         .bind(id.to_string())
         .execute(&self.pool)
         .await?;
-        Ok(done.rows_affected() == 1)
+        let changed = done.rows_affected() == 1;
+        if changed {
+            let mut conn = self.pool.acquire().await?;
+            append(&mut conn, id, now, ("paused", None), None).await?;
+        }
+        Ok(changed)
     }
 
     async fn resume_instance(&self, id: Uuid, now: OffsetDateTime) -> StoreResult<bool> {
@@ -323,11 +421,16 @@ impl WorkflowStore for SqliteStore {
         .bind(id.to_string())
         .execute(&self.pool)
         .await?;
-        Ok(done.rows_affected() == 1)
+        let changed = done.rows_affected() == 1;
+        if changed {
+            let mut conn = self.pool.acquire().await?;
+            append(&mut conn, id, now, ("resumed", None), None).await?;
+        }
+        Ok(changed)
     }
 
-    async fn restart_instance(&self, id: Uuid, now: OffsetDateTime) -> StoreResult<Restart> {
-        let now = clock::format(now);
+    async fn restart_instance(&self, id: Uuid, at: OffsetDateTime) -> StoreResult<Restart> {
+        let now = clock::format(at);
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let lease: Option<(Option<String>,)> =
             sqlx::query_as("SELECT lease_until FROM workflow_instances WHERE id = ?")
@@ -357,8 +460,99 @@ impl WorkflowStore for SqliteStore {
         .bind(id.to_string())
         .execute(&mut *tx)
         .await?;
+        append(&mut tx, id, at, ("restarted", None), None).await?;
         tx.commit().await?;
         Ok(Restart::Restarted)
+    }
+
+    async fn retry_instance(&self, id: Uuid, at: OffsetDateTime) -> StoreResult<Retry> {
+        let now = clock::format(at);
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let status: Option<String> =
+            sqlx::query_scalar("SELECT status FROM workflow_instances WHERE id = ?")
+                .bind(id.to_string())
+                .fetch_optional(&mut *tx)
+                .await?;
+        match status.as_deref() {
+            None => return Ok(Retry::NotFound),
+            Some("errored") => {}
+            Some(_) => return Ok(Retry::NotErrored),
+        }
+        let dropped = sqlx::query(
+            "DELETE FROM workflow_steps WHERE instance_id = ?1 AND status = 'failed' \
+             AND error IS NOT NULL AND seq > COALESCE((SELECT MAX(seq) FROM workflow_steps \
+             WHERE instance_id = ?1 AND status = 'complete'), 0)",
+        )
+        .bind(id.to_string())
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        sqlx::query(
+            "UPDATE workflow_instances SET status = 'queued', output = NULL, error = NULL, \
+             attempt = 0, next_at = ?1, wait_step = NULL, wait_event = NULL, lease_until = NULL, \
+             paused_at = NULL, finished_at = NULL, updated_at = ?1 WHERE id = ?2",
+        )
+        .bind(&now)
+        .bind(id.to_string())
+        .execute(&mut *tx)
+        .await?;
+        let dropped_json = serde_json::json!(dropped);
+        append(
+            &mut tx,
+            id,
+            at,
+            ("retried", None),
+            detail(&[("dropped_steps", dropped_json)]),
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(Retry::Retried(dropped))
+    }
+
+    async fn record_history(
+        &self,
+        instance: Uuid,
+        at: OffsetDateTime,
+        entry: (&str, Option<&str>),
+        detail: Option<&serde_json::Value>,
+    ) -> StoreResult<()> {
+        let mut conn = self.pool.acquire().await?;
+        append(
+            &mut conn,
+            instance,
+            at,
+            entry,
+            detail.map(ToString::to_string),
+        )
+        .await
+    }
+
+    async fn workflow_history(
+        &self,
+        instance: Uuid,
+        after: i64,
+        limit: i64,
+    ) -> StoreResult<Vec<HistoryEntry>> {
+        let rows: Vec<(i64, String, String, Option<String>, Option<String>)> = sqlx::query_as(
+            "SELECT seq, at, type, step, detail FROM workflow_history \
+             WHERE instance_id = ? AND seq > ? ORDER BY seq LIMIT ?",
+        )
+        .bind(instance.to_string())
+        .bind(after)
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.into_iter()
+            .map(|(seq, at, kind, step, detail)| {
+                Ok(HistoryEntry {
+                    seq,
+                    at: ts(&at)?,
+                    kind,
+                    step,
+                    detail,
+                })
+            })
+            .collect()
     }
 
     async fn workflow_instance(&self, id: Uuid) -> StoreResult<Option<WorkflowInstance>> {
@@ -522,6 +716,19 @@ impl WorkflowStore for SqliteStore {
         .bind(step.finished_at.map(clock::format))
         .execute(&mut *tx)
         .await?;
+        let fields = [
+            ("status", serde_json::json!(step.status)),
+            ("attempts", serde_json::json!(step.attempts)),
+            ("error", serde_json::json!(step.error)),
+        ];
+        append(
+            &mut tx,
+            instance,
+            step.finished_at.unwrap_or(step.started_at),
+            ("step", Some(&step.name)),
+            detail(&fields),
+        )
+        .await?;
         tx.commit().await?;
         Ok(())
     }
@@ -533,7 +740,7 @@ impl WorkflowStore for SqliteStore {
         now: OffsetDateTime,
     ) -> StoreResult<()> {
         let finished = matches!(u.status.as_str(), "complete" | "errored" | "terminated");
-        sqlx::query(
+        let done = sqlx::query(
             "UPDATE workflow_instances SET status = ?, next_at = ?, attempt = ?, wait_step = ?, \
              wait_event = ?, output = COALESCE(?, output), error = ?, lease_until = NULL, \
              updated_at = ?, finished_at = CASE WHEN ? THEN ? ELSE finished_at END \
@@ -552,6 +759,27 @@ impl WorkflowStore for SqliteStore {
         .bind(id.to_string())
         .execute(&self.pool)
         .await?;
+        // A step finished in the call is in the history already; `queued` only means "go on".
+        if done.rows_affected() == 1 && u.status != "queued" {
+            let fields = [
+                ("next_at", serde_json::json!(u.next_at.map(clock::format))),
+                ("event", serde_json::json!(u.wait_event)),
+                (
+                    "attempt",
+                    serde_json::json!((u.attempt > 0).then_some(u.attempt)),
+                ),
+                ("error", serde_json::json!(u.error)),
+            ];
+            let mut conn = self.pool.acquire().await?;
+            append(
+                &mut conn,
+                id,
+                now,
+                (&u.status, u.wait_step.as_deref()),
+                detail(&fields),
+            )
+            .await?;
+        }
         Ok(())
     }
 
@@ -565,7 +793,12 @@ impl WorkflowStore for SqliteStore {
         .bind(id.to_string())
         .execute(&self.pool)
         .await?;
-        Ok(done.rows_affected() == 1)
+        let changed = done.rows_affected() == 1;
+        if changed {
+            let mut conn = self.pool.acquire().await?;
+            append(&mut conn, id, now, ("terminated", None), None).await?;
+        }
+        Ok(changed)
     }
 
     async fn add_event(
@@ -597,6 +830,8 @@ impl WorkflowStore for SqliteStore {
         .bind(kind)
         .execute(&mut *tx)
         .await?;
+        let fields = [("type", serde_json::json!(kind))];
+        append(&mut tx, instance, now, ("event", None), detail(&fields)).await?;
         tx.commit().await?;
         Ok(id)
     }

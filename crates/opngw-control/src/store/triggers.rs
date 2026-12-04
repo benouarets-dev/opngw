@@ -71,6 +71,11 @@ pub trait TriggerStore: Send + Sync + std::fmt::Debug {
         offset: i64,
         limit: i64,
     ) -> StoreResult<(Vec<CronRun>, i64)>;
+    /// The newest fire of every trigger of an environment.
+    async fn last_cron_runs(
+        &self,
+        (application, environment): (Uuid, &str),
+    ) -> StoreResult<Vec<CronRun>>;
 
     /// Makes `components` of an environment the ones that run only on demand (their workloads
     /// leave the runner's assignment while they have none); others of the environment are
@@ -116,6 +121,36 @@ pub trait TriggerStore: Send + Sync + std::fmt::Debug {
         (application, environment): (Uuid, &str),
         reason: &str,
     ) -> StoreResult<()>;
+}
+
+fn run_of(
+    (
+        environment,
+        component,
+        cron,
+        scheduled_at,
+        status,
+        started_at,
+        finished_at,
+        duration_ms,
+        http_status,
+        error,
+        instance,
+    ): RunRow,
+) -> StoreResult<CronRun> {
+    Ok(CronRun {
+        environment,
+        component,
+        cron,
+        scheduled_at: ts(&scheduled_at)?,
+        status,
+        started_at: ts(&started_at)?,
+        finished_at: finished_at.as_deref().map(ts).transpose()?,
+        duration_ms: duration_ms.and_then(|d| u64::try_from(d).ok()),
+        http_status: http_status.and_then(|s| u16::try_from(s).ok()),
+        error,
+        instance: instance.as_deref().map(uuid).transpose()?,
+    })
 }
 
 type RunRow = (
@@ -220,39 +255,26 @@ impl TriggerStore for SqliteStore {
         .bind(offset)
         .fetch_all(&self.pool)
         .await?;
-        let runs = rows
-            .into_iter()
-            .map(
-                |(
-                    environment,
-                    component,
-                    cron,
-                    scheduled_at,
-                    status,
-                    started_at,
-                    finished_at,
-                    duration_ms,
-                    http_status,
-                    error,
-                    instance,
-                )| {
-                    Ok(CronRun {
-                        environment,
-                        component,
-                        cron,
-                        scheduled_at: ts(&scheduled_at)?,
-                        status,
-                        started_at: ts(&started_at)?,
-                        finished_at: finished_at.as_deref().map(ts).transpose()?,
-                        duration_ms: duration_ms.and_then(|d| u64::try_from(d).ok()),
-                        http_status: http_status.and_then(|s| u16::try_from(s).ok()),
-                        error,
-                        instance: instance.as_deref().map(uuid).transpose()?,
-                    })
-                },
-            )
-            .collect::<StoreResult<_>>()?;
+        let runs = rows.into_iter().map(run_of).collect::<StoreResult<_>>()?;
         Ok((runs, total))
+    }
+
+    async fn last_cron_runs(
+        &self,
+        (application, environment): (Uuid, &str),
+    ) -> StoreResult<Vec<CronRun>> {
+        let rows: Vec<RunRow> = sqlx::query_as(
+            "SELECT environment, component, cron, scheduled_at, status, started_at, finished_at, \
+             duration_ms, http_status, error, instance_id FROM cron_runs AS c \
+             WHERE application_id = ?1 AND environment = ?2 AND scheduled_at = \
+             (SELECT MAX(scheduled_at) FROM cron_runs WHERE application_id = ?1 \
+             AND environment = ?2 AND component = c.component AND cron = c.cron)",
+        )
+        .bind(application.to_string())
+        .bind(environment)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.into_iter().map(run_of).collect()
     }
 
     async fn set_on_demand(

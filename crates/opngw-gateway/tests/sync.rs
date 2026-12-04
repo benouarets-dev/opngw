@@ -10474,7 +10474,7 @@ async fn workflows_run_on_demand_through_the_runner() {
 
     let base = format!("/api/tenants/{}/applications", control.tenant);
     let manifest = format!(
-        "version: 1\nname: shop\ncomponents:\n  checkout:\n    kind: workflow\n    image: ghcr.io/acme/checkout@sha256:{}\n    port: 8080\n    workflow: {{ api: true, retries: 1 }}\n",
+        "version: 1\nname: shop\ncomponents:\n  checkout:\n    kind: workflow\n    image: ghcr.io/acme/checkout@sha256:{}\n    port: 8080\n    workflow: {{ api: true, retries: 1 }}\n    triggers:\n      cron: ['0 0 29 2 *']\n",
         "d".repeat(64)
     );
     let (status, created) = call(
@@ -10654,6 +10654,179 @@ async fn workflows_run_on_demand_through_the_runner() {
     )
     .await;
     assert_eq!(page["total"], 1);
+
+    // Its history, a page at a time (ADR-0087 addendum).
+    let history = format!("{workflows}/{instance_id}/history");
+    let (_, first_page) = call(
+        app,
+        session,
+        "GET",
+        &format!("{history}?limit=5&api-version=1"),
+        None,
+    )
+    .await;
+    let cursor = first_page["cursor"].as_str().unwrap().to_owned();
+    let (_, rest) = call(
+        app,
+        session,
+        "GET",
+        &format!("{history}?cursor={cursor}&api-version=1"),
+        None,
+    )
+    .await;
+    assert_eq!(rest["cursor"], Value::Null);
+    let entries: Vec<Value> = first_page["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .chain(rest["events"].as_array().unwrap())
+        .cloned()
+        .collect();
+    let kinds: Vec<String> = entries
+        .iter()
+        .map(|e| {
+            format!(
+                "{}{}",
+                e["type"].as_str().unwrap(),
+                e["step"]
+                    .as_str()
+                    .map_or_else(String::new, |s| format!(":{s}"))
+            )
+        })
+        .collect();
+    assert_eq!(
+        kinds,
+        [
+            "created",
+            "call",
+            "step:reserve",
+            "step:pay",
+            "retrying",
+            "call",
+            "step:pay",
+            "step:approval",
+            "waiting:approval",
+            "event",
+            "step:approval",
+            "call",
+            "complete"
+        ],
+        "{entries:?}"
+    );
+    assert_eq!(entries[1]["detail"]["http_status"], 200);
+    assert_eq!(
+        entries[3]["detail"],
+        json!({ "status": "failed", "attempts": 1 })
+    );
+    assert_eq!(entries[9]["detail"]["type"], "approved");
+    // Only an errored instance is retried.
+    let (status, refused) = call(
+        app,
+        session,
+        "POST",
+        &format!("{workflows}/{instance_id}/retry?api-version=1"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+    assert_eq!(refused["error"], "not_errored");
+
+    // A step that fails for good and the workflow fails: a retry keeps the finished step and runs
+    // the failed one again with fresh attempts.
+    let (_, second) = call(
+        app,
+        session,
+        "POST",
+        &format!("{workflows}?api-version=1"),
+        Some(json!({ "params": { "order": 8 } })),
+    )
+    .await;
+    let second_id = second["id"].as_str().unwrap().to_owned();
+    let (call_id, _) = next_call().await;
+    answer(
+        call_id,
+        json!({
+            "steps": [{ "name": "reserve", "output": { "id": 2 } }],
+            "next": { "kind": "retry", "name": "pay", "error": "card declined",
+                      "retries": { "limit": 0 } }
+        }),
+    )
+    .await;
+    let (call_id, body) = next_call().await;
+    assert_eq!(body["steps"]["pay"]["error"], "card declined");
+    answer(
+        call_id,
+        json!({ "next": { "kind": "fail", "error": "card declined" } }),
+    )
+    .await;
+    let second_url = format!("{workflows}/{second_id}?api-version=1");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let (_, read) = call(app, session, "GET", &second_url, None).await;
+        if read["status"] == "errored" {
+            break;
+        }
+        assert!(Instant::now() < deadline, "{read}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let (status, retried) = call(
+        app,
+        session,
+        "POST",
+        &format!("{workflows}/{second_id}/retry?api-version=1"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{retried}");
+    assert_eq!(retried["error"], Value::Null);
+    let (call_id, body) = next_call().await;
+    assert_eq!(body["instance"]["params"]["order"], 8);
+    assert_eq!(
+        body["steps"],
+        json!({ "reserve": { "output": { "id": 2 } } })
+    );
+    answer(call_id, json!({ "next": { "kind": "complete" } })).await;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let (_, read) = call(app, session, "GET", &second_url, None).await;
+        if read["status"] == "complete" {
+            break;
+        }
+        assert!(Instant::now() < deadline, "{read}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let (_, second_history) = call(
+        app,
+        session,
+        "GET",
+        &format!("{workflows}/{second_id}/history?api-version=1"),
+        None,
+    )
+    .await;
+    let retried_entry = second_history["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["type"] == "retried")
+        .cloned()
+        .unwrap();
+    assert_eq!(retried_entry["detail"]["dropped_steps"], 1);
+
+    // The environment's cron triggers with their next fire.
+    let (status, cron) = call(
+        app,
+        session,
+        "GET",
+        &format!("{base}/{id}/environments/production/cron?api-version=1"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{cron}");
+    assert_eq!(
+        cron["triggers"],
+        json!([{ "component": "checkout", "cron": "0 0 29 2 *", "workflow": true,
+                 "next_at": "2028-02-29T00:00:00.000Z", "last_run": null }])
+    );
 
     // Once its demand has passed (moved back instead of waiting out the linger), the workflow
     // leaves the runner again.

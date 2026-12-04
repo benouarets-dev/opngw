@@ -529,7 +529,7 @@ async fn require_api_version(request: Request, next: Next) -> Response {
         environments::logs_stream, environments::deployment_events, environments::metrics,
         workflows::create, workflows::instances, workflows::instance, workflows::event,
         workflows::terminate, workflows::pause, workflows::resume, workflows::restart,
-        workflows::triggers,
+        workflows::retry, workflows::history, workflows::cron_triggers, workflows::triggers,
         queues::namespaces, queues::keys, queues::value, queues::put_value, queues::delete_value,
         queues::queues, queues::queue, queues::deliveries, queues::messages, queues::send,
         queues::purge, queues::redrive,

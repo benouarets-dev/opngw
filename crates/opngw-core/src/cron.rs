@@ -16,6 +16,9 @@ pub struct Schedule {
 }
 
 const RANGES: [(u32, u32); 5] = [(0, 59), (0, 23), (1, 31), (1, 12), (0, 7)];
+/// How far [`Schedule::next`] looks ahead: eight years, so that a 29th of February on a given
+/// weekday is found.
+pub const NEXT_DAYS: i64 = 8 * 366;
 
 /// The bits a field selects, and whether it is `*`.
 fn field(text: &str, (min, max): (u32, u32)) -> Option<(u64, bool)> {
@@ -80,9 +83,11 @@ impl Schedule {
     #[must_use]
     pub fn matches(&self, unix_seconds: i64) -> bool {
         let minutes = unix_seconds.div_euclid(60);
-        let days = minutes.div_euclid(1440);
-        let minute = minutes.rem_euclid(60);
-        let hour = minutes.rem_euclid(1440) / 60;
+        self.fires_on(minutes.div_euclid(1440)) && self.fires_at(minutes.rem_euclid(1440))
+    }
+
+    /// Whether the schedule fires on the day `days` after 1970-01-01.
+    fn fires_on(&self, days: i64) -> bool {
         // 1970-01-01 was a Thursday.
         let weekday = (days + 4).rem_euclid(7);
         let (_, month, day) = civil(days);
@@ -94,10 +99,32 @@ impl Schedule {
             (false, true) => day_ok,
             (false, false) => day_ok || weekday_ok,
         };
-        self.minutes & (1 << minute) != 0
-            && self.hours & (1 << hour) != 0
-            && self.months & (1 << month) != 0
-            && date_ok
+        self.months & (1 << month) != 0 && date_ok
+    }
+
+    /// Whether the schedule fires in minute `minute` (0–1439) of a day it fires on.
+    fn fires_at(&self, minute: i64) -> bool {
+        self.minutes & (1 << minute.rem_euclid(60)) != 0 && self.hours & (1 << (minute / 60)) != 0
+    }
+
+    /// The first minute (as unix seconds, a multiple of 60) after `after` in which the schedule
+    /// fires, looking at most [`NEXT_DAYS`] ahead; `None` when it never fires (`0 0 30 2 *`).
+    #[must_use]
+    pub fn next(&self, after: i64) -> Option<i64> {
+        let first = after.div_euclid(60) + 1;
+        let first_day = first.div_euclid(1440);
+        (first_day..first_day + NEXT_DAYS)
+            .filter(|day| self.fires_on(*day))
+            .find_map(|day| {
+                let start = if day == first_day {
+                    first.rem_euclid(1440)
+                } else {
+                    0
+                };
+                (start..1440)
+                    .find(|minute| self.fires_at(*minute))
+                    .map(|minute| (day * 1440 + minute) * 60)
+            })
     }
 
     /// The newest minute (as unix seconds, a multiple of 60) in `(after, until]` in which the
@@ -139,6 +166,36 @@ fn civil(days: i64) -> (i64, u32, u32) {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn next_fires_are_found_ahead() {
+        let next = |expression: &str, after: i64| Schedule::parse(expression).unwrap().next(after);
+        let quarter = Schedule::parse("*/15 * * * *").unwrap();
+        assert_eq!(
+            quarter.next(at(2026, 12, 4, 10, 7) + 30),
+            Some(at(2026, 12, 4, 10, 15))
+        );
+        // Strictly after: a fire in the minute itself is not the next one.
+        assert_eq!(
+            quarter.next(at(2026, 12, 4, 10, 15)),
+            Some(at(2026, 12, 4, 10, 30))
+        );
+        assert_eq!(
+            next("0 3 * * *", at(2026, 12, 4, 3, 0) + 1),
+            Some(at(2026, 12, 5, 3, 0))
+        );
+        assert_eq!(
+            next("0 0 29 2 *", at(2026, 12, 4, 0, 0)),
+            Some(at(2028, 2, 29, 0, 0))
+        );
+        // 2026-12-07 is a Monday.
+        assert_eq!(
+            next("30 9 * * 1", at(2026, 12, 4, 0, 0)),
+            Some(at(2026, 12, 7, 9, 30))
+        );
+        assert_eq!(next("0 0 30 2 *", at(2026, 12, 4, 0, 0)), None);
+    }
+
     use super::*;
 
     /// Unix seconds of a UTC time.

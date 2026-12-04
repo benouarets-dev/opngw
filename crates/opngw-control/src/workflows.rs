@@ -436,6 +436,17 @@ async fn run(
     )
     .await;
     let now = crate::clock::now();
+    let call = serde_json::json!({
+        "duration_ms": answer.duration_ms,
+        "http_status": answer.status,
+        "error": answer.problem(),
+    });
+    if let Err(e) = store
+        .record_history(instance.id, now, ("call", None), Some(&call))
+        .await
+    {
+        tracing::warn!(error = %e, "cannot record a workflow call");
+    }
     let reply = if answer.ok() {
         serde_json::from_slice::<Reply>(&answer.body).map_err(|e| format!("invalid answer: {e}"))
     } else {

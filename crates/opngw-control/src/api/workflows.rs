@@ -37,6 +37,15 @@ pub(super) fn routes() -> Router<AppStateRef> {
             &format!("{base}/instances/{{instance}}/restart"),
             post(restart),
         )
+        .route(&format!("{base}/instances/{{instance}}/retry"), post(retry))
+        .route(
+            &format!("{base}/instances/{{instance}}/history"),
+            get(history),
+        )
+        .route(
+            "/tenants/{tenant}/applications/{id}/environments/{environment}/cron",
+            get(cron_triggers),
+        )
         .route(
             "/tenants/{tenant}/applications/{id}/triggers",
             get(triggers),
@@ -154,6 +163,63 @@ pub struct CronRunView {
     pub error: Option<String>,
     /// The workflow instance a fire of a workflow started.
     pub instance: Option<Uuid>,
+}
+
+/// An entry of an instance's history.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct HistoryView {
+    /// Its position (ascending).
+    pub seq: i64,
+    pub at: String,
+    /// `created`, `call`, `step`, `sleeping`, `waiting`, `retrying`, `complete`, `errored`,
+    /// `terminated`, `paused`, `resumed`, `restarted`, `retried` or `event`.
+    #[serde(rename = "type")]
+    pub kind: String,
+    /// The step it concerns.
+    pub step: Option<String>,
+    /// What else is known, by type: a call's `duration_ms`, `http_status` and `error`; a step's
+    /// `status`, `attempts` and `error`; `next_at`, `event`, `attempt` and `error` of a state; an
+    /// event's `type`; `by` of `created`; `dropped_steps` of `retried`.
+    #[schema(value_type = Option<Object>)]
+    pub detail: Option<serde_json::Value>,
+}
+
+/// A page of an instance's history, oldest first.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct HistoryPage {
+    pub events: Vec<HistoryView>,
+    /// The next page's cursor; `null` on the last page.
+    pub cursor: Option<String>,
+}
+
+/// A page at a time.
+#[derive(Debug, Deserialize, IntoParams, Default)]
+#[serde(default)]
+#[into_params(parameter_in = Query)]
+pub struct HistoryQuery {
+    /// 1–500, default 100.
+    pub limit: Option<i64>,
+    /// The `cursor` of the previous page.
+    pub cursor: Option<String>,
+}
+
+/// A cron trigger of an environment's live version.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct CronTriggerView {
+    pub component: String,
+    pub cron: String,
+    /// Whether the component is a workflow (a fire starts an instance).
+    pub workflow: bool,
+    /// The next minute it fires (UTC); `null` when the expression never fires.
+    pub next_at: Option<String>,
+    /// Its newest fire.
+    pub last_run: Option<CronRunView>,
+}
+
+/// The cron triggers of an environment's live version.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct CronTriggerList {
+    pub triggers: Vec<CronTriggerView>,
 }
 
 /// A page of cron fires.
@@ -479,6 +545,8 @@ pub(crate) enum Action {
     Pause,
     Resume,
     Restart,
+    /// Runs an errored instance again from where it failed (ADR-0087 addendum).
+    Retry,
 }
 
 impl Action {
@@ -487,6 +555,7 @@ impl Action {
             Self::Pause => "application.workflow.pause",
             Self::Resume => "application.workflow.resume",
             Self::Restart => "application.workflow.restart",
+            Self::Retry => "application.workflow.retry",
         }
     }
 }
@@ -503,7 +572,7 @@ pub(crate) async fn act(
     action: Action,
 ) -> ApiResult<bool> {
     let now = crate::clock::now();
-    if action != Action::Restart && found.finished() {
+    if matches!(action, Action::Pause | Action::Resume) && found.finished() {
         return Err(ApiError::new(
             StatusCode::CONFLICT,
             "instance_finished",
@@ -523,6 +592,17 @@ pub(crate) async fn act(
                 ));
             }
             crate::store::WorkflowRestart::NotFound => return Err(ApiError::not_found()),
+        },
+        Action::Retry => match state.runners.retry_instance(found.id, now).await? {
+            crate::store::WorkflowRetry::Retried(_) => true,
+            crate::store::WorkflowRetry::NotErrored => {
+                return Err(ApiError::new(
+                    StatusCode::CONFLICT,
+                    "not_errored",
+                    "only an errored instance is retried; restart starts any instance over",
+                ));
+            }
+            crate::store::WorkflowRetry::NotFound => return Err(ApiError::not_found()),
         },
     };
     if changed && action != Action::Pause {
@@ -612,6 +692,150 @@ pub async fn restart(
     steer(&state, &authed, path, Action::Restart).await
 }
 
+/// Runs an errored instance again from where it failed: its finished steps are kept, the steps
+/// that failed for good after the last finished one run again with fresh attempts (ADR-0087
+/// addendum). `409 not_errored` for any other status.
+#[utoipa::path(post,
+    path = "/api/v1/tenants/{tenant}/applications/{id}/environments/{environment}/workflows/{workflow}/instances/{instance}/retry",
+    tag = "applications",
+    params(("tenant" = Uuid, Path), ("id" = Uuid, Path), ("environment" = String, Path),
+        ("workflow" = String, Path), ("instance" = String, Path)),
+    responses((status = 200, body = InstanceView)))]
+pub async fn retry(
+    State(state): State<AppStateRef>,
+    authed: Authed,
+    Path(path): Path<(Uuid, Uuid, String, String, String)>,
+) -> ApiResult<Json<InstanceView>> {
+    steer(&state, &authed, path, Action::Retry).await
+}
+
+/// What happened to an instance, oldest first, a page at a time (the newest 2000 entries are
+/// kept).
+#[utoipa::path(get,
+    path = "/api/v1/tenants/{tenant}/applications/{id}/environments/{environment}/workflows/{workflow}/instances/{instance}/history",
+    tag = "applications",
+    params(("tenant" = Uuid, Path), ("id" = Uuid, Path), ("environment" = String, Path),
+        ("workflow" = String, Path), ("instance" = String, Path), HistoryQuery),
+    responses((status = 200, body = HistoryPage)))]
+pub async fn history(
+    State(state): State<AppStateRef>,
+    authed: Authed,
+    Path((tenant, id, environment, workflow, instance)): Path<(Uuid, Uuid, String, String, String)>,
+    Query(query): Query<HistoryQuery>,
+) -> ApiResult<Json<HistoryPage>> {
+    use base64::Engine as _;
+    tenant_scope(&state, &authed, tenant).await?;
+    state
+        .applications
+        .application(tenant, id)
+        .await?
+        .ok_or_else(ApiError::not_found)?;
+    let found = instance_of(&state, (id, &environment, &workflow, &instance)).await?;
+    let limit = query.limit.unwrap_or(100);
+    if !(1..=500).contains(&limit) {
+        return Err(ApiError::bad_request("limit is 1 to 500"));
+    }
+    let engine = base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    let after = match query.cursor.as_deref().filter(|c| !c.is_empty()) {
+        None => 0,
+        Some(cursor) => engine
+            .decode(cursor)
+            .ok()
+            .and_then(|b| String::from_utf8(b).ok())
+            .and_then(|t| t.parse::<i64>().ok())
+            .ok_or_else(|| ApiError::bad_request("not a cursor of this list"))?,
+    };
+    let mut entries = state
+        .runners
+        .workflow_history(found.id, after, limit + 1)
+        .await?;
+    let more = entries.len() > usize::try_from(limit).unwrap_or(usize::MAX);
+    entries.truncate(usize::try_from(limit).unwrap_or(usize::MAX));
+    let cursor = more
+        .then(|| entries.last().map(|e| engine.encode(e.seq.to_string())))
+        .flatten();
+    Ok(Json(HistoryPage {
+        events: entries
+            .into_iter()
+            .map(|e| HistoryView {
+                seq: e.seq,
+                at: crate::clock::format(e.at),
+                kind: e.kind,
+                step: e.step,
+                detail: e.detail.and_then(|d| serde_json::from_str(&d).ok()),
+            })
+            .collect(),
+        cursor,
+    }))
+}
+
+fn run_view(r: crate::store::CronRun) -> CronRunView {
+    let format = crate::clock::format;
+    CronRunView {
+        environment: r.environment,
+        component: r.component,
+        cron: r.cron,
+        scheduled_at: format(r.scheduled_at),
+        status: r.status,
+        started_at: format(r.started_at),
+        finished_at: r.finished_at.map(format),
+        duration_ms: r.duration_ms,
+        http_status: r.http_status,
+        error: r.error,
+        instance: r.instance,
+    }
+}
+
+/// The cron triggers of an environment's live version, with the next time each fires and its
+/// newest fire.
+#[utoipa::path(get,
+    path = "/api/v1/tenants/{tenant}/applications/{id}/environments/{environment}/cron",
+    tag = "applications",
+    params(("tenant" = Uuid, Path), ("id" = Uuid, Path), ("environment" = String, Path)),
+    responses((status = 200, body = CronTriggerList)))]
+pub async fn cron_triggers(
+    State(state): State<AppStateRef>,
+    authed: Authed,
+    Path((tenant, id, environment)): Path<(Uuid, Uuid, String)>,
+) -> ApiResult<Json<CronTriggerList>> {
+    tenant_scope(&state, &authed, tenant).await?;
+    state
+        .applications
+        .application(tenant, id)
+        .await?
+        .ok_or_else(ApiError::not_found)?;
+    let d = state
+        .hosting
+        .live_app_deployment(id, &environment)
+        .await?
+        .ok_or_else(ApiError::not_found)?;
+    let manifest = opngw_core::manifest::parse(&d.manifest)
+        .map_err(|_| ApiError::bad_request("the deployed manifest is not valid for this opngw"))?;
+    let mut last = state.runners.last_cron_runs((id, &environment)).await?;
+    let now = crate::clock::now().unix_timestamp();
+    let mut triggers = Vec::new();
+    for component in &manifest.components {
+        for cron in &component.cron {
+            let next_at = opngw_core::cron::Schedule::parse(cron)
+                .and_then(|s| s.next(now))
+                .and_then(|at| time::OffsetDateTime::from_unix_timestamp(at).ok())
+                .map(crate::clock::format);
+            let last_run = last
+                .iter()
+                .position(|r| r.component == component.name && r.cron == *cron)
+                .map(|i| run_view(last.swap_remove(i)));
+            triggers.push(CronTriggerView {
+                component: component.name.clone(),
+                cron: cron.clone(),
+                workflow: component.kind == ComponentKind::Workflow,
+                next_at,
+                last_run,
+            });
+        }
+    }
+    Ok(Json(CronTriggerList { triggers }))
+}
+
 /// Fires of the application's cron triggers, newest first (the 100 newest per trigger are
 /// kept).
 #[utoipa::path(get, path = "/api/v1/tenants/{tenant}/applications/{id}/triggers",
@@ -637,24 +861,8 @@ pub async fn triggers(
             query.limit.unwrap_or(50).clamp(1, 200),
         )
         .await?;
-    let format = crate::clock::format;
     Ok(Json(CronRunPage {
-        runs: runs
-            .into_iter()
-            .map(|r| CronRunView {
-                environment: r.environment,
-                component: r.component,
-                cron: r.cron,
-                scheduled_at: format(r.scheduled_at),
-                status: r.status,
-                started_at: format(r.started_at),
-                finished_at: r.finished_at.map(format),
-                duration_ms: r.duration_ms,
-                http_status: r.http_status,
-                error: r.error,
-                instance: r.instance,
-            })
-            .collect(),
+        runs: runs.into_iter().map(run_view).collect(),
         total,
     }))
 }

@@ -228,6 +228,38 @@ resources:
 - The struck M18 item (workflow components as permanent containers) stays struck: there is no
   permanently running workflow container.
 
+### 7. History, retry and the list of cron triggers (addendum, 2026-12-04)
+
+The console's run views needed more than the instance's current state and the fires recorded so
+far; added without changing the engine's model:
+
+- **History per instance:** `workflow_history` (migration 0098: instance, `seq`, time, `type`,
+  step, JSON `detail`) records what happened, in order: `created` (`by`), every `call`
+  (`duration_ms`, `http_status`, `error`), every recorded `step` (`status`, `attempts`, `error`),
+  the states a call ends in — `sleeping`, `waiting` (with the step, `next_at`, `event`),
+  `retrying` (`next_at`, `attempt`, `error`), `complete`, `errored` (`error`) — and the outside
+  actions `event` (`type`), `terminated`, `paused`, `resumed`, `restarted`, `retried`. The store
+  writes the entries with the change they describe (the call entry comes from the engine), so
+  every path (API, bindings, engine) is covered. The newest 2000 entries per instance are kept;
+  they go with the instance (30 days after it ended). `GET …/instances/{instance}/history?limit=
+  &cursor=` pages them oldest first (`limit` 1–500, default 100).
+- **Retry of an errored instance** (`POST …/instances/{instance}/retry`, audited
+  `application.workflow.retry`): the engine's model allows it cleanly because every call replays
+  the recorded steps. A retry keeps the finished steps, drops the steps that failed for good
+  after the last finished one (the failure that ended the run), clears the error and queues the
+  instance with a fresh call budget; the dropped steps run again with fresh attempts, the
+  finished ones are not repeated. Steps that failed for good *before* a finished step stay: the
+  workflow caught them and went on, and running them again could change the path its later
+  steps took. A run that ended with `fail` (the workflow gave up on its own) runs from its
+  replayed steps again and decides anew. Only `errored` instances are retried (`409
+  not_errored` otherwise); `restart` (ADR-0091) starts any instance over, `terminated` ones
+  included. There is no separate "retry one step": the failed step is what a retry runs again.
+- **Cron triggers of an environment:** `GET …/environments/{env}/cron` lists the triggers of the
+  live version (component, expression, whether the component is a workflow), the next minute
+  each fires (computed from the expression, UTC, up to eight years ahead; `null` for an
+  expression that never fires such as `0 0 30 2 *`) and its newest recorded fire. The
+  application-wide `GET …/applications/{id}/triggers` stays the list of fires.
+
 ## Consequences
 
 - Scheduled and durable work runs without a process waiting for it; an environment with scale to
