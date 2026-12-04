@@ -993,6 +993,13 @@ impl Gateway {
         let method = request.method().clone();
         let version = request.version();
         let grpc = crate::upgrade::is_grpc(request.headers());
+        // Metered for billing (ADR-0110); bodies without a length count 0.
+        let bytes_in = request
+            .headers()
+            .get(header::CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(0);
         let mut trace = Trace::default();
 
         let mut response = match self.forward(request, peer, &request_id, &mut trace).await {
@@ -1038,6 +1045,14 @@ impl Gateway {
             duration_us,
             &client,
         );
+        if let Some(tenant) = &trace.tenant {
+            let meter = self.routing.tenant_usage();
+            meter.request(tenant, bytes_in, unix_now());
+            let meter = Arc::clone(meter);
+            let tenant = tenant.clone();
+            response =
+                response.map(|body| crate::usage::MeteredBody::new(body, meter, tenant).boxed());
+        }
         // Data minimization (PLAN §5.10): the client network only, no path or query, no headers.
         tracing::info!(
             target: "opngw::access",

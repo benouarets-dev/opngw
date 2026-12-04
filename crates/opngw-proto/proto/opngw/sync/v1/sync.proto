@@ -111,6 +111,20 @@ message UsageEntry {
 message UsageReport {
   repeated UsageEntry entries = 1;
   repeated VersionUsage versions = 2;
+  // Requests and bytes per tenant and day (ADR-0110); empty from older gateways.
+  repeated TenantUsage tenants = 3;
+}
+
+// Requests and bytes to one tenant on one day counted since the last report (ADR-0110).
+message TenantUsage {
+  string tenant = 1;
+  // UTC day, e.g. 2026-12-04.
+  string day = 2;
+  uint64 requests = 3;
+  // Request Content-Lengths (bodies without one count 0).
+  uint64 bytes_in = 4;
+  // Response body bytes sent.
+  uint64 bytes_out = 5;
 }
 
 // Requests to one API version by one caller on one day (no client address, PLAN §5.10).

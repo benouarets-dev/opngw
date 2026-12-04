@@ -174,6 +174,12 @@ pub trait ConfigStore: Send + Sync + std::fmt::Debug {
         api: Uuid,
         since: &str,
     ) -> StoreResult<Vec<VersionUsageCount>>;
+    /// Adds requests and bytes per tenant and day reported by a node (ADR-0110; unknown tenants
+    /// are skipped).
+    async fn add_tenant_usage(
+        &self,
+        entries: &[super::billing::TenantUsageCount],
+    ) -> StoreResult<()>;
     /// All metered requests (versioned and unversioned) of a tenant from day `since` on.
     async fn tenant_version_usage(
         &self,
@@ -461,11 +467,14 @@ async fn check_owned(tx: &mut Transaction<'_, Sqlite>, route: &Route) -> StoreRe
 #[allow(clippy::too_many_lines)]
 async fn snapshot_input(tx: &mut Transaction<'_, Sqlite>) -> StoreResult<SnapshotInput> {
     let corrupt = |what: &str, e: serde_json::Error| StoreError::Corrupt(format!("{what}: {e}"));
-    let latest: Vec<String> = sqlx::query_scalar(
+    // Tenants of suspended organizations are left out; their deployments stay (ADR-0110).
+    let latest: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "SELECT d.config FROM tenant_deployments d JOIN \
          (SELECT tenant_id, MAX(revision) AS revision FROM tenant_deployments GROUP BY tenant_id) m \
-         ON d.tenant_id = m.tenant_id AND d.revision = m.revision ORDER BY d.tenant_id",
-    )
+         ON d.tenant_id = m.tenant_id AND d.revision = m.revision \
+         WHERE d.tenant_id NOT IN ({}) ORDER BY d.tenant_id",
+        super::billing::SUSPENDED_TENANTS
+    )))
     .fetch_all(&mut **tx)
     .await?;
     let tenants = latest
@@ -544,9 +553,11 @@ async fn snapshot_input(tx: &mut Transaction<'_, Sqlite>) -> StoreResult<Snapsho
         .collect();
     let realms = realm_routing(tx).await?;
     let dns_zones = load_snapshot_dns_zones(tx).await?;
-    let applications: Vec<String> = sqlx::query_scalar(
-        "SELECT routing FROM application_routing ORDER BY application_id, environment",
-    )
+    let applications: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT routing FROM application_routing WHERE tenant_id NOT IN ({}) \
+         ORDER BY application_id, environment",
+        super::billing::SUSPENDED_TENANTS
+    )))
     .fetch_all(&mut **tx)
     .await?;
     let applications = applications
@@ -1711,6 +1722,13 @@ impl ConfigStore for SqliteStore {
         since: &str,
     ) -> StoreResult<Vec<VersionUsageCount>> {
         super::firewall::version_usage(&self.pool, tenant, api, since).await
+    }
+
+    async fn add_tenant_usage(
+        &self,
+        entries: &[super::billing::TenantUsageCount],
+    ) -> StoreResult<()> {
+        super::billing::add_tenant_usage(&self.pool, entries).await
     }
 
     async fn tenant_version_usage(

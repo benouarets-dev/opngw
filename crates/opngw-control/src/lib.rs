@@ -6,6 +6,7 @@ pub mod api;
 pub mod apps;
 pub mod audit;
 pub mod auth;
+pub mod billing;
 pub mod bootstrap;
 pub mod bucket_objects;
 pub mod build_output;

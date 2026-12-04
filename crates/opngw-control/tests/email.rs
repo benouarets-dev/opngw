@@ -190,6 +190,12 @@ async fn harness(email: Option<(EmailConfig, Arc<dyn RawTransport>)>) -> Harness
             realm_attributes: store.clone(),
             realm_federation: store.clone(),
             realm_sso: store.clone(),
+            billing: Arc::new(opngw_control::billing::Billing::new(
+                store.clone(),
+                None,
+                opngw_control::billing::Endpoints::default(),
+                ORIGIN,
+            )),
             realm_ceremonies: api::login::Ceremonies::default(),
             login: api::login::LoginSettings::default(),
             mail: None,

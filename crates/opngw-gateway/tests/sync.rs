@@ -238,6 +238,12 @@ async fn control_full(
         },
         mail: None,
         email: None,
+        billing: Arc::new(opngw_control::billing::Billing::new(
+            store.clone(),
+            None,
+            opngw_control::billing::Endpoints::default(),
+            ORIGIN,
+        )),
         scim: store.clone(),
         oidc: opngw_control::sso::oidc::Client::default(),
         dns: dns.clone(),

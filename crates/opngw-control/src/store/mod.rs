@@ -6,6 +6,7 @@ mod acme;
 mod acme_server;
 mod applications;
 mod apps;
+mod billing;
 mod bindings;
 mod config;
 mod databases;
@@ -43,6 +44,11 @@ mod workflows;
 
 pub use applications::{Application, ApplicationStore};
 pub use apps::{AppLogin, AppLoginStore, MAX_APP_LOGINS, PushTarget};
+pub use billing::{
+    AccountRow as BillingAccountRow, BillingAccount, BillingPlan, BillingSettings, BillingStore,
+    DailyUsage, DunningState, Invoice, InvoiceLine, InvoiceStatus, TenantUsageCount, UsageTotals,
+    total as usage_total,
+};
 pub use bindings::{
     BindingRoute, BindingStore, BoundEnvironment, EnvironmentBinding, RunnerEnvironment,
 };

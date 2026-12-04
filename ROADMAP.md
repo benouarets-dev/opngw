@@ -29,7 +29,7 @@
 | [M18 – Application hosting](#m18--application-hosting) | 🟡 in progress (12/24) |
 | [M19 – Data services](#m19--data-services) | 🟡 in progress (8/12) |
 | [M20 – Enterprise SSO for applications](#m20--enterprise-sso-for-applications) | 🟡 in progress (6/7) |
-| [M21 – Usage & billing](#m21--usage--billing) | ⚪ not started (0/7) |
+| [M21 – Usage & billing](#m21--usage--billing) | 🟡 in progress (5/7) |
 | [M22 – Managed DNS & Email Sending](#m22--managed-dns--email-sending) | 🟡 in progress (2/13) |
 | [M23 – Bindings & runtime](#m23--bindings--runtime) | 🟡 in progress (10/12) |
 | [M24 – KV & Queues](#m24--kv--queues) | 🟢 done (4/4) |
@@ -727,17 +727,26 @@ ordinary users keep passkeys or passwords (PLAN §5.12); builds on M17 and on th
 Usage overview and optional billing for tenants (requested 2026-11-23); switched on and configured in
 the platform console.
 
-- [ ] Platform console: billing on/off for the installation; without it, tenants only see usage
-- [ ] Plans (subscriptions) with included quotas (requests, bandwidth, routes, nodes, later storage and
-  hosting) and prices for usage beyond them; assignment per organization
-- [ ] Usage metering from the gateways (requests, bytes) aggregated per tenant and billing period
+- [x] Platform console: billing on/off for the installation; without it, tenants only see usage
+  (ADR-0110: `GET|PUT /platform/billing`, platform console → Billing)
+- [x] Plans (subscriptions) with included quotas (requests, bandwidth, routes, nodes, later storage and
+  hosting) and prices for usage beyond them; assignment per organization (`/platform/billing/plans`,
+  `/platform/billing/accounts/{org}`; routes enforced on creation, nodes reported)
+- [x] Usage metering from the gateways (requests, bytes) aggregated per tenant and billing period
   - [x] Requests per tenant, API and caller from the gateways, CSV/JSON export (M13 usage metering)
-  - [ ] Bytes, aggregation per billing period
+  - [x] Bytes, aggregation per billing period (`UsageReport.tenants`, `tenant_usage`, calendar months
+    in UTC; `GET /tenants/{tenant}/billing`, `…/billing/usage`)
 - [ ] Payment provider per installation: Mollie or Stripe (credentials sealed), checkout, customer
   portal, signed webhooks (needs: Mollie/Stripe test accounts)
-- [ ] Invoices and payment status from the provider; dunning states (grace period, read-only, suspend)
-  without dropping configuration
-- [ ] Tenant console: Settings → Usage & billing (current period, quotas used, plan, invoices,
+  - [x] `billing::PaymentProvider` with Stripe and Mollie, credentials sealed with the vault, hosted
+    checkout and portal, webhooks at `/api/billing/webhook/{token}` with Stripe signatures and
+    Mollie read-back (+ optional signature); tested with recorded payloads against a fake API
+  - [ ] Verification with Stripe and Mollie test accounts (sandbox checkout, portal, mandate amount,
+    webhook delivery)
+- [x] Invoices and payment status from the provider; dunning states (grace period, read-only, suspend)
+  without dropping configuration (monthly invoices, collection, `402 billing_read_only`, suspended
+  tenants left out of the snapshot, manual paid/void)
+- [x] Tenant console: Settings → Usage & billing (current period, quotas used, plan, invoices,
   payment method via the provider's hosted pages)
 - [ ] **Outcome:** an operator sells plans; tenants see their usage and pay via Mollie or Stripe
   without card data touching opngw

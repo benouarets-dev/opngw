@@ -5,6 +5,7 @@ mod account;
 mod acme;
 mod applications;
 mod apps;
+mod billing;
 mod environments;
 mod github;
 mod hosting;
@@ -155,6 +156,8 @@ pub struct AppState {
     pub mail: Option<crate::mail::Mailer>,
     /// Email sending for applications (ADR-0108); `None` without `[email]`.
     pub email: Option<Arc<crate::email::Email>>,
+    /// Usage and billing (ADR-0110).
+    pub billing: Arc<crate::billing::Billing>,
     /// Persistence of SCIM provisioning.
     pub scim: Arc<dyn crate::store::ScimStore>,
     /// HTTP client for identity providers.
@@ -549,6 +552,11 @@ async fn require_api_version(request: Request, next: Next) -> Response {
         email::domains, email::add_domain, email::domain, email::verify_domain,
         email::remove_domain, email::keys, email::create_key, email::delete_key, email::send,
         email::messages, email::message,
+        billing::settings, billing::set_settings, billing::set_provider, billing::remove_provider,
+        billing::plans, billing::create_plan, billing::update_plan, billing::delete_plan,
+        billing::accounts, billing::set_account, billing::account_invoices, billing::set_invoice,
+        billing::tenant_billing, billing::tenant_usage, billing::invoices, billing::checkout,
+        billing::portal, billing::webhook,
         hosting::logs, hosting::scale, hosting::managed_routes, hosting::set_sign_in, github::app, github::manifest, github::conversion, github::delete_app,
         github::connection, github::repositories, github::organization,
         github::bind_organization, github::unbind_organization, github::personal,
@@ -606,6 +614,7 @@ async fn require_api_version(request: Request, next: Next) -> Response {
          (name = "databases", description = "SQLite databases and their tokens, managed PostgreSQL instances"),
          (name = "registry", description = "Image registries of the organizations"),
          (name = "email", description = "Email sending: domains, sending keys, messages"),
+         (name = "billing", description = "Usage and billing: plans, invoices, payment provider"),
          (name = "logs", description = "Traffic log, retention periods and log export"))
 )]
 pub struct ApiDoc;
@@ -1180,6 +1189,7 @@ pub fn router(state: AppStateRef) -> Router {
         .merge(postgres_upgrades::routes())
         .merge(databases::routes())
         .merge(email::routes())
+        .merge(billing::routes())
         .merge(editor::routes())
         .merge(transfer::routes())
         .merge(github::tenant_routes());
@@ -1187,6 +1197,7 @@ pub fn router(state: AppStateRef) -> Router {
     if platform {
         api = api
             .merge(platform_routes())
+            .merge(billing::platform_routes())
             .merge(github::platform_routes())
             .merge(apps::routes());
     } else {
@@ -1195,7 +1206,12 @@ pub fn router(state: AppStateRef) -> Router {
             .route("/organizations", get(organizations::list))
             .merge(registry::routes())
             .merge(cli_login::routes())
-            .merge(apps::routes());
+            .merge(apps::routes())
+            // Unpaid organizations become read-only (ADR-0110); the platform is never gated.
+            .layer(middleware::from_fn_with_state(
+                Arc::clone(&state),
+                billing::gate,
+            ));
     }
     let mut router = Router::new()
         // New canonical management API: resources have stable paths and version is a query value,
@@ -1221,6 +1237,8 @@ pub fn router(state: AppStateRef) -> Router {
         router = router.merge(realm_scim::router());
         // Push and installation events of the GitHub App (signed, no session).
         router = router.merge(github::webhook_router());
+        // Events of the payment provider (signed, no session; ADR-0110).
+        router = router.merge(billing::webhook_router());
         // Optional unauthenticated self-hosted developer portal pages.
         router = router.merge(portal::public_router());
         // The command line tool's device login: no credential, no `Origin` (ADR-0089).

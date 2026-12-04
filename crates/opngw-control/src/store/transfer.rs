@@ -254,6 +254,7 @@ pub const EXCLUDED: &[(&str, &str)] = &[
     ),
     ("quota_usage", "counters"),
     ("version_usage", "counters"),
+    ("tenant_usage", "counters (ADR-0110)"),
     ("traffic_log", "operational log"),
     (
         "runner_workloads",

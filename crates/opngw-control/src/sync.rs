@@ -1206,7 +1206,10 @@ impl Sync for SyncService {
     async fn usage(&self, request: Request<UsageReport>) -> Result<Response<UsageTotals>, Status> {
         let (_, _) = self.authenticate_data_plane(&request).await?;
         let report = request.into_inner();
-        if report.entries.len() > MAX_EVENTS || report.versions.len() > MAX_VERSION_USAGE {
+        if report.entries.len() > MAX_EVENTS
+            || report.versions.len() > MAX_VERSION_USAGE
+            || report.tenants.len() > MAX_VERSION_USAGE
+        {
             return Err(Status::invalid_argument(
                 "too many usage entries in one report",
             ));
@@ -1240,6 +1243,25 @@ impl Sync for SyncService {
         if !versions.is_empty() {
             self.store
                 .add_version_usage(&versions)
+                .await
+                .map_err(|_| Status::internal("internal error"))?;
+        }
+        // Requests and bytes per tenant and day for billing (ADR-0110).
+        let tenants: Vec<crate::store::TenantUsageCount> = report
+            .tenants
+            .iter()
+            .filter(|t| is_day(&t.day))
+            .map(|t| crate::store::TenantUsageCount {
+                tenant: cut(&t.tenant, 64),
+                day: t.day.clone(),
+                requests: t.requests,
+                bytes_in: t.bytes_in,
+                bytes_out: t.bytes_out,
+            })
+            .collect();
+        if !tenants.is_empty() {
+            self.store
+                .add_tenant_usage(&tenants)
                 .await
                 .map_err(|_| Status::internal("internal error"))?;
         }

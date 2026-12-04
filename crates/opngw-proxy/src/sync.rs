@@ -1093,12 +1093,20 @@ async fn send_usage(session: &mut Session, routing: &Routing) {
             "requests not counted in the version usage (too many callers)"
         );
     }
-    if entries.is_empty() && versions.is_empty() {
+    let (tenants, tenants_dropped) = routing.tenant_usage().take();
+    if tenants_dropped > 0 {
+        tracing::warn!(
+            dropped = tenants_dropped,
+            "requests not counted in the tenant usage (too many tenants)"
+        );
+    }
+    if entries.is_empty() && versions.is_empty() && tenants.is_empty() {
         return;
     }
     let request = session.request(opngw_proto::sync::UsageReport {
         entries: entries.clone(),
         versions: versions.clone(),
+        tenants: tenants.clone(),
     });
     match session.client.usage(request).await {
         Ok(totals) => routing.quotas().settle(&totals.into_inner().entries),
@@ -1106,6 +1114,7 @@ async fn send_usage(session: &mut Session, routing: &Routing) {
             tracing::debug!(error = %chain(&status), "usage not delivered, kept for the next report");
             routing.quotas().unsettle(&entries);
             routing.usage().restore(versions);
+            routing.tenant_usage().restore(tenants);
         }
     }
 }

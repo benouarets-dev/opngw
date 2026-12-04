@@ -144,6 +144,12 @@ pub async fn state(config: &ControlConfig) -> Result<States, StartError> {
     let acme_wake = Arc::new(tokio::sync::Notify::new());
     let mail = mailer(config)?;
     let email = email(config, &store, vault.as_ref())?;
+    let billing = Arc::new(crate::billing::Billing::new(
+        store.clone(),
+        vault.clone(),
+        crate::billing::Endpoints::default(),
+        &config.origin(),
+    ));
     let oidc = crate::sso::oidc::Client::default();
     // One hub each for both surfaces: the tenant API wakes the nodes the sync API serves.
     let runner_hub = Arc::<crate::runner::RunnerHub>::default();
@@ -197,6 +203,7 @@ pub async fn state(config: &ControlConfig) -> Result<States, StartError> {
             login: login_settings(config),
             mail: mail.clone(),
             email: email.clone(),
+            billing: Arc::clone(&billing),
             scim: store.clone(),
             oidc: oidc.clone(),
             dns: Arc::new(crate::domains::SystemDns),
@@ -351,6 +358,7 @@ fn spawn_jobs(
         tokio::spawn(crate::export::run(Arc::clone(state), stop_rx.clone())),
         tokio::spawn(crate::hosting::run(Arc::clone(state), stop_rx.clone())),
         tokio::spawn(crate::apps::run(Arc::clone(state), stop_rx.clone())),
+        tokio::spawn(crate::billing::run(Arc::clone(state), stop_rx.clone())),
         tokio::spawn(api::login::run_purge(
             Arc::clone(&state.realms),
             stop_rx.clone(),
