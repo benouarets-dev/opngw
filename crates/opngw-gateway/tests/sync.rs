@@ -64,6 +64,10 @@ async fn upstream(body: &'static str) -> SocketAddr {
                             .and_then(|v| v.to_str().ok())
                             .map_or_else(String::new, |v| format!(" tier={v}"));
                         let text = format!("{body} {}{tier}", req.uri().path());
+                        // Read the request body like a real application: answering first and
+                        // closing with unread data makes Linux reset the connection while the
+                        // gateway still writes (EPIPE), which the gateway reports as 502.
+                        let _ = req.into_body().collect().await;
                         Ok::<_, Infallible>(Response::new(Full::new(Bytes::from(text))))
                     },
                 );
@@ -567,6 +571,21 @@ async fn eventually_ok(gw: &Gateway, path: &str) -> String {
             "{path} still answers {status}: {body}"
         );
         tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// Waits until `gw` runs the latest published version. Firewall changes deploy on every save
+/// (ADR-0082), so the first rule taking effect says nothing about the ones saved after it.
+async fn synced(control: &Control, gw: &Gateway) {
+    let latest = control.state.hub.status().stable_version;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while gw.routing.version() < latest {
+        assert!(
+            Instant::now() < deadline,
+            "gateway at version {}, published {latest}",
+            gw.routing.version()
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
     }
 }
 
@@ -1882,6 +1901,7 @@ async fn firewall_rules_are_deployed_and_enforced() {
         assert!(Instant::now() < deadline, "rules not active");
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
+    synced(&control, &gw).await;
     let (status, body) = get(&gw, "/fw/x?evil=1").await;
     assert_eq!(status.as_u16(), 451);
     assert!(body.contains(r#""error":"blocked""#), "{body}");
@@ -2080,6 +2100,7 @@ async fn network_bot_and_size_rules() {
     }
     call(app, session, "POST", &format!("{base}/deployments"), None).await;
     assert_eq!(eventually_ok(&gw, "/geo/us").await, "geo /geo/us");
+    synced(&control, &gw).await;
     assert_eq!(get(&gw, "/geo/c").await.0.as_u16(), 451);
     assert_eq!(get(&gw, "/geo/a").await.0.as_u16(), 429);
 
@@ -5416,6 +5437,26 @@ async fn pinned_tenants_are_served_in_their_region_only() {
     assert_eq!(status, StatusCode::CONFLICT, "the region cannot change");
 
     // gw-us refuses the tenant; gw-eu serves it; the edge in us sends it to eu.
+    // Wait until the gateways and the edge run the pinned configuration: probing gw-us earlier
+    // would let it serve (and record) the tenant under the previous, unpinned configuration, and
+    // an edge without the pin would still send it to gw-us.
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while ![&us, &eu].iter().all(|gw| {
+        gw.routing
+            .current()
+            .router
+            .find(Some("localhost"), "/orders/1")
+            .is_some_and(|route| route.region.as_deref() == Some("eu"))
+    }) || edge
+        .routing
+        .gateways()
+        .pinned_region("localhost")
+        .as_deref()
+        != Some("eu")
+    {
+        assert!(Instant::now() < deadline, "pin not active on the gateways");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
     let deadline = Instant::now() + Duration::from_secs(20);
     loop {
         let (status, _, body) = send_gw(&us, "GET", "/orders/1", &[], Vec::new()).await;
@@ -8066,6 +8107,7 @@ async fn firewall_simulation_replays_live_gateway_traffic_samples() {
     assert_eq!(secret_sim["candidate"]["blocked"], 0);
 
     // The admin rule is live (ADR-0082); the route's CRS block is still a draft.
+    synced(&control, &gw).await;
     assert_eq!(
         get_with(
             &gw,
