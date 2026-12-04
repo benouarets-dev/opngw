@@ -41,7 +41,7 @@
 | [M30 – More platform products](#m30--more-platform-products) | ⚪ not started (0/3) |
 | [M31 – Database platform (Supabase-style)](#m31--database-platform-supabase-style) | 🟡 in progress (2/13) |
 | [M32 – Vulnerability scanning & SBOM monitoring (v0.2.1)](#m32--vulnerability-scanning--sbom-monitoring-v021) | ⚪ not started (0/9) |
-| [M33 – Consoles, design system & developer sites](#m33--consoles-design-system--developer-sites) | 🟡 in progress (7/11) |
+| [M33 – Consoles, design system & developer sites](#m33--consoles-design-system--developer-sites) | 🟡 in progress (8/11) |
 | [Later](#later) | ⚪ not started (0/2) |
 
 Legend: ⚪ not started · 🟡 in progress · 🟢 done. Counts are top-level items (outcome included);
@@ -1081,8 +1081,10 @@ UI, the documentation sites, the CLI and the demos (decided 2026-12-03/04).
 - [x] Reserved domains: the installation's own domains (opngw.com) only for organizations a
   platform admin marks as admin organization in the platform console (ADR-0113)
   (opngw a2af710, platform 394422d)
-- [ ] GitHub Action `benouarets-dev/opngw-action`: deploys on push, previews on pull requests,
+- [x] GitHub Action `benouarets-dev/opngw-action`: deploys on push, previews on pull requests,
   GitHub OIDC instead of stored secrets (ADR-0113); workflows for every site under opngw.com
+  (opngw-ui, opngw-developers with web and strata, opngw-demo per app; opngw-docs and
+  opngw-strata's docs/ trigger the developers redeploy)
 - [ ] ui.opngw.com, developers.opngw.com, strata.opngw.com and the demos live on the opngw.com
   production server (after its upgrade to v0.2.0)
 - [ ] Browser walkthrough of both consoles and the sign-in pages before the tag
