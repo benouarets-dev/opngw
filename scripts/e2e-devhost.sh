@@ -346,7 +346,7 @@ step_sleep() {
   driver matrix-sleep | tail -n 1 | tee "$results/matrix-sleep.json"
   # Cold starts of class hosts as the runner logged them (created → classes registered).
   compose logs --no-log-prefix runner 2>/dev/null | grep -E 'class host ready|class host of a sleeping|idle while its environment sleeps' \
-    | jq -c '{t: .timestamp, msg: .fields.message, workload: .fields.workload, reason: .fields.reason, cold_start_ms: .fields.cold_start_ms}' 2>/dev/null \
+    | jq -c '{t: .timestamp, msg: .message, workload, reason, cold_start_ms}' 2>/dev/null \
     | tee "$results/matrix-class-host-starts.txt" | tail -n 8 >&2 || true
   jq -e .ok "$results/matrix-sleep.json" >/dev/null || { compose logs --tail 120 runner bindings control >&2; exit 1; }
 }
