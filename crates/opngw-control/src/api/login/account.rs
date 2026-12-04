@@ -264,6 +264,7 @@ pub(super) async fn erase(
         .realms
         .delete_realm_user(realm.id, user.id, audit)
         .await?;
+    crate::api::config::zero_trust_revoked(&state).await;
     notice(&state, &realm, &headers, &user, Kind::Deleted);
     Ok(StatusCode::NO_CONTENT)
 }

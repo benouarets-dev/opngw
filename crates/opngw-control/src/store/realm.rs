@@ -361,7 +361,7 @@ pub trait RealmStore: Send + Sync + std::fmt::Debug {
     async fn touch_realm_session(&self, id: Uuid, at: OffsetDateTime) -> StoreResult<()>;
     /// Ends a session and the grants that came from it.
     async fn end_realm_session(&self, user: Uuid, id: Uuid) -> StoreResult<()>;
-    /// Ends all sessions and grants of a person.
+    /// Ends all sessions and grants of a person, and their Zero Trust sessions (ADR-0112).
     async fn end_realm_sessions(&self, user: Uuid, audit: Option<AuditEntry>) -> StoreResult<()>;
 
     /// Stores a pending authorization request.
@@ -745,6 +745,24 @@ async fn insert_key(
     .execute(&mut **tx)
     .await
     .map_err(map_conflict)?;
+    Ok(())
+}
+
+/// Ends a person's Zero Trust sessions at the gateways with the next published version
+/// (ADR-0112); callers republish.
+pub(super) async fn revoke_zero_trust(
+    tx: &mut Transaction<'_, Sqlite>,
+    user: &str,
+) -> StoreResult<()> {
+    sqlx::query(
+        "INSERT INTO realm_revocations (realm_id, user_id, revoked_at) \
+         SELECT realm_id, id, ? FROM realm_users WHERE id = ? \
+         ON CONFLICT (realm_id, user_id) DO UPDATE SET revoked_at = excluded.revoked_at",
+    )
+    .bind(clock::now().unix_timestamp())
+    .bind(user)
+    .execute(&mut **tx)
+    .await?;
     Ok(())
 }
 
@@ -1219,6 +1237,7 @@ impl RealmStore for SqliteStore {
         found(n)?;
         if disabled {
             end_sessions(&mut tx, id, None).await?;
+            revoke_zero_trust(&mut tx, &id.to_string()).await?;
         }
         append_audit(&mut tx, audit).await?;
         tx.commit().await?;
@@ -1227,6 +1246,7 @@ impl RealmStore for SqliteStore {
 
     async fn delete_realm_user(&self, realm: Uuid, id: Uuid, audit: AuditEntry) -> StoreResult<()> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        revoke_zero_trust(&mut tx, &id.to_string()).await?;
         let n = sqlx::query("DELETE FROM realm_users WHERE id = ? AND realm_id = ?")
             .bind(id.to_string())
             .bind(realm.to_string())
@@ -1560,6 +1580,7 @@ impl RealmStore for SqliteStore {
     async fn end_realm_sessions(&self, user: Uuid, audit: Option<AuditEntry>) -> StoreResult<()> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         end_sessions(&mut tx, user, None).await?;
+        revoke_zero_trust(&mut tx, &user.to_string()).await?;
         audit_opt(&mut tx, audit).await?;
         tx.commit().await?;
         Ok(())
@@ -1689,6 +1710,7 @@ impl RealmStore for SqliteStore {
     }
 
     async fn purge_realms(&self, now: OffsetDateTime) -> StoreResult<u64> {
+        let unix = now.unix_timestamp();
         let now = clock::format(now);
         let mut purged = 0;
         for sql in [
@@ -1705,6 +1727,12 @@ impl RealmStore for SqliteStore {
                 .await?
                 .rows_affected();
         }
+        // Revocations are distributed for a day; older sessions have expired (ADR-0112).
+        purged += sqlx::query("DELETE FROM realm_revocations WHERE revoked_at < ?")
+            .bind(unix - crate::realm::zero_trust::REVOCATION_SECONDS)
+            .execute(&self.pool)
+            .await?
+            .rows_affected();
         Ok(purged)
     }
 

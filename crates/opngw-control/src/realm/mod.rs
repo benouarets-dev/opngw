@@ -10,6 +10,7 @@ pub mod password;
 pub mod sso;
 pub mod token;
 pub mod totp;
+pub mod zero_trust;
 
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;

@@ -395,6 +395,9 @@ async fn update_user(
                 }
                 e => e.into(),
             })?;
+        if before.active && !attributes.active {
+            crate::api::config::zero_trust_revoked(state).await;
+        }
     }
     let updated = find_person(state, caller, &person.user_id.to_string()).await?;
     Ok(ok(&user_view(state, caller, &updated).await?))
@@ -441,6 +444,7 @@ async fn delete_user(
         .realm_sso
         .delete_scim_person(caller.org, person.user_id, audit)
         .await?;
+    crate::api::config::zero_trust_revoked(&state).await;
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 

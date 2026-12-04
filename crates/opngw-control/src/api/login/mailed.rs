@@ -341,6 +341,9 @@ pub(super) async fn reset_password(
         .realms
         .set_realm_password(user.id, Some(&hash), None)
         .await?;
+    // Whoever had the account until now loses its Zero Trust sessions too (ADR-0112).
+    state.realms.end_realm_sessions(user.id, None).await?;
+    crate::api::config::zero_trust_revoked(&state).await;
     notice(&state, &realm, &headers, &user, Kind::PasswordChanged);
     Ok(StatusCode::NO_CONTENT)
 }
@@ -431,6 +434,7 @@ pub(super) async fn reset_passkey_finish(
         .ok_or_else(refused)?;
     let user = confirmed(&state, &link, found).await?;
     state.realms.end_realm_sessions(user.id, None).await?;
+    crate::api::config::zero_trust_revoked(&state).await;
     state
         .realms
         .add_realm_passkey(&stored(user.id, "Passkey".into(), &passkey)?)

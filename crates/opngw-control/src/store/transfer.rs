@@ -335,6 +335,10 @@ pub const EXCLUDED: &[(&str, &str)] = &[
     ("acme_challenges", "certificate orders in progress"),
     ("realm_sessions", "sign-ins in progress"),
     ("realm_grants", "sign-ins in progress"),
+    (
+        "realm_revocations",
+        "ended Zero Trust sessions, a day at most",
+    ),
     ("realm_requests", "sign-ins in progress"),
     ("realm_links", "pending invitations and recoveries"),
     ("realm_federation_requests", "sign-ins in progress"),

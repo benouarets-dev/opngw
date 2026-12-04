@@ -507,6 +507,14 @@ pub(crate) async fn republish(state: &AppState, entry: Option<AuditEntry>) -> Ap
     Ok(version)
 }
 
+/// Distributes ended Zero Trust sessions to the gateways (ADR-0112). The revocation itself is
+/// stored already; a failed publication is retried by the next one and only logged.
+pub(crate) async fn zero_trust_revoked(state: &AppState) {
+    if let Err(err) = republish(state, None).await {
+        tracing::error!(error = ?err, "cannot publish ended Zero Trust sessions");
+    }
+}
+
 /// Deploys a tenant configuration: next revision, merged and signed global version, push to nodes.
 async fn deploy_routing(
     state: &AppState,

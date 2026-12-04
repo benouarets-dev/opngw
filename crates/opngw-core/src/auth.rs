@@ -149,6 +149,58 @@ pub struct DirectoryConfig {
     /// Fixed ES256 keys (user directories of opngw, ADR-0048): nothing is fetched from `jwks_uri`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub keys: Vec<TokenKey>,
+    /// Browser sign-in of Zero Trust routes (user directories of opngw, ADR-0112).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sign_in: Option<DirectorySignIn>,
+    /// People whose Zero Trust sessions end (ADR-0112): sessions of `sub` issued at or before `at`
+    /// are no longer accepted.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub revoked: Vec<SessionRevocation>,
+}
+
+/// The OpenID provider of a user directory as the gateways use it for Zero Trust routes (ADR-0112):
+/// authorization code flow with PKCE, a public client of the directory.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DirectorySignIn {
+    /// `client_id` of the directory's Zero Trust client.
+    pub client_id: String,
+    /// Where browsers sign in.
+    pub authorization_endpoint: String,
+    /// Where gateways exchange codes.
+    pub token_endpoint: String,
+}
+
+/// Zero Trust sessions of a person that end before they expire (ADR-0112).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SessionRevocation {
+    /// Subject (`sub`).
+    pub sub: String,
+    /// Sessions issued at or before this Unix time end.
+    pub at: u64,
+}
+
+/// Whether `url` may be an endpoint of an OpenID provider: https, or http on the own device (user
+/// directories on `localhost` during development).
+#[must_use]
+pub fn endpoint_ok(url: &str) -> bool {
+    if url.len() > 2048 || url.bytes().any(|b| b.is_ascii_whitespace() || b == b'#') {
+        return false;
+    }
+    let authority = |rest: &str| rest.split(['/', '?']).next().unwrap_or_default().to_owned();
+    if let Some(rest) = url.strip_prefix("https://") {
+        let host = authority(rest);
+        return !host.is_empty() && !host.contains('@');
+    }
+    url.strip_prefix("http://").is_some_and(|rest| {
+        let host = authority(rest);
+        let name = host
+            .rsplit_once(':')
+            .filter(|(_, port)| port.bytes().all(|b| b.is_ascii_digit()))
+            .map_or(host.as_str(), |(name, _)| name);
+        matches!(name, "localhost" | "127.0.0.1" | "[::1]")
+    })
 }
 
 /// A P-256 key that signs tokens.
@@ -220,6 +272,16 @@ fn validate_directories(directories: &[DirectoryConfig]) -> Result<(), ConfigErr
         {
             return invalid(format!(
                 "directory {:?}: introspection needs an https endpoint, a client id and a secret",
+                dir.name
+            ));
+        }
+        if let Some(s) = &dir.sign_in
+            && (s.client_id.trim().is_empty()
+                || !endpoint_ok(&s.authorization_endpoint)
+                || !endpoint_ok(&s.token_endpoint))
+        {
+            return invalid(format!(
+                "directory {:?}: sign-in needs a client id and https endpoints",
                 dir.name
             ));
         }
@@ -414,4 +476,31 @@ fn validate_zero_trust(
         ));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::endpoint_ok;
+
+    #[test]
+    fn provider_endpoints_are_https_or_on_the_own_device() {
+        for ok in [
+            "https://id.example.com/oauth2/token",
+            "http://localhost:8080/oauth2/token",
+            "http://127.0.0.1/oauth2/token",
+            "http://[::1]:3000/x",
+        ] {
+            assert!(endpoint_ok(ok), "{ok}");
+        }
+        for refused in [
+            "http://id.example.com/oauth2/token",
+            "http://localhost.evil.example/x",
+            "https:///x",
+            "https://user@id.example.com/x",
+            "ftp://localhost/x",
+            "https://id.example.com/x#frag",
+        ] {
+            assert!(!endpoint_ok(refused), "{refused}");
+        }
+    }
 }

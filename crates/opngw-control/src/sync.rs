@@ -444,6 +444,12 @@ impl SyncHub {
         entry
     }
 
+    /// Newest published snapshot (on the canaries during a staged rollout).
+    #[must_use]
+    pub fn current(&self) -> Option<Arc<SignedSnapshot>> {
+        self.canary_tx.borrow().clone()
+    }
+
     /// Newest published version (on the canaries during a staged rollout).
     #[must_use]
     pub fn version(&self) -> u64 {

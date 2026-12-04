@@ -6281,6 +6281,350 @@ async fn get_host(gw: &Gateway, host: &str, path: &str) -> StatusCode {
     get_with(gw, path, &[("host", host)]).await.0
 }
 
+/// A browser on the sign-in pages of a user directory (cookies per name).
+struct SignInBrowser {
+    login: axum::Router,
+    host: String,
+    cookies: std::collections::HashMap<String, String>,
+}
+
+impl SignInBrowser {
+    /// Status, `Location` and JSON body of a request to the sign-in API.
+    async fn send(
+        &mut self,
+        method: &str,
+        path: &str,
+        body: Option<Value>,
+    ) -> (StatusCode, String, Value) {
+        let mut request = Request::builder()
+            .method(method)
+            .uri(path)
+            .header("host", &self.host);
+        if !self.cookies.is_empty() {
+            let cookies: Vec<String> = self
+                .cookies
+                .iter()
+                .map(|(k, v)| format!("{k}={v}"))
+                .collect();
+            request = request.header("cookie", cookies.join("; "));
+        }
+        let body = match body {
+            Some(b) => {
+                request = request.header("content-type", "application/json");
+                Body::from(b.to_string())
+            }
+            None => Body::empty(),
+        };
+        let response = self
+            .login
+            .clone()
+            .oneshot(request.body(body).unwrap())
+            .await
+            .unwrap();
+        let (status, headers) = (response.status(), response.headers().clone());
+        for cookie in headers.get_all("set-cookie") {
+            let pair = cookie.to_str().unwrap().split(';').next().unwrap();
+            let (name, value) = pair.split_once('=').unwrap();
+            self.cookies.insert(name.to_owned(), value.to_owned());
+        }
+        let location = headers
+            .get("location")
+            .map_or_else(String::new, |l| l.to_str().unwrap().to_owned());
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        (
+            status,
+            location,
+            serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+        )
+    }
+}
+
+/// The value of a cookie in `Set-Cookie` headers.
+fn set_cookie(headers: &hyper::HeaderMap, name: &str) -> Option<String> {
+    headers.get_all("set-cookie").iter().find_map(|value| {
+        let text = value.to_str().unwrap();
+        let (n, v) = text.split(';').next()?.split_once('=')?;
+        (n == name).then(|| v.to_owned())
+    })
+}
+
+/// Zero Trust routes on a user directory (ADR-0112): the gateway signs people in with the
+/// authorization code flow and PKCE at the directory, exchanges the code itself, checks `state`,
+/// `nonce` and the ID token, sets the session cookie, and ends the session when the person is
+/// disabled.
+#[tokio::test]
+async fn zero_trust_signs_people_in_through_their_user_directory() {
+    let dir = temp_dir("zt-oidc");
+    let control = control(&dir).await;
+    let (app, session) = (&control.app, control.session.as_str());
+    // The sign-in API listens like the sign-in application would forward to it; the directory
+    // lives on localhost (http), so the gateway reaches its token endpoint directly.
+    let login = api::login::router(Arc::clone(&control.state));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let domain = format!("localhost:{}", listener.local_addr().unwrap().port());
+    tokio::spawn(axum::serve(listener, login.clone()).into_future());
+    let (_, node) = call(
+        app,
+        session,
+        "POST",
+        "/api/v1/nodes",
+        Some(json!({ "name": "gw-zt", "role": "gateway" })),
+    )
+    .await;
+    let gw = gateway(
+        &dir,
+        &control,
+        node["signing_key"].as_str().unwrap(),
+        node["token"].as_str().unwrap(),
+    )
+    .await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target = listener.local_addr().unwrap();
+    let echo = axum::Router::new().fallback(|headers: hyper::HeaderMap| async move {
+        headers["x-opngw-identity"].to_str().unwrap().to_owned()
+    });
+    tokio::spawn(axum::serve(listener, echo).into_future());
+
+    let base = format!("/api/v1/tenants/{}", control.tenant);
+    let realms = format!("{base}/realms");
+    let (status, realm) = call(
+        app,
+        session,
+        "POST",
+        &realms,
+        Some(json!({ "name": "Staff", "domain": domain })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{realm}");
+    let realm_id = realm["id"].as_str().unwrap().to_owned();
+    let issuer = format!("http://{domain}");
+    let config = json!({
+        "format": 1,
+        "pools": [{ "name": "app", "targets": [target.to_string()] }],
+        "apis": [{ "name": "App" }],
+        "routes": [{ "api": "App", "host": "app.test", "prefix": "/", "pool": "app",
+            "access": { "zero_trust": { "directory": "Staff", "email_domains": ["acme.test"] } } }],
+    });
+    let (status, body) = call(app, session, "PUT", &format!("{base}/config"), Some(config)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = call(app, session, "POST", &format!("{base}/deployments"), None).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+
+    // People join with a password; the browser that joined keeps its directory session.
+    let join = |email: &'static str| {
+        let (login, domain, realms, realm_id) = (
+            login.clone(),
+            domain.clone(),
+            realms.clone(),
+            realm_id.clone(),
+        );
+        async move {
+            let (status, invite) = call(
+                app,
+                session,
+                "POST",
+                &format!("{realms}/{realm_id}/invitations"),
+                Some(json!({ "email": email, "mail": false })),
+            )
+            .await;
+            assert_eq!(status, StatusCode::CREATED, "{invite}");
+            let link = url::Url::parse(invite["link"].as_str().unwrap()).unwrap();
+            let token = link.query_pairs().next().unwrap().1.into_owned();
+            let mut browser = SignInBrowser {
+                login,
+                host: domain,
+                cookies: std::collections::HashMap::new(),
+            };
+            let (status, _, body) = browser
+                .send(
+                    "POST",
+                    "/login/v1/invitation/password",
+                    Some(json!({ "token": token, "name": "Person", "password": "correct horse battery" })),
+                )
+                .await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            browser
+        }
+    };
+    join("ada@acme.test").await;
+    let mut bob = join("bob@other.test").await;
+
+    // 1. A browser without a session is sent to the directory: code flow with PKCE, the state
+    // bound to a short-lived cookie for the callback only.
+    let html = [("host", "app.test"), ("accept", "text/html")];
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let (headers, location) = loop {
+        let (status, headers, body) = send_gw(&gw, "GET", "/dash?tab=1", &html, Vec::new()).await;
+        if status == StatusCode::FOUND {
+            let location = headers["location"].to_str().unwrap().to_owned();
+            break (headers, location);
+        }
+        assert!(Instant::now() < deadline, "{status}: {body}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    let authorize = url::Url::parse(&location).unwrap();
+    assert_eq!(
+        format!(
+            "{}{}",
+            authorize.origin().ascii_serialization(),
+            authorize.path()
+        ),
+        format!("{issuer}/oauth2/authorize")
+    );
+    let p: std::collections::HashMap<String, String> =
+        authorize.query_pairs().into_owned().collect();
+    let callback = "https://app.test/.well-known/opngw/zt/callback";
+    assert_eq!(p["response_type"], "code");
+    assert_eq!(p["redirect_uri"], callback);
+    assert_eq!(p["code_challenge_method"], "S256");
+    assert_eq!(p["code_challenge"].len(), 43);
+    assert!(p["scope"].split(' ').any(|s| s == "openid"));
+    assert!(p["state"].len() >= 32 && p["nonce"].len() >= 32);
+    let flow_header = headers["set-cookie"].to_str().unwrap();
+    assert!(
+        flow_header.contains("Path=/.well-known/opngw/zt/callback; HttpOnly; Secure; SameSite=Lax"),
+        "{flow_header}"
+    );
+    let flow = set_cookie(&headers, "opngw_zt_flow").unwrap();
+    // API clients are not redirected.
+    let (status, _, _) = send_gw(&gw, "GET", "/dash", &[("host", "app.test")], Vec::new()).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    // The directory refuses its Zero Trust client for hosts without such a route.
+    let mut ada = SignInBrowser {
+        login: login.clone(),
+        host: domain.clone(),
+        cookies: std::collections::HashMap::new(),
+    };
+    let evil = location.replace("app.test", "evil.test");
+    let (_, place, _) = ada.send("GET", &evil[issuer.len()..], None).await;
+    assert_eq!(place, "/error?code=redirect_uri");
+
+    // 2. Ada signs in at the directory and comes back with a code.
+    let (status, place, _) = ada.send("GET", &location[issuer.len()..], None).await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    let request = place.strip_prefix("/sign-in?request=").unwrap().to_owned();
+    let (status, _, body) = ada
+        .send(
+            "POST",
+            "/login/v1/password",
+            Some(json!({ "request": request, "email": "ada@acme.test",
+                "password": "correct horse battery" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let back = url::Url::parse(body["redirect"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        format!("{}{}", back.origin().ascii_serialization(), back.path()),
+        callback
+    );
+    let back_path = format!("{}?{}", back.path(), back.query().unwrap());
+    let back_params: std::collections::HashMap<String, String> =
+        back.query_pairs().into_owned().collect();
+    assert_eq!(back_params["state"], p["state"]);
+    assert_eq!(back_params["iss"], issuer);
+    let flow_cookie = format!("opngw_zt_flow={flow}");
+
+    // 3. The callback needs the browser's flow cookie and its state; a wrong one does not use up
+    // the code.
+    let forged = back_path.replace(&p["state"], "forged-state");
+    let (status, _, body) = send_gw(
+        &gw,
+        "GET",
+        &forged,
+        &[("host", "app.test"), ("cookie", &flow_cookie)],
+        Vec::new(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert!(body.contains("state_mismatch"), "{body}");
+    let (status, _, body) =
+        send_gw(&gw, "GET", &back_path, &[("host", "app.test")], Vec::new()).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert!(body.contains("sign_in_expired"), "{body}");
+    let (status, headers, body) = send_gw(
+        &gw,
+        "GET",
+        &back_path,
+        &[("host", "app.test"), ("cookie", &flow_cookie)],
+        Vec::new(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::SEE_OTHER, "{body}");
+    assert_eq!(headers["location"], "/dash?tab=1");
+    let zt = set_cookie(&headers, "opngw_zt").unwrap();
+    assert_eq!(set_cookie(&headers, "opngw_zt_flow").as_deref(), Some(""));
+    // The code works once.
+    let (status, _, _) = send_gw(
+        &gw,
+        "GET",
+        &back_path,
+        &[("host", "app.test"), ("cookie", &flow_cookie)],
+        Vec::new(),
+    )
+    .await;
+    assert_ne!(status, StatusCode::SEE_OTHER);
+
+    // 4. With the session the application sees the person in the identity header.
+    let session_cookie = format!("opngw_zt={zt}");
+    let with_session = [("host", "app.test"), ("cookie", session_cookie.as_str())];
+    let (status, _, identity) = send_gw(&gw, "GET", "/dash", &with_session, Vec::new()).await;
+    assert_eq!(status, StatusCode::OK, "{identity}");
+    let claims = opngw_identity::jwt::decode(&identity)
+        .unwrap()
+        .claims()
+        .clone();
+    assert_eq!(claims["auth_method"], "zero_trust");
+    assert_eq!(claims["issuer"], issuer);
+    let ada_id = claims["sub"].as_str().unwrap().to_owned();
+
+    // 5. Bob's directory session answers at once, but the policy wants another email domain.
+    let (status, headers, _) = send_gw(&gw, "GET", "/", &html, Vec::new()).await;
+    assert_eq!(status, StatusCode::FOUND);
+    let location = headers["location"].to_str().unwrap().to_owned();
+    let bob_flow = format!(
+        "opngw_zt_flow={}",
+        set_cookie(&headers, "opngw_zt_flow").unwrap()
+    );
+    let (status, place, _) = bob.send("GET", &location[issuer.len()..], None).await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    let back = url::Url::parse(&place).unwrap();
+    let back_path = format!("{}?{}", back.path(), back.query().unwrap());
+    let (status, _, body) = send_gw(
+        &gw,
+        "GET",
+        &back_path,
+        &[("host", "app.test"), ("cookie", &bob_flow)],
+        Vec::new(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert!(body.contains("email_denied"), "{body}");
+
+    // 6. Disabling Ada ends her Zero Trust session with the next published version.
+    let (status, body) = call(
+        app,
+        session,
+        "PUT",
+        &format!("{realms}/{realm_id}/users/{ada_id}"),
+        Some(json!({ "display_name": "Person", "disabled": true })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let (status, _, _) = send_gw(&gw, "GET", "/dash", &with_session, Vec::new()).await;
+        if status == StatusCode::UNAUTHORIZED {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "session still accepted: {status}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
 /// M7 outcome: two versions of an API run side by side; the old one is deprecated with a sunset,
 /// the usage shows which API key still calls it, and it answers 410 once the sunset has passed –
 /// without another deployment.

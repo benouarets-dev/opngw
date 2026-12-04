@@ -790,8 +790,23 @@ async fn realm_routing(
         .bind(&id)
         .fetch_all(&mut **tx)
         .await?;
+        let revoked: Vec<(String, i64)> = sqlx::query_as(
+            "SELECT user_id, revoked_at FROM realm_revocations WHERE realm_id = ? AND revoked_at > ? \
+             ORDER BY user_id",
+        )
+        .bind(&id)
+        .bind(clock::now().unix_timestamp() - crate::realm::zero_trust::REVOCATION_SECONDS)
+        .fetch_all(&mut **tx)
+        .await?;
         realms.push(crate::gateway::RealmRouting {
             id: uuid(&id)?,
+            revoked: revoked
+                .into_iter()
+                .map(|(sub, at)| opngw_core::auth::SessionRevocation {
+                    sub,
+                    at: u64::try_from(at).unwrap_or_default(),
+                })
+                .collect(),
             tenant: uuid(&tenant)?,
             issuer: crate::realm::origin(&domain),
             domain,

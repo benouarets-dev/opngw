@@ -23,7 +23,7 @@ use crate::auth::{self, Token};
 use crate::clock;
 use crate::realm::org::{Choice, OrganizationMode, choose};
 use crate::realm::token::{self, ACCESS_TTL, SigningKey};
-use crate::realm::{Client, ClientKind, Realm, RealmUser};
+use crate::realm::{Client, ClientKind, Realm, RealmUser, zero_trust};
 use crate::sso::oidc::challenge;
 use crate::store::{AuthRequest, Grant, RealmSession};
 
@@ -240,14 +240,14 @@ pub(in crate::api) async fn authorize(
     let get = |name: &str| p.get(name).map(String::as_str).filter(|v| !v.is_empty());
 
     // Until application and address are known to belong together nothing is redirected there.
-    let client = match get("client_id").and_then(|id| id.parse().ok()) {
-        Some(id) => state.realms.realm_client(realm.id, id).await?,
-        None => None,
-    };
-    let Some(client) = client.filter(|c| c.kind != ClientKind::Service) else {
+    let Some(client) = requesting_client(&state, &realm, get("client_id")).await? else {
         return Ok(error_page("unknown_client"));
     };
-    let Some(uri) = get("redirect_uri").filter(|uri| client.allows_redirect(uri)) else {
+    let Some(uri) = get("redirect_uri").filter(|uri| {
+        client.allows_redirect(uri)
+            || (zero_trust::is_client(realm.id, client.id)
+                && zero_trust::allows_redirect(&state.hub, realm.id, uri))
+    }) else {
         return Ok(error_page("redirect_uri"));
     };
     let app_state = get("state");
@@ -331,6 +331,37 @@ pub(in crate::api) async fn authorize(
     };
     let locales = get("ui_locales");
     pend(&state, &realm, &headers, request, page, locales).await
+}
+
+/// The application of an authorization request; services sign nobody in.
+async fn requesting_client(
+    state: &AppState,
+    realm: &Realm,
+    id: Option<&str>,
+) -> ApiResult<Option<Client>> {
+    let client = match id.and_then(|id| id.parse().ok()) {
+        Some(id) if zero_trust::is_client(realm.id, id) => {
+            Some(zero_trust_client(state, realm).await?)
+        }
+        Some(id) => state.realms.realm_client(realm.id, id).await?,
+        None => None,
+    };
+    Ok(client.filter(|c| c.kind != ClientKind::Service))
+}
+
+/// The realm's Zero Trust client (ADR-0112), created on first use.
+async fn zero_trust_client(state: &AppState, realm: &Realm) -> ApiResult<Client> {
+    let id = zero_trust::client_id(realm.id);
+    if let Some(client) = state.realms.realm_client(realm.id, id).await? {
+        return Ok(client);
+    }
+    let client = zero_trust::client(realm.id, clock::now());
+    let audit =
+        crate::audit::AuditEntry::new(None, "realm.client_create", format!("realm:{}", realm.id))
+            .tenant(realm.tenant_id)
+            .after(json!({ "client": id, "name": client.name, "kind": client.kind }));
+    state.realms.save_realm_client(&client, audit).await?;
+    Ok(client)
 }
 
 /// Stores the request, bound to this browser, and shows a page.

@@ -471,8 +471,9 @@ struct AuditRow {
     hash: Vec<u8>,
 }
 
-/// Ends every session, code and refresh token of a person.
+/// Ends every session, code and refresh token of a person, and their Zero Trust sessions.
 async fn end_everything(tx: &mut Transaction<'_, Sqlite>, user: &str) -> StoreResult<()> {
+    super::realm::revoke_zero_trust(tx, user).await?;
     for sql in [
         "DELETE FROM realm_grants WHERE user_id = ?",
         "DELETE FROM realm_sessions WHERE user_id = ?",

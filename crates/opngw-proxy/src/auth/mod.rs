@@ -24,6 +24,8 @@ pub struct IdpClients {
     pub jwks: jwks::HttpsClientHandle,
     /// Token introspection.
     pub post: PostClient,
+    /// Code exchange at user directories (Zero Trust sign-in, ADR-0112).
+    pub sign_in: PostClient,
     /// Introspection client secrets received from the control plane.
     pub secrets: Arc<Secrets>,
 }
@@ -39,6 +41,7 @@ impl IdpClients {
                 jwks::https_client_with(introspect::roots(extra))
             },
             post: introspect::client(introspect::roots(extra)),
+            sign_in: introspect::sign_in_client(introspect::roots(extra)),
             secrets: Arc::default(),
         }
     }
@@ -142,6 +145,7 @@ pub struct AuthTables {
     api_keys: HashMap<String, ApiKeyConfig>,
     directories: HashMap<String, Directory>,
     identity_keys: Vec<IdentityKey>,
+    sign_in: Option<PostClient>,
 }
 
 enum Credential<'a> {
@@ -269,6 +273,7 @@ impl AuthTables {
             api_keys: api_keys.iter().map(|k| (k.id.clone(), k.clone())).collect(),
             directories,
             identity_keys: identity_keys.to_vec(),
+            sign_in: Some(clients.sign_in.clone()),
         }
     }
 
@@ -293,6 +298,37 @@ impl AuthTables {
             .map(|d| d.config.issuer.as_str())
     }
 
+    /// Configuration of a directory.
+    #[must_use]
+    pub fn directory(&self, directory: &str) -> Option<&DirectoryConfig> {
+        self.directories.get(directory).map(|d| &d.config)
+    }
+
+    /// Client for the token endpoints of user directories.
+    #[must_use]
+    pub const fn sign_in_client(&self) -> Option<&PostClient> {
+        self.sign_in.as_ref()
+    }
+
+    /// Verifies an ID token of `directory` for `client_id` and returns its claims (Zero Trust
+    /// sign-in, ADR-0112).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Denied`] when the directory is unknown, belongs to another tenant, or the token is
+    /// invalid.
+    pub async fn verify_id_token(
+        &self,
+        directory: &str,
+        tenant: Option<&str>,
+        token: &str,
+        client_id: &str,
+        now: u64,
+    ) -> Result<serde_json::Value, Denied> {
+        self.verify_for(directory, tenant, token, &[client_id.to_owned()], now)
+            .await
+    }
+
     /// Verifies a JWT against `directory` and returns its raw claims and issuer (for Zero Trust IAP).
     ///
     /// # Errors
@@ -305,6 +341,28 @@ impl AuthTables {
         token: &str,
         now: u64,
     ) -> Result<(serde_json::Value, String), Denied> {
+        let audiences = self
+            .directories
+            .get(directory)
+            .map_or_else(Vec::new, |d| d.config.audiences.clone());
+        let claims = self
+            .verify_for(directory, tenant, token, &audiences, now)
+            .await?;
+        let issuer = self
+            .directory_issuer(directory)
+            .unwrap_or_default()
+            .to_owned();
+        Ok((claims, issuer))
+    }
+
+    async fn verify_for(
+        &self,
+        directory: &str,
+        tenant: Option<&str>,
+        token: &str,
+        audiences: &[String],
+        now: u64,
+    ) -> Result<serde_json::Value, Denied> {
         let dir = self
             .directories
             .get(directory)
@@ -326,9 +384,9 @@ impl AuthTables {
             .await
             .ok_or_else(|| invalid(jwt::TokenError::UnknownKey))?;
         jwt::verify_signature(&unverified, &key).map_err(invalid)?;
-        let _ = jwt::validate_claims(&unverified, &dir.config.issuer, &dir.config.audiences, now)
+        let _ = jwt::validate_claims(&unverified, &dir.config.issuer, audiences, now)
             .map_err(invalid)?;
-        Ok((unverified.claims().clone(), dir.config.issuer.clone()))
+        Ok(unverified.claims().clone())
     }
 
     /// Decides whether a request may use a route. `Ok(None)` means public route.
@@ -585,6 +643,8 @@ mod tests {
             algorithms: vec!["EdDSA".into()],
             introspection: None,
             keys: Vec::new(),
+            sign_in: None,
+            revoked: Vec::new(),
         };
         let clients = IdpClients::new(&[]);
         let client = clients.jwks.clone();

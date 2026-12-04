@@ -634,8 +634,13 @@ impl Gateway {
         let now = unix_now();
         let cookies = header_text(headers, &header::COOKIE);
         let keys = self.node_keys(active);
+        let revocations = active
+            .auth
+            .directory(&zt.directory)
+            .map_or(&[][..], |d| d.revoked.as_slice());
         let (claims, minted_cookie) = if let Some(claims) =
             crate::zero_trust::verify_cookie(&cookies, &keys, host_str, &zt.directory, now)
+                .filter(|c| !crate::zero_trust::revoked(revocations, c))
         {
             (claims, None)
         } else if let Some(jwt) = bearer_jwt(headers) {
@@ -650,6 +655,10 @@ impl Gateway {
             let exp = now.saturating_add(u64::from(zt.session_ttl_seconds));
             let claims =
                 crate::zero_trust::extract_claims(&raw_claims, &zt.directory, host_str, exp);
+            if crate::zero_trust::revoked(revocations, &claims) {
+                self.metrics.auth_failure(&route.id, "zero_trust_revoked");
+                return Err(Reject::Unauthorized { invalid: true });
+            }
             let token = crate::zero_trust::issue(&self.signer, &claims, now);
             (
                 claims,
@@ -895,8 +904,173 @@ impl Gateway {
                 self.zero_trust_session(active, request, host, peer).await
             }
             crate::zero_trust::LOGOUT_PATH => Ok(zero_trust_logout(&request)),
+            crate::zero_trust::CALLBACK_PATH => {
+                self.zero_trust_callback(active, request, host, peer).await
+            }
             _ => Err(Reject::NotFound),
         }
+    }
+
+    /// `GET /.well-known/opngw/zt/callback`: the user directory sends the browser back with a
+    /// code (ADR-0112). The flow cookie must match `state`; the code is exchanged with the PKCE
+    /// verifier, the ID token verified (signature, issuer, audience, expiry, nonce), the policy
+    /// evaluated, and the session cookie set.
+    async fn zero_trust_callback(
+        &self,
+        active: &crate::routing::Active,
+        request: Request<InboundBody>,
+        host: Option<&str>,
+        peer: SocketAddr,
+    ) -> Result<Response<Body>, Reject> {
+        if request.method() != http::Method::GET {
+            return Err(Reject::NotFound);
+        }
+        let Some((route, zt)) = active.router_for_host(host).zero_trust_for_host(host) else {
+            return Err(Reject::NotFound);
+        };
+        let directory = active
+            .auth
+            .directory(&zt.directory)
+            .ok_or(Reject::NotFound)?;
+        let sign_in = directory
+            .sign_in
+            .as_ref()
+            .filter(|_| zt.login_url.is_none())
+            .ok_or(Reject::NotFound)?;
+        let host_str = host.unwrap_or_default();
+        let now = unix_now();
+        let params: std::collections::HashMap<String, String> =
+            request.uri().query().map_or_else(Default::default, |q| {
+                url::form_urlencoded::parse(q.as_bytes())
+                    .into_owned()
+                    .collect()
+            });
+        let cookies = header_text(request.headers(), &header::COOKIE);
+        let keys = self.node_keys(active);
+        let denied = |reason: &'static str| {
+            self.metrics.auth_failure(&route.id, reason);
+            Reject::ZeroTrustDenied(reason)
+        };
+        let flow = crate::zero_trust::verify_flow(&cookies, &keys, host_str, &zt.directory, now)
+            .ok_or_else(|| denied("sign_in_expired"))?;
+        if !params
+            .get("state")
+            .is_some_and(|s| crate::zero_trust::same(s, &flow.state))
+        {
+            return Err(denied("state_mismatch"));
+        }
+        // RFC 9207: the answer names the issuer it comes from.
+        if params
+            .get("iss")
+            .is_some_and(|iss| *iss != directory.issuer)
+        {
+            return Err(denied("issuer_mismatch"));
+        }
+        let Some(code) = params.get("code").filter(|c| !c.is_empty()) else {
+            return Err(denied("sign_in_failed"));
+        };
+        let client = active.auth.sign_in_client().ok_or(Reject::BadGateway)?;
+        let id_token = crate::zero_trust::exchange(client, sign_in, code, &flow)
+            .await
+            .map_err(|err| {
+                tracing::warn!(directory = %zt.directory, error = %err, "zero trust code exchange failed");
+                self.metrics.auth_failure(&route.id, "zero_trust_exchange");
+                Reject::BadGateway
+            })?;
+        let raw = active
+            .auth
+            .verify_id_token(
+                &zt.directory,
+                route.tenant.as_deref(),
+                &id_token,
+                &sign_in.client_id,
+                now,
+            )
+            .await
+            .map_err(|denied| {
+                self.metrics.auth_failure(&route.id, denied.reason());
+                Reject::Unauthorized { invalid: true }
+            })?;
+        if !raw["nonce"]
+            .as_str()
+            .is_some_and(|n| crate::zero_trust::same(n, &flow.nonce))
+        {
+            return Err(denied("nonce_mismatch"));
+        }
+        let exp = now.saturating_add(u64::from(zt.session_ttl_seconds));
+        let mut claims = crate::zero_trust::extract_claims(&raw, &zt.directory, host_str, exp);
+        if crate::zero_trust::revoked(&directory.revoked, &claims) {
+            return Err(Reject::Unauthorized { invalid: true });
+        }
+        claims.iat = now;
+        if let Err(reason) = crate::zero_trust::evaluate_policy(zt, peer.ip(), &claims) {
+            return Err(denied(reason));
+        }
+        let session = crate::zero_trust::issue(&self.signer, &claims, now);
+        Ok(signed_in(&session, zt.session_ttl_seconds, &flow.to))
+    }
+
+    /// Sends browser HTML `GET`/`HEAD` requests on a Zero Trust route to sign in: the route's own
+    /// `login_url`, or the user directory with the authorization code flow (ADR-0112). Other clients
+    /// receive `401 Unauthorized`.
+    fn zero_trust_login(
+        &self,
+        auth: &AuthTables,
+        route: &crate::router::Route,
+        request: &Request<InboundBody>,
+        host: Option<&str>,
+    ) -> Result<Response<Body>, Reject> {
+        let is_html = request
+            .headers()
+            .get(header::ACCEPT)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|accept| accept.contains("text/html"));
+        let is_nav = matches!(*request.method(), http::Method::GET | http::Method::HEAD);
+        let Some(zt) = route
+            .access
+            .zero_trust
+            .as_ref()
+            .filter(|_| !crate::upgrade::is_grpc(request.headers()) && is_html && is_nav)
+        else {
+            return Err(Reject::Unauthorized { invalid: false });
+        };
+        let return_to = request
+            .uri()
+            .path_and_query()
+            .map_or("/", http::uri::PathAndQuery::as_str);
+        let mut cookie = None;
+        let location = if zt.login_url.is_some() {
+            crate::zero_trust::login_redirect(zt, return_to)
+        } else if let (Some(sign_in), Some(host)) = (
+            auth.directory(&zt.directory)
+                .and_then(|d| d.sign_in.as_ref()),
+            host.filter(|h| !h.is_empty()),
+        ) {
+            let (location, flow) = crate::zero_trust::start(
+                &self.signer,
+                sign_in,
+                &zt.directory,
+                host,
+                return_to,
+                unix_now(),
+            );
+            cookie = Some(flow);
+            Some(location)
+        } else {
+            None
+        };
+        let Some(location) = location.and_then(|l| HeaderValue::from_str(&l).ok()) else {
+            return Err(Reject::Unauthorized { invalid: false });
+        };
+        let mut resp = Response::new(full(Bytes::new()));
+        *resp.status_mut() = StatusCode::FOUND;
+        resp.headers_mut().insert(header::LOCATION, location);
+        resp.headers_mut()
+            .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        if let Some(value) = cookie.and_then(|c| HeaderValue::from_str(&c).ok()) {
+            resp.headers_mut().append(header::SET_COOKIE, value);
+        }
+        Ok(resp)
     }
 
     /// `POST /.well-known/opngw/zt/session`: exchanges a verified directory JWT (from
@@ -939,6 +1113,13 @@ impl Gateway {
         let exp = now.saturating_add(u64::from(zt.session_ttl_seconds));
         let host_str = host.unwrap_or_default();
         let claims = crate::zero_trust::extract_claims(&raw_claims, &zt.directory, host_str, exp);
+        let revocations = active
+            .auth
+            .directory(&zt.directory)
+            .map_or(&[][..], |d| d.revoked.as_slice());
+        if crate::zero_trust::revoked(revocations, &claims) {
+            return Err(Reject::Unauthorized { invalid: true });
+        }
         if let Err(reason) = crate::zero_trust::evaluate_policy(zt, peer.ip(), &claims) {
             return Err(Reject::ZeroTrustDenied(reason));
         }
@@ -1640,7 +1821,7 @@ impl Gateway {
                 return self.challenge_page(&request, host.as_deref(), peer, difficulty);
             }
             Err(Reject::ZeroTrustLogin) => {
-                return zero_trust_login_or_401(&active.auth, route, &request);
+                return self.zero_trust_login(&active.auth, route, &request, host.as_deref());
             }
             other => other?,
         };
@@ -2367,6 +2548,7 @@ fn is_well_known(path: &str) -> bool {
             | opngw_waf::scripts::CSP_REPORT_PATH
             | crate::zero_trust::SESSION_PATH
             | crate::zero_trust::LOGOUT_PATH
+            | crate::zero_trust::CALLBACK_PATH
     )
 }
 
@@ -2381,6 +2563,30 @@ fn bearer_jwt(headers: &HeaderMap) -> Option<&str> {
         return None;
     }
     Some(token)
+}
+
+/// The end of a Zero Trust sign-in: the session cookie, the flow cookie removed, back to `to`.
+fn signed_in(session: &str, ttl_seconds: u32, to: &str) -> Response<Body> {
+    let mut response = Response::new(full(Bytes::new()));
+    *response.status_mut() = StatusCode::SEE_OTHER;
+    let headers = response.headers_mut();
+    if let Ok(location) = HeaderValue::from_str(crate::challenge::return_path(to)) {
+        headers.insert(header::LOCATION, location);
+    }
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    headers.insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
+    for cookie in [
+        crate::zero_trust::set_cookie(session, ttl_seconds),
+        crate::zero_trust::clear_flow_cookie(),
+    ] {
+        if let Ok(value) = HeaderValue::from_str(&cookie) {
+            headers.append(header::SET_COOKIE, value);
+        }
+    }
+    response
 }
 
 /// `GET /.well-known/opngw/zt/logout`: clears `opngw_zt` and redirects to `to` (or `/`).
@@ -2405,43 +2611,6 @@ fn zero_trust_logout(request: &Request<InboundBody>) -> Response<Body> {
         resp.headers_mut().append(header::SET_COOKIE, cookie);
     }
     resp
-}
-
-/// Redirects browser HTML `GET`/`HEAD` requests on a Zero Trust route to the sign-in URL;
-/// non-browser or API clients receive `401 Unauthorized`.
-fn zero_trust_login_or_401(
-    auth: &AuthTables,
-    route: &crate::router::Route,
-    request: &Request<InboundBody>,
-) -> Result<Response<Body>, Reject> {
-    let is_html = request
-        .headers()
-        .get(header::ACCEPT)
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|accept| accept.contains("text/html"));
-    let is_nav = matches!(*request.method(), http::Method::GET | http::Method::HEAD);
-    if !crate::upgrade::is_grpc(request.headers())
-        && is_html
-        && is_nav
-        && let Some(zt) = &route.access.zero_trust
-    {
-        let return_to = request
-            .uri()
-            .path_and_query()
-            .map_or("/", http::uri::PathAndQuery::as_str);
-        if let Some(location) =
-            crate::zero_trust::login_redirect(zt, auth.directory_issuer(&zt.directory), return_to)
-            && let Ok(val) = HeaderValue::from_str(&location)
-        {
-            let mut resp = Response::new(full(Bytes::new()));
-            *resp.status_mut() = StatusCode::FOUND;
-            resp.headers_mut().insert(header::LOCATION, val);
-            resp.headers_mut()
-                .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-            return Ok(resp);
-        }
-    }
-    Err(Reject::Unauthorized { invalid: false })
 }
 
 /// A request ready for the targets of a route.

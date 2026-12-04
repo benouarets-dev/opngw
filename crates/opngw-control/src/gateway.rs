@@ -666,6 +666,8 @@ impl Directory {
                 }
             }),
             keys: Vec::new(),
+            sign_in: None,
+            revoked: Vec::new(),
         }
     }
 }
@@ -824,6 +826,8 @@ pub struct RealmRouting {
     pub audience: String,
     /// Keys that sign or signed until recently.
     pub keys: Vec<opngw_core::auth::TokenKey>,
+    /// People whose Zero Trust sessions end (ADR-0112), recent ones only.
+    pub revoked: Vec<opngw_core::auth::SessionRevocation>,
 }
 
 /// Where gateways reach the sign-in application.
@@ -848,6 +852,12 @@ impl RealmRouting {
             algorithms: vec!["ES256".into()],
             introspection: None,
             keys: self.keys.clone(),
+            sign_in: Some(opngw_core::auth::DirectorySignIn {
+                client_id: crate::realm::zero_trust::client_id(self.id).to_string(),
+                authorization_endpoint: format!("{}/oauth2/authorize", self.issuer),
+                token_endpoint: format!("{}/oauth2/token", self.issuer),
+            }),
+            revoked: self.revoked.clone(),
         }
     }
 

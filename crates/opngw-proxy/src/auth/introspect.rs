@@ -67,6 +67,26 @@ pub fn client(roots: rustls::RootCertStore) -> PostClient {
     Client::builder(TokioExecutor::new()).build(connector)
 }
 
+/// Client for the token endpoints of user directories (ADR-0112): https, or http to the own
+/// device for directories on `localhost` (callers check the address with
+/// [`opngw_core::auth::endpoint_ok`]).
+#[must_use]
+pub fn sign_in_client(roots: rustls::RootCertStore) -> PostClient {
+    let connector = match rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    {
+        Ok(builder) => HttpsConnectorBuilder::new()
+            .with_tls_config(builder.with_root_certificates(roots).with_no_client_auth()),
+        Err(_) => HttpsConnectorBuilder::new().with_webpki_roots(),
+    }
+    .https_or_http()
+    .enable_http1()
+    .build();
+    Client::builder(TokioExecutor::new()).build(connector)
+}
+
 /// Client secrets of introspection endpoints, by `secret_id` (filled by the sync client).
 #[derive(Debug, Default)]
 pub struct Secrets(ArcSwap<HashMap<String, String>>);

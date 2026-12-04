@@ -874,6 +874,11 @@ pub async fn update_client(
     if input.kind != client.kind {
         return Err(ApiError::bad_request("the kind cannot be changed"));
     }
+    if crate::realm::zero_trust::is_client(realm.id, client.id) {
+        return Err(ApiError::bad_request(
+            "the Zero Trust client is managed by opngw (ADR-0112)",
+        ));
+    }
     input.check().map_err(ApiError::bad_request)?;
     let audit = entry(&authed, org, tenant, "realm.client_update", realm.id)
         .before(
@@ -1087,6 +1092,9 @@ pub async fn update_user(
             .realms
             .set_realm_user_disabled(realm.id, user.id, input.disabled, audit)
             .await?;
+        if input.disabled {
+            super::config::zero_trust_revoked(&state).await;
+        }
     }
     let (_, _, user) = find_user(
         &state,
@@ -1123,6 +1131,7 @@ pub async fn sign_out_user(
         .realms
         .end_realm_sessions(user.id, Some(audit))
         .await?;
+    super::config::zero_trust_revoked(&state).await;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -1149,6 +1158,7 @@ pub async fn delete_user(
         .realms
         .delete_realm_user(realm.id, user.id, audit)
         .await?;
+    super::config::zero_trust_revoked(&state).await;
     Ok(StatusCode::NO_CONTENT)
 }
 
