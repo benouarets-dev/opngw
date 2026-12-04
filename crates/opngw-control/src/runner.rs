@@ -792,6 +792,87 @@ async fn signed(
     })
 }
 
+/// An object host as a runner reports it (ADR-0121 §16), checked and cut to size.
+fn object_host(
+    node: Uuid,
+    h: opngw_proto::runner::ObjectHostReport,
+) -> Result<crate::store::ObjectHost, String> {
+    let text = |value: String, max: usize| -> Option<String> {
+        let value: String = value.chars().take(max).collect();
+        (!value.is_empty()).then_some(value)
+    };
+    let application = h
+        .application
+        .parse::<Uuid>()
+        .map_err(|_| "object host: application is not an id".to_owned())?;
+    if !matches!(h.runtime.as_str(), "isolate" | "container") {
+        return Err(format!("object host: unknown runtime {:?}", h.runtime));
+    }
+    if !matches!(
+        h.state.as_str(),
+        "starting" | "running" | "asleep" | "stopped" | "failed"
+    ) {
+        return Err(format!("object host: unknown state {:?}", h.state));
+    }
+    if h.environment.is_empty() || h.environment.len() > 64 || h.component.len() > 64 {
+        return Err("object host: environment or component out of range".into());
+    }
+    Ok(crate::store::ObjectHost {
+        application,
+        environment: h.environment,
+        component: text(h.component, 64),
+        node,
+        runtime: h.runtime,
+        state: h.state,
+        language: text(h.language, 32),
+        sdk_version: text(h.sdk_version, 64),
+        classes: h
+            .classes
+            .into_iter()
+            .take(64)
+            .map(|c| c.chars().take(128).collect())
+            .collect(),
+        message: text(h.message, 1024),
+        updated_at: crate::clock::now(),
+    })
+}
+
+/// A Durable Object namespace: the class, where its objects live and their key; the proxy
+/// presents the invocation token to the object hosts (ADR-0121 §3, §4).
+async fn object_namespace(
+    bindings: &Bindings,
+    (application, environment): (Uuid, &str),
+    b: &crate::store::EnvironmentBinding,
+    binding: &mut Binding,
+) -> Result<(), String> {
+    let mut parts = b.target.splitn(3, '/');
+    parts
+        .next()
+        .unwrap_or_default()
+        .clone_into(&mut binding.component);
+    parts
+        .next()
+        .unwrap_or_default()
+        .clone_into(&mut binding.class_name);
+    parts
+        .next()
+        .unwrap_or_default()
+        .clone_into(&mut binding.runtime);
+    binding.unique_key =
+        crate::hosting::object_unique_key(application, environment, &binding.class_name);
+    binding.caller = format!("{application}/{environment}");
+    if let Some((hosting, _)) = &bindings.secrets {
+        binding.token = bindings
+            .secret(
+                hosting.as_ref(),
+                (application, environment, crate::hosting::INVOCATION_TOKEN),
+            )
+            .await?
+            .unwrap_or_default();
+    }
+    Ok(())
+}
+
 /// One binding with the environment's credential for it (bucket key, SQLite token, PostgreSQL
 /// roles); without the stores of secrets only PostgreSQL's.
 async fn credentials(
@@ -852,6 +933,9 @@ async fn credentials(
         // The target component (the proxy sends it as host) and who calls (ADR-0087).
         binding.component = b.target.rsplit('/').next().unwrap_or_default().to_owned();
         binding.caller = format!("{application}/{environment}");
+    }
+    if binding.kind == crate::provision::OBJECT_BINDING {
+        object_namespace(bindings, (application, environment), b, &mut binding).await?;
     }
     if binding.kind == "workflow" {
         // The proxy names the environment in the path and proves it with the token (ADR-0091).
@@ -1581,6 +1665,22 @@ impl Runner for RunnerService {
             .await
             .map_err(|err| {
                 tracing::error!(error = %err, "cannot store the runner report");
+                Status::internal("internal error")
+            })?;
+        if report.object_hosts.len() > MAX_CONTAINERS {
+            return Err(Status::invalid_argument("too many object hosts"));
+        }
+        let hosts = report
+            .object_hosts
+            .into_iter()
+            .map(|h| object_host(node.id, h))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(Status::invalid_argument)?;
+        self.runners
+            .report_object_hosts(node.id, &hosts)
+            .await
+            .map_err(|err| {
+                tracing::error!(error = %err, "cannot store the runner's object hosts");
                 Status::internal("internal error")
             })?;
         // Ready containers reach the gateways without waiting for the next pass (ADR-0085).

@@ -1,5 +1,6 @@
-//! Durable Object storage of hosted environments (ADR-0091) and its backups (ADR-0092). The
-//! restore is [`super::hosting::restore_objects`]: it rolls the environment out again.
+//! Durable Object storage of hosted environments (ADR-0091), its backups (ADR-0092) and its
+//! object hosts (ADR-0121). The restore is [`super::hosting::restore_objects`]: it rolls the
+//! environment out again.
 
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
@@ -18,6 +19,7 @@ pub(super) fn routes() -> Router<AppStateRef> {
     let base = "/tenants/{tenant}/applications/{id}/environments/{environment}/objects";
     Router::new()
         .route(base, get(storage))
+        .route(&format!("{base}/hosts"), get(hosts))
         .route(
             &format!("{base}/backups"),
             get(backups).post(request_backup),
@@ -201,6 +203,107 @@ pub async fn storage(
         }),
         created_at: format(storage.created_at),
     }))
+}
+
+/// Where the objects of a namespace live (ADR-0121 §1).
+#[derive(Debug, Clone, Copy, Serialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ObjectRuntimeView {
+    /// workerd's object host (classes of `kind: isolate` components).
+    Isolate,
+    /// The class host of a container component.
+    Container,
+}
+
+/// How an object host is doing.
+#[derive(Debug, Clone, Copy, Serialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ObjectHostStateView {
+    Starting,
+    Running,
+    /// The environment sleeps; the host is kept warm or for an alarm.
+    Asleep,
+    Stopped,
+    /// See `message`.
+    Failed,
+}
+
+/// One object host of an environment, as its runner last reported it (ADR-0121 §16).
+#[derive(Debug, Serialize, ToSchema)]
+pub struct ObjectHostView {
+    pub runtime: ObjectRuntimeView,
+    /// The component of a class host; `null` for workerd's object host (every isolate class of
+    /// the environment).
+    pub component: Option<String>,
+    /// `javascript` (workerd), or what a class host's SDK reported: `typescript`, `go`,
+    /// `python`, `rust`; `null` while unknown.
+    pub language: Option<String>,
+    pub sdk_version: Option<String>,
+    /// The classes it serves (a class host: the classes its SDK registered).
+    pub classes: Vec<String>,
+    pub state: ObjectHostStateView,
+    /// Why it failed.
+    pub message: Option<String>,
+    pub runner: ObjectRunnerView,
+    pub updated_at: String,
+}
+
+/// The object hosts of an environment.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct ObjectHostList {
+    pub hosts: Vec<ObjectHostView>,
+}
+
+/// The object hosts of an environment (ADR-0121 §16): workerd's for its isolate classes and a
+/// class host per container component with classes; empty before the runner reported one.
+#[utoipa::path(get,
+    path = "/api/v1/tenants/{tenant}/applications/{id}/environments/{environment}/objects/hosts",
+    tag = "applications",
+    params(("tenant" = Uuid, Path), ("id" = Uuid, Path), ("environment" = String, Path)),
+    responses((status = 200, body = ObjectHostList)))]
+pub async fn hosts(
+    State(state): State<AppStateRef>,
+    authed: Authed,
+    Path((tenant, id, environment)): Path<(Uuid, Uuid, String)>,
+) -> ApiResult<Json<ObjectHostList>> {
+    tenant_scope(&state, &authed, tenant).await?;
+    state
+        .applications
+        .application(tenant, id)
+        .await?
+        .ok_or_else(ApiError::not_found)?;
+    let mut hosts = Vec::new();
+    for host in state.runners.object_hosts(id, &environment).await? {
+        let node = state.config.node(host.node).await?;
+        hosts.push(ObjectHostView {
+            runtime: if host.runtime == "isolate" {
+                ObjectRuntimeView::Isolate
+            } else {
+                ObjectRuntimeView::Container
+            },
+            component: host.component,
+            language: host.language,
+            sdk_version: host.sdk_version,
+            classes: host.classes,
+            state: match host.state.as_str() {
+                "starting" => ObjectHostStateView::Starting,
+                "running" => ObjectHostStateView::Running,
+                "asleep" => ObjectHostStateView::Asleep,
+                "failed" => ObjectHostStateView::Failed,
+                _ => ObjectHostStateView::Stopped,
+            },
+            message: host.message,
+            runner: ObjectRunnerView {
+                id: host.node,
+                available: node
+                    .as_ref()
+                    .is_some_and(|n| n.role == opngw_core::NodeRole::Runner && n.approved),
+                name: node.map(|n| n.name),
+            },
+            updated_at: crate::clock::format(host.updated_at),
+        });
+    }
+    Ok(Json(ObjectHostList { hosts }))
 }
 
 /// Backups of an environment's Durable Objects, newest first (kept seven days, the two newest

@@ -1295,6 +1295,25 @@ pub(super) async fn start_at(
         (isolates, objects),
     )
     .await?;
+    // Class hosts of container components need a runner that runs them (ADR-0121).
+    if !manifest.class_host_components().is_empty() {
+        let version = state
+            .config
+            .nodes()
+            .await?
+            .into_iter()
+            .find(|n| n.id == node_id)
+            .and_then(|n| n.software_version);
+        if !crate::hosting::version_at_least(version.as_deref(), crate::hosting::CLASS_HOST_RUNNER)
+        {
+            return Err(invalid(vec![format!(
+                "Durable Object classes of container components need agent {} or newer on the \
+                 runner (it reports {})",
+                crate::hosting::CLASS_HOST_RUNNER,
+                version.as_deref().unwrap_or("no version")
+            )]));
+        }
+    }
     let now = crate::clock::now();
     let id = Uuid::now_v7();
     let builds = if unbuilt.is_empty() {

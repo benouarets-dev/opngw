@@ -245,6 +245,13 @@ message Binding {
   // caller, `<application id>/<environment>` (the proxy sends it as `x-opngw-caller`).
   string component = 13;
   string caller = 14;
+  // Durable Object namespace (kind "durable_object", ADR-0121): the class, where its objects
+  // live ("isolate" or "container"), the namespace's unique key; `component` is the component
+  // that defines the class, `caller` the environment, and `token` the environment's invocation
+  // token, which the proxy presents to the object hosts.
+  string class_name = 15;
+  string runtime = 16;
+  string unique_key = 17;
 }
 
 message PostgresJobsRequest {}
@@ -365,6 +372,8 @@ message RunnerReport {
   uint64 version = 1;
   string error = 2;
   repeated Container containers = 3;
+  // The runner's object hosts (ADR-0121 §16); agents before 0.1.6 send none.
+  repeated ObjectHostReport object_hosts = 4;
 }
 
 message Container {
@@ -418,4 +427,25 @@ message ObjectRestoreReport {
   string error = 4;
   // Database files put in place.
   uint64 files = 5;
+}
+
+// An object host of an environment on the runner (ADR-0121 §16): workerd's (runtime "isolate",
+// no component) or a component's class host (runtime "container").
+message ObjectHostReport {
+  string application = 1;
+  string environment = 2;
+  // The component of a class host; empty for workerd's object host.
+  string component = 3;
+  // "isolate" or "container".
+  string runtime = 4;
+  // "starting", "running", "asleep", "stopped" or "failed".
+  string state = 5;
+  // What the SDK of a class host reported ("typescript", "go", "python", "rust"); "javascript"
+  // for workerd's host; empty while unknown.
+  string language = 6;
+  string sdk_version = 7;
+  // The classes it serves (a class host: what its SDK registered).
+  repeated string classes = 8;
+  // Why it failed; never container output.
+  string message = 9;
 }

@@ -21,6 +21,7 @@ mod hosting;
 mod infrastructure;
 mod nodes;
 mod object_backups;
+mod object_hosts;
 mod pki;
 mod postgres_instances;
 mod postgres_jobs;
@@ -70,6 +71,7 @@ pub use object_backups::{
     ObjectBackup, ObjectBackupDue, ObjectBackupOutcome, ObjectBackupStore, ObjectRestore,
     ObjectRestoreState, ObjectStorage,
 };
+pub use object_hosts::{ObjectHost, ObjectHostStore};
 pub use postgres_instances::{PostgresInstance, PostgresInstanceStore};
 pub use postgres_jobs::{EXPORT_DAYS as POSTGRES_EXPORT_DAYS, PostgresJob, PostgresJobStore};
 pub use postgres_upgrades::{PostgresUpgrade, PostgresUpgradeStore};

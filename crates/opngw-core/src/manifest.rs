@@ -519,13 +519,52 @@ pub const MIGRATION_TABLES: [&str; 15] = [
     "migrations",
 ];
 
-/// The class behind a Durable Object namespace (ADR-0091).
+/// The class behind a Durable Object namespace (ADR-0091, ADR-0121).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DurableObjectClass {
-    /// The exported class (a JavaScript identifier).
+    /// The class as its component exports or registers it (letters, digits, `_` and `$`).
     pub class_name: String,
-    /// The isolate component whose main module exports it.
+    /// The component that defines it: an isolate (workerd) or a container component with an
+    /// HTTP port (its class host, ADR-0121).
     pub component: String,
+}
+
+/// Where the objects of a namespace live (ADR-0121 §1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ObjectRuntime {
+    /// workerd's object host (a `kind: isolate` component).
+    Isolate,
+    /// The class host of a container component (`kind: api`, `application` or `worker`).
+    Container,
+}
+
+impl ObjectRuntime {
+    /// Name as the API and `OPNGW_BINDINGS` write it.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Isolate => "isolate",
+            Self::Container => "container",
+        }
+    }
+}
+
+/// Whether a component can define Durable Object classes, and in which runtime: an isolate, or
+/// a container component with an HTTP port (ADR-0121 §1). Workflows run on demand and cannot.
+#[must_use]
+pub fn object_runtime(component: &Component) -> Option<ObjectRuntime> {
+    match component.kind {
+        ComponentKind::Isolate => Some(ObjectRuntime::Isolate),
+        ComponentKind::Api | ComponentKind::Application | ComponentKind::Worker
+            if component.isolate.is_none()
+                && component.port.is_some()
+                && component.protocol != Protocol::Tcp =>
+        {
+            Some(ObjectRuntime::Container)
+        }
+        _ => None,
+    }
 }
 
 /// Longest Durable Object class name.
@@ -893,6 +932,27 @@ pub const SQLITE_VARIABLES: [&str; 2] = ["url", "database-id"];
 pub const SQLITE_SECRET: &str = "token";
 
 impl Manifest {
+    /// Where the objects of a Durable Object namespace live: the runtime of the component that
+    /// defines its class (ADR-0121 §1); `None` for other resources.
+    #[must_use]
+    pub fn object_runtime(&self, resource: &ResourceSpec) -> Option<ObjectRuntime> {
+        let object = resource.durable_object.as_ref()?;
+        self.components
+            .iter()
+            .find(|c| c.name == object.component)
+            .and_then(object_runtime)
+    }
+
+    /// The container components that host Durable Object classes (ADR-0121 §2).
+    #[must_use]
+    pub fn class_host_components(&self) -> BTreeSet<&str> {
+        self.resources
+            .values()
+            .filter(|r| self.object_runtime(r) == Some(ObjectRuntime::Container))
+            .filter_map(|r| r.durable_object.as_ref().map(|o| o.component.as_str()))
+            .collect()
+    }
+
     /// Names of the variables the resources provide (`files-bucket`, …).
     #[must_use]
     pub fn resource_variables(&self) -> BTreeSet<String> {
@@ -2215,7 +2275,7 @@ impl Check {
                 self.at(
                     &c.referenced,
                     path("class_name"),
-                    format!("a JavaScript class name (letters, digits, _ and $; at most {MAX_CLASS_NAME})"),
+                    format!("a class name (letters, digits, _ and $, not starting with a digit; at most {MAX_CLASS_NAME})"),
                 );
                 None
             }
@@ -2238,7 +2298,8 @@ impl Check {
                 self.at(
                     at,
                     path("component"),
-                    "required: the isolate component (kind: isolate) that exports the class",
+                    "required: the component that defines the class (kind: isolate, or api, \
+                     application or worker with an HTTP port)",
                 );
                 None
             }
@@ -3377,8 +3438,8 @@ impl Check {
         self.object_namespaces(resources, components, at);
     }
 
-    /// Durable Object namespaces name an isolate component of the manifest, one namespace per
-    /// class (ADR-0091).
+    /// Durable Object namespaces name a component of the manifest that can define classes (an
+    /// isolate, or a container component with an HTTP port: ADR-0121), one namespace per class.
     fn object_namespaces(
         &mut self,
         resources: &BTreeMap<String, ResourceSpec>,
@@ -3392,13 +3453,14 @@ impl Check {
             };
             if !components
                 .iter()
-                .any(|c| c.name == object.component && c.kind == ComponentKind::Isolate)
+                .any(|c| c.name == object.component && object_runtime(c).is_some())
             {
                 self.at(
                     at,
                     format!("resources.{name}.component"),
                     format!(
-                        "{} is not an isolate component (kind: isolate) of this manifest",
+                        "{} is not a component of this manifest that can define Durable Object \
+                         classes (kind: isolate, or api, application or worker with an HTTP port)",
                         object.component
                     ),
                 );

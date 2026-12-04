@@ -3642,6 +3642,7 @@ async fn runners_receive_signed_assignments_and_report_containers() {
             exit_code: None,
             message: String::new(),
         }],
+        ..RunnerReport::default()
     };
     runner.report(bearer(report, &joined.token)).await.unwrap();
     let containers = control
@@ -3660,6 +3661,7 @@ async fn runners_receive_signed_assignments_and_report_containers() {
             state: "dancing".into(),
             ..Container::default()
         }],
+        ..RunnerReport::default()
     };
     let refused = runner.report(bearer(bad, &joined.token)).await.unwrap_err();
     assert_eq!(refused.code(), tonic::Code::InvalidArgument);
@@ -3806,6 +3808,7 @@ impl FakeRunner {
             version: 0,
             error: String::new(),
             containers,
+            ..opngw_proto::runner::RunnerReport::default()
         };
         self.client
             .report(bearer(report, &self.token))
@@ -3837,6 +3840,7 @@ impl FakeRunner {
             version: 0,
             error: String::new(),
             containers,
+            ..opngw_proto::runner::RunnerReport::default()
         };
         self.client
             .report(bearer(report, &self.token))
@@ -11188,7 +11192,13 @@ async fn durable_objects_keep_their_environment_on_one_runner() {
     let described: Value = serde_json::from_str(&chat.env["OPNGW_BINDINGS"]).unwrap();
     assert_eq!(
         described["rooms"],
-        json!({ "kind": "durable_object", "class_name": "ChatRoom", "component": "chat" })
+        json!({
+            "kind": "durable_object",
+            "class_name": "ChatRoom",
+            "component": "chat",
+            "runtime": "isolate",
+            "unique_key": format!("{application}-production-ChatRoom"),
+        })
     );
     // A workflow runs on demand and stays out of the environment's object host.
     let digest = services.iter().find(|w| w.component == "digest").unwrap();
@@ -11244,8 +11254,8 @@ async fn durable_objects_keep_their_environment_on_one_runner() {
             "directory": format!("{}/{application}/production", control.tenant),
         })
     );
-    // The application view: the namespace's class and who reaches it (every isolate component,
-    // not the workflow).
+    // The application view: the namespace's class and who reaches it (every component but the
+    // workflow, ADR-0121).
     let (_, view) = call(
         app,
         session,
@@ -11257,7 +11267,9 @@ async fn durable_objects_keep_their_environment_on_one_runner() {
     let rooms = &view["resources"][0];
     assert_eq!(rooms["class_name"], "ChatRoom", "{view}");
     assert_eq!(rooms["component"], "chat");
-    assert_eq!(rooms["reach"], "isolates");
+    assert_eq!(rooms["reach"], "environment");
+    assert_eq!(rooms["runtime"], "isolate");
+    assert_eq!(rooms["language"], "javascript");
     assert_eq!(rooms["reachable_by"], json!(["chat"]));
     assert_eq!(rooms["used_by"], json!([]));
     let reaches = |name: &str| {
@@ -11271,7 +11283,8 @@ async fn durable_objects_keep_their_environment_on_one_runner() {
     };
     assert_eq!(reaches("chat"), json!(["rooms"]));
     assert_eq!(reaches("digest"), json!([]));
-    // Durable Objects are no binding of the proxy.
+    // Without [hosting.bindings] nothing is a binding of the proxy (ADR-0121's routes: see
+    // durable_object_classes_of_container_components).
     let routes = control.state.databases.binding_routes().await.unwrap();
     assert!(routes.iter().all(|r| r.name != "rooms"), "{routes:?}");
 
@@ -11289,6 +11302,215 @@ async fn durable_objects_keep_their_environment_on_one_runner() {
     let gone = environments().await;
     assert_eq!(gone["available"], false, "{gone}");
     assert_eq!(gone["runner_name"], Value::Null);
+}
+
+/// ADR-0121: a container component with an HTTP port defines classes (its class host); its
+/// namespaces carry their runtime and unique key, the component gets the invocation token, the
+/// proxy gets the namespaces as bindings, a runner before agent 0.1.6 is refused, and the hosts
+/// the runner reports show in the API.
+#[tokio::test]
+#[allow(clippy::too_many_lines)] // one scenario
+async fn durable_object_classes_of_container_components() {
+    let dir = temp_dir("class-hosts");
+    let control = control_full(
+        &dir,
+        None,
+        "http://127.0.0.1:9",
+        Some(opngw_control::config::BindingsConfig {
+            address: "127.0.0.1:9".into(),
+            storage: "127.0.0.1:9".into(),
+            database: "127.0.0.1:9".into(),
+            control: None,
+            control_listen: None,
+        }),
+    )
+    .await;
+    let (app, session) = (&control.app, control.session.as_str());
+    let (_stop, stop_rx) = watch::channel(false);
+    tokio::spawn(opngw_control::hosting::run(
+        Arc::clone(&control.state),
+        stop_rx,
+    ));
+    let mut runner = FakeRunner::join_as(&dir, &control, "0.1.5").await;
+    let base = format!("/api/tenants/{}/applications", control.tenant);
+    let manifest = format!(
+        "version: 1\nname: rooms\ncomponents:\n  chat:\n    kind: isolate\n    image: ghcr.io/acme/chat@sha256:{0}\n    isolate: {{ main: index.js, compatibility_date: 2026-11-01 }}\n  api:\n    kind: api\n    image: ghcr.io/acme/api@sha256:{0}\n    port: 8080\nresources:\n  rooms: {{ kind: durable_object, class_name: ChatRoom, component: chat }}\n  counters: {{ kind: durable_object, class_name: Counter, component: api }}\n",
+        "d".repeat(64)
+    );
+    let (status, created) = call(
+        app,
+        session,
+        "POST",
+        &format!("{base}?api-version=1"),
+        Some(json!({ "manifest": manifest })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let id = created["id"].as_str().unwrap().to_owned();
+    let application: Uuid = id.parse().unwrap();
+    let deploy = async || {
+        call(
+            app,
+            session,
+            "POST",
+            &format!("{base}/{id}/deployments?api-version=1"),
+            Some(json!({ "environment": "production" })),
+        )
+        .await
+    };
+    // A runner before 0.1.6 has no class hosts.
+    let (status, refused) = deploy().await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{refused}");
+    assert!(
+        refused["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("need agent 0.1.6")),
+        "{refused}"
+    );
+    // The runner is updated (its Watch reports the new version) and takes the deployment.
+    runner.stream = runner
+        .client
+        .watch(bearer(
+            opngw_proto::runner::WatchRequest {
+                known_version: 0,
+                software_version: "0.1.6".into(),
+            },
+            &runner.token,
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    let (status, first) = deploy().await;
+    assert_eq!(status, StatusCode::CREATED, "{first}");
+    let services = runner.next().await;
+    let api = services.iter().find(|w| w.component == "api").unwrap();
+    let described: Value = serde_json::from_str(&api.env["OPNGW_BINDINGS"]).unwrap();
+    assert_eq!(
+        described["counters"],
+        json!({
+            "kind": "durable_object",
+            "class_name": "Counter",
+            "component": "api",
+            "runtime": "container",
+            "unique_key": format!("{application}-production-Counter"),
+        })
+    );
+    assert_eq!(described["rooms"]["runtime"], "isolate");
+    // The class host answers events with the invocation token, as the isolate does.
+    for w in &services {
+        assert_eq!(
+            w.secrets.get("OPNGW_INVOCATION_TOKEN").map(String::as_str),
+            Some("opngw-invocation-token"),
+            "{}",
+            w.component
+        );
+    }
+    runner.report_at(&services, "healthy", "127.0.0.1:9").await;
+    // Both namespaces are bindings of the proxy; only the isolate's is routed by the gateways.
+    let routes = control.state.databases.binding_routes().await.unwrap();
+    let route = |name: &str| routes.iter().find(|r| r.name == name).unwrap().clone();
+    assert_eq!(route("rooms").targets, vec!["127.0.0.1:9".to_owned()]);
+    assert_eq!(route("counters").kind, "durable_object");
+    assert!(route("counters").targets.is_empty(), "{routes:?}");
+
+    // The runner reports its object hosts.
+    let host = |component: &str, runtime: &str, state: &str, language: &str| {
+        opngw_proto::runner::ObjectHostReport {
+            application: id.clone(),
+            environment: "production".into(),
+            component: component.into(),
+            runtime: runtime.into(),
+            state: state.into(),
+            language: language.into(),
+            sdk_version: if component.is_empty() {
+                String::new()
+            } else {
+                "0.3.0".into()
+            },
+            classes: vec![
+                if component.is_empty() {
+                    "ChatRoom"
+                } else {
+                    "Counter"
+                }
+                .into(),
+            ],
+            message: String::new(),
+        }
+    };
+    runner
+        .client
+        .report(bearer(
+            opngw_proto::runner::RunnerReport {
+                object_hosts: vec![
+                    host("", "isolate", "running", "javascript"),
+                    host("api", "container", "running", "go"),
+                ],
+                ..Default::default()
+            },
+            &runner.token,
+        ))
+        .await
+        .unwrap();
+    let (status, hosts) = call(
+        app,
+        session,
+        "GET",
+        &format!("{base}/{id}/environments/production/objects/hosts?api-version=1"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{hosts}");
+    let hosts = hosts["hosts"].as_array().unwrap();
+    assert_eq!(hosts.len(), 2, "{hosts:?}");
+    assert_eq!(hosts[0]["runtime"], "isolate");
+    assert_eq!(hosts[0]["component"], Value::Null);
+    assert_eq!(hosts[0]["sdk_version"], Value::Null);
+    assert_eq!(hosts[0]["message"], Value::Null);
+    assert_eq!(hosts[1]["runtime"], "container");
+    assert_eq!(hosts[1]["component"], "api");
+    assert_eq!(hosts[1]["language"], "go");
+    assert_eq!(hosts[1]["sdk_version"], "0.3.0");
+    assert_eq!(hosts[1]["classes"], json!(["Counter"]));
+    assert_eq!(hosts[1]["state"], "running");
+    assert_eq!(hosts[1]["runner"]["available"], true);
+    // A report with an unknown state is refused.
+    let bad = runner
+        .client
+        .report(bearer(
+            opngw_proto::runner::RunnerReport {
+                object_hosts: vec![host("api", "container", "dancing", "go")],
+                ..Default::default()
+            },
+            &runner.token,
+        ))
+        .await
+        .unwrap_err();
+    assert_eq!(bad.code(), tonic::Code::InvalidArgument);
+
+    // The application view: runtime and language per namespace, reached by every component.
+    let (_, view) = call(
+        app,
+        session,
+        "GET",
+        &format!("{base}/{id}?api-version=1"),
+        None,
+    )
+    .await;
+    let resource = |name: &str| {
+        view["resources"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["name"] == name)
+            .unwrap()
+            .clone()
+    };
+    assert_eq!(resource("counters")["runtime"], "container", "{view}");
+    assert_eq!(resource("counters")["language"], "go");
+    assert_eq!(resource("counters")["reach"], "environment");
+    assert_eq!(resource("counters")["reachable_by"], json!(["api", "chat"]));
+    assert_eq!(resource("rooms")["language"], "javascript");
 }
 
 /// ADR-0092: the control plane schedules backups of an environment's Durable Objects on the

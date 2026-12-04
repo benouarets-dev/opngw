@@ -130,19 +130,31 @@ pub struct ResourceView {
     /// Components whose variables or secrets refer to it (`${db-host}`, `db-password`), by name.
     pub used_by: Vec<String>,
     /// Which components can reach it when they run: `environment` (a binding of every component
-    /// of the environment, `env.<name>` in the SDKs and `OPNGW_BINDINGS`, ADR-0083), `isolates`
-    /// (every `kind: isolate` component: a Durable Object namespace, ADR-0091) or `variables`
-    /// (only the components in `used_by`).
+    /// of the environment, `env.<name>` in the SDKs and `OPNGW_BINDINGS`, ADR-0083; a Durable
+    /// Object namespace of every component but workflows, ADR-0121) or `variables` (only the
+    /// components in `used_by`). `isolates` (every `kind: isolate` component) is no longer
+    /// answered since ADR-0121.
     pub reach: &'static str,
     /// The components that can reach it when they run, by name: `used_by` and the components
     /// its `reach` takes in.
     pub reachable_by: Vec<String>,
-    /// The exported class of a `kind: durable_object` resource (ADR-0091).
+    /// The class of a `kind: durable_object` resource (ADR-0091).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub class_name: Option<String>,
-    /// The isolate component whose main module exports `class_name` (`kind: durable_object`).
+    /// The component that defines `class_name` (`kind: durable_object`): an isolate or a
+    /// container component (ADR-0121).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub component: Option<String>,
+    /// Where the namespace's objects live (`kind: durable_object`, ADR-0121): `isolate`
+    /// (workerd) or `container` (the component's class host).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub runtime: Option<&'static str>,
+    /// The class's language (`kind: durable_object`): `javascript` for isolates; for a class host
+    /// what its SDK reported (`typescript`, `go`, `python`, `rust`), `null` until then.
+    // Absent for other kinds, `null` while unknown: three cases the JSON keeps apart.
+    #[allow(clippy::option_option)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub language: Option<Option<String>>,
     /// The workflow component a `kind: workflow` resource starts (ADR-0091).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub workflow: Option<String>,
@@ -239,9 +251,7 @@ fn binds(component: &Component, resource: &str) -> bool {
 /// Which components reach a resource when they run (see [`ResourceView::reach`]), as the
 /// deployment hands out `OPNGW_BINDINGS` (`hosting::workloads`).
 fn reach(spec: &ResourceSpec) -> &'static str {
-    if spec.kind == ResourceKind::DurableObject {
-        "isolates"
-    } else if spec.is_binding() || spec.runs_postgres() {
+    if spec.kind == ResourceKind::DurableObject || spec.is_binding() || spec.runs_postgres() {
         "environment"
     } else {
         "variables"
@@ -249,15 +259,41 @@ fn reach(spec: &ResourceSpec) -> &'static str {
 }
 
 /// Whether a component reaches a resource when it runs: through a variable or secret, or because
-/// the resource is a binding of every component (Durable Objects: of every isolate component;
-/// workflow components never get them, and containers get no client).
+/// the resource is a binding of every component (Durable Objects: of every component but
+/// workflows, ADR-0121).
 fn reaches(component: &Component, name: &str, spec: &ResourceSpec) -> bool {
     !component.postgres
         && match reach(spec) {
-            "environment" => true,
-            "isolates" => component.kind == ComponentKind::Isolate || binds(component, name),
+            "environment" => {
+                spec.kind != ResourceKind::DurableObject
+                    || component.kind != ComponentKind::Workflow
+                    || binds(component, name)
+            }
             _ => binds(component, name),
         }
+}
+
+/// The languages of the class hosts' classes, as their SDKs reported them (ADR-0121 §16).
+async fn class_languages(state: &AppStateRef, view: &mut ApplicationView) -> ApiResult<()> {
+    if !view
+        .resources
+        .iter()
+        .any(|r| r.runtime == Some("container"))
+    {
+        return Ok(());
+    }
+    let languages = state.runners.object_host_languages(view.id).await?;
+    for resource in &mut view.resources {
+        if resource.runtime == Some("container") {
+            resource.language = Some(
+                resource
+                    .component
+                    .as_ref()
+                    .and_then(|c| languages.get(c).cloned()),
+            );
+        }
+    }
+    Ok(())
 }
 
 fn view(app: Application, with_manifest: bool) -> ApplicationView {
@@ -292,6 +328,14 @@ fn view(app: Application, with_manifest: bool) -> ApplicationView {
                         .collect(),
                     class_name: spec.durable_object.as_ref().map(|o| o.class_name.clone()),
                     component: spec.durable_object.as_ref().map(|o| o.component.clone()),
+                    runtime: m.object_runtime(spec).map(manifest::ObjectRuntime::as_str),
+                    language: match m.object_runtime(spec) {
+                        Some(manifest::ObjectRuntime::Isolate) => {
+                            Some(Some("javascript".to_owned()))
+                        }
+                        Some(manifest::ObjectRuntime::Container) => Some(None),
+                        None => None,
+                    },
                     workflow: spec.workflow.clone(),
                 })
                 .collect();
@@ -393,6 +437,7 @@ pub async fn list(
         let id = app.id;
         let mut view = view(app, false);
         view.latest_deployment = latest(&state, id).await?;
+        class_languages(&state, &mut view).await?;
         views.push(view);
     }
     Ok(Json(ApplicationPage {
@@ -481,6 +526,7 @@ pub async fn read(
     let latest = latest(&state, app.id).await?;
     let mut view = view(app, true);
     view.latest_deployment = latest;
+    class_languages(&state, &mut view).await?;
     Ok(Json(view))
 }
 

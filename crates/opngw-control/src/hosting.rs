@@ -8,7 +8,9 @@ use std::time::Duration;
 
 use std::collections::BTreeSet;
 
-use opngw_core::manifest::{ComponentKind, Generate, Manifest, Protocol, SecretSource};
+use opngw_core::manifest::{
+    ComponentKind, Generate, Manifest, ObjectRuntime, Protocol, SecretSource,
+};
 use opngw_core::workload::{self, Health, Mount, Workload, WorkloadKind};
 use time::OffsetDateTime;
 use tokio::sync::watch;
@@ -140,6 +142,20 @@ pub const INVOCATION_TOKEN_VARIABLE: &str = "OPNGW_INVOCATION_TOKEN";
 #[must_use]
 pub fn invoked(manifest: &Manifest) -> bool {
     manifest.components.iter().any(component_invoked)
+        || manifest
+            .resources
+            .values()
+            .any(|r| r.durable_object.is_some())
+}
+
+/// Whether a component defines Durable Object classes: the proxy (container classes) and the
+/// gateway (isolate classes) deliver their events with the invocation token (ADR-0121 §4).
+fn defines_classes(manifest: &Manifest, component: &str) -> bool {
+    manifest
+        .resources
+        .values()
+        .filter_map(|r| r.durable_object.as_ref())
+        .any(|o| o.component == component)
 }
 
 fn component_invoked(component: &opngw_core::manifest::Component) -> bool {
@@ -563,6 +579,9 @@ fn plan(
 /// The first agent release whose runner builds a generated Dockerfile (ADR-0101).
 pub const PRESET_RUNNER: &str = "0.1.6";
 
+/// The first agent release that runs class hosts and routes objects in its proxy (ADR-0121).
+pub const CLASS_HOST_RUNNER: &str = "0.1.6";
+
 /// Whether a software version (`0.1.6`, `v0.2.0-beta.1`) is at least `need`.
 #[must_use]
 pub fn version_at_least(version: Option<&str>, need: &str) -> bool {
@@ -718,7 +737,11 @@ pub fn workloads(
         // Workflows run on demand; Durable Objects would put them into their environment's
         // object host, whose every change restarts the objects (ADR-0091).
         let objects = component.kind != ComponentKind::Workflow;
-        if let Some(description) = bindings_description(manifest, variables, objects) {
+        if let Some(description) = bindings_description(
+            manifest,
+            variables,
+            objects.then_some((application, environment)),
+        ) {
             vars.insert(
                 "OPNGW_BINDINGS_URL".to_owned(),
                 "http://opngw-bindings".to_owned(),
@@ -733,7 +756,8 @@ pub fn workloads(
                 }
             }
         }
-        let invoked = component_invoked(component);
+        // Object hosts answer the object protocol with the invocation token (ADR-0121 §4).
+        let invoked = component_invoked(component) || defines_classes(manifest, &component.name);
         if invoked {
             refs.insert(
                 INVOCATION_TOKEN_VARIABLE.to_owned(),
@@ -863,6 +887,14 @@ pub fn workloads(
     }
 }
 
+/// A Durable Object namespace's unique key, `<application id>-<environment>-<class>`: workerd's
+/// `uniqueKey`, the directory of its objects and the key its ids are made with (ADR-0091,
+/// ADR-0121).
+#[must_use]
+pub fn object_unique_key(application: Uuid, environment: &str, class_name: &str) -> String {
+    format!("{application}-{environment}-{class_name}")
+}
+
 /// The variable that carries a PostgreSQL binding's application password (ADR-0083):
 /// `OPNGW_BINDING_<NAME>_PASSWORD`, the name in upper case with `-` as `_`.
 #[must_use]
@@ -875,11 +907,12 @@ pub fn binding_password_variable(name: &str) -> String {
 
 /// `{"<name>": {"kind": …}}` of the manifest's bindings and PostgreSQL instances (ADR-0083),
 /// PostgreSQL with `host`, `port`, `database` and `user` of the application role; none without
-/// either.
+/// either. Durable Object namespaces only with `objects` (the application and environment their
+/// unique keys are made of).
 fn bindings_description(
     manifest: &Manifest,
     variables: &BTreeMap<String, String>,
-    objects: bool,
+    objects: Option<(Uuid, &str)>,
 ) -> Option<String> {
     let map: serde_json::Map<String, serde_json::Value> = manifest
         .resources
@@ -887,15 +920,23 @@ fn bindings_description(
         .filter(|(_, spec)| {
             spec.is_binding()
                 || spec.runs_postgres()
-                || (objects && spec.kind == opngw_core::manifest::ResourceKind::DurableObject)
+                || (objects.is_some()
+                    && spec.kind == opngw_core::manifest::ResourceKind::DurableObject)
         })
         .map(|(name, spec)| {
             let value = match spec.kind {
-                // The runner builds the namespace in the environment's object host (ADR-0091).
+                // The runner builds the namespace in the environment's object host (ADR-0091) or
+                // the component's class host; the SDKs make ids from the unique key (ADR-0121).
                 opngw_core::manifest::ResourceKind::DurableObject => serde_json::json!({
                     "kind": "durable_object",
                     "class_name": spec.durable_object.as_ref().map(|o| &o.class_name),
                     "component": spec.durable_object.as_ref().map(|o| &o.component),
+                    "runtime": manifest.object_runtime(spec).map(ObjectRuntime::as_str),
+                    "unique_key": objects.zip(spec.durable_object.as_ref()).map(
+                        |((application, environment), o)| {
+                            object_unique_key(application, environment, &o.class_name)
+                        }
+                    ),
                 }),
                 opngw_core::manifest::ResourceKind::Bucket => {
                     serde_json::json!({ "kind": "bucket" })

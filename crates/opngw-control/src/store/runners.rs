@@ -35,6 +35,7 @@ pub trait RunnerStore:
     + super::WorkflowStore
     + super::QueueStore
     + super::ObjectBackupStore
+    + super::ObjectHostStore
     + Send
     + Sync
     + std::fmt::Debug

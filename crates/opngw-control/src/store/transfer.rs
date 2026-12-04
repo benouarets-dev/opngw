@@ -252,6 +252,10 @@ pub const EXCLUDED: &[(&str, &str)] = &[
         "backups of Durable Objects in this installation's bucket (ADR-0092)",
     ),
     (
+        "object_hosts",
+        "reported again by the runners of this installation (ADR-0121)",
+    ),
+    (
         "email_messages",
         "the outbound queue and delivery log of this installation (ADR-0108)",
     ),

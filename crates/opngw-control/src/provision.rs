@@ -29,6 +29,7 @@ pub(crate) async fn resources(
     variables.extend(databases(state, scope, manifest, present, audit, &mut bindings).await?);
     kv_and_queues(state, scope, manifest, present, audit, &mut bindings).await?;
     workflows(state, scope, manifest, present, audit, &mut bindings).await?;
+    object_namespaces(scope, manifest, &mut bindings);
     variables.extend(postgres(state, scope, manifest, present, audit).await?);
     variables.extend(standalone(state, scope, manifest, present, audit, &mut bindings).await?);
     variables.extend(external(state, scope, manifest, present, audit).await?);
@@ -497,6 +498,39 @@ async fn workflows(
     }
     Ok(())
 }
+
+/// Durable Object namespaces as bindings of the proxy (ADR-0121 §3): the target is
+/// `<component>/<class>/<runtime>`; a namespace of an isolate class names the isolate's workload,
+/// to which the gateways pass the calls of containers.
+fn object_namespaces(
+    (_, application, environment): (Uuid, Uuid, &str),
+    manifest: &Manifest,
+    bindings: &mut Vec<crate::store::EnvironmentBinding>,
+) {
+    for (name, spec) in &manifest.resources {
+        let (Some(object), Some(runtime)) =
+            (spec.durable_object.as_ref(), manifest.object_runtime(spec))
+        else {
+            continue;
+        };
+        bindings.push(crate::store::EnvironmentBinding {
+            name: name.clone(),
+            kind: OBJECT_BINDING.into(),
+            target: format!(
+                "{}/{}/{}",
+                object.component,
+                object.class_name,
+                runtime.as_str()
+            ),
+            address: None,
+            workload: (runtime == opngw_core::manifest::ObjectRuntime::Isolate)
+                .then(|| crate::hosting::workload_id(application, environment, &object.component)),
+        });
+    }
+}
+
+/// The binding kind of Durable Object namespaces (ADR-0121).
+pub const OBJECT_BINDING: &str = "durable_object";
 
 /// Creates a new token for a resource's database (and the database, if it has none yet): named
 /// `<application>-<environment>-<label>`, of `kind`, linked under `resource`. Returns the
@@ -1300,14 +1334,28 @@ pub(crate) async fn postgres_restores(
 /// variable of its own into isolates, so it changes their fingerprint and nothing else.
 pub const OBJECTS_RESTORE_VARIABLE: &str = "OPNGW_OBJECTS_RESTORE";
 
-/// Whether a workload runs in its environment's object host: an isolate whose bindings describe
-/// Durable Object namespaces (ADR-0091).
+/// Whether a workload runs in an object host of its environment: an isolate whose bindings
+/// describe Durable Object namespaces (ADR-0091), or a container component that defines classes
+/// of some (its class host, ADR-0121).
 fn in_object_host(workload: &opngw_core::workload::Workload) -> bool {
-    workload.isolate.is_some()
-        && workload
-            .env
-            .get("OPNGW_BINDINGS")
-            .is_some_and(|b| b.contains("\"durable_object\""))
+    let Some(described) = workload
+        .env
+        .get("OPNGW_BINDINGS")
+        .and_then(|b| serde_json::from_str::<BTreeMap<String, serde_json::Value>>(b).ok())
+    else {
+        return false;
+    };
+    let objects = described
+        .values()
+        .filter(|v| v.get("kind").and_then(serde_json::Value::as_str) == Some(OBJECT_BINDING));
+    if workload.isolate.is_some() {
+        return objects.count() > 0;
+    }
+    objects.into_iter().any(|v| {
+        v.get("runtime").and_then(serde_json::Value::as_str) == Some("container")
+            && v.get("component").and_then(serde_json::Value::as_str)
+                == Some(workload.component.as_str())
+    })
 }
 
 /// Hands a requested restore of an environment's Durable Objects to the isolates of its object
@@ -1445,6 +1493,33 @@ async fn services(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A restore goes to workerd's object host and to class hosts, not to other containers
+    /// (ADR-0121).
+    #[test]
+    fn object_hosts_carry_restores() {
+        let bindings = serde_json::json!({
+            "rooms": { "kind": "durable_object", "class_name": "Room", "component": "chat",
+                "runtime": "isolate" },
+            "counters": { "kind": "durable_object", "class_name": "Counter", "component": "api",
+                "runtime": "container" },
+        })
+        .to_string();
+        let workload = |component: &str, isolate: bool| opngw_core::workload::Workload {
+            component: component.into(),
+            env: BTreeMap::from([("OPNGW_BINDINGS".to_owned(), bindings.clone())]),
+            isolate: isolate.then(|| opngw_core::manifest::Isolate {
+                main: "index.js".into(),
+                compatibility_date: "2026-11-01".into(),
+                compatibility_flags: Vec::new(),
+            }),
+            ..opngw_core::workload::Workload::default()
+        };
+        assert!(in_object_host(&workload("chat", true)));
+        assert!(in_object_host(&workload("api", false)));
+        assert!(!in_object_host(&workload("web", false)));
+        assert!(!in_object_host(&opngw_core::workload::Workload::default()));
+    }
 
     #[test]
     fn connection_urls_of_external_databases() {

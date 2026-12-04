@@ -469,8 +469,57 @@ pool; a backup and a restore of an environment with a class host.
 - **Hosts API:** for workerd's host `language` is `"javascript"`, `sdk_version` and `component`
   are `null`; `message` is `null` unless the host failed; `language` and `sdk_version` of a class
   host are `null` until its SDK answered; `runner.name` is `null` when the runner is gone.
+- **Constructors and errors:** Go's constructor returns no error
+  (`func(*objects.State, *opngw.Env) objects.DurableObject`); a failing `blockConcurrencyWhile`
+  (any language) resets the object and fails the event it ran in (in the constructor: the
+  object's first event). `objects.New(env).Register(…)` returns the registry, so registrations
+  chain. Rust's trait has `fn new(ctx: State, env: Env) -> Self` (`opngw::objects::State`), and
+  `fetch` returns `opngw::objects::Response` (`Response::empty()`, `Response::text(…)`,
+  `Response::json(…)`, `Response::new(status, body)`), which after an accepted WebSocket is
+  ignored (`Ok(Response::empty())`). A remote exception's fields: Go `ObjectError.Name` and
+  `.Message`, Python `.name` and `.message`, Rust `Error::object_name()` and
+  `Error::object_message()` (`Option<&str>`, also in `Display` as `name: message`), TypeScript
+  the error's `name` and `message`.
 - **`reach`** of a `durable_object` resource is `environment` (every component but workflows,
   ADR-0091's `isolates` is no longer answered); `reachable_by` lists the components.
+
+### 18. Wire details (the contract between the proxy and the SDKs)
+
+- **Ids** (test vectors): unique key `app1-production-C`: `idFromName("lobby")` =
+  `4dd2a4f679bb2f3737da497b001bd923f5daf66bd8e387fcb2f1fcd4344644db`, `idFromName("")` =
+  `aed86df77dd95849edc8b86303119dcb3f9114ab4c2114945a7ad55c25e1184f` (workerd 1.20261006.1).
+- **Names in headers:** `x-opngw-object-name` carries the name percent-encoded as UTF-8 (every
+  byte outside RFC 3986's unreserved characters); absent for ids not made by name.
+- **Namespaces in paths:** `{namespace}` of the proxy's routes is the binding's name (the
+  resource), for clients and for a class host's callbacks; the proxy maps it to the unique key.
+  `{class}` of the object protocol is the class name; `x-opngw-object-namespace` the unique key.
+- **Chain:** `x-opngw-object-chain` is a comma-separated list of `<unique key>/<id>`, outermost
+  first; the proxy appends the object an event is delivered to, the SDK passes the value of its
+  current event on every call to `/v1/objects/…` it makes during that event.
+- **WebSocket upgrade:** the proxy delivers an upgrade as a `fetch` event (no upgrade on that
+  hop) with the client's `upgrade`/`sec-websocket-*` headers and `x-opngw-websocket-id: <id>`
+  (assigned by the proxy, 32 hex digits). A class that accepts answers `200` with
+  `x-opngw-websocket-accept: {"tags": […], "attachment": <value or null>}`; the proxy then
+  answers `101` towards the caller. Any other answer is passed on and no socket is opened.
+- **Callbacks** answer `204` (`send`, `close`, `attachment`, `auto-response`), `GET
+  …/websockets?tag=` answers `{"websockets": [{"id", "tags", "attachment"}]}`, `GET
+  …/websockets/{ws}/auto-response-timestamp` answers `{"time": <unix ms> | null}`; `send` takes
+  `content-type: text/plain; charset=utf-8` (text) or `application/octet-stream` (binary);
+  `PUT …/auto-response` takes `{"request": "<text>", "response": "<text>"}`.
+- **Alarms in the class host:** `metadata.sqlite`'s `scheduled_time` is unix **nanoseconds**
+  (workerd: `setAlarm(1800000000000)` stored `1800000000000000000`), `actor_name` the name or
+  `NULL`. For an `alarm` event the SDK calls `alarm()` and, when it succeeds, deletes the row
+  unless the handler set a new time; when it throws, the row stays and the proxy retries.
+- **The caller's `authorization`:** the object protocol's own `authorization` carries the
+  token, so the proxy moves the caller's `authorization` header of a `fetch` to
+  `x-opngw-object-authorization`, and the SDK (and the entry module) gives it back to the request
+  the object's `fetch` sees as `authorization`. The other `x-opngw-*` headers of an event are not
+  part of that request.
+- **Class host errors:** an unknown class `404 {"error": {"code": "class_not_found"}}`, a bad id
+  `400 invalid`, a missing or wrong token: not an invocation (the application's own answer).
+- **Objects directory:** `/var/lib/opngw-objects`, or `OPNGW_OBJECTS_DIR` (tests and local
+  development). The SDK finds a class's unique key in `OPNGW_BINDINGS` (the entries with
+  `runtime: container` whose `component` is `OPNGW_COMPONENT`).
 
 ## Consequences
 

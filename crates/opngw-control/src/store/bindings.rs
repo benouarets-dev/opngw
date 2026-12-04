@@ -13,14 +13,17 @@ use crate::clock;
 pub struct EnvironmentBinding {
     /// Resource name; the name the binding has in the environment's network.
     pub name: String,
-    /// `bucket`, `sqlite`, `postgres` or `service` (ADR-0087).
+    /// `bucket`, `sqlite`, `postgres`, `service` (ADR-0087), `kv`, `queue`, `workflow` or
+    /// `durable_object` (ADR-0121).
     pub kind: String,
-    /// Bucket id, SQLite database id, standalone PostgreSQL instance id, or for a service
-    /// `<application id>/<environment>/<component>`.
+    /// Bucket id, SQLite database id, standalone PostgreSQL instance id, for a service
+    /// `<application id>/<environment>/<component>`, for a Durable Object namespace
+    /// `<component>/<class>/<runtime>`.
     pub target: String,
     /// Where the gateways forward (storage or database node); `None` for PostgreSQL and services.
     pub address: Option<String>,
-    /// A service's target workload: the gateways forward to its ready instances.
+    /// A service's target workload, or the isolate of a Durable Object namespace in workerd: the
+    /// gateways forward to its ready instances.
     pub workload: Option<String>,
 }
 
@@ -210,7 +213,8 @@ pub(super) async fn routes(conn: &mut sqlx::SqliteConnection) -> StoreResult<Vec
              LEFT JOIN runner_containers c ON c.workload_id = i.workload_id \
              AND c.node_id = i.node_id AND c.replica = 0 AND c.address IS NOT NULL \
              AND c.state IN ('running', 'healthy') \
-             LEFT JOIN runner_containers s ON b.kind = 'service' AND s.workload_id = b.workload \
+             LEFT JOIN runner_containers s ON b.kind IN ('service', 'durable_object') \
+             AND s.workload_id = b.workload \
              AND s.address IS NOT NULL AND s.state IN ('running', 'healthy') \
              WHERE EXISTS (SELECT 1 FROM runner_workloads w \
              WHERE w.application_id = b.application_id AND w.environment = b.environment) \

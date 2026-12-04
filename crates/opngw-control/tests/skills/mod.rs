@@ -182,6 +182,8 @@ fn skills_are_well_formed() {
                     "opngw-control",
                     "opngw-identity",
                     "opngw-skills",
+                    // The SDK's crate and package (Rust, Python).
+                    "opngw-sdk",
                 ];
                 assert!(
                     names.contains(code) || other.contains(&code),

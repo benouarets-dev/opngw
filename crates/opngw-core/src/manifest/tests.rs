@@ -1968,9 +1968,9 @@ fn workflow_bindings() {
 /// ADR-0091: Durable Object namespaces name a class an isolate component exports.
 #[test]
 fn durable_object_namespaces() {
-    let base = "version: 1\nname: chat\ncomponents:\n  chat:\n    kind: isolate\n    image: chat\n    isolate: { compatibility_date: 2026-11-01 }\n  api:\n    kind: api\n    image: api\n    port: 8080\nresources:\n";
+    let base = "version: 1\nname: chat\ncomponents:\n  chat:\n    kind: isolate\n    image: chat\n    isolate: { compatibility_date: 2026-11-01 }\n  api:\n    kind: api\n    image: api\n    port: 8080\n  jobs:\n    kind: worker\n    image: jobs\nresources:\n";
     let manifest = parse(&format!(
-        "{base}  rooms: {{ kind: durable_object, class_name: ChatRoom, component: chat }}\n  limits: {{ kind: durable_object, class_name: $Limiter_2, component: chat }}\n"
+        "{base}  rooms: {{ kind: durable_object, class_name: ChatRoom, component: chat }}\n  limits: {{ kind: durable_object, class_name: $Limiter_2, component: chat }}\n  counters: {{ kind: durable_object, class_name: Counter, component: api }}\n"
     ))
     .unwrap_or_else(|e| panic!("{e:?}"));
     let rooms = &manifest.resources["rooms"];
@@ -1981,6 +1981,19 @@ fn durable_object_namespaces() {
             class_name: "ChatRoom".into(),
             component: "chat".into(),
         })
+    );
+    // A container component with an HTTP port hosts classes in its class host (ADR-0121).
+    assert_eq!(
+        manifest.object_runtime(rooms),
+        Some(crate::manifest::ObjectRuntime::Isolate)
+    );
+    assert_eq!(
+        manifest.object_runtime(&manifest.resources["counters"]),
+        Some(crate::manifest::ObjectRuntime::Container)
+    );
+    assert_eq!(
+        manifest.class_host_components(),
+        std::collections::BTreeSet::from(["api"])
     );
     // Not a binding of the proxy: workerd holds the namespace.
     assert!(!rooms.is_binding());
@@ -1997,19 +2010,19 @@ fn durable_object_namespaces() {
         ),
         (
             "  rooms: { kind: durable_object, class_name: Room }\n",
-            "required: the isolate component",
+            "required: the component that defines the class",
         ),
         (
             "  rooms: { kind: durable_object, class_name: 1Room, component: chat }\n",
-            "a JavaScript class name",
+            "a class name",
         ),
         (
-            "  rooms: { kind: durable_object, class_name: Room, component: api }\n",
-            "api is not an isolate component",
+            "  rooms: { kind: durable_object, class_name: Room, component: jobs }\n",
+            "jobs is not a component of this manifest that can define Durable Object classes",
         ),
         (
             "  rooms: { kind: durable_object, class_name: Room, component: nope }\n",
-            "nope is not an isolate component",
+            "nope is not a component of this manifest that can define",
         ),
         (
             "  rooms: { kind: durable_object, class_name: Room, component: chat }\n  again: { kind: durable_object, class_name: Room, component: chat }\n",
