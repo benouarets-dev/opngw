@@ -78,6 +78,7 @@ pub async fn add(
     authorize(&state, &authed, org).await?;
     let domain = normalize(&input.domain)
         .ok_or_else(|| ApiError::bad_request("a domain like example.com"))?;
+    super::reserved::check_org(&state, org, &domain).await?;
     if state.store.org_domains(org).await?.len() >= MAX_DOMAINS {
         return Err(ApiError::bad_request(format!(
             "at most {MAX_DOMAINS} domains per organization"

@@ -173,6 +173,11 @@ pub const TABLES: &[TableSpec] = &[
     t("application_variables", APPLICATION),
     t("application_replicas", APPLICATION),
     TableSpec {
+        // The rules act as the importing person (users are replaced on import).
+        reset: &[("last_used_at", "")],
+        ..t("github_deploy_trusts", APPLICATION)
+    },
+    TableSpec {
         sealed: &[("sealed_token", "application-source:{application_id}")],
         // Installations belong to organizations and persons; the target connects its own.
         reset: &[("installation_id", ""), ("auto_deploy", "0")],
@@ -333,6 +338,10 @@ pub const EXCLUDED: &[(&str, &str)] = &[
         "upgrades of this installation's instances (ADR-0106)",
     ),
     ("acme_challenges", "certificate orders in progress"),
+    (
+        "github_deploy_tokens",
+        "short-lived deploy tokens of this installation (ADR-0113)",
+    ),
     ("realm_sessions", "sign-ins in progress"),
     ("realm_grants", "sign-ins in progress"),
     (

@@ -8,6 +8,7 @@ mod apps;
 mod billing;
 mod environments;
 mod github;
+mod github_oidc;
 mod hosting;
 mod objects;
 mod queues;
@@ -49,6 +50,7 @@ mod realm_scim;
 mod realm_sso;
 pub(crate) mod realms;
 mod registry;
+mod reserved;
 mod retention;
 mod scim;
 mod scripts;
@@ -196,6 +198,9 @@ pub struct AppState {
 }
 
 pub(crate) type AppStateRef = Arc<AppState>;
+
+/// Issuer of GitHub Actions' OIDC ID tokens (ADR-0113).
+pub const GITHUB_OIDC_ISSUER: &str = github_oidc::ISSUER;
 
 /// Error response: `{"error": "<code>", "message": "<text>"}`.
 #[derive(Debug)]
@@ -347,6 +352,10 @@ impl FromRequestParts<AppStateRef> for Authed {
             let bearer = bearer.trim();
             if bearer.starts_with(apps::PREFIX) {
                 return apps::authenticate(state, &parts.method, parts.uri.path(), bearer).await;
+            }
+            if bearer.starts_with(github_oidc::PREFIX) {
+                let path = parts.uri.path();
+                return github_oidc::authenticate(state, &parts.method, path, bearer).await;
             }
             if bearer.starts_with(crate::cli_login::PREFIX) {
                 let path = parts.uri.path();
@@ -504,6 +513,9 @@ async fn require_api_version(request: Request, next: Next) -> Response {
         config::api_keys, config::create_api_key, config::rotate_api_key, config::delete_api_key,
         config::directories, config::create_directory, config::update_directory, config::delete_directory,
         platform::admins, platform::grant, platform::revoke, platform::transfer,
+        reserved::get, reserved::set, reserved::set_platform,
+        github_oidc::trusts, github_oidc::add_trust, github_oidc::delete_trust,
+        github_oidc::exchange,
         privacy::export_me, privacy::erase_me, privacy::export_user, privacy::erase_user,
         privacy::erase_credential,
         sso::platform_idp, sso::save_platform_idp, sso::delete_platform_idp, sso::bind_platform,
@@ -646,6 +658,14 @@ fn platform_routes() -> Router<AppStateRef> {
         )
         .route("/platform/admins/{user}", delete(platform::revoke))
         .route("/platform/super-admin", post(platform::transfer))
+        .route(
+            "/platform/reserved-domains",
+            get(reserved::get).put(reserved::set),
+        )
+        .route(
+            "/platform/organizations/{org}/platform",
+            put(reserved::set_platform),
+        )
         .route(
             "/platform/updates",
             get(updates::status).post(updates::request),
@@ -1202,7 +1222,8 @@ pub fn router(state: AppStateRef) -> Router {
         .merge(email_routing::routes())
         .merge(editor::routes())
         .merge(transfer::routes())
-        .merge(github::tenant_routes());
+        .merge(github::tenant_routes())
+        .merge(github_oidc::routes());
     let platform = state.surface == Surface::Platform;
     if platform {
         api = api
@@ -1253,6 +1274,8 @@ pub fn router(state: AppStateRef) -> Router {
         router = router.merge(portal::public_router());
         // The command line tool's device login: no credential, no `Origin` (ADR-0089).
         router = router.merge(Router::new().nest("/api/v1", cli_login::public_routes()));
+        // GitHub Actions exchange their OIDC ID token: no credential, no `Origin` (ADR-0113).
+        router = router.merge(Router::new().nest("/api/v1", github_oidc::public_routes()));
         // The confirmation of an email routing destination (the console posts its token).
         router = router
             .merge(Router::new().nest("/api", email_routing::public_routes()))

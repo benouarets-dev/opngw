@@ -122,6 +122,7 @@ pub async fn create_zone(
     authed.require(Permission::ConfigWrite, scope)?;
     let name =
         normalize_domain(&input.name, false).map_err(|e| ApiError::bad_request(e.to_string()))?;
+    super::reserved::check_tenant(&state, tenant, [name.as_str()]).await?;
     let ttl = input.ttl.unwrap_or(opngw_core::dns::DEFAULT_TTL);
     if !(30..=86_400).contains(&ttl) {
         return Err(ApiError::bad_request(

@@ -17,6 +17,7 @@ mod email_routing;
 mod export;
 mod firewall;
 mod github;
+mod github_oidc;
 mod hosting;
 mod infrastructure;
 mod nodes;
@@ -34,6 +35,7 @@ mod realm_federation;
 mod realm_org;
 mod realm_sso;
 mod registry;
+mod reserved;
 mod retention;
 mod retired;
 mod runners;
@@ -67,6 +69,10 @@ pub use email_routing::{
     Destination, EmailRoutingStore, EventFilter, OutcomeCount, RoutingDomain, RoutingEvent,
     RoutingRule, RuleAction, RuleMatch,
 };
+pub use github_oidc::{
+    Exchange as GithubExchange, ExchangeRefusal as GithubExchangeRefusal, GithubDeployToken,
+    GithubTrust, GithubTrustStore, MAX_TRUSTS as MAX_GITHUB_TRUSTS,
+};
 pub use object_backups::{
     ObjectBackup, ObjectBackupDue, ObjectBackupOutcome, ObjectBackupStore, ObjectRestore,
     ObjectRestoreState, ObjectStorage,
@@ -89,6 +95,7 @@ pub use realm_sso::{
     audit_subject as sso_audit_subject,
 };
 pub use registry::{RegistryLogin, RegistryStore};
+pub use reserved::{ClaimedHost, ReservedDomainStore};
 pub use retired::{RETIRED_DAYS, RetiredVolume, RetiredVolumeStore};
 pub use runners::{ContainerState, RunnerStore};
 pub use scale::{EnvironmentScale, ScaleConfig, ScaleState, ScaleStore};
@@ -274,7 +281,7 @@ pub enum AuditScope {
 
 /// Persistence of the control plane.
 #[async_trait]
-pub trait Store: Send + Sync + std::fmt::Debug {
+pub trait Store: ReservedDomainStore + GithubTrustStore + Send + Sync + std::fmt::Debug {
     /// Number of users; zero means the installation still needs setup.
     async fn user_count(&self) -> StoreResult<i64>;
     /// Creates first user, organization, tenant and passkey atomically.

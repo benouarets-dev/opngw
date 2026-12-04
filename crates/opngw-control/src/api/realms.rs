@@ -322,6 +322,7 @@ async fn create_realm(
         state.login.allow_localhost,
     )
     .ok_or_else(|| ApiError::bad_request("a domain like id.example.com"))?;
+    super::reserved::check_tenant(state, tenant, [domain.as_str()]).await?;
     let id = Uuid::now_v7();
     let now = clock::now();
     let domain_token = crate::sso::oidc::random();

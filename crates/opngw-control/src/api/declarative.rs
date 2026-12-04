@@ -878,6 +878,12 @@ pub async fn apply(
     let current = state.config.draft(tenant).await?;
     let directories = super::config::issuers(&state, tenant).await?;
     let draft = plan(doc, &current, tenant, &directories)?;
+    super::reserved::check_tenant(
+        &state,
+        tenant,
+        draft.routes.iter().filter_map(|r| r.host.as_deref()),
+    )
+    .await?;
     let changes = DraftChanges::between(&draft, &current);
     if !query.dry_run && changes.any() {
         let entry = audit(

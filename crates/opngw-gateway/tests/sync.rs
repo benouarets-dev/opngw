@@ -206,6 +206,7 @@ async fn control_full(
             bindings,
             github_api: github_api.into(),
             github_web: github_api.into(),
+            github_oidc: github_api.into(),
         }),
         runners: store.clone(),
         runner_hub: Arc::default(),

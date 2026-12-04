@@ -1251,6 +1251,10 @@ pub(super) async fn start_at(
     };
     let manifest = opngw_core::manifest::parse(manifest_text)
         .map_err(|problems| invalid(problems.iter().map(ToString::to_string).collect()))?;
+    if let Deployer::Person { authed, .. } = deployer {
+        super::github_oidc::allow_environment(authed, &input.environment)?;
+    }
+    super::reserved::check_manifest(state, app.tenant_id, &manifest).await?;
     let mut requested = postgres_images(state, &manifest, &input.images).map_err(invalid)?;
     pin_postgres_images(state, app, &input.environment, &manifest, &mut requested).await?;
     let (images, unbuilt) = crate::hosting::plan_images(&manifest, &requested).map_err(invalid)?;
@@ -2179,6 +2183,7 @@ pub async fn import(
     checked_source(&input)?;
     let installation_id = checked_installation(&state, &authed, tenant, &input, None).await?;
     let (text, manifest) = read_manifest(&state, &input, installation_id).await?;
+    super::reserved::check_manifest(&state, tenant, &manifest).await?;
     let path = input.path.trim_matches('/');
     let token = input.token.as_deref().filter(|t| !t.is_empty());
     let now = crate::clock::now();

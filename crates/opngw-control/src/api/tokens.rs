@@ -143,6 +143,7 @@ pub(crate) async fn token_actor(
             org: tenant.organization_id,
             tenant: tenant.id,
             scopes: token.scopes.clone(),
+            github: None,
         }),
     }))
 }

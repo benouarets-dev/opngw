@@ -608,6 +608,13 @@ pub async fn issue(
             "URI names are issued to nodes and environments only",
         ));
     }
+    // DNS names of the certificate (IP addresses and e-mail addresses are no hosts).
+    let dns_names = input
+        .names
+        .iter()
+        .map(|n| n.trim())
+        .filter(|n| !n.contains(['@', ':']) && n.parse::<std::net::IpAddr>().is_err());
+    super::reserved::check_tenant(&state, tenant, dns_names).await?;
     let ca = authority(&state, TENANT_CA).await?;
     let request = LeafRequest {
         profile: input.profile,

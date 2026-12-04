@@ -159,6 +159,7 @@ pub async fn create(
             "between 1 and 20 host names are required",
         ));
     }
+    super::reserved::check_tenant(&state, tenant, hosts.iter().map(String::as_str)).await?;
     let challenge = match input.challenge.as_deref() {
         None => Challenge::Http01,
         Some(name) => Challenge::parse(name).ok_or_else(|| {

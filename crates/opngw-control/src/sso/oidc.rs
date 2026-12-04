@@ -156,7 +156,11 @@ impl Client {
         Ok(body)
     }
 
-    async fn get_json<T: for<'de> Deserialize<'de>>(&self, url: &str) -> Result<T, OidcError> {
+    /// Loads a JSON document (HTTPS, or HTTP on loopback).
+    pub(crate) async fn get_json<T: for<'de> Deserialize<'de>>(
+        &self,
+        url: &str,
+    ) -> Result<T, OidcError> {
         let request = Request::get(url)
             .header(header::ACCEPT, "application/json")
             .body(Full::default())

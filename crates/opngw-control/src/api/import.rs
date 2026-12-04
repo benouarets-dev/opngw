@@ -265,6 +265,7 @@ pub async fn import(
             version.clone(),
         ),
     )?;
+    super::reserved::check_tenant(&state, tenant, candidate.host.as_deref()).await?;
     let schema = ApiSchema {
         mode: input.mode,
         document: input.document,

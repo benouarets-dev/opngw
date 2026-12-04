@@ -33,6 +33,7 @@ mod editor;
 mod postgres;
 mod realms;
 mod registry;
+mod reserved;
 mod skills;
 mod updates;
 
@@ -273,6 +274,7 @@ async fn harness_inner(
                     bindings: bindings.clone(),
                     github_api: url.into(),
                     github_web: url.into(),
+                    github_oidc: url.into(),
                 }
             }),
             runners: store.clone(),

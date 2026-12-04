@@ -487,6 +487,7 @@ pub async fn create(
         _ => return Err(ApiError::bad_request("send either manifest or starter")),
     };
     let parsed = checked(&text)?;
+    super::reserved::check_manifest(&state, tenant, &parsed).await?;
     let now = crate::clock::now();
     let app = Application {
         id: Uuid::now_v7(),
@@ -543,6 +544,7 @@ pub async fn update(
     let (org, scope) = tenant_scope(&state, &authed, tenant).await?;
     authed.require(Permission::ConfigWrite, scope)?;
     let parsed = checked(&input.manifest)?;
+    super::reserved::check_manifest(&state, tenant, &parsed).await?;
     let mut app = state
         .applications
         .application(tenant, id)

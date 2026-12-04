@@ -209,6 +209,7 @@ pub async fn add_domain(
     authed.require(Permission::ConfigWrite, scope)?;
     let email = service(&state)?;
     let name = domain_name(&input.domain)?;
+    super::reserved::check_tenant(&state, tenant, [name.as_str()]).await?;
     let (_, count) = email.store.email_domains(tenant, 0, 1).await?;
     if count >= MAX_DOMAINS {
         return Err(ApiError::new(

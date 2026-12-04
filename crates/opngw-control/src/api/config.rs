@@ -784,6 +784,7 @@ pub async fn create_route(
     let (org, scope) = tenant_scope(&state, &authed, tenant).await?;
     authed.require(Permission::ConfigWrite, scope)?;
     let route = route_from_input(Uuid::now_v7(), tenant, &input)?;
+    super::reserved::check_tenant(&state, tenant, route.host.as_deref()).await?;
     check_access(&state, &route).await?;
     check_version(&state, &route).await?;
     let entry = audit(
@@ -816,6 +817,7 @@ pub async fn update_route(
         .into_iter()
         .find(|r| r.id == id);
     let route = route_from_input(id, tenant, &input)?;
+    super::reserved::check_tenant(&state, tenant, route.host.as_deref()).await?;
     check_access(&state, &route).await?;
     check_version(&state, &route).await?;
     let entry = audit(&authed, org, tenant, "route.update", format!("route:{id}"))

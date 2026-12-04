@@ -271,6 +271,19 @@ pub struct TokenGrant {
     pub tenant: Uuid,
     /// Granted scopes.
     pub scopes: Vec<TokenScope>,
+    /// Limits of a deploy token exchanged for a GitHub Actions ID token (ADR-0113).
+    pub github: Option<GithubGrant>,
+}
+
+/// What a deploy token from GitHub Actions may deploy (ADR-0113).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GithubGrant {
+    /// The only application it reaches.
+    pub application: Uuid,
+    /// Pull request tokens: the only preview they may open, update and remove.
+    pub preview: Option<u64>,
+    /// Push tokens: the environments they may deploy; empty: every one but previews.
+    pub environments: Vec<String>,
 }
 
 impl TokenGrant {
@@ -566,6 +579,7 @@ mod tests {
             org,
             tenant,
             scopes,
+            github: None,
         };
         owner.grant = Some(grant(vec![TokenScope::RegistryPull], org));
         assert_eq!(owner.registry_rights(org), rights(true, false, false));

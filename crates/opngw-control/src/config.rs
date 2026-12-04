@@ -272,6 +272,9 @@ pub struct HostingConfig {
     /// GitHub web address for OAuth and app creation (only changed for tests).
     #[serde(default = "default_github_web")]
     pub github_web: String,
+    /// Issuer of GitHub Actions' OIDC ID tokens (ADR-0113; only changed for tests).
+    #[serde(default = "default_github_oidc")]
+    pub github_oidc: String,
 }
 
 /// Minutes between scheduled backups of Durable Objects without a setting (ADR-0092).
@@ -318,6 +321,10 @@ const fn default_postgres_port() -> u16 {
 
 fn default_github_web() -> String {
     "https://github.com".into()
+}
+
+fn default_github_oidc() -> String {
+    crate::api::GITHUB_OIDC_ISSUER.to_owned()
 }
 
 fn default_github_api() -> String {

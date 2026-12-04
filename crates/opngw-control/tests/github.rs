@@ -156,6 +156,7 @@ async fn harness(github: &str) -> Harness {
                 bindings: None,
                 github_api: github.into(),
                 github_web: github.into(),
+                github_oidc: github.into(),
             }),
             runners: store.clone(),
             runner_hub: Arc::default(),
@@ -937,4 +938,458 @@ async fn organizations_and_persons_connect_installations() {
     let text = audit.to_string();
     assert!(text.contains("github.installation.bind"), "{text}");
     assert!(text.contains("github.installation.unbind"), "{text}");
+}
+
+// ----------------------------------------------------------------------------- OIDC (ADR-0113)
+
+/// An RSA key that signs ID tokens like GitHub Actions does (RS256): ring's key pair and the
+/// JWK's modulus.
+fn oidc_key() -> (ring::signature::RsaKeyPair, String) {
+    let (pem, _) = rsa_key();
+    let dir = std::env::temp_dir().join(format!("opngw-oidc-{}", Uuid::now_v7()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let key = dir.join("key.pem");
+    std::fs::write(&key, pem).unwrap();
+    let der = std::process::Command::new("openssl")
+        .args(["pkcs8", "-topk8", "-nocrypt", "-outform", "DER", "-in"])
+        .arg(&key)
+        .output()
+        .unwrap();
+    assert!(der.status.success());
+    let modulus = std::process::Command::new("openssl")
+        .args(["rsa", "-noout", "-modulus", "-in"])
+        .arg(&key)
+        .output()
+        .unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+    let hex = String::from_utf8(modulus.stdout).unwrap();
+    let hex = hex.trim().trim_start_matches("Modulus=");
+    let n: Vec<u8> = (0..hex.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+        .collect();
+    let b64 = |bytes: &[u8]| {
+        base64::Engine::encode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, bytes)
+    };
+    (
+        ring::signature::RsaKeyPair::from_pkcs8(&der.stdout).unwrap(),
+        b64(&n),
+    )
+}
+
+fn sign(key: &ring::signature::RsaKeyPair, claims: &Value) -> String {
+    let b64 = |bytes: &[u8]| {
+        base64::Engine::encode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, bytes)
+    };
+    let input = format!(
+        "{}.{}",
+        b64(json!({ "alg": "RS256", "typ": "JWT", "kid": "gh1" })
+            .to_string()
+            .as_bytes()),
+        b64(claims.to_string().as_bytes())
+    );
+    let mut signature = vec![0; key.public().modulus_len()];
+    key.sign(
+        &ring::signature::RSA_PKCS1_SHA256,
+        &ring::rand::SystemRandom::new(),
+        input.as_bytes(),
+        &mut signature,
+    )
+    .unwrap();
+    format!("{input}.{}", b64(&signature))
+}
+
+/// A fake `token.actions.githubusercontent.com`: discovery and JWKS.
+async fn fake_issuer(n: String) -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let issuer = base.clone();
+    let app = Router::new()
+        .route(
+            "/.well-known/openid-configuration",
+            get(move || {
+                let issuer = issuer.clone();
+                async move {
+                    axum::Json(json!({ "issuer": issuer, "jwks_uri": format!("{issuer}/jwks") }))
+                }
+            }),
+        )
+        .route(
+            "/jwks",
+            get(move || {
+                let n = n.clone();
+                async move {
+                    axum::Json(json!({ "keys": [
+                        { "kty": "RSA", "kid": "gh1", "alg": "RS256", "use": "sig", "n": n, "e": "AQAB" }
+                    ] }))
+                }
+            }),
+        );
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    base
+}
+
+async fn with_bearer(
+    app: &Router,
+    method: &str,
+    path: &str,
+    token: &str,
+    body: Option<Value>,
+) -> (StatusCode, Value) {
+    let request = Request::builder()
+        .method(method)
+        .uri(path)
+        .header(header::AUTHORIZATION, format!("Bearer {token}"));
+    let request = match body {
+        Some(b) => request
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(b.to_string())),
+        None => request.body(Body::empty()),
+    }
+    .unwrap();
+    let response = app.clone().oneshot(request).await.unwrap();
+    let status = response.status();
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    (
+        status,
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+    )
+}
+
+#[tokio::test]
+async fn github_actions_exchange_their_id_token_for_a_deploy_token_of_one_application() {
+    let (key, n) = oidc_key();
+    let issuer = fake_issuer(n).await;
+    let h = harness(&issuer).await;
+    let base = format!("/api/v1/tenants/{}/applications", h.tenant);
+    let manifest = "version: 1\nname: shop\ncomponents:\n  api:\n    kind: api\n    preset: fastapi\n    routes:\n      - host: shop.example.com\n        prefix: /api\n        access: { public: true }\nenvironments:\n  production: {}\n  staging:\n    branch: develop\n  preview:\n    pull_requests: true\n";
+    let (status, app) = call(
+        &h.tenant_app,
+        "POST",
+        &base,
+        Some(&h.owner),
+        Some(json!({ "manifest": manifest })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{app}");
+    let app_id = app["id"].as_str().unwrap().to_owned();
+    let (_, other) = call(
+        &h.tenant_app,
+        "POST",
+        &base,
+        Some(&h.owner),
+        Some(json!({ "manifest": manifest.replace("name: shop", "name: other") })),
+    )
+    .await;
+    let trust = format!("{base}/{app_id}/github-trust");
+
+    // Rules: validated, listed with the audience and endpoint a workflow needs.
+    for bad in ["repo:acme/*:pull_request", "acme/shop", "repo:acme/shop:*"] {
+        let (status, _) = call(
+            &h.tenant_app,
+            "POST",
+            &trust,
+            Some(&h.owner),
+            Some(json!({ "subject": bad })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}");
+    }
+    let (status, push_rule) = call(
+        &h.tenant_app,
+        "POST",
+        &trust,
+        Some(&h.owner),
+        Some(json!({ "subject": "repo:Acme/Shop:ref:refs/heads/main", "environments": ["production"] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{push_rule}");
+    assert_eq!(push_rule["subject"], "repo:acme/shop:ref:refs/heads/main");
+    assert_eq!(push_rule["kind"], "push");
+    let (status, _) = call(
+        &h.tenant_app,
+        "POST",
+        &trust,
+        Some(&h.owner),
+        Some(json!({ "subject": "repo:acme/shop:pull_request", "environments": ["production"] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, pr_rule) = call(
+        &h.tenant_app,
+        "POST",
+        &trust,
+        Some(&h.owner),
+        Some(json!({ "subject": "repo:acme/shop:pull_request" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{pr_rule}");
+    let (status, list) = call(&h.tenant_app, "GET", &trust, Some(&h.owner), None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(list["audience"], ORIGIN);
+    assert_eq!(list["issuer"], issuer.as_str());
+    assert_eq!(
+        list["token_endpoint"],
+        format!("{ORIGIN}/api/v1/github/oidc/token")
+    );
+    assert_eq!(list["rules"].as_array().unwrap().len(), 2);
+
+    let now = clock::now().unix_timestamp();
+    let claims = |sub: &str, git_ref: &str, event: &str| {
+        json!({
+            "iss": issuer, "aud": ORIGIN, "sub": sub, "jti": Uuid::now_v7().to_string(),
+            "iat": now - 5, "nbf": now - 5, "exp": now + 300,
+            "repository": "acme/shop", "repository_id": "101", "repository_owner_id": "202",
+            "ref": git_ref, "event_name": event, "run_id": "9", "run_attempt": "1",
+            "sha": "abc123", "actor": "octocat",
+            "workflow_ref": "acme/shop/.github/workflows/deploy.yml@refs/heads/main",
+        })
+    };
+    let exchange = |id_token: String, application: &str| json!({ "id_token": id_token, "application_id": application });
+    let endpoint = "/api/v1/github/oidc/token";
+
+    // A push on main gets a deploy token; the same ID token never twice.
+    let push = sign(
+        &key,
+        &claims(
+            "repo:acme/shop:ref:refs/heads/main",
+            "refs/heads/main",
+            "push",
+        ),
+    );
+    let (status, token) = call(
+        &h.tenant_app,
+        "POST",
+        endpoint,
+        None,
+        Some(exchange(push.clone(), &app_id)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{token}");
+    assert_eq!(token["scope"], "deploy");
+    assert_eq!(token["expires_in"], 3600);
+    assert_eq!(token["environments"], json!(["production"]));
+    assert_eq!(token["tenant_id"], json!(h.tenant));
+    let deploy = token["access_token"].as_str().unwrap().to_owned();
+    assert!(deploy.starts_with("opngw_gh_"));
+    let (status, replay) = call(
+        &h.tenant_app,
+        "POST",
+        endpoint,
+        None,
+        Some(exchange(push, &app_id)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(replay["error"], "token_replayed");
+
+    // Strict checks: audience, issuer, signature, event, untrusted refs and applications.
+    let mut wrong = claims(
+        "repo:acme/shop:ref:refs/heads/main",
+        "refs/heads/main",
+        "push",
+    );
+    wrong["aud"] = "https://elsewhere.example".into();
+    let mut stale = claims(
+        "repo:acme/shop:ref:refs/heads/main",
+        "refs/heads/main",
+        "push",
+    );
+    stale["iat"] = (now - 3600).into();
+    let mut target = claims(
+        "repo:acme/shop:pull_request",
+        "refs/heads/main",
+        "pull_request_target",
+    );
+    target["event_name"] = "pull_request_target".into();
+    let mut forged = sign(
+        &key,
+        &claims(
+            "repo:acme/shop:ref:refs/heads/main",
+            "refs/heads/main",
+            "push",
+        ),
+    );
+    forged.push('A');
+    for id_token in [
+        sign(&key, &wrong),
+        sign(&key, &stale),
+        sign(&key, &target),
+        forged,
+    ] {
+        let (status, body) = call(
+            &h.tenant_app,
+            "POST",
+            endpoint,
+            None,
+            Some(exchange(id_token, &app_id)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+        assert_eq!(body["error"], "invalid_token");
+    }
+    for (sub, git_ref, application) in [
+        (
+            "repo:acme/shop:ref:refs/heads/main2",
+            "refs/heads/main2",
+            app_id.as_str(),
+        ),
+        (
+            "repo:acme/shop:ref:refs/heads/main",
+            "refs/heads/main",
+            other["id"].as_str().unwrap(),
+        ),
+    ] {
+        let (status, body) = call(
+            &h.tenant_app,
+            "POST",
+            endpoint,
+            None,
+            Some(exchange(
+                sign(&key, &claims(sub, git_ref, "push")),
+                application,
+            )),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        assert_eq!(body["error"], "untrusted");
+    }
+    // The rule is pinned to the repository id of its first exchange.
+    let mut recreated = claims(
+        "repo:acme/shop:ref:refs/heads/main",
+        "refs/heads/main",
+        "push",
+    );
+    recreated["repository_id"] = "999".into();
+    let (status, body) = call(
+        &h.tenant_app,
+        "POST",
+        endpoint,
+        None,
+        Some(exchange(sign(&key, &recreated), &app_id)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+
+    // The deploy token reaches its application only, and only its environments.
+    let app_path = format!("{base}/{app_id}");
+    let (status, _) = with_bearer(&h.tenant_app, "GET", &app_path, &deploy, None).await;
+    assert_eq!(status, StatusCode::OK);
+    let other_path = format!("{base}/{}", other["id"].as_str().unwrap());
+    for (method, path) in [
+        ("GET", other_path.clone()),
+        ("GET", base.clone()),
+        ("PUT", format!("{app_path}/secrets/production/x")),
+        ("PUT", format!("{app_path}/previews/7")),
+        ("POST", trust.clone()),
+    ] {
+        let (status, body) =
+            with_bearer(&h.tenant_app, method, &path, &deploy, Some(json!({}))).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{method} {path}: {body}");
+        assert_eq!(body["error"], "github_scope");
+    }
+    let (status, body) = with_bearer(
+        &h.tenant_app,
+        "POST",
+        &format!("{app_path}/deployments"),
+        &deploy,
+        Some(json!({ "environment": "staging" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body["error"], "github_scope");
+    let (_, body) = with_bearer(
+        &h.tenant_app,
+        "POST",
+        &format!("{app_path}/deployments"),
+        &deploy,
+        Some(json!({ "environment": "production" })),
+    )
+    .await;
+    assert_ne!(body["error"], "github_scope", "{body}");
+
+    // A pull request token: only its own preview.
+    let (status, token) = call(
+        &h.tenant_app,
+        "POST",
+        endpoint,
+        None,
+        Some(exchange(
+            sign(
+                &key,
+                &claims(
+                    "repo:acme/shop:pull_request",
+                    "refs/pull/7/merge",
+                    "pull_request",
+                ),
+            ),
+            &app_id,
+        )),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{token}");
+    assert_eq!(token["scope"], "preview");
+    assert_eq!(token["pull_request"], 7);
+    let preview = token["access_token"].as_str().unwrap().to_owned();
+    for (method, path) in [
+        ("PUT", format!("{app_path}/previews/8")),
+        ("POST", format!("{app_path}/deployments")),
+        ("PUT", app_path.clone()),
+    ] {
+        let (status, body) = with_bearer(
+            &h.tenant_app,
+            method,
+            &path,
+            &preview,
+            Some(json!({ "branch": "feature", "environment": "production" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{method} {path}: {body}");
+        assert_eq!(body["error"], "github_scope");
+    }
+    let (_, body) = with_bearer(
+        &h.tenant_app,
+        "PUT",
+        &format!("{app_path}/previews/7"),
+        &preview,
+        Some(json!({ "branch": "feature" })),
+    )
+    .await;
+    assert_ne!(body["error"], "github_scope", "{body}");
+    let (status, _) = with_bearer(
+        &h.tenant_app,
+        "GET",
+        &format!("{app_path}/environments"),
+        &preview,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    // The exchange is audited; deleting the rule ends its tokens at once.
+    let (_, audit) = call(
+        &h.tenant_app,
+        "GET",
+        &format!("/api/v1/tenants/{}/audit", h.tenant),
+        Some(&h.owner),
+        None,
+    )
+    .await;
+    assert!(
+        audit
+            .to_string()
+            .contains("application.github_token.exchange"),
+        "{audit}"
+    );
+    let (status, _) = call(
+        &h.tenant_app,
+        "DELETE",
+        &format!("{trust}/{}", push_rule["id"].as_str().unwrap()),
+        Some(&h.owner),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, _) = with_bearer(&h.tenant_app, "GET", &app_path, &deploy, None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
 }
