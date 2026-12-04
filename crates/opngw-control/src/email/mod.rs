@@ -8,6 +8,8 @@
 
 pub mod dkim;
 pub mod plan;
+pub mod routing;
+pub mod service;
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -93,6 +95,9 @@ pub struct EmailConfig {
     /// Recipients (To, Cc and Bcc together) per message (default 50, at most 100).
     #[serde(default = "default_recipients")]
     pub max_recipients: usize,
+    /// Inbound mail through the edges (ADR-0111).
+    #[serde(default)]
+    pub routing: Option<routing::RoutingConfig>,
 }
 
 impl EmailConfig {
@@ -129,6 +134,9 @@ impl EmailConfig {
         if !(1..=100).contains(&self.max_recipients) {
             return Err("email.max_recipients is between 1 and 100");
         }
+        if let Some(routing) = &self.routing {
+            routing.check()?;
+        }
         Ok(())
     }
 }
@@ -152,6 +160,8 @@ pub struct Email {
     transport: Arc<dyn RawTransport>,
     wake: Notify,
     buckets: Mutex<HashMap<Uuid, Bucket>>,
+    /// Email routing (ADR-0111), with `[email.routing]`.
+    pub routing: Option<routing::Routing>,
 }
 
 impl std::fmt::Debug for Email {
@@ -180,7 +190,35 @@ impl Email {
             transport,
             wake: Notify::new(),
             buckets: Mutex::new(HashMap::new()),
+            routing: None,
         }
+    }
+
+    /// Receives mail for routing domains (ADR-0111).
+    #[must_use]
+    pub fn with_routing(mut self, routing: routing::Routing) -> Self {
+        self.routing = Some(routing);
+        self
+    }
+
+    /// The vault that seals keys and contents.
+    pub(crate) fn vault(&self) -> &Vault {
+        &self.vault
+    }
+
+    /// Hands `message` to the relay at once, with the envelope sender `from` (empty for the null
+    /// sender): forwarded and bounced mail of email routing, which is never queued.
+    ///
+    /// # Errors
+    ///
+    /// Returns the relay's answer.
+    pub async fn relay(
+        &self,
+        from: &str,
+        to: &[String],
+        message: &[u8],
+    ) -> Result<(), crate::mail::SendError> {
+        self.transport.send_raw(from, to, message).await
     }
 
     /// The operator's part of every DNS plan.
@@ -391,6 +429,14 @@ pub async fn run(email: Arc<Email>, mut stop: watch::Receiver<bool>) {
                 Ok(0) => {}
                 Ok(count) => tracing::info!(count, "old email delivery log purged"),
                 Err(error) => tracing::error!(%error, "email delivery log not purged"),
+            }
+            if let Some(routing) = &email.routing {
+                let before = clock::now() - time::Duration::days(routing::ACTIVITY_DAYS);
+                match routing.store.purge_routing_events(before).await {
+                    Ok(0) => {}
+                    Ok(count) => tracing::info!(count, "old email routing activity purged"),
+                    Err(error) => tracing::error!(%error, "email routing activity not purged"),
+                }
             }
             purged = Some(Instant::now());
         }

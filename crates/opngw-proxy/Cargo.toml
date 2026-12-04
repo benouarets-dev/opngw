@@ -17,6 +17,8 @@ test-util = []
 
 [dependencies]
 dns-lookup.workspace = true
+mail-auth.workspace = true
+mail-parser.workspace = true
 maxminddb.workspace = true
 arc-swap.workspace = true
 base64.workspace = true

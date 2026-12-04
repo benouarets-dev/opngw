@@ -34,7 +34,7 @@
 | [M23 – Bindings & runtime](#m23--bindings--runtime) | 🟡 in progress (10/12) |
 | [M24 – KV & Queues](#m24--kv--queues) | 🟢 done (4/4) |
 | [M25 – Durable Objects & Workflows](#m25--durable-objects--workflows) | 🟡 in progress (4/5) |
-| [M26 – Email Routing](#m26--email-routing) | ⚪ not started (0/6) |
+| [M26 – Email Routing](#m26--email-routing) | 🟡 in progress (3/6) |
 | [M27 – Realtime & TURN](#m27--realtime--turn) | ⚪ not started (0/4) |
 | [M28 – Browser Run](#m28--browser-run) | ⚪ not started (0/3) |
 | [M29 – Global network](#m29--global-network) | ⚪ not started (0/8) |
@@ -892,14 +892,25 @@ domain onboarding and verification).
 - [ ] Inbound mail on edge nodes for verified domains: MX records applied or shown through the same
   DNS plan as M22, TLS, SPF/DKIM/DMARC checks of incoming mail, spam and size limits (25 MiB)
   (needs: a server reachable on port 25)
-- [ ] Routing rules per address: custom addresses, a catch-all, subaddressing (`user+tag@`), and per
-  rule the action forward, drop or send to an application
-- [ ] Destination addresses: forwarding only to addresses that confirmed a verification mail; SRS
-  rewriting so forwarded mail passes SPF at the destination
+  - [x] `[smtp]` listener on `opngw-edge` (ADR-0111): ESMTP with STARTTLS on the listener
+    certificates, SPF/DKIM/DMARC with `mail-auth`, 25 MiB, 50 recipients, rate and connections
+    per client address, the `opngw.mail.v1.Mail` service to the control plane; `routing_mx` and
+    `routing_bounce_mx` in the DNS plan with an MX check (tested with SMTP sessions and fixed DNS)
+  - [ ] Verified with real senders (Gmail, Outlook) on a server reachable on port 25
+- [x] Routing rules per address: custom addresses, a catch-all, subaddressing (`user+tag@`), and per
+  rule the action forward, drop or send to an application (ADR-0111:
+  `…/email/routing/domains|rules`)
+- [x] Destination addresses: forwarding only to addresses that confirmed a verification mail; SRS
+  rewriting so forwarded mail passes SPF at the destination (ADR-0111: verification mail through
+  M22's queue, confirm page in the console, SRS0 on the return path, bounces back to the sender)
 - [ ] An `email()` handler in applications (Email Workers): the parsed message, `forward()` to a
   verified destination, `reply()` through M22's sending, `setReject()` with a reason
-- [ ] Activity log and metrics of routed mail (received, forwarded, dropped, rejected, handled by an
-  application) in the console, without storing message bodies
+  - [x] Control plane: `triggers.email: true`, `POST /.opngw/v1/email` through the runner's
+    invocations with the parsed message, answers `reject`/`forward`/`reply` (ADR-0111 §6)
+  - [ ] Runtime: the isolate entry module and `@opngw/sdk` `email(message, env, ctx)` (M23)
+- [x] Activity log and metrics of routed mail (received, forwarded, dropped, rejected, handled by an
+  application) in the console, without storing message bodies (ADR-0111: `…/routing/activity`,
+  `…/routing/metrics`, console Email → Activity)
 - [ ] **Outcome:** an application receives and processes mail for its domain without its own MTA,
   and people get mail at the domain forwarded to their own inboxes
 

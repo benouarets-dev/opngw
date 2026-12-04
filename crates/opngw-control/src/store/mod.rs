@@ -13,6 +13,7 @@ mod config;
 mod databases;
 mod domains;
 mod email;
+mod email_routing;
 mod export;
 mod firewall;
 mod github;
@@ -59,6 +60,10 @@ pub use domains::JitMember;
 pub use email::{
     Attempt as EmailAttempt, ClaimedMessage, EmailDomain, EmailKey, EmailMessage, EmailStore,
     Enqueued, MessageStatus,
+};
+pub use email_routing::{
+    Destination, EmailRoutingStore, EventFilter, OutcomeCount, RoutingDomain, RoutingEvent,
+    RoutingRule, RuleAction, RuleMatch,
 };
 pub use object_backups::{
     ObjectBackup, ObjectBackupDue, ObjectBackupOutcome, ObjectBackupStore, ObjectRestore,

@@ -1,0 +1,75 @@
+// Email routing between edges and the control plane (ADR-0111).
+syntax = "proto3";
+
+package opngw.mail.v1;
+
+// Called by approved edge nodes that receive mail ([smtp] in edge.toml), authenticated with the
+// node token (metadata "authorization: Bearer <token>") like the sync API. The control plane
+// decides about every recipient and message; the edge stores nothing.
+service Mail {
+  // Whether a recipient is accepted (asked at RCPT TO).
+  rpc Recipient(RecipientRequest) returns (Verdict);
+  // Routes a received message (at the end of DATA): forwards it, drops it or calls an
+  // application, and answers per recipient.
+  rpc Deliver(InboundMessage) returns (DeliverResponse);
+}
+
+message RecipientRequest {
+  // Envelope sender; empty for the null sender.
+  string mail_from = 1;
+  string recipient = 2;
+  // The client's address.
+  string client_ip = 3;
+}
+
+// An SMTP answer.
+message Verdict {
+  // 250 accepted, 4xx temporary, 5xx permanent.
+  uint32 code = 1;
+  // Enhanced status code (RFC 3463), e.g. "2.1.5".
+  string enhanced = 2;
+  string message = 3;
+}
+
+// What the edge found out about a message.
+message AuthResults {
+  // pass, fail, softfail, neutral, none, temperror or permerror.
+  string spf = 1;
+  // pass when at least one signature passed; else fail, none, temperror or permerror.
+  string dkim = 2;
+  // Domains (d=) of the passing DKIM signatures.
+  repeated string dkim_domains = 3;
+  // pass, fail, none, temperror or permerror.
+  string dmarc = 4;
+  // The From domain's DMARC policy: none, quarantine or reject ("" without a record).
+  string dmarc_policy = 5;
+  // The domain of the From header.
+  string from_domain = 6;
+}
+
+message InboundMessage {
+  // Queue id given by the edge (in its Received header).
+  string id = 1;
+  // Envelope sender; empty for the null sender.
+  string mail_from = 2;
+  // Envelope recipients accepted at RCPT TO.
+  repeated string recipients = 3;
+  string client_ip = 4;
+  // The client's EHLO/HELO name.
+  string helo = 5;
+  // Whether the message came over STARTTLS.
+  bool tls = 6;
+  AuthResults auth = 7;
+  // The message with the edge's Received and Authentication-Results headers on top; at most
+  // 25 MiB.
+  bytes raw = 8;
+}
+
+message RecipientOutcome {
+  string recipient = 1;
+  Verdict verdict = 2;
+}
+
+message DeliverResponse {
+  repeated RecipientOutcome recipients = 1;
+}

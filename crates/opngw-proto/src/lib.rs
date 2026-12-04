@@ -1,5 +1,5 @@
 //! gRPC/Protobuf definitions between control plane and nodes (sync API, PLAN §3.5;
-//! runner API, ADR-0053; storage API, ADR-0061; database API, ADR-0065).
+//! runner API, ADR-0053; storage API, ADR-0061; database API, ADR-0065; mail API, ADR-0111).
 
 /// `opngw.sync.v1`.
 #[allow(
@@ -43,4 +43,15 @@ pub mod storage {
 )]
 pub mod database {
     tonic::include_proto!("opngw.database.v1");
+}
+
+/// `opngw.mail.v1`.
+#[allow(
+    missing_docs,
+    missing_debug_implementations,
+    clippy::pedantic,
+    clippy::all
+)]
+pub mod mail {
+    tonic::include_proto!("opngw.mail.v1");
 }

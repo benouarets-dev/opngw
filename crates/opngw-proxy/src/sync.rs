@@ -511,23 +511,7 @@ impl Session {
 
     /// Connects with `bearer` (node token, or setup key for joining).
     async fn open(config: &SyncClientConfig, bearer: &str) -> Result<Self, SyncError> {
-        // Retried: in containers the control plane may write this file after the node started.
-        let ca = std::fs::read(&config.ca)
-            .map_err(|e| SyncError::Transport(format!("{}: {e}", config.ca.display())))?;
-        let token = bearer_value(bearer)?;
-        let mut tls = ClientTlsConfig::new().ca_certificate(Certificate::from_pem(ca));
-        if let Some(name) = &config.server_name {
-            tls = tls.domain_name(name.clone());
-        }
-        let channel = Channel::from_shared(config.endpoint.clone())
-            .map_err(|e| SyncError::Setup(format!("sync.endpoint: {e}")))?
-            .tls_config(tls)
-            .map_err(|e| SyncError::Setup(format!("sync TLS: {e}")))?
-            .connect_timeout(Duration::from_secs(10))
-            .http2_keep_alive_interval(Duration::from_secs(30))
-            .connect()
-            .await
-            .map_err(|e| SyncError::Transport(chain(&e)))?;
+        let (channel, token) = channel(config, bearer).await?;
         Ok(Self {
             client: SyncClient::new(channel),
             token,
@@ -614,6 +598,46 @@ impl Session {
             tracing::warn!(error = %status, "cannot report configuration status");
         }
     }
+}
+
+/// A channel to the control plane's node port and the `authorization` value for `bearer`.
+async fn channel(
+    config: &SyncClientConfig,
+    bearer: &str,
+) -> Result<(Channel, MetadataValue<tonic::metadata::Ascii>), SyncError> {
+    // Retried: in containers the control plane may write this file after the node started.
+    let ca = std::fs::read(&config.ca)
+        .map_err(|e| SyncError::Transport(format!("{}: {e}", config.ca.display())))?;
+    let token = bearer_value(bearer)?;
+    let mut tls = ClientTlsConfig::new().ca_certificate(Certificate::from_pem(ca));
+    if let Some(name) = &config.server_name {
+        tls = tls.domain_name(name.clone());
+    }
+    let channel = Channel::from_shared(config.endpoint.clone())
+        .map_err(|e| SyncError::Setup(format!("sync.endpoint: {e}")))?
+        .tls_config(tls)
+        .map_err(|e| SyncError::Setup(format!("sync TLS: {e}")))?
+        .connect_timeout(Duration::from_secs(10))
+        .http2_keep_alive_interval(Duration::from_secs(30))
+        .connect()
+        .await
+        .map_err(|e| SyncError::Transport(chain(&e)))?;
+    Ok((channel, token))
+}
+
+/// A channel to the control plane authenticated with the node's token (other node APIs than
+/// `Sync`, e.g. the mail API of ADR-0111).
+///
+/// # Errors
+///
+/// Returns why the token cannot be read or the control plane cannot be reached.
+pub async fn node_channel(
+    config: &SyncClientConfig,
+) -> Result<(Channel, MetadataValue<tonic::metadata::Ascii>), SyncError> {
+    let path = config.token_path();
+    let token = std::fs::read_to_string(&path)
+        .map_err(|e| SyncError::Setup(format!("{}: {e}", path.display())))?;
+    channel(config, &token).await
 }
 
 fn bearer_value(secret: &str) -> Result<MetadataValue<tonic::metadata::Ascii>, SyncError> {

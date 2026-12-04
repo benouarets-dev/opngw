@@ -294,13 +294,22 @@ fn email(
         .or_else(|| config.public_origin.host_str().map(str::to_owned))
         .unwrap_or_else(|| "localhost".into());
     let relay = crate::mail::Relay::new(&settings.relay, &hello).map_err(StartError::Mail)?;
-    Ok(Some(Arc::new(crate::email::Email::new(
+    let mut email = crate::email::Email::new(
         settings.clone(),
         store.clone(),
         Arc::clone(vault),
         Arc::new(crate::domains::SystemDns),
         Arc::new(relay),
-    ))))
+    );
+    // Inbound mail through the edges (ADR-0111).
+    if let Some(routing) = &settings.routing {
+        email = email.with_routing(crate::email::routing::Routing::new(
+            routing.clone(),
+            store.clone(),
+            Arc::new(crate::domains::SystemDns),
+        ));
+    }
+    Ok(Some(Arc::new(email)))
 }
 
 fn tls_acceptor(files: &TlsFiles) -> Result<TlsAcceptor, StartError> {

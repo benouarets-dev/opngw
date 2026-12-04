@@ -139,6 +139,29 @@ fn domain_view(email: &Email, d: EmailDomain) -> EmailDomainView {
     }
 }
 
+/// Adds the MX records of email routing (ADR-0111) to the plan of a domain that receives mail.
+async fn with_routing(
+    email: &Email,
+    tenant: Uuid,
+    mut view: EmailDomainView,
+) -> ApiResult<EmailDomainView> {
+    if let Some(routing) = &email.routing
+        && let Some(found) = routing
+            .store
+            .routing_domain(tenant, &view.domain)
+            .await?
+            .filter(|r| r.enabled)
+    {
+        view.records.extend(super::email_routing::routing_records(
+            email,
+            routing,
+            &view.domain,
+            Some(&found),
+        ));
+    }
+    Ok(view)
+}
+
 fn domain_name(input: &str) -> ApiResult<String> {
     crate::domains::normalize(input).ok_or_else(|| ApiError::bad_request("not a valid domain name"))
 }
@@ -159,7 +182,13 @@ pub async fn domains(
     let (offset, limit) = query.range();
     let (list, total) = email.store.email_domains(tenant, offset, limit).await?;
     Ok(Json(EmailDomainPage {
-        domains: list.into_iter().map(|d| domain_view(email, d)).collect(),
+        domains: {
+            let mut views = Vec::with_capacity(list.len());
+            for d in list {
+                views.push(with_routing(email, tenant, domain_view(email, d)).await?);
+            }
+            views
+        },
         total,
     }))
 }
@@ -246,7 +275,9 @@ pub async fn domain(
     tenant_scope(&state, &authed, tenant).await?;
     let email = service(&state)?;
     let found = find_domain(email, tenant, &domain).await?;
-    Ok(Json(domain_view(email, found)))
+    Ok(Json(
+        with_routing(email, tenant, domain_view(email, found)).await?,
+    ))
 }
 
 /// Looks up every record of the DNS plan. The domain sends while every required record (DKIM
@@ -294,7 +325,9 @@ pub async fn verify_domain(
     found.verified = verified;
     found.last_check = Some(check);
     found.checked_at = Some(now);
-    Ok(Json(domain_view(email, found)))
+    Ok(Json(
+        with_routing(email, tenant, domain_view(email, found)).await?,
+    ))
 }
 
 /// Removes a sending domain and its DKIM key; waiting messages from it fail. Its DNS records

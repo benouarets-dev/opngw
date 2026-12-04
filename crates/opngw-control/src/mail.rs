@@ -279,13 +279,18 @@ impl RawTransport for Relay {
             message: e.to_string(),
             permanent: true,
         };
-        let from: Address = from.parse().map_err(|e| permanent(&e))?;
+        // An empty sender is the null sender (bounces of email routing, ADR-0111).
+        let from: Option<Address> = if from.is_empty() {
+            None
+        } else {
+            Some(from.parse().map_err(|e| permanent(&e))?)
+        };
         let to = to
             .iter()
             .map(|t| t.parse::<Address>())
             .collect::<Result<Vec<_>, _>>()
             .map_err(|e| permanent(&e))?;
-        let envelope = lettre::address::Envelope::new(Some(from), to).map_err(|e| permanent(&e))?;
+        let envelope = lettre::address::Envelope::new(from, to).map_err(|e| permanent(&e))?;
         self.0
             .send_raw(&envelope, message)
             .await

@@ -205,6 +205,9 @@ pub const TABLES: &[TableSpec] = &[
         ..t("email_domains", TENANT)
     },
     t("email_keys", TENANT),
+    t("email_routing_domains", TENANT),
+    t("email_routing_rules", TENANT),
+    t("email_destinations", TENANT),
 ];
 
 /// Tables with a tenant reference that are not exported, and why (checked by a test, so a new
@@ -251,6 +254,10 @@ pub const EXCLUDED: &[(&str, &str)] = &[
     (
         "email_messages",
         "the outbound queue and delivery log of this installation (ADR-0108)",
+    ),
+    (
+        "email_routing_events",
+        "the activity log of routed mail of this installation (ADR-0111)",
     ),
     ("quota_usage", "counters"),
     ("version_usage", "counters"),

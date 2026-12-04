@@ -20,6 +20,10 @@ pub enum Purpose {
     ReturnPathMx,
     /// A DMARC policy, if the domain has none.
     Dmarc,
+    /// MX at the domain for email routing (ADR-0111): the edges' mail hosts.
+    RoutingMx,
+    /// MX at the return-path subdomain for bounces to SRS addresses (ADR-0111).
+    RoutingBounceMx,
 }
 
 /// The result of checking one record.
@@ -161,6 +165,10 @@ pub async fn check(lookup: &dyn TxtLookup, records: &mut [PlannedRecord]) {
             Purpose::ReturnPathMx => (
                 RecordStatus::Skipped,
                 Some("not checked; needed once bounces are processed".to_owned()),
+            ),
+            Purpose::RoutingMx | Purpose::RoutingBounceMx => (
+                RecordStatus::Skipped,
+                Some("checked by the routing check".to_owned()),
             ),
             purpose => match lookup.txt(&record.name).await {
                 Err(error) => (RecordStatus::Error, Some(error)),

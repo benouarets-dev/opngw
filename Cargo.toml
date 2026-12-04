@@ -38,6 +38,9 @@ hyper = { version = "1", features = ["http1", "http2", "server", "client"] }
 instant-acme = { version = "0.8.5", default-features = false, features = ["ring", "hyper-rustls", "rcgen"] }
 hyper-rustls = { version = "0.27", default-features = false, features = ["ring", "http1", "http2", "tls12", "webpki-tokio"] }
 hyper-util = { version = "0.1", features = ["tokio", "server-auto", "server-graceful", "service", "client-legacy", "http1", "http2"] }
+# Inbound mail on edges (ADR-0111): SPF, DKIM and DMARC of received messages; verification only.
+mail-auth = { version = "0.17", default-features = false, features = ["dns-hickory", "rust-crypto"] }
+mail-parser = { version = "1", features = ["full_encoding"] }
 maxminddb = { version = "0.33", default-features = false }
 prometheus-client = "0.26"
 prost = "0.14"

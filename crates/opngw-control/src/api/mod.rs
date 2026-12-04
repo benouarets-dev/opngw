@@ -26,6 +26,7 @@ mod dns;
 mod domains;
 mod editor;
 mod email;
+mod email_routing;
 mod exports;
 mod firewall;
 mod import;
@@ -557,6 +558,13 @@ async fn require_api_version(request: Request, next: Next) -> Response {
         billing::accounts, billing::set_account, billing::account_invoices, billing::set_invoice,
         billing::tenant_billing, billing::tenant_usage, billing::invoices, billing::checkout,
         billing::portal, billing::webhook,
+        email_routing::domains, email_routing::domain, email_routing::put_domain,
+        email_routing::verify_domain, email_routing::rules, email_routing::rule,
+        email_routing::create_rule, email_routing::update_rule, email_routing::delete_rule,
+        email_routing::destinations, email_routing::create_destination,
+        email_routing::resend_destination, email_routing::delete_destination,
+        email_routing::confirmation, email_routing::confirm, email_routing::activity,
+        email_routing::metrics,
         hosting::logs, hosting::scale, hosting::managed_routes, hosting::set_sign_in, github::app, github::manifest, github::conversion, github::delete_app,
         github::connection, github::repositories, github::organization,
         github::bind_organization, github::unbind_organization, github::personal,
@@ -615,6 +623,7 @@ async fn require_api_version(request: Request, next: Next) -> Response {
          (name = "registry", description = "Image registries of the organizations"),
          (name = "email", description = "Email sending: domains, sending keys, messages"),
          (name = "billing", description = "Usage and billing: plans, invoices, payment provider"),
+         (name = "email-routing", description = "Email routing: routing domains, rules, destination addresses, activity"),
          (name = "logs", description = "Traffic log, retention periods and log export"))
 )]
 pub struct ApiDoc;
@@ -1190,6 +1199,7 @@ pub fn router(state: AppStateRef) -> Router {
         .merge(databases::routes())
         .merge(email::routes())
         .merge(billing::routes())
+        .merge(email_routing::routes())
         .merge(editor::routes())
         .merge(transfer::routes())
         .merge(github::tenant_routes());
@@ -1243,6 +1253,10 @@ pub fn router(state: AppStateRef) -> Router {
         router = router.merge(portal::public_router());
         // The command line tool's device login: no credential, no `Origin` (ADR-0089).
         router = router.merge(Router::new().nest("/api/v1", cli_login::public_routes()));
+        // The confirmation of an email routing destination (the console posts its token).
+        router = router
+            .merge(Router::new().nest("/api", email_routing::public_routes()))
+            .merge(Router::new().nest("/api/v1", email_routing::public_routes()));
     }
     // The app redeems its sign-in code without a credential and without an `Origin`, on the surface
     // whose console approved it (ADR-0078).

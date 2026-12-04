@@ -83,6 +83,11 @@ master_key = "data/pki-master.key"
 # security = "starttls"            # "tls", "starttls" or, for Mailpit and the like, "none"
 # username = "opngw"
 # password_file = "secrets/relay-password"
+# Email routing (ADR-0111): edges with [smtp] receive mail for the tenants' routing domains; the
+# MX records of every routing domain point at these hosts (the edges' [smtp] hostname). Forwarded
+# mail goes out through [email.relay] with SRS on the return-path subdomain.
+# [email.routing]
+# mx = ["mx1.example.com", "mx2.example.com"]
 
 # ACME client for public listener certificates (ADR-0013); requires [pki] and gateways with
 # listener.http_address on port 80.

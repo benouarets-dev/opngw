@@ -27,3 +27,16 @@ endpoint = "https://control.internal:8444"
 ca = "certs/control-ca.pem"
 setup_key_file = "/run/secrets/opngw-setup-key"   # or OPNGW_SETUP_KEY; a setup key with role "edge"
 state_dir = "/var/lib/opngw/edge"
+
+# Inbound mail for the routing domains of tenants (ADR-0111): ESMTP with STARTTLS (the listener
+# certificates), SPF/DKIM/DMARC checks, limits; the control plane routes every message. List the
+# edges' host names in the control plane's [email.routing] mx. Off without this section.
+# [smtp]
+# address = "[::]:25"                # a high port such as 2525 in development
+# hostname = "mx1.example.com"       # banner, EHLO, Received; the name of an MX record
+# max_message_bytes = 26214400       # 25 MiB, the most
+# max_recipients = 50                # per message, at most 100
+# messages_per_minute_per_ip = 30
+# max_connections = 512
+# max_connections_per_ip = 8
+# require_tls = false                # refuse MAIL FROM before STARTTLS

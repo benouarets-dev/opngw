@@ -850,6 +850,7 @@ pub fn postgres_component(
         cron: Vec::new(),
         callers: None,
         consumers: Vec::new(),
+        email: false,
     }
 }
 
@@ -1120,6 +1121,10 @@ pub struct Component {
     /// Queues of the manifest the component consumes (`triggers.queues`, ADR-0090).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub consumers: Vec<QueueConsumer>,
+    /// The component has an `email()` handler that routing rules may call (`triggers.email`,
+    /// ADR-0111).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub email: bool,
 }
 
 /// Most cron expressions of one component.
@@ -1687,6 +1692,9 @@ struct RawTriggers {
     cron: Vec<Spanned<String>>,
     #[serde(default)]
     queues: Vec<Spanned<RawConsumer>>,
+    /// An `email()` handler (ADR-0111).
+    #[serde(default)]
+    email: Option<Spanned<bool>>,
 }
 
 /// `queues: [jobs]` or `queues: [{ queue: jobs, batch_size: 10, … }]` (ADR-0090).
@@ -2744,7 +2752,7 @@ impl Check {
         names: &BTreeSet<String>,
     ) -> Component {
         let at = raw.referenced;
-        let raw = raw.value;
+        let mut raw = raw.value;
         let path = format!("components.{name}");
         if !is_label(&name) {
             self.at(&at, &path, LABEL);
@@ -3013,6 +3021,20 @@ impl Check {
             })
         });
         let http = port.is_some() && !tcp || isolate;
+        let email = raw
+            .triggers
+            .as_mut()
+            .and_then(|t| t.value.email.take())
+            .is_some_and(|flag| {
+                if flag.value && (!http || workflow) {
+                    self.at(
+                        &flag.referenced,
+                        format!("{path}.triggers.email"),
+                        "email() is called over HTTP: it needs an HTTP port (or isolate settings) and is not a workflow",
+                    );
+                }
+                flag.value
+            });
         let (cron, consumers) = self.triggers(
             raw.triggers,
             workflow_settings.as_ref(),
@@ -3103,6 +3125,7 @@ impl Check {
             cron,
             callers,
             consumers,
+            email,
         }
     }
 

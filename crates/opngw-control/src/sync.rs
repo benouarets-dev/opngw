@@ -1418,11 +1418,16 @@ pub async fn serve(
         .databases
         .take()
         .map(opngw_proto::database::database_server::DatabaseServer::new);
+    // Inbound mail of the edges (ADR-0111).
+    let mail = service.scale.clone().map(|state| {
+        crate::email::service::MailService::new(Arc::clone(&service.store), state).server()
+    });
     tonic::transport::Server::builder()
         .add_service(SyncServer::new(service))
         .add_optional_service(runner)
         .add_optional_service(storage)
         .add_optional_service(databases)
+        .add_optional_service(mail)
         .serve_with_incoming_shutdown(ReceiverStream::new(incoming), async move {
             let _ = shutdown.changed().await;
         })

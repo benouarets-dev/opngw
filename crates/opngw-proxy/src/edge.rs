@@ -940,6 +940,8 @@ pub struct EdgeServer {
     listener: TcpListener,
     h3: Option<quinn::Endpoint>,
     dns: Option<crate::dns::DnsListener>,
+    /// Inbound mail (ADR-0111).
+    smtp: Option<crate::mail::SmtpServer>,
     http: Option<TcpListener>,
     /// Taken when the edge starts.
     admin: Option<TcpListener>,
@@ -989,10 +991,33 @@ impl EdgeServer {
             Some(cfg) => Some(crate::dns::DnsListener::bind(cfg).await?),
             None => None,
         };
+        let smtp = match &config.smtp {
+            Some(cfg) => {
+                let checker = crate::mail::auth::Checker::system(&cfg.hostname).map_err(|e| {
+                    ServerError::Bind {
+                        address: cfg.address.clone(),
+                        source: std::io::Error::other(e),
+                    }
+                })?;
+                let inbound = Arc::new(crate::mail::client::ControlInbound::new(
+                    config.sync.clone(),
+                ));
+                Some(
+                    crate::mail::SmtpServer::bind(cfg, &tls, inbound, Arc::new(checker))
+                        .await
+                        .map_err(|source| ServerError::Bind {
+                            address: cfg.address.clone(),
+                            source,
+                        })?,
+                )
+            }
+            None => None,
+        };
         Ok(Self {
             listener,
             h3,
             dns,
+            smtp,
             http: match &config.listener.http_address {
                 Some(address) => Some(crate::server::bind(address).await?),
                 None => None,
@@ -1033,6 +1058,12 @@ impl EdgeServer {
         self.dns.as_ref().and_then(|d| d.local_addr().ok())
     }
 
+    /// Address of the inbound SMTP listener, if configured.
+    #[must_use]
+    pub fn smtp_addr(&self) -> Option<SocketAddr> {
+        self.smtp.as_ref().and_then(|s| s.local_addr().ok())
+    }
+
     /// Address of the admin listener.
     ///
     /// # Errors
@@ -1070,6 +1101,9 @@ impl EdgeServer {
             tasks.push(tokio::spawn(
                 dns.serve(Arc::clone(&self.routing), stop.clone()),
             ));
+        }
+        if let Some(smtp) = self.smtp.take() {
+            tasks.push(tokio::spawn(smtp.serve(stop.clone())));
         }
         if let Some(http) = self.http.take() {
             tasks.push(tokio::spawn(crate::server::serve_http(

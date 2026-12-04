@@ -148,6 +148,97 @@ pub struct EdgeConfig {
     /// Optional authoritative DNS server (UDP/TCP + `DNSSEC`, M14).
     #[serde(default)]
     pub dns: Option<crate::dns::DnsServerConfig>,
+    /// Optional inbound SMTP listener for email routing (M26, ADR-0111).
+    #[serde(default)]
+    pub smtp: Option<SmtpConfig>,
+}
+
+fn default_smtp_address() -> String {
+    "[::]:25".to_owned()
+}
+const fn default_smtp_message_bytes() -> usize {
+    25 * 1024 * 1024
+}
+const fn default_smtp_recipients() -> usize {
+    50
+}
+const fn default_smtp_rate() -> u32 {
+    30
+}
+const fn default_smtp_connections() -> usize {
+    512
+}
+const fn default_smtp_connections_per_ip() -> usize {
+    8
+}
+
+/// `[smtp]` of `opngw-edge`: inbound mail for the routing domains of tenants (ADR-0111).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SmtpConfig {
+    /// Listen address (default `[::]:25`; development and tests use a high port).
+    #[serde(default = "default_smtp_address")]
+    pub address: String,
+    /// The edge's public mail host name: banner, `EHLO` answer, `Received` and the authserv-id of
+    /// `Authentication-Results`; one of the control plane's `[email.routing] mx` hosts.
+    pub hostname: String,
+    /// Largest message in bytes (default and at most 25 MiB).
+    #[serde(default = "default_smtp_message_bytes")]
+    pub max_message_bytes: usize,
+    /// Recipients per message (default 50, at most 100).
+    #[serde(default = "default_smtp_recipients")]
+    pub max_recipients: usize,
+    /// Messages per minute from one client address (default 30).
+    #[serde(default = "default_smtp_rate")]
+    pub messages_per_minute_per_ip: u32,
+    /// Open connections at most (default 512).
+    #[serde(default = "default_smtp_connections")]
+    pub max_connections: usize,
+    /// Open connections from one client address at most (default 8).
+    #[serde(default = "default_smtp_connections_per_ip")]
+    pub max_connections_per_ip: usize,
+    /// Refuse `MAIL FROM` before `STARTTLS` (default off).
+    #[serde(default)]
+    pub require_tls: bool,
+}
+
+/// Largest message the inbound SMTP listener takes (ADR-0111).
+pub const MAX_SMTP_MESSAGE_BYTES: usize = 25 * 1024 * 1024;
+
+impl SmtpConfig {
+    /// Checks the settings.
+    ///
+    /// # Errors
+    ///
+    /// Returns what is wrong.
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        let invalid = |m: &str| Err(ConfigError::Invalid(format!("smtp: {m}")));
+        let host = self.hostname.trim_end_matches('.');
+        if host.is_empty()
+            || host.len() > 253
+            || !host.contains('.')
+            || !host
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.')
+        {
+            return invalid("hostname is the edge's public mail host name, e.g. mx1.example.com");
+        }
+        if !(1024..=MAX_SMTP_MESSAGE_BYTES).contains(&self.max_message_bytes) {
+            return invalid("max_message_bytes is between 1 KiB and 25 MiB");
+        }
+        if !(1..=100).contains(&self.max_recipients) {
+            return invalid("max_recipients is between 1 and 100");
+        }
+        if self.messages_per_minute_per_ip == 0
+            || self.max_connections == 0
+            || self.max_connections_per_ip == 0
+        {
+            return invalid(
+                "messages_per_minute_per_ip, max_connections and max_connections_per_ip are positive",
+            );
+        }
+        Ok(())
+    }
 }
 
 /// How `opngw-edge` chooses among healthy gateways across regions (M13).
@@ -208,6 +299,9 @@ impl EdgeConfig {
             ));
         }
         config.sync.validate()?;
+        if let Some(smtp) = &config.smtp {
+            smtp.validate()?;
+        }
         for (country, region) in &config.steering.geo_regions {
             let country_ok = country.len() == 2 && country.bytes().all(|b| b.is_ascii_uppercase());
             let region_ok = !region.is_empty()
@@ -1391,6 +1485,36 @@ mod tests {
             "http_address = \"0.0.0.0:80\"\nedge_address = \"0.0.0.0:8444\"",
         );
         assert!(EdgeConfig::from_toml(&gateway_only).is_err());
+    }
+
+    #[test]
+    fn edge_smtp_settings() {
+        let text = include_str!("../../../deploy/config/edge.example.toml");
+        assert!(EdgeConfig::from_toml(text).unwrap().smtp.is_none());
+        let with = |extra: &str| {
+            EdgeConfig::from_toml(&format!(
+                "{text}\n[smtp]\nhostname = \"mx1.example.com\"\n{extra}"
+            ))
+        };
+        let smtp = with("").unwrap().smtp.unwrap();
+        assert_eq!(smtp.address, "[::]:25");
+        assert_eq!(smtp.max_message_bytes, MAX_SMTP_MESSAGE_BYTES);
+        assert_eq!(
+            (smtp.max_recipients, smtp.messages_per_minute_per_ip),
+            (50, 30)
+        );
+        assert!(!smtp.require_tls);
+        for bad in [
+            "max_message_bytes = 26214401",
+            "max_recipients = 0",
+            "messages_per_minute_per_ip = 0",
+            "max_connections_per_ip = 0",
+        ] {
+            assert!(with(bad).is_err(), "{bad}");
+        }
+        assert!(
+            EdgeConfig::from_toml(&format!("{text}\n[smtp]\nhostname = \"localhost\"\n")).is_err()
+        );
     }
 
     #[test]

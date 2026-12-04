@@ -135,8 +135,8 @@ pub const INVOCATION_TOKEN: &str = "opngw-invocation-token";
 /// The variable that carries it.
 pub const INVOCATION_TOKEN_VARIABLE: &str = "OPNGW_INVOCATION_TOKEN";
 
-/// Whether the control plane calls a component of the manifest: a cron trigger, a queue consumer
-/// or a workflow.
+/// Whether the control plane calls a component of the manifest: a cron trigger, a queue consumer,
+/// an `email()` handler (ADR-0111) or a workflow.
 #[must_use]
 pub fn invoked(manifest: &Manifest) -> bool {
     manifest.components.iter().any(component_invoked)
@@ -145,6 +145,7 @@ pub fn invoked(manifest: &Manifest) -> bool {
 fn component_invoked(component: &opngw_core::manifest::Component) -> bool {
     !component.cron.is_empty()
         || !component.consumers.is_empty()
+        || component.email
         || component.kind == ComponentKind::Workflow
 }
 

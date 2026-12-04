@@ -24,6 +24,7 @@ pub mod h3_server;
 pub mod health;
 pub mod hello;
 pub mod leaked;
+pub mod mail;
 pub mod metrics;
 pub mod mtls;
 pub mod nodeid;
