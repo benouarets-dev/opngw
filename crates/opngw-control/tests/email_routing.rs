@@ -1005,6 +1005,22 @@ async fn applications_handle_mail() {
         "Unknown orderInjected: header"
     );
     let calls = h.invoker.take();
+
+    // No `email()` export (501) is a configuration error: a permanent failure, not a retry.
+    h.invoker.answer(501, &json!({ "error": "no_handler" }));
+    let missing = routing::deliver(
+        &h.state,
+        inbound(
+            "alice@sender.example",
+            &["orders+42@example.com"],
+            multipart,
+            pass(),
+        ),
+    )
+    .await;
+    assert_eq!(codes(&missing), vec![550]);
+    h.invoker.take();
+
     let (target, body) = &calls[0];
     assert_eq!(target.application_id, app.id);
     assert_eq!(target.component, "web");
@@ -1191,7 +1207,7 @@ async fn applications_handle_mail() {
     assert_eq!(metrics["days"], 7);
     assert_eq!(metrics["totals"]["handled"], 3);
     assert_eq!(metrics["totals"]["rejected"], 2);
-    assert_eq!(metrics["totals"]["failed"], 2);
+    assert_eq!(metrics["totals"]["failed"], 3);
 }
 
 /// The edge's listener in front of the routing (without the gRPC hop).

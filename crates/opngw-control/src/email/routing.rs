@@ -1109,6 +1109,15 @@ async fn handle(
             Err(handled) => return handled,
         },
     };
+    // A component that declares `email: true` but exports no `email()` handler answers 501: that
+    // is a configuration error, so the sender gets a permanent failure instead of retrying for days.
+    if answer.error.is_none() && answer.status == Some(501) {
+        return Handled::new(
+            verdict(550, "5.3.5", "The application does not handle mail"),
+            "failed",
+            answer.problem(),
+        );
+    }
     if !answer.ok() {
         return Handled::new(
             verdict(451, "4.3.0", "The application failed, try again later"),

@@ -211,6 +211,8 @@ The control plane calls the component with the **invocation contract of ADR-0087
     queue** (DKIM-signed with the routing domain's key, audited as `email.send`, counted in the
     tenant's send rate). No reply goes to the null sender or to a message with
     `Auto-Submitted` other than `no`, nor when the sender's domain failed DMARC.
+  - `501` (the component declares `email: true` but exports no `email()` handler, answered as
+    `no_handler` by the runtimes) is a configuration error and permanent: `550 5.3.5`.
   - Any other status, a timeout or a broken answer is a temporary failure: `451 4.3.0`, and the
     sender delivers again — the handler may run more than once for a message.
 - **Runtime side (follow-up, opngw-4a, M23):** the isolate entry module dispatches
