@@ -1,0 +1,198 @@
+# ADR-0092: Backups of Durable Objects, and restore onto another runner
+
+- **Status:** accepted
+- **Date:** 2026-12-04
+- **Context:** M25 (ROADMAP item 2); ADR-0091 (Durable Objects in workerd, storage on the runner,
+  the environment pinned to that runner), ADR-0067 (continuous SQLite backups), ADR-0069 and
+  ADR-0070 (PostgreSQL backups and restore by a request on the workload), ADR-0086 (isolate hosts)
+
+## Context
+
+ADR-0091 keeps every Durable Object as one SQLite file in the runner's `objects` volume
+(`<tenant>/<application>/<environment>/<uniqueKey>/<id>.sqlite`, plus `metadata.sqlite` with the
+namespace's alarms) and pins the environment to that runner. When the runner is gone, deployments
+of the environment fail with `409 object_storage_unavailable` and the objects are lost with its
+disk. ADR-0091 §4 sketched backups every 15 minutes and a restore that is also the manual failover;
+this ADR decides how, after checking what is safe with workerd's files.
+
+**What workerd does with the files** (workerd 1.20261113.1, the `opngw-workerd` image, on the
+development Docker host: Linux, ZFS-backed Docker volume; workerd as user 65534 like an object host,
+a reader as 65532 like the runner):
+
+- Objects use **SQLite's own file locking** (POSIX locks) in **WAL mode with a shared-memory
+  index** (`-wal` and `-shm` next to each file). A write lock held from another process
+  (`BEGIN IMMEDIATE` in the `sqlite3` shell) made the next call to the object fail at once with
+  `SQLITE_BUSY` (an `Internal Server Error` to the client): **workerd sets no busy timeout**.
+- workerd **closes an evicted object's database** (10 s after its last request): it checkpoints
+  the WAL into the file and **deletes `-wal` and `-shm`**. The files are created `0644` by user
+  65534 in a namespace directory `0755` of that user, so the runner (65532, no capabilities) can
+  read the files but cannot write the `-shm` nor create one.
+- A **read-only connection** of the runner to an **open** object works with the read-only `-shm`
+  (SQLite reads WAL databases with a read-only index since 3.22): its online backup copied a
+  committed state while workerd wrote. To a **closed** object it fails (`unable to open database
+  file`), because SQLite would have to create `-shm`.
+- **Measured:** 9,290 snapshots of four objects and `metadata.sqlite` within 75 s, while 1,000
+  increments ran in bursts that let the objects be evicted and opened again in between: 6,549 online
+  backups, 2,741 file copies of closed objects (below), no retry, no failure, every copy passed
+  `PRAGMA quick_check`, and no call to an object failed. Before that, 300 online backups while 4,000
+  increments ran: no failure, no corrupt copy, no failed call; one online backup took 2.9 ms (p50).
+- **Restore:** the copies put into a new, empty volume (files `0666` of user 65532 in directories
+  `0777`, as a runner without `CAP_CHOWN` writes them) were opened by a new workerd: counters went
+  on from their backed-up values, and an alarm set before the backup fired after the restore.
+
+## Decision
+
+### 1. A snapshot is consistent per object and taken online
+
+- **No quiescing.** Stopping the object host for a copy would fail requests and close every
+  WebSocket of the environment every interval; the files can be read safely while it runs.
+- **The runner never opens an object's database for writing**, never checkpoints and never takes
+  a write lock: workerd would answer the object's next call with `SQLITE_BUSY`.
+- **An open object** (`-wal` or `-shm` present): SQLite's online backup API from a read-only
+  connection, the whole database in one step, i.e. inside one read transaction: a committed
+  state including the frames still in the WAL.
+- **A closed object** (neither present): a plain copy of the file. A closed WAL database changes
+  only through a connection, and workerd's first access creates `-wal` before any page of the file
+  can change (only a checkpoint writes it). The copy is kept when the file's inode, size and
+  modification time are the same before and after it and no `-wal` appeared; otherwise the
+  runner tries again (up to five times, then the online way if the object opened meanwhile).
+- **Every copy is checked** with `PRAGMA quick_check` before it is uploaded.
+- **Consistency is per object**, as on Cloudflare: objects are independent databases, and a
+  backup is a set of per-object snapshots taken one after the other within seconds, not one
+  instant across objects. A namespace's `metadata.sqlite` (alarms) is copied the same way. After a
+  restore an alarm can fire again that had already fired after the backup (workerd fires overdue
+  alarms when it starts): alarms are at least once, as on Cloudflare.
+- The same rule fixes the runner's read of the earliest alarm (ADR-0091 §6): of a closed
+  `metadata.sqlite` it could not open the file read-only (no `-shm`) and so never started a stopped
+  host for its alarm; it now reads a closed file as immutable.
+
+### 2. Where backups go
+
+- **The runners' backup bucket** (`opngw-postgres-backups`, ADR-0069) below
+  `objects/<tenant>/<application>/<environment>/`. Runners already receive it (`BackupTarget`);
+  a restore onto another runner needs to read another runner's backups, so a key of its own for
+  objects would give every runner the same reach and add no isolation. The bucket's name stays.
+- **Content-addressed files and a manifest per backup:**
+  - `…/files/<sha256>` — one object's (or `metadata.sqlite`'s) database, named by the SHA-256 of
+    its bytes; an object unchanged since an earlier backup is not uploaded again, so backups are
+    incremental by construction;
+  - `…/backups/<unix ms>.json` — `{"version": 1, "taken_at_ms", "runner", "request"?, "files":
+    [{"path": "<uniqueKey>/<file>", "sha256", "size"}]}`; the backup's id is its time.
+- No compression in this version (the runner has no compressor; the storage nodes encrypt the
+  bucket with its data key, ADR-0067).
+- Dot-directories in the environment's directory (`.opngw-…`, below) are never backed up.
+
+### 3. Schedule and retention (the control plane decides when)
+
+- **The control plane keeps the schedule and the records.** A new runner call `ObjectBackups`
+  (unary, called by the runner every 15 s) carries the runner's reports and returns the
+  environments due: those pinned to it (`object_storage`) whose last check is
+  `[hosting] objects_backup_minutes` ago (default **15**, `0` turns scheduled backups off) or that
+  have a requested backup. Each due environment carries its tenant, application, environment and
+  the request's id.
+- **A backup is written only when something changed:** the runner remembers, per file, inode,
+  size and modification times of the database and its `-wal` at the last backup, and snapshots
+  only changed files; with nothing changed it reports `unchanged` and writes no manifest. The
+  control plane still records the check, so the next one is an interval later.
+- **Records:** each report of a written backup becomes a row of `object_backups` (migration 0099:
+  application, environment, id, runner, time, objects, bytes, uploaded bytes, request); the API
+  lists them without reading the bucket. The manifests stay the source of truth for a restore.
+- **Retention** (by the runner, after each backup it writes, like ADR-0069): manifests older than
+  seven days are removed, the two newest are always kept, and files no kept manifest names are
+  removed. The runner reports the removed ids, and the control plane deletes their rows. An
+  environment whose runner is gone keeps all its backups until a restore moves it.
+- **On demand:** `POST …/environments/{environment}/objects/backups` records a request (its id
+  and time on `object_storage`); the runner takes it on its next call (within 15 s) even when the
+  interval has not passed, and the request id appears on the backup it wrote (or the report says
+  `unchanged`).
+
+### 4. Restore, and moving to another runner
+
+- **An explicit action, never automatic.** `POST …/environments/{environment}/objects/restore`
+  `{"backup"?: "<id>" | "latest" | "none", "runner"?: "<node id>"}` (permission `config:deploy`,
+  audited as `application.objects.restore`). Reasons:
+  - only an operator knows whether a runner is gone or only unreachable (a reboot, a network
+    split); a runner that comes back holds newer data than any backup, and an automatic move would
+    fork the objects' history: two hosts each with "the one" instance of an object, alarms fired
+    twice, and up to an interval of writes silently lost;
+  - losing a runner is already an explicit state in the control plane (the node removed or its
+    approval revoked, which makes deployments fail with `object_storage_unavailable`), and the
+    error now names this call;
+  - automatic failover is workerd's cluster mode (ADR-0091 §3), revisited when it is not
+    experimental.
+- **In place** (no `runner`, the pinned runner available): the environment's objects go back to
+  the backup; every change after it is lost.
+- **Onto another runner** (`runner`, or chosen like a first placement when it is left out): only
+  when the pinned runner is not an approved runner any more (removed, or its approval revoked);
+  otherwise `409 object_storage_available` — a runner that runs can still write, so it must be
+  taken out first. The pin (`object_storage.node_id`) moves to the new runner (which must host
+  isolates, ADR-0086) in the same transaction as the request.
+- `backup` defaults to `latest` (resolved to an id when the request is recorded, so the runner
+  cannot pick another one); `none` is allowed only with a move and starts the environment's
+  objects empty on the new runner (no backup was ever taken, or none is wanted).
+  `404 backup_not_found`, `409 no_backup` (no backup and not `none`).
+- **Delivery, as ADR-0070:** the request (`id`, `backup`) is recorded on `object_storage` and the
+  environment's latest deployment is rolled out again (to the pinned runner). Deployments put it
+  on every isolate workload of the environment as the variable
+  `OPNGW_OBJECTS_RESTORE={"id", "backup"}` (the runner never passes `OPNGW_` variables other than
+  its own three into isolates). It changes the isolates' fingerprints, so the object host gets a
+  new generation, which never overlaps (ADR-0091 §1): the old one has stopped first.
+- **On the runner, before the new generation's container starts**, once per request id: it
+  downloads the manifest and every file into a staging directory in the environment's directory
+  (checking each file's SHA-256), moves the current namespace directories to
+  `.opngw-replaced/` (replacing an older one there), moves the staged ones in, makes them
+  writable for workerd (owned by user 65534, or `0777`/`0666` without `CAP_CHOWN`, as ADR-0091), and
+  writes the request id to `.opngw-restored` in the environment's directory. The marker lives
+  next to the data, not in the runner's state directory: a runner whose state is lost but whose
+  objects survived must not restore over newer data, and one whose objects are gone restores again.
+- **A failed restore** (a missing or damaged file, an unreachable bucket) leaves the current data
+  untouched and starts no host: the isolates report the error, and the deployment fails; another
+  backup can be requested.
+- Backups and a restore of the same environment never run at the same time (one lock in the
+  runner for the `objects` volume).
+
+### 5. The data-loss window
+
+- **A restore loses every change after the backup it uses.** With the default schedule that is
+  at most 15 minutes plus the time to copy and upload changed objects (milliseconds to seconds),
+  for an environment whose runner is lost. A backup on demand before risky work narrows it.
+- **Not continuous:** following workerd's WAL like ADR-0067 does for its own databases is not
+  possible from outside: workerd checkpoints and deletes the WAL itself, and taking control of
+  checkpoints would need the write lock that fails its calls. Point-in-time restore is to the
+  backups kept (every interval with changes, seven days).
+- Alarms are at least once across a restore (§1); WebSockets of the environment close when the
+  object host is replaced, as on every deployment of it.
+
+### 6. API
+
+Below `/api/v1/tenants/{tenant}/applications/{id}/environments/{environment}/objects`:
+
+- `GET …/objects` → `{"runner": {"id", "name"?, "available"}, "backup_minutes",
+  "last_check_at"?, "last_error"?, "backup_requested_at"?, "restore"?: {"id", "backup",
+  "requested_at"}}`; `404` when the environment never had Durable Objects.
+- `GET …/objects/backups?limit=&cursor=` → `{"backups": [{"id", "taken_at", "runner",
+  "objects", "bytes", "uploaded_bytes", "request"?}], "cursor"?}`, newest first (limit 1–200,
+  default 50).
+- `POST …/objects/backups` → `202 {"requested_at"}` (`config:deploy`).
+- `POST …/objects/restore` → `201` with the deployment (as ADR-0070).
+
+### 7. Out of scope
+
+- Point-in-time restore between backups; restoring single objects or namespaces; downloading a
+  backup through the API.
+- Moving an environment between two runners that both run (draining a runner): it needs the old
+  host stopped before the last backup is taken, a step of its own.
+- Removing an application's object backups together with the application (see Consequences).
+
+## Consequences
+
+- An environment with Durable Objects survives the loss of its runner with at most an interval
+  of writes lost, through one call that also moves it; nothing moves by itself.
+- Runners need an agent with object backups (the control plane's `ObjectBackups` call is
+  answered `Unimplemented` by older control planes, and the runner tries again later; older
+  runners never call it, and their environments get no backups).
+- Backups cost the bucket space of the changed objects per interval for seven days; the API
+  shows each backup's size and what it uploaded.
+- An environment's backups stay in the bucket when its runner is gone and no restore follows,
+  and when the application is removed (no runner prunes them then); removing them with the
+  application is left for later.

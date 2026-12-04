@@ -138,7 +138,7 @@ components:
   resource (`object_storage`: application, environment, runner; migration 0097) and places every
   later deployment of that environment there, even without a live deployment. A runner that is
   gone fails the deployment with `409 object_storage_unavailable`; moving the storage is an
-  operator's restore (below).
+  explicit restore onto another runner (ADR-0092).
 - **Several runners and failover are not part of this version.** workerd's cluster mode is the
   way there (leases and ownership in a bucket on the storage nodes, handoff when a host stops,
   alarms adopted by a peer); it is experimental in the pinned release and is revisited when it
@@ -155,11 +155,10 @@ components:
   and gateway, ADR-0090), and workerd's storage needs local files; serving objects from a
   database node would mean an actor runtime of our own.
 - **Durability is the runner's disk**, as for an application's own PostgreSQL instance
-  (ADR-0068). Backups follow in M25 as their own step: the runner copies the files of changed
-  objects (SQLite's online backup) every 15 minutes into the tenant's backup bucket, sealed with
-  the platform keys like ADR-0069's; a restore puts a namespace's latest copy onto the
-  environment's runner (also onto another runner, which is the manual failover). Until then an
-  operator copies the volume.
+  (ADR-0068). Backups are ADR-0092: the runner copies changed objects online (read-only, never
+  a write lock) every 15 minutes into the runners' backup bucket of ADR-0069; a restore through
+  the API puts a backup back onto the environment's runner or, when that runner is gone, onto
+  another one (the manual failover).
 - The data of an environment stays on the runner when the environment is removed; deleting it is
   explicit (with the application, like its databases, ADR-0066).
 
@@ -306,8 +305,8 @@ Docker 29, x86_64, 2 CPUs, 2 GB; agent reporting 0.1.5; workerd 1.20261113.1): t
 - Stateful code written for Durable Objects (SQLite storage, RPC, alarms, hibernating
   WebSockets) runs unchanged in isolates; an environment that uses them costs one more workerd
   process (about 10 MiB) and is restarted, briefly, on its own deployments only.
-- An object's data is as durable as its runner's disk until the backup step lands; an environment
-  with Durable Objects cannot move to another runner by itself.
+- An object's data is as durable as its runner's disk plus its backups (ADR-0092); an environment
+  with Durable Objects moves to another runner only through a restore.
 - Runners need the `objects` volume and an agent with object hosts; older runners keep running
   everything else (the control plane places Durable Objects only where isolates may run).
 - Workflows can be started, inspected and steered from code in every language with an SDK; the
