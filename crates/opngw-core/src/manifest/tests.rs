@@ -946,6 +946,56 @@ fn postgres_grants_can_be_left_to_the_migrations() {
 }
 
 #[test]
+fn previews_branch_own_databases_with_the_schema_by_default() {
+    let text = |resources: &str| {
+        format!(
+            "version: 1\nname: shop\nresources:\n{resources}components:\n  api:\n    kind: worker\n    image: ghcr.io/acme/api:1\n"
+        )
+    };
+    let manifest = parse(&text(
+        "  cache: { kind: sqlite }\n  db: { kind: postgres, branch: copy }\n  blank: { kind: sqlite, branch: empty }\n  files: { kind: bucket }\n",
+    ))
+    .unwrap();
+    assert_eq!(manifest.resources["cache"].branch, None);
+    assert_eq!(
+        manifest.resources["cache"].branch_mode(),
+        Some(BranchMode::Schema)
+    );
+    assert_eq!(
+        manifest.resources["db"].branch_mode(),
+        Some(BranchMode::Copy)
+    );
+    assert_eq!(
+        manifest.resources["blank"].branch_mode(),
+        Some(BranchMode::Empty)
+    );
+    assert_eq!(manifest.resources["files"].branch_mode(), None);
+    // The setting survives the stored form.
+    let stored: Manifest =
+        serde_json::from_str(&serde_json::to_string(&manifest).unwrap()).unwrap();
+    assert_eq!(stored.resources["db"].branch, Some(BranchMode::Copy));
+    for resource in [
+        "  files: { kind: bucket, branch: copy }\n",
+        "  db: { kind: postgres, provider: external, branch: copy }\n",
+        "  db: { kind: postgres, database: shared, branch: schema }\n",
+    ] {
+        let found = problems(&text(resource));
+        assert!(
+            found.iter().any(|p| p.contains("branch")
+                && p.contains("only SQLite databases and PostgreSQL instances")),
+            "{resource}: {found:#?}"
+        );
+    }
+    let found = problems(&text("  cache: { kind: sqlite, branch: all }\n"));
+    assert!(
+        found
+            .iter()
+            .any(|p| p.contains("expected one of schema, copy, empty")),
+        "{found:#?}"
+    );
+}
+
+#[test]
 fn the_owner_role_may_bypass_row_level_security() {
     let text = |owner: &str| {
         format!(

@@ -1272,12 +1272,17 @@ impl Runner for RunnerService {
                         for job in jobs {
                             tracing::info!(node = %node.name, job = %job.id, kind = job.kind, "PostgreSQL job handed out");
                             let key = job.key();
-                            let export = job.kind == "export";
+                            // A drop (ADR-0120) has neither input nor output.
+                            let (input, output) = match job.kind.as_str() {
+                                "export" => (String::new(), key),
+                                "import" => (key, String::new()),
+                                _ => (String::new(), String::new()),
+                            };
                             let message = PostgresJob {
                                 id: job.id.to_string(),
                                 workload: job.workload_id,
-                                input: if export { String::new() } else { key.clone() },
-                                output: if export { key } else { String::new() },
+                                input,
+                                output,
                                 script: job.script,
                             };
                             if tx.send(Ok(message)).await.is_err() {

@@ -8,6 +8,7 @@ mod applications;
 mod apps;
 mod billing;
 mod bindings;
+mod branches;
 mod config;
 mod databases;
 mod domains;
@@ -52,6 +53,7 @@ pub use billing::{
 pub use bindings::{
     BindingRoute, BindingStore, BoundEnvironment, EnvironmentBinding, RunnerEnvironment,
 };
+pub use branches::{BranchStore, DatabaseBranch, status as branch_status};
 pub use databases::{AppDatabase, DatabaseState, DatabaseStore, DatabaseToken, HostedDatabase};
 pub use domains::JitMember;
 pub use email::{

@@ -20,7 +20,7 @@ pub struct PostgresJob {
     pub workload_id: String,
     /// Application, environment and resource of an instance an application declares.
     pub application: Option<(Uuid, String, String)>,
-    /// `export` or `import`.
+    /// `export`, `import` or `drop` (a database branch's, ADR-0120).
     pub kind: String,
     /// `custom` or `sql`.
     pub format: String,

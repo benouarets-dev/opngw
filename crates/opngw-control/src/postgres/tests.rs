@@ -618,3 +618,52 @@ fn standalone_workloads_run_and_take_imports() {
     let _ = docker(&["rm", "-f", name]);
     let _ = docker(&["volume", "rm", name]);
 }
+
+#[test]
+fn branch_exports_copy_within_the_limit_or_keep_only_the_migration_history() {
+    let manifest = opngw_core::manifest::parse(MANIFEST).unwrap();
+    let preview =
+        environment_instance(Uuid::from_u128(7), &manifest, "production-pr-3", "db").unwrap();
+    assert_eq!(
+        preview.workload_id,
+        crate::hosting::workload_id(Uuid::from_u128(7), "production-pr-3", "db")
+    );
+    assert!(environment_instance(Uuid::from_u128(7), &manifest, "production", "cache").is_none());
+    let copy = branch_export_script(&preview, opngw_core::manifest::BranchMode::Copy);
+    assert!(
+        copy.contains("pg_database_size(current_database())"),
+        "{copy}"
+    );
+    assert!(
+        copy.contains(&format!("-gt {MAX_BRANCH_COPY_BYTES} ]")),
+        "{copy}"
+    );
+    assert!(
+        copy.ends_with("exec pg_dump -U postgres -d shop -Fc\n"),
+        "{copy}"
+    );
+    let schema = branch_export_script(&preview, opngw_core::manifest::BranchMode::Schema);
+    assert!(!schema.contains("pg_database_size"), "{schema}");
+    assert!(
+        schema.contains("'_prisma_migrations', '__drizzle_migrations'"),
+        "{schema}"
+    );
+    assert!(
+        schema.contains("set -- \"$@\" \"--exclude-table-data=$table\""),
+        "{schema}"
+    );
+    assert!(
+        schema.ends_with("exec pg_dump -U postgres -d shop -Fc \"$@\"\n"),
+        "{schema}"
+    );
+    let drop = drop_script(&preview);
+    assert!(
+        drop.contains("DROP DATABASE IF EXISTS shop WITH (FORCE)"),
+        "{drop}"
+    );
+    assert!(
+        drop.contains("'CHECKPOINT'") && drop.contains("pg_switch_wal()"),
+        "{drop}"
+    );
+    assert!(drop.contains("find /var/lib/postgresql/archive "), "{drop}");
+}

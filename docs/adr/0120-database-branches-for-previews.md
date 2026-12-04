@@ -25,8 +25,10 @@ preview's migrations run and removed with the preview.
 
 - A **branch** is made per database resource the first time a preview deploys: when its pull
   request is opened or reopened, or when a preview is opened through the API (below). The base is
-  the environment with `pull_requests: true`, **at that moment**: its current SQLite database, or
-  its running PostgreSQL instance. Later pushes to the pull request keep the branch; a reopened
+  the environment the pull request's **base branch** deploys (as a push to it would: the
+  environment with that `branch`, else the default branch's — usually `production`; the
+  environment with `pull_requests: true` only lends its settings), **at that moment**: its current
+  SQLite database, or its running PostgreSQL instance. Later pushes to the pull request keep the branch; a reopened
   pull request gets a new one (closing removed the old one).
 - **Migrations run on the branch:** a preview's deployment waits in `pending` until its branches
   are ready; only then does its release step (migrations) run, so the pull request's migrations
@@ -165,8 +167,9 @@ Nothing changes for applications: the branch is the preview environment's own re
 ### Previews without GitHub and the view
 
 - `PUT /tenants/{t}/applications/{id}/previews/{number}` (`config:deploy`) opens or updates a
-  preview by hand: `{ "branch", "title"?, "images"? }`, deployed with the application's stored
-  manifest (or built from `branch` of its repository when components need builds). It is what the
+  preview by hand: `{ "branch", "base"?, "title"?, "images"? }`, deployed with the application's stored
+  manifest (or built from `branch` of its repository when components need builds); `base`
+  (optional, default: the default branch) names the branch it would go into. It is what the
   webhook does without GitHub, for applications deployed from the CLI and for the end-to-end test.
 - `GET …/applications/{id}/environments` lists a preview's branches under `databases`:
   `resource`, `kind`, `mode`, `status` (`pending`, `copying`, `ready`, `failed`, `removing`),

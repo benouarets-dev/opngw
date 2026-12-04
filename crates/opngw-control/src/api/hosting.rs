@@ -542,7 +542,7 @@ pub struct DeploymentPage {
     pub total: i64,
 }
 
-fn view(d: AppDeployment) -> DeploymentView {
+pub(super) fn view(d: AppDeployment) -> DeploymentView {
     DeploymentView {
         id: d.id,
         environment: d.environment,
@@ -2336,15 +2336,7 @@ pub(super) async fn deploy_push(
             continue;
         };
         let environment = manifest
-            .environments
-            .iter()
-            .find(|e| e.branch.as_deref() == Some(branch))
-            .or_else(|| {
-                manifest
-                    .environments
-                    .iter()
-                    .find(|e| e.branch.is_none() && !e.pull_requests)
-            })
+            .environment_for_branch(Some(branch))
             .map(|e| e.name.clone());
         let Some(environment) = environment else {
             continue;

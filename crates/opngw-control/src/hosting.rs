@@ -1539,6 +1539,7 @@ pub async fn run(state: Arc<AppState>, mut stop: watch::Receiver<bool>) {
             Err(err) => tracing::error!(error = %err, "cannot list deployments"),
         }
         crate::postgres::maintain(&state).await;
+        crate::branches::maintain(&state).await;
         crate::postgres_upgrade::advance(&state).await;
         tokio::select! {
             () = tokio::time::sleep(TICK) => {}
@@ -1690,6 +1691,12 @@ async fn step(state: &AppState, d: &AppDeployment) -> Result<(), String> {
             }
         }
         DeploymentStatus::Pending => {
+            // A preview's database branches come first: its migrations run on them (ADR-0120).
+            match crate::branches::gate(state, d, elapsed).await? {
+                crate::branches::Gate::Open => {}
+                crate::branches::Gate::Wait => return Ok(()),
+                crate::branches::Gate::Failed(message) => return fail(state, d, &message).await,
+            }
             if d.releases.is_empty() {
                 if advance(state, d, DeploymentStatus::RollingOut).await? {
                     assign(state, d, &d.services).await?;

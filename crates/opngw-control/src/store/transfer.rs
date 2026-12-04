@@ -298,6 +298,10 @@ pub const EXCLUDED: &[(&str, &str)] = &[
         "pull request previews, deployed again by the next pull request event",
     ),
     (
+        "database_branches",
+        "branches of pull request previews; made again by the next preview deployment (ADR-0120)",
+    ),
+    (
         "postgres_instances",
         "standalone databases run on this installation's runners; not moved yet (ADR-0081)",
     ),

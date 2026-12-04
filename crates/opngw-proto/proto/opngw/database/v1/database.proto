@@ -46,4 +46,8 @@ message HostedDatabase {
   string restore_id = 5;
   // Unix milliseconds to restore to.
   uint64 restore_at_ms = 6;
+  // A preview's branch of another database (ADR-0120): while the database has no file (and no
+  // backup of its own), the node creates it as a consistent copy of this database's file.
+  // "" = a new empty database. Nodes before agent 0.1.6 ignore it.
+  string branch_of = 7;
 }

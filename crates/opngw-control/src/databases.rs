@@ -186,6 +186,10 @@ async fn state(
                 restore_at_ms: d.restore.map_or(0, |(_, at)| {
                     u64::try_from(at.unix_timestamp_nanos() / 1_000_000).unwrap_or(0)
                 }),
+                branch_of: state
+                    .branches
+                    .get(&d.id)
+                    .map_or_else(String::new, ToString::to_string),
             })
             .collect(),
     })

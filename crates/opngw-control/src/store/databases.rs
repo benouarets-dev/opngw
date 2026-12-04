@@ -50,6 +50,8 @@ pub struct AppDatabase {
 pub struct DatabaseState {
     pub version: u64,
     pub databases: Vec<(HostedDatabase, Vec<Vec<u8>>)>,
+    /// Databases that start as a copy of another (ADR-0120): branch id → base id.
+    pub branches: BTreeMap<Uuid, Uuid>,
 }
 
 /// Includes the exports and imports of PostgreSQL instances ([`super::PostgresJobStore`]) and
@@ -60,6 +62,7 @@ pub trait DatabaseStore:
     + super::PostgresInstanceStore
     + super::PostgresUpgradeStore
     + super::BindingStore
+    + super::BranchStore
     + Send
     + Sync
     + std::fmt::Debug
@@ -512,7 +515,21 @@ impl DatabaseStore for SqliteStore {
             sqlx::query_as("SELECT database_id, token_hash FROM database_tokens")
                 .fetch_all(&mut *tx)
                 .await?;
+        // The link and the database are made in one transaction after the branch row, so a
+        // node never sees a branch without its base.
+        let copies: Vec<(String, String)> = sqlx::query_as(
+            "SELECT ad.database_id, b.source_id FROM database_branches b \
+             JOIN application_databases ad ON ad.application_id = b.application_id \
+             AND ad.environment = b.environment AND ad.resource = b.resource \
+             WHERE b.kind = 'sqlite' AND b.mode = 'copy' AND b.source_id IS NOT NULL",
+        )
+        .fetch_all(&mut *tx)
+        .await?;
         tx.commit().await?;
+        let branches = copies
+            .iter()
+            .map(|(branch, base)| Ok((uuid(branch)?, uuid(base)?)))
+            .collect::<StoreResult<_>>()?;
         let mut by_database: BTreeMap<String, Vec<Vec<u8>>> = BTreeMap::new();
         for (database, hash) in hashes {
             by_database.entry(database).or_default().push(hash);
@@ -527,6 +544,7 @@ impl DatabaseStore for SqliteStore {
         Ok(DatabaseState {
             version: version(raw)?,
             databases,
+            branches,
         })
     }
 }

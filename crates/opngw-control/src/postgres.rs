@@ -89,7 +89,7 @@ impl Instance {
 }
 
 /// The PostgreSQL instances an application declares: every environment × every PostgreSQL
-/// resource run by opngw, from its stored manifest.
+/// resource run by opngw, from its stored manifest (previews' branches: [`tenant_instances`]).
 #[must_use]
 pub fn application_instances(app: &Application) -> Vec<Instance> {
     let Ok(manifest) = opngw_core::manifest::parse(&app.manifest) else {
@@ -97,26 +97,47 @@ pub fn application_instances(app: &Application) -> Vec<Instance> {
     };
     let mut out = Vec::new();
     for environment in &manifest.environments {
-        for (resource, spec) in manifest.resources.iter().filter(|(_, s)| s.runs_postgres()) {
-            out.push(Instance {
-                workload_id: crate::hosting::workload_id(app.id, &environment.name, resource),
-                source: Source::Application {
-                    id: app.id,
-                    name: manifest.name.clone(),
-                    environment: environment.name.clone(),
-                },
-                resource: resource.clone(),
-                version: spec
-                    .version
-                    .clone()
-                    .unwrap_or_else(|| opngw_core::manifest::POSTGRES_DEFAULT.to_owned()),
-                grants: spec.grants,
-                database: postgres_names(&manifest.name).0,
-                role_base: manifest.name.clone(),
-            });
+        for resource in manifest.resources.keys() {
+            out.extend(environment_instance(
+                app.id,
+                &manifest,
+                &environment.name,
+                resource,
+            ));
         }
     }
     out
+}
+
+/// The instance of a PostgreSQL resource run by opngw in one environment of `manifest` (also a
+/// preview's, ADR-0120); none for other resources.
+#[must_use]
+pub fn environment_instance(
+    application: Uuid,
+    manifest: &opngw_core::manifest::Manifest,
+    environment: &str,
+    resource: &str,
+) -> Option<Instance> {
+    let spec = manifest
+        .resources
+        .get(resource)
+        .filter(|s| s.runs_postgres())?;
+    Some(Instance {
+        workload_id: crate::hosting::workload_id(application, environment, resource),
+        source: Source::Application {
+            id: application,
+            name: manifest.name.clone(),
+            environment: environment.to_owned(),
+        },
+        resource: resource.to_owned(),
+        version: spec
+            .version
+            .clone()
+            .unwrap_or_else(|| opngw_core::manifest::POSTGRES_DEFAULT.to_owned()),
+        grants: spec.grants,
+        database: postgres_names(&manifest.name).0,
+        role_base: manifest.name.clone(),
+    })
 }
 
 /// A standalone database as an instance.
@@ -159,6 +180,23 @@ pub async fn tenant_instances(state: &AppState, tenant: Uuid) -> Result<Vec<Inst
             .await?;
         offset += i64::try_from(apps.len()).unwrap_or(i64::MAX);
         out.extend(apps.iter().flat_map(application_instances));
+        // The PostgreSQL branches of open previews (ADR-0120), so they can be browsed too.
+        for app in &apps {
+            let branches = state.databases.app_branches(app.id).await?;
+            let Ok(manifest) = opngw_core::manifest::parse(&app.manifest) else {
+                continue;
+            };
+            out.extend(
+                branches
+                    .iter()
+                    .filter(|b| {
+                        b.kind == "postgres" && b.status != crate::store::branch_status::REMOVING
+                    })
+                    .filter_map(|b| {
+                        environment_instance(app.id, &manifest, &b.environment, &b.resource)
+                    }),
+            );
+        }
         if apps.is_empty() || offset >= total {
             break;
         }
@@ -319,6 +357,69 @@ pub fn export_script(instance: &Instance) -> String {
     format!(
         "set -eu\nexec pg_dump -U postgres -d {} -Fc\n",
         instance.database
+    )
+}
+
+/// Largest base database a `copy` branch takes (ADR-0120).
+pub const MAX_BRANCH_COPY_BYTES: u64 = 5 * 1024 * 1024 * 1024;
+
+/// Script of the export a preview's branch is restored from (ADR-0120), on the base instance:
+/// `copy` dumps everything (refused above [`MAX_BRANCH_COPY_BYTES`]), `schema` dumps the schema
+/// and only the rows of migration history tables
+/// ([`opngw_core::manifest::MIGRATION_TABLES`]).
+#[must_use]
+pub fn branch_export_script(instance: &Instance, mode: opngw_core::manifest::BranchMode) -> String {
+    let database = &instance.database;
+    let dump = format!("pg_dump -U postgres -d {database} -Fc");
+    if mode == opngw_core::manifest::BranchMode::Copy {
+        return format!(
+            "set -eu\n\
+             size=$(psql -X -At -U postgres -d {database} -c 'SELECT pg_database_size(current_database())')\n\
+             if [ \"$size\" -gt {MAX_BRANCH_COPY_BYTES} ]; then\n\
+               echo \"the base database has $size bytes; a branch copies at most \
+             {MAX_BRANCH_COPY_BYTES} (use branch: schema)\" >&2\n\
+               exit 3\n\
+             fi\n\
+             exec {dump}\n"
+        );
+    }
+    let keep: Vec<String> = opngw_core::manifest::MIGRATION_TABLES
+        .iter()
+        .map(|t| format!("'{t}'"))
+        .collect();
+    // Every other table's rows stay behind; one argument per table (names may hold spaces).
+    format!(
+        "set -eu\n\
+         tables=$(psql -X -At -U postgres -d {database} -c \"SELECT format('%I.%I', schemaname, \
+         tablename) FROM pg_tables WHERE schemaname NOT IN ('pg_catalog', 'information_schema') \
+         AND tablename NOT IN ({})\")\n\
+         set --\n\
+         while IFS= read -r table; do\n\
+           if [ -n \"$table\" ]; then set -- \"$@\" \"--exclude-table-data=$table\"; fi\n\
+         done <<EOF\n\
+         $tables\n\
+         EOF\n\
+         exec {dump} \"$@\"\n",
+        keep.join(", ")
+    )
+}
+
+/// Script that drops a preview's branch before its instance goes (ADR-0120): the database (and
+/// what an interrupted import left), a checkpoint and a WAL switch so no segment with its rows
+/// stays open, then the local WAL archive the runner ships from.
+#[must_use]
+pub fn drop_script(instance: &Instance) -> String {
+    let database = &instance.database;
+    let archive = opngw_core::workload::POSTGRES_ARCHIVE;
+    format!(
+        "set -eu\n\
+         export PGOPTIONS='-c client_min_messages=warning'\n\
+         admin() {{ psql -X -q -v ON_ERROR_STOP=1 -U postgres -d postgres \"$@\"; }}\n\
+         admin -c 'DROP DATABASE IF EXISTS {database} WITH (FORCE)' \
+         -c 'DROP DATABASE IF EXISTS opngw_import WITH (FORCE)' \
+         -c 'DROP DATABASE IF EXISTS opngw_previous WITH (FORCE)' -c 'CHECKPOINT'\n\
+         admin -Atc 'SELECT pg_switch_wal()' >/dev/null\n\
+         find {archive} -mindepth 1 -maxdepth 1 -type f -delete 2>/dev/null || true\n"
     )
 }
 

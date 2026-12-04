@@ -540,7 +540,7 @@ async fn require_api_version(request: Request, next: Next) -> Response {
         hosting::set_variable, hosting::delete_variable,
         hosting::source, hosting::set_source, hosting::delete_source, hosting::import,
         environments::replicas, environments::set_replicas, environments::openapi,
-        environments::environments, environments::delete_preview, environments::detect,
+        environments::environments, environments::open_preview, environments::delete_preview, environments::detect,
         environments::logs_stream, environments::deployment_events, environments::metrics,
         workflows::create, workflows::instances, workflows::instance, workflows::event,
         workflows::terminate, workflows::pause, workflows::resume, workflows::restart,

@@ -1040,3 +1040,370 @@ async fn standalone_databases_get_planned_minor_upgrades() {
 fn crate_time_in_a_day() -> String {
     clock::format(clock::now() + time::Duration::days(1))
 }
+
+/// Waits up to 30 s (the hosting loop steps every 2 s) for `attempt` to succeed.
+async fn until<T, F, Fut>(mut attempt: F) -> T
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<T, String>>,
+{
+    let mut last = String::new();
+    for _ in 0..300 {
+        match attempt().await {
+            Ok(value) => return value,
+            Err(error) => last = error,
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    panic!("{last}");
+}
+
+/// Reports these containers of a runner (every one it runs), healthy or running.
+async fn report_all(h: &Harness, node: Uuid, containers: &[(&str, &str, &str)]) {
+    use opngw_control::store::ContainerState;
+    let (version, _) = h.store.assignment(node).await.unwrap();
+    let containers: Vec<ContainerState> = containers
+        .iter()
+        .map(|(workload, state, fingerprint)| ContainerState {
+            node_id: node,
+            workload_id: (*workload).to_owned(),
+            replica: 0,
+            state: (*state).to_owned(),
+            fingerprint: (*fingerprint).to_owned(),
+            address: None,
+            exit_code: None,
+            message: None,
+            updated_at: clock::now(),
+        })
+        .collect();
+    h.store
+        .report_containers(node, version, None, &containers)
+        .await
+        .unwrap();
+}
+
+/// ADR-0120: a preview's PostgreSQL instance starts alone, gets the base's schema through an
+/// export of the base and an import into the branch, and only then is the preview rolled out;
+/// removing the preview drops the branch first, then the environment and its backups go.
+#[tokio::test]
+#[allow(clippy::too_many_lines)] // one scenario
+async fn previews_branch_their_postgres_instances() {
+    use opngw_control::storage::BackupBucket;
+    use opngw_control::store::{BranchStore as _, DatabaseStore as _};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let h = harness_full(true, None, Some(endpoint.clone())).await;
+    storage_node(h.store.clone(), listener).await;
+    let bucket = backup_bucket(&h, &endpoint, BackupBucket::Postgres).await;
+    let base = format!("/api/v1/tenants/{}", h.tenant);
+    let manifest = format!(
+        "version: 1\nname: shop\nenvironments:\n  production: {{}}\n  preview:\n    \
+         pull_requests: true\nresources:\n  db: {{ kind: postgres }}\ncomponents:\n  api:\n    \
+         kind: worker\n    image: ghcr.io/acme/api@sha256:{}\n    depends_on: [db]\n",
+        "a".repeat(64)
+    );
+    let (status, app) = call(
+        &h.app,
+        "POST",
+        &format!("{base}/applications"),
+        Some(&h.admin),
+        Some(json!({ "manifest": manifest })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{app}");
+    let app_id = Uuid::parse_str(app["id"].as_str().unwrap()).unwrap();
+    let hex = app_id.simple().to_string();
+    let workload = |env: &str| format!("{}-{env}-db", &hex[hex.len() - 12..]);
+    let (production, preview) = (workload("production"), workload("preview-pr-3"));
+    let (status, runner) = call(
+        &h.app,
+        "POST",
+        "/api/v1/nodes",
+        Some(&h.admin),
+        Some(json!({ "name": "runner-1", "role": "runner" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{runner}");
+    let node = Uuid::parse_str(runner["node"]["id"].as_str().unwrap()).unwrap();
+    // Production runs its instance.
+    let instance = opngw_core::workload::Workload {
+        id: production.clone(),
+        component: "db".into(),
+        postgres_backup: true,
+        ..opngw_core::workload::Workload::default()
+    };
+    let now = clock::now();
+    h.store
+        .create_app_deployment(
+            &AppDeployment {
+                id: Uuid::new_v4(),
+                tenant_id: h.tenant,
+                application_id: app_id,
+                environment: "production".into(),
+                manifest: manifest.clone(),
+                images: std::collections::BTreeMap::new(),
+                releases: Vec::new(),
+                services: vec![instance.clone()],
+                node_id: node,
+                status: DeploymentStatus::Succeeded,
+                message: None,
+                created_by: None,
+                created_at: now,
+                updated_at: now,
+            },
+            &[],
+            AuditEntry::new(None, "test", "t"),
+        )
+        .await
+        .unwrap();
+    h.store
+        .assign(
+            node,
+            h.tenant,
+            app_id,
+            "production",
+            std::slice::from_ref(&instance),
+        )
+        .await
+        .unwrap();
+    let production_print = instance.fingerprint();
+    report_all(&h, node, &[(&production, "healthy", &production_print)]).await;
+    let (_stop, stop) = tokio::sync::watch::channel(false);
+    tokio::spawn(opngw_control::hosting::run(Arc::clone(&h.state), stop));
+
+    // The preview: its instance starts alone.
+    let previews = format!("{base}/applications/{app_id}/previews/3");
+    let (status, deployment) = call(
+        &h.app,
+        "PUT",
+        &previews,
+        Some(&h.admin),
+        Some(json!({ "branch": "feature" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{deployment}");
+    let deployment_path = format!(
+        "{base}/applications/{app_id}/deployments/{}",
+        deployment["id"].as_str().unwrap()
+    );
+    let started = until(|| async {
+        let (_, assigned) = h.store.assignment(node).await.map_err(|e| e.to_string())?;
+        let ids: Vec<&str> = assigned.iter().map(|w| w.id.as_str()).collect();
+        match assigned.iter().find(|w| w.id == preview) {
+            Some(w) if assigned.len() == 2 => Ok(w.clone()),
+            _ => Err(format!("assigned: {ids:?}")),
+        }
+    })
+    .await;
+    let preview_print = started.fingerprint();
+    report_all(
+        &h,
+        node,
+        &[
+            (&production, "healthy", &production_print),
+            (&preview, "healthy", &preview_print),
+        ],
+    )
+    .await;
+
+    // The base is exported (the schema and the migration history only, by default) ...
+    let export = until(|| async {
+        let jobs = h
+            .store
+            .claim_postgres_jobs(node, false)
+            .await
+            .map_err(|e| e.to_string())?;
+        jobs.into_iter()
+            .next()
+            .ok_or_else(|| "no export yet".to_owned())
+    })
+    .await;
+    assert_eq!(export.workload_id, production);
+    assert_eq!(export.kind, "export");
+    assert!(
+        export.script.contains("--exclude-table-data=$table")
+            && export.script.contains("'_prisma_migrations'"),
+        "{}",
+        export.script
+    );
+    let (_, waiting) = call(&h.app, "GET", &deployment_path, Some(&h.admin), None).await;
+    assert_eq!(waiting["status"], "pending", "{waiting}");
+    bucket
+        .put(&export.key(), b"PGDMP-branch".to_vec())
+        .await
+        .unwrap();
+    assert!(
+        h.store
+            .finish_postgres_job(node, export.id, None, Some(12))
+            .await
+            .unwrap()
+    );
+    // ... and imported into the branch; the export's file goes.
+    let import = until(|| async {
+        let jobs = h
+            .store
+            .claim_postgres_jobs(node, false)
+            .await
+            .map_err(|e| e.to_string())?;
+        jobs.into_iter()
+            .next()
+            .ok_or_else(|| "no import yet".to_owned())
+    })
+    .await;
+    assert_eq!(import.workload_id, preview);
+    assert_eq!(import.kind, "import");
+    assert!(
+        import
+            .script
+            .contains("pg_restore -U shop_owner -d opngw_import")
+    );
+    assert_eq!(
+        bucket.get(&import.key()).await.unwrap().as_deref(),
+        Some(&b"PGDMP-branch"[..])
+    );
+    assert_eq!(bucket.get(&export.key()).await.unwrap(), None);
+    assert!(
+        h.store
+            .finish_postgres_job(node, import.id, None, None)
+            .await
+            .unwrap()
+    );
+
+    // Then the preview rolls out on its branch.
+    let services = until(|| async {
+        let (_, assigned) = h.store.assignment(node).await.map_err(|e| e.to_string())?;
+        if assigned.iter().any(|w| w.component == "api") {
+            Ok(assigned)
+        } else {
+            Err("not rolled out yet".to_owned())
+        }
+    })
+    .await;
+    let prints: Vec<(String, String)> = services
+        .iter()
+        .map(|w| (w.id.clone(), w.fingerprint()))
+        .collect();
+    let mut reported: Vec<(&str, &str, &str)> = prints
+        .iter()
+        .map(|(id, print)| {
+            (
+                id.as_str(),
+                if id == &preview || id == &production {
+                    "healthy"
+                } else {
+                    "running"
+                },
+                print.as_str(),
+            )
+        })
+        .collect();
+    if !reported.iter().any(|(id, _, _)| *id == production) {
+        reported.push((&production, "healthy", &production_print));
+    }
+    report_all(&h, node, &reported).await;
+    until(|| async {
+        let (_, d) = call(&h.app, "GET", &deployment_path, Some(&h.admin), None).await;
+        (d["status"] == "succeeded")
+            .then_some(())
+            .ok_or_else(|| format!("{d}"))
+    })
+    .await;
+    let environments = format!("{base}/applications/{app_id}/environments");
+    let (_, listed) = call(&h.app, "GET", &environments, Some(&h.admin), None).await;
+    let view = listed
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["name"] == "preview-pr-3")
+        .unwrap()
+        .clone();
+    let branch = &view["databases"][0];
+    assert_eq!(branch["resource"], "db", "{view}");
+    assert_eq!(branch["kind"], "postgres");
+    assert_eq!(branch["mode"], "schema");
+    assert_eq!(branch["status"], "ready");
+    assert_eq!(branch["source_environment"], "production");
+    assert_eq!(branch["bytes"], 12);
+    assert!(branch["branched_at"].is_string(), "{view}");
+    // The branch is listed with the instances (editor, exports) while the preview is open.
+    let (_, page) = call(
+        &h.app,
+        "GET",
+        &format!("{base}/postgres"),
+        Some(&h.admin),
+        None,
+    )
+    .await;
+    assert!(
+        page["instances"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|i| i["id"] == preview.as_str() && i["environment"] == "preview-pr-3"),
+        "{page}"
+    );
+
+    // Removal: the branch is dropped before the environment goes, then its backups.
+    let backup_key =
+        format!("postgres/{preview}/base/1796151272227-000000010000000000000002.tar.gz");
+    bucket.put(&backup_key, b"rows".to_vec()).await.unwrap();
+    let production_key =
+        format!("postgres/{production}/base/1796151272227-000000010000000000000002.tar.gz");
+    bucket.put(&production_key, b"base".to_vec()).await.unwrap();
+    let (status, _) = call(&h.app, "DELETE", &previews, Some(&h.admin), None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (_, listed) = call(&h.app, "GET", &environments, Some(&h.admin), None).await;
+    let view = listed
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["name"] == "preview-pr-3")
+        .unwrap_or_else(|| panic!("the preview waits for its drop: {listed}"))
+        .clone();
+    assert_eq!(view["databases"][0]["status"], "removing", "{view}");
+    let drop = until(|| async {
+        let jobs = h
+            .store
+            .claim_postgres_jobs(node, false)
+            .await
+            .map_err(|e| e.to_string())?;
+        jobs.into_iter()
+            .next()
+            .ok_or_else(|| "no drop yet".to_owned())
+    })
+    .await;
+    assert_eq!(drop.workload_id, preview);
+    assert_eq!(drop.kind, "drop");
+    assert!(
+        drop.script
+            .contains("DROP DATABASE IF EXISTS shop WITH (FORCE)")
+    );
+    assert!(
+        h.store
+            .finish_postgres_job(node, drop.id, None, None)
+            .await
+            .unwrap()
+    );
+    until(|| async {
+        let (_, listed) = call(&h.app, "GET", &environments, Some(&h.admin), None).await;
+        let gone = !listed
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["name"] == "preview-pr-3");
+        let (_, assigned) = h.store.assignment(node).await.map_err(|e| e.to_string())?;
+        (gone && !assigned.iter().any(|w| w.id == preview))
+            .then_some(())
+            .ok_or_else(|| format!("{listed}"))
+    })
+    .await;
+    // The branch instance's backups go after a grace period; production's stay.
+    opngw_control::branches::maintain_at(&h.state, clock::now() + time::Duration::minutes(3))
+        .await
+        .unwrap();
+    assert_eq!(bucket.get(&backup_key).await.unwrap(), None);
+    assert!(bucket.get(&production_key).await.unwrap().is_some());
+    assert_eq!(h.store.app_branches(app_id).await.unwrap().len(), 0);
+    assert!(h.store.database_state().await.unwrap().branches.is_empty());
+}

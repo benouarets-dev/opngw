@@ -50,7 +50,7 @@ pub(super) fn routes() -> Router<AppStateRef> {
         .route("/tenants/{tenant}/applications/{id}/metrics", get(metrics))
         .route(
             "/tenants/{tenant}/applications/{id}/previews/{number}",
-            axum::routing::delete(delete_preview),
+            axum::routing::put(open_preview).delete(delete_preview),
         )
 }
 
@@ -460,15 +460,12 @@ impl<'a> PullRequest<'a> {
     }
 }
 
-/// Resources a preview cannot have yet: they would be created per pull request and outlive it
-/// (database branching is M31).
+/// Resources a preview cannot have yet: they would be created per pull request and outlive it.
+/// SQLite databases are branched (ADR-0120).
 fn preview_blocker(manifest: &Manifest) -> Option<String> {
     manifest.resources.iter().find_map(|(name, spec)| {
         let own = spec.provider == opngw_core::manifest::ResourceProvider::Opngw;
-        let blocked = matches!(
-            spec.kind,
-            ResourceKind::Bucket | ResourceKind::Sqlite | ResourceKind::Oidc
-        );
+        let blocked = matches!(spec.kind, ResourceKind::Bucket | ResourceKind::Oidc);
         (own && blocked).then(|| {
             format!(
                 "resource {name} ({}) is not available in previews yet",
@@ -618,48 +615,130 @@ async fn deploy_preview(
             lines.join("\n"),
         )
     })?;
-    let Some(base) = manifest.previews() else {
+    let preview = PreviewInput {
+        number: pr.number,
+        base: Some(pr.base),
+        branch: pr.head,
+        sha: pr.sha,
+        title: pr.title,
+        url: pr.url,
+        images: BTreeMap::new(),
+        reference: Some(pr.head),
+    };
+    let entry = delivery_audit(app.tenant_id, "application.preview.set", app.id, delivery);
+    let deployer = super::hosting::Deployer::Push { delivery };
+    let Some(d) = open(state, app, (&manifest, &text), preview, (&deployer, entry)).await? else {
         return Ok(());
     };
-    if let Some(problem) = preview_blocker(&manifest) {
+    tracing::info!(application = %app.id, deployment = %d.id, pull_request = pr.number, "preview deployed");
+    Ok(())
+}
+
+/// What a preview deploys: from a pull request, or opened by hand.
+struct PreviewInput<'a> {
+    number: u64,
+    /// The branch the pull request goes into: its environment is the databases' base.
+    base: Option<&'a str>,
+    branch: &'a str,
+    sha: &'a str,
+    title: &'a str,
+    url: &'a str,
+    images: BTreeMap<String, String>,
+    /// The repository reference builds read; none: the source's branch.
+    reference: Option<&'a str>,
+}
+
+/// Records a preview, plans its database branches (ADR-0120) and deploys it. `None` when the
+/// manifest takes no previews.
+async fn open(
+    state: &AppStateRef,
+    app: &Application,
+    (manifest, text): (&Manifest, &str),
+    input: PreviewInput<'_>,
+    (deployer, entry): (&super::hosting::Deployer<'_>, AuditEntry),
+) -> ApiResult<Option<crate::store::AppDeployment>> {
+    let Some(base) = manifest.previews() else {
+        return Ok(None);
+    };
+    if let Some(problem) = preview_blocker(manifest) {
         return Err(ApiError::new(
             StatusCode::UNPROCESSABLE_ENTITY,
             "preview_unsupported",
             problem,
         ));
     }
-    let environment = opngw_core::manifest::preview_environment(&base.name, pr.number);
-    copy_inputs(state, app, &manifest, (&base.name, &environment), delivery).await?;
+    let environment = opngw_core::manifest::preview_environment(&base.name, input.number);
+    // The databases come from the environment the base branch deploys (ADR-0120).
+    let source = manifest
+        .environment_for_branch(input.base)
+        .map_or(base.name.as_str(), |e| e.name.as_str());
+    let mut branch_audit = entry.clone();
+    branch_audit.action = "application.database.branch";
+    crate::branches::plan(
+        state,
+        (app.tenant_id, app.id),
+        manifest,
+        (source, &environment),
+        branch_audit,
+    )
+    .await
+    .map_err(|e| match e {
+        crate::branches::PlanError::Quota => ApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "branch_quota",
+            format!(
+                "at most {} previews of an application have database branches; close a pull \
+                 request first",
+                crate::branches::MAX_BRANCHED_PREVIEWS
+            ),
+        ),
+        crate::branches::PlanError::Removing => ApiError::new(
+            StatusCode::CONFLICT,
+            "preview_removing",
+            "the preview is being removed; try again in a minute",
+        ),
+        crate::branches::PlanError::Unsupported(message) => ApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "preview_unsupported",
+            message,
+        ),
+        crate::branches::PlanError::Internal(message) => ApiError::internal(&message),
+    })?;
+    let delivery = match deployer {
+        super::hosting::Deployer::Push { delivery } => *delivery,
+        _ => "",
+    };
+    copy_inputs(state, app, manifest, (&base.name, &environment), delivery).await?;
     let now = crate::clock::now();
     let created_at = state
         .hosting
         .app_previews(app.id)
         .await?
         .into_iter()
-        .find(|p| p.number == pr.number)
+        .find(|p| p.number == input.number)
         .map_or(now, |p| p.created_at);
     let preview = AppPreview {
         application_id: app.id,
-        number: pr.number,
+        number: input.number,
         environment: environment.clone(),
-        branch: pr.head.to_owned(),
-        sha: pr.sha.chars().take(64).collect(),
-        title: pr.title.chars().take(200).collect(),
-        url: pr.url.chars().take(400).collect(),
+        branch: input.branch.to_owned(),
+        sha: input.sha.chars().take(64).collect(),
+        title: input.title.chars().take(200).collect(),
+        url: input.url.chars().take(400).collect(),
         created_at,
         updated_at: now,
     };
-    let entry = delivery_audit(app.tenant_id, "application.preview.set", app.id, delivery)
-        .after(serde_json::json!({ "number": pr.number, "branch": pr.head, "sha": pr.sha }));
+    let entry = entry.after(
+        serde_json::json!({ "number": input.number, "branch": input.branch, "sha": input.sha }),
+    );
     state.hosting.upsert_app_preview(&preview, entry).await?;
-    let deployer = super::hosting::Deployer::Push { delivery };
-    let input = super::hosting::DeployInput {
+    let deploy = super::hosting::DeployInput {
         environment,
-        images: BTreeMap::new(),
+        images: input.images,
     };
-    let d = super::hosting::start_at(state, &deployer, app, &text, input, Some(pr.head)).await?;
-    tracing::info!(application = %app.id, deployment = %d.id, pull_request = pr.number, "preview deployed");
-    Ok(())
+    super::hosting::start_at(state, deployer, app, text, deploy, input.reference)
+        .await
+        .map(Some)
 }
 
 /// Removes the preview of a pull request: its containers stop, its routes, secrets and
@@ -681,17 +760,21 @@ async fn remove_preview(
     };
     let entry =
         entry.after(serde_json::json!({ "number": number, "environment": preview.environment }));
-    let nodes = state
-        .hosting
-        .retire_environment(app.id, &preview.environment, entry)
-        .await?;
-    for node in nodes {
-        state
-            .runners
-            .assign(node, app.tenant_id, app.id, &preview.environment, &[])
-            .await?;
+    // PostgreSQL branches are dropped first; the environment goes once that is done (ADR-0120).
+    let waits =
+        crate::branches::start_removal(state, (app.tenant_id, app.id), &preview.environment)
+            .await
+            .map_err(|e| ApiError::internal(&e))?;
+    if waits {
+        let mut entry = entry;
+        entry.after = entry.after.map(|mut after| {
+            after["waits_for_branches"] = serde_json::Value::Bool(true);
+            after
+        });
+        state.store.record_audit(entry).await?;
+        return Ok(true);
     }
-    state.runner_hub.notify();
+    crate::branches::retire(state, (app.tenant_id, app.id), &preview.environment, entry).await?;
     Ok(true)
 }
 
@@ -734,6 +817,46 @@ pub struct EnvironmentView {
     /// The runner that holds the environment's Durable Objects (ADR-0091); recorded at its first
     /// deployment with a `durable_object` resource, none before.
     pub object_storage: Option<ObjectStorageView>,
+    /// A preview's database branches (ADR-0120); empty for other environments.
+    pub databases: Vec<DatabaseBranchView>,
+}
+
+/// A preview's branch of one database (ADR-0120): "branched from production at 14:02".
+#[derive(Debug, Serialize, ToSchema)]
+pub struct DatabaseBranchView {
+    pub resource: String,
+    /// `sqlite` or `postgres`.
+    pub kind: String,
+    /// `schema`, `copy` or `empty` (the manifest's `branch`).
+    pub mode: &'static str,
+    /// `pending`, `copying`, `ready`, `failed` or `removing`.
+    pub status: String,
+    /// The environment it was branched from.
+    pub source_environment: String,
+    pub created_at: String,
+    /// When its data was taken from the base (PostgreSQL: the start of `pg_dump`; SQLite: when
+    /// the branch was first served); none while it is made, or for an empty branch.
+    pub branched_at: Option<String>,
+    /// Progress, or why it failed or started empty.
+    pub message: Option<String>,
+    /// Size of the copied dump (PostgreSQL).
+    pub bytes: Option<u64>,
+}
+
+impl From<crate::store::DatabaseBranch> for DatabaseBranchView {
+    fn from(b: crate::store::DatabaseBranch) -> Self {
+        Self {
+            resource: b.resource,
+            kind: b.kind,
+            mode: b.mode.as_str(),
+            status: b.status,
+            source_environment: b.source_environment,
+            created_at: crate::clock::format(b.created_at),
+            branched_at: b.branched_at.map(crate::clock::format),
+            message: b.message,
+            bytes: b.bytes,
+        }
+    }
 }
 
 /// Where an environment's Durable Objects are stored (ADR-0091): every deployment of the
@@ -868,9 +991,17 @@ pub async fn environments(
             deployment: deployment(&e.name),
             live: live(&e.name),
             object_storage: None,
+            databases: Vec::new(),
         })
         .collect();
+    let mut branches = crate::branches::by_environment(&state, id).await?;
     for p in state.hosting.app_previews(id).await? {
+        let databases = branches
+            .remove(&p.environment)
+            .unwrap_or_default()
+            .into_iter()
+            .map(Into::into)
+            .collect();
         // A preview runs its pull request's manifest.
         let own =
             newest(&p.environment).and_then(|d| opngw_core::manifest::parse(&d.manifest).ok());
@@ -888,6 +1019,7 @@ pub async fn environments(
                 sha: p.sha,
             }),
             object_storage: None,
+            databases,
         });
     }
     let names: Vec<&str> = views.iter().map(|v| v.name.as_str()).collect();
@@ -896,6 +1028,90 @@ pub async fn environments(
         view.object_storage = storage.remove(&view.name);
     }
     Ok(Json(views))
+}
+
+/// A preview opened by hand (ADR-0120).
+#[derive(Debug, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PreviewOpenInput {
+    /// The branch it shows; builds read it from the application's repository.
+    pub branch: String,
+    /// The branch it would go into (default: the default branch); its environment is where the
+    /// preview's database branches come from.
+    #[serde(default)]
+    pub base: Option<String>,
+    #[serde(default)]
+    pub title: Option<String>,
+    /// Ready images by component (no build for them), as for a deployment.
+    #[serde(default)]
+    pub images: BTreeMap<String, String>,
+}
+
+/// Opens or updates the preview `number` by hand, without a pull request: what the GitHub App
+/// does for an opened pull request, with the application's stored manifest (ADR-0120). Its
+/// database branches are made from the base environment at the first call.
+#[utoipa::path(put, path = "/api/v1/tenants/{tenant}/applications/{id}/previews/{number}",
+    tag = "applications",
+    params(("tenant" = Uuid, Path), ("id" = Uuid, Path), ("number" = u64, Path)),
+    request_body = PreviewOpenInput,
+    responses((status = 201, body = super::hosting::DeploymentView),
+        (status = 422, description = "the manifest takes no previews, a resource blocks them, or `branch_quota`")))]
+pub async fn open_preview(
+    State(state): State<AppStateRef>,
+    authed: Authed,
+    Path((tenant, id, number)): Path<(Uuid, Uuid, u64)>,
+    Json(input): Json<PreviewOpenInput>,
+) -> ApiResult<(StatusCode, Json<super::hosting::DeploymentView>)> {
+    let (org, scope) = tenant_scope(&state, &authed, tenant).await?;
+    authed.require(Permission::ConfigDeploy, scope)?;
+    let app = application(&state, tenant, id).await?;
+    if number == 0 || number > u64::from(u32::MAX) {
+        return Err(ApiError::bad_request(
+            "the preview number is 1 to 4294967295",
+        ));
+    }
+    if input.branch.trim().is_empty() || input.branch.len() > 255 {
+        return Err(ApiError::bad_request("branch: 1 to 255 characters"));
+    }
+    let manifest = parsed(&app)?;
+    let entry = audit(
+        &authed,
+        org,
+        tenant,
+        "application.preview.set",
+        format!("application:{id}"),
+    );
+    let deployer = super::hosting::Deployer::Person {
+        authed: &authed,
+        org,
+    };
+    let title = input.title.unwrap_or_default();
+    let preview = PreviewInput {
+        number,
+        base: input.base.as_deref(),
+        branch: &input.branch,
+        sha: "",
+        title: &title,
+        url: "",
+        images: input.images,
+        reference: Some(&input.branch),
+    };
+    let d = open(
+        &state,
+        &app,
+        (&manifest, &app.manifest),
+        preview,
+        (&deployer, entry),
+    )
+    .await?
+    .ok_or_else(|| {
+        ApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "no_previews",
+            "no environment of the manifest takes pull requests (pull_requests: true)",
+        )
+    })?;
+    Ok((StatusCode::CREATED, Json(super::hosting::view(d))))
 }
 
 /// Removes the preview of a pull request by hand (it also goes when the pull request closes).
@@ -1459,6 +1675,12 @@ mod tests {
         ))
         .unwrap();
         assert!(preview_blocker(&bucket).unwrap().contains("files"));
+        // SQLite databases and PostgreSQL instances are branched (ADR-0120).
+        let databases = opngw_core::manifest::parse(&format!(
+            "{base}resources:\n  cache: {{ kind: sqlite }}\n  db: {{ kind: postgres }}\n"
+        ))
+        .unwrap();
+        assert!(preview_blocker(&databases).is_none());
     }
 
     #[test]

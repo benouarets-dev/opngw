@@ -12604,3 +12604,334 @@ async fn queues_deliver_batches_to_consumers_through_the_runner() {
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
 }
+
+/// What a database node of agent 0.1.6 does with a received state (ADR-0120), by hand: a branch
+/// without a file starts as a copy of its base (the base's file and WAL; nothing writes while
+/// the test copies), then every database is served with the control plane's editor token.
+async fn serve_databases(control: &Control, engine: &opngw_database::Databases, dir: &Path) {
+    let state = control.state.databases.database_state().await.unwrap();
+    let vault = control.state.vault.clone().unwrap();
+    let file = |id: Uuid, suffix: &str| dir.join(format!("{}.db{suffix}", id.simple()));
+    for (branch, base) in &state.branches {
+        if !file(*branch, "").exists() && file(*base, "").exists() {
+            for suffix in ["", "-wal"] {
+                if file(*base, suffix).exists() {
+                    std::fs::copy(file(*base, suffix), file(*branch, suffix)).unwrap();
+                }
+            }
+        }
+    }
+    let mut specs = Vec::new();
+    for (database, _) in &state.databases {
+        let token = opngw_control::storage::editor_token(
+            control.state.storage.as_ref(),
+            &vault,
+            database.id,
+        )
+        .await
+        .unwrap();
+        specs.push(opngw_database::DatabaseSpec {
+            id: database.id,
+            tenant: control.tenant,
+            token_hashes: vec![opngw_database::token_hash(&token)],
+            max_bytes: 16 << 20,
+            restore: None,
+        });
+    }
+    engine.sync(specs).await;
+}
+
+/// Runs SQL on a database as the control plane's editor; the rows of the last statement.
+async fn sql(control: &Control, engine: &opngw_database::Databases, id: Uuid, sql: &str) -> Value {
+    let vault = control.state.vault.clone().unwrap();
+    let token = opngw_control::storage::editor_token(control.state.storage.as_ref(), &vault, id)
+        .await
+        .unwrap();
+    let statements = sql
+        .split(";\n")
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| opngw_database::Statement {
+            sql: s.to_owned(),
+            params: Vec::new(),
+        })
+        .collect();
+    let outcomes = engine.query(id, &token, statements).await.unwrap();
+    json!(outcomes.last().unwrap().rows)
+}
+
+/// ADR-0120: a preview of an application with SQLite databases gets branches of the base
+/// environment's databases (a copy, and by default the schema with the migration history); its
+/// deployment waits for them; writes in the preview leave the base alone; the branches go with
+/// the preview.
+#[tokio::test]
+#[allow(clippy::too_many_lines)] // one scenario
+async fn previews_branch_their_sqlite_databases() {
+    use opngw_control::store::AppDatabase;
+
+    let dir = temp_dir("branches-sqlite");
+    let files = dir.join("databases");
+    let engine = opngw_database::Databases::open(&files, opngw_database::Limits::default())
+        .await
+        .unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let database = listener.local_addr().unwrap();
+    let served = engine.clone();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, opngw_database::router(served)).await;
+    });
+    let control = control_full(
+        &dir,
+        None,
+        "http://127.0.0.1:9",
+        Some(opngw_control::config::BindingsConfig {
+            address: "127.0.0.1:9".into(),
+            storage: "127.0.0.1:9".into(),
+            database: database.to_string(),
+            control: None,
+            control_listen: None,
+        }),
+    )
+    .await;
+    let (app, session) = (&control.app, control.session.as_str());
+    let (_stop, stop_rx) = watch::channel(false);
+    tokio::spawn(opngw_control::hosting::run(
+        Arc::clone(&control.state),
+        stop_rx,
+    ));
+    let mut runner = FakeRunner::join(&dir, &control).await;
+    let base = format!("/api/tenants/{}/applications", control.tenant);
+    let manifest = format!(
+        "version: 1\nname: shop\nenvironments:\n  production: {{}}\n  preview:\n    pull_requests: true\nresources:\n  cache: {{ kind: sqlite, branch: copy }}\n  notes: {{ kind: sqlite }}\ncomponents:\n  worker:\n    kind: worker\n    image: ghcr.io/acme/shop@sha256:{}\n    env:\n      CACHE_URL: \"${{cache-url}}\"\n",
+        "a".repeat(64)
+    );
+    let (status, created) = call(
+        app,
+        session,
+        "POST",
+        &format!("{base}?api-version=1"),
+        Some(json!({ "manifest": manifest })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let id = created["id"].as_str().unwrap().to_owned();
+    let application = Uuid::parse_str(&id).unwrap();
+    let (status, body) = call(
+        app,
+        session,
+        "POST",
+        &format!("{base}/{id}/deployments?api-version=1"),
+        Some(json!({ "environment": "production" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let workloads = runner.next().await;
+    runner.report(&workloads, "running").await;
+    deployment_status(
+        &control,
+        &format!(
+            "{base}/{id}/deployments/{}?api-version=1",
+            body["id"].as_str().unwrap()
+        ),
+        "succeeded",
+    )
+    .await;
+    let linked = |environment: &'static str, resource: &'static str| {
+        let state = Arc::clone(&control.state);
+        async move {
+            let found: Option<AppDatabase> = state
+                .databases
+                .app_database(application, environment, resource)
+                .await
+                .unwrap();
+            found.map(|d| d.database_id)
+        }
+    };
+    let (cache, notes) = (
+        linked("production", "cache").await.unwrap(),
+        linked("production", "notes").await.unwrap(),
+    );
+    serve_databases(&control, &engine, &files).await;
+    sql(
+        &control,
+        &engine,
+        cache,
+        "CREATE TABLE users (id INTEGER PRIMARY KEY, email TEXT);\n\
+         INSERT INTO users (email) VALUES ('a@example.com'), ('b@example.com')",
+    )
+    .await;
+    sql(
+        &control,
+        &engine,
+        notes,
+        "CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT NOT NULL);\n\
+         CREATE INDEX notes_body ON notes (body);\n\
+         CREATE VIEW short AS SELECT id FROM notes WHERE length(body) < 10;\n\
+         CREATE TABLE d1_migrations (id INTEGER PRIMARY KEY, name TEXT, applied_at TEXT);\n\
+         INSERT INTO notes (body) VALUES ('personal data');\n\
+         INSERT INTO d1_migrations (name, applied_at) VALUES ('0001_notes.sql', '2026-12-01')",
+    )
+    .await;
+
+    // The preview, opened by hand: its deployment waits for the branches.
+    let previews = format!("{base}/{id}/previews/7?api-version=1");
+    let (status, preview) = call(
+        app,
+        session,
+        "PUT",
+        &previews,
+        Some(json!({ "branch": "feature", "title": "Feature" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{preview}");
+    assert_eq!(preview["environment"], "preview-pr-7");
+    let preview_path = format!(
+        "{base}/{id}/deployments/{}?api-version=1",
+        preview["id"].as_str().unwrap()
+    );
+    let environments = format!("{base}/{id}/environments?api-version=1");
+    let (_, listed) = call(app, session, "GET", &environments, None).await;
+    let view = listed
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["name"] == "preview-pr-7")
+        .unwrap()
+        .clone();
+    assert_eq!(view["kind"], "preview");
+    let branches = view["databases"].as_array().unwrap();
+    assert_eq!(branches.len(), 2, "{view}");
+    assert_eq!(branches[0]["resource"], "cache");
+    assert_eq!(branches[0]["mode"], "copy");
+    assert_eq!(branches[0]["source_environment"], "production");
+    assert_eq!(branches[1]["mode"], "schema");
+    assert!(branches.iter().all(|b| b["status"] == "pending"), "{view}");
+    let (branch_cache, branch_notes) = (
+        linked("preview-pr-7", "cache").await.unwrap(),
+        linked("preview-pr-7", "notes").await.unwrap(),
+    );
+    assert_ne!(branch_cache, cache);
+    // The nodes learn which database a branch copies; a schema branch starts empty.
+    let state = control.state.databases.database_state().await.unwrap();
+    assert_eq!(state.branches.get(&branch_cache), Some(&cache));
+    assert!(!state.branches.contains_key(&branch_notes));
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let (_, waiting) = call(app, session, "GET", &preview_path, None).await;
+    assert_eq!(waiting["status"], "pending", "{waiting}");
+
+    // Once the node serves them, the schema is copied and the deployment goes on.
+    serve_databases(&control, &engine, &files).await;
+    let workloads = loop {
+        let workloads = runner.next().await;
+        if workloads
+            .iter()
+            .any(|w| w.env["CACHE_URL"].contains(&branch_cache.to_string()))
+        {
+            break workloads;
+        }
+    };
+    runner.report(&workloads, "running").await;
+    deployment_status(&control, &preview_path, "succeeded").await;
+    let (_, listed) = call(app, session, "GET", &environments, None).await;
+    let view = listed
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["name"] == "preview-pr-7")
+        .unwrap()
+        .clone();
+    assert!(
+        view["databases"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|b| b["status"] == "ready" && b["branched_at"].is_string()),
+        "{view}"
+    );
+    assert_eq!(
+        sql(
+            &control,
+            &engine,
+            branch_cache,
+            "SELECT email FROM users ORDER BY id"
+        )
+        .await,
+        json!([["a@example.com"], ["b@example.com"]])
+    );
+    // Schema: tables, index and view, the migration history, no other rows.
+    assert_eq!(
+        sql(
+            &control,
+            &engine,
+            branch_notes,
+            "SELECT count(*) FROM notes"
+        )
+        .await,
+        json!([[0]])
+    );
+    assert_eq!(
+        sql(
+            &control,
+            &engine,
+            branch_notes,
+            "SELECT type, name FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%' ORDER BY name"
+        )
+        .await,
+        json!([
+            ["table", "d1_migrations"],
+            ["table", "notes"],
+            ["index", "notes_body"],
+            ["view", "short"]
+        ])
+    );
+    assert_eq!(
+        sql(
+            &control,
+            &engine,
+            branch_notes,
+            "SELECT name, applied_at FROM d1_migrations"
+        )
+        .await,
+        json!([["0001_notes.sql", "2026-12-01"]])
+    );
+
+    // Writes in the preview leave the base alone.
+    sql(
+        &control,
+        &engine,
+        branch_cache,
+        "INSERT INTO users (email) VALUES ('preview@example.com');\nDELETE FROM users WHERE id = 1",
+    )
+    .await;
+    assert_eq!(
+        sql(
+            &control,
+            &engine,
+            cache,
+            "SELECT email FROM users ORDER BY id"
+        )
+        .await,
+        json!([["a@example.com"], ["b@example.com"]])
+    );
+
+    // Removing the preview removes its databases; the base's stay.
+    let (status, _) = call(app, session, "DELETE", &previews, None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert!(linked("preview-pr-7", "cache").await.is_none());
+    assert!(linked("preview-pr-7", "notes").await.is_none());
+    let state = control.state.databases.database_state().await.unwrap();
+    let ids: Vec<Uuid> = state.databases.iter().map(|(d, _)| d.id).collect();
+    assert!(ids.contains(&cache) && ids.contains(&notes));
+    assert!(!ids.contains(&branch_cache) && !ids.contains(&branch_notes));
+    assert!(state.branches.is_empty());
+    serve_databases(&control, &engine, &files).await;
+    assert!(!files.join(format!("{}.db", branch_cache.simple())).exists());
+    assert!(files.join(format!("{}.db", cache.simple())).exists());
+    let (_, listed) = call(app, session, "GET", &environments, None).await;
+    assert!(
+        !listed
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["name"] == "preview-pr-7")
+    );
+}

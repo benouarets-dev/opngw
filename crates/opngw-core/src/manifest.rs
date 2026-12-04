@@ -446,7 +446,56 @@ pub struct ResourceSpec {
     /// The class of a `kind: durable_object` resource (ADR-0091).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub durable_object: Option<DurableObjectClass>,
+    /// What a preview's branch of the database gets (ADR-0120); none: [`BranchMode::Schema`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<BranchMode>,
 }
+
+/// What a preview's branch of a database gets from the base environment (ADR-0120).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BranchMode {
+    /// The schema and the rows of migration history tables; no other rows (the default: data
+    /// protection by default, GDPR Art. 25(2)).
+    #[default]
+    Schema,
+    /// Every row, consistent at one moment.
+    Copy,
+    /// A new empty database.
+    Empty,
+}
+
+impl BranchMode {
+    /// The manifest's spelling.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Schema => "schema",
+            Self::Copy => "copy",
+            Self::Empty => "empty",
+        }
+    }
+}
+
+/// Tables whose rows a `schema` branch keeps: the migration history of common tools, so a
+/// preview's migration run applies only the pull request's new migrations (ADR-0120).
+pub const MIGRATION_TABLES: [&str; 15] = [
+    "_prisma_migrations",
+    "__drizzle_migrations",
+    "d1_migrations",
+    "_sqlx_migrations",
+    "schema_migrations",
+    "knex_migrations",
+    "knex_migrations_lock",
+    "goose_db_version",
+    "flyway_schema_history",
+    "alembic_version",
+    "django_migrations",
+    "__EFMigrationsHistory",
+    "SequelizeMeta",
+    "atlas_schema_revisions",
+    "migrations",
+];
 
 /// The class behind a Durable Object namespace (ADR-0091).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -601,6 +650,16 @@ impl Owner {
 }
 
 impl ResourceSpec {
+    /// How a preview branches this resource (ADR-0120): SQLite databases and PostgreSQL instances
+    /// opngw runs for the environment; none for everything else.
+    #[must_use]
+    pub fn branch_mode(&self) -> Option<BranchMode> {
+        let branched = (self.kind == ResourceKind::Sqlite
+            && self.provider == ResourceProvider::Opngw)
+            || self.runs_postgres();
+        branched.then(|| self.branch.unwrap_or_default())
+    }
+
     /// A PostgreSQL instance opngw runs for the environment.
     #[must_use]
     pub fn runs_postgres(&self) -> bool {
@@ -1367,6 +1426,24 @@ impl Manifest {
     pub fn previews(&self) -> Option<&Environment> {
         self.environments.iter().find(|e| e.pull_requests)
     }
+
+    /// The environment a push to `branch` deploys: the one with that branch, else the default
+    /// branch's (no `branch`, no `pull_requests`). A preview's databases branch from the one its
+    /// pull request's base branch deploys (ADR-0120).
+    #[must_use]
+    pub fn environment_for_branch(&self, branch: Option<&str>) -> Option<&Environment> {
+        branch
+            .and_then(|b| {
+                self.environments
+                    .iter()
+                    .find(|e| e.branch.as_deref() == Some(b))
+            })
+            .or_else(|| {
+                self.environments
+                    .iter()
+                    .find(|e| e.branch.is_none() && !e.pull_requests)
+            })
+    }
 }
 
 /// Largest OpenAPI document of a component (the gateway's limit).
@@ -1542,6 +1619,7 @@ struct RawResource {
     retention: Option<Spanned<String>>,
     workflow: Option<Spanned<String>>,
     class_name: Option<Spanned<String>>,
+    branch: Option<Spanned<BranchMode>>,
 }
 
 /// The sign-in fields of a resource, taken apart from the rest.
@@ -2021,6 +2099,20 @@ impl Check {
                     resource.value.workflow,
                     &resource.referenced,
                 );
+                let branch = resource.value.branch.and_then(|b| {
+                    let own_database = (kind == ResourceKind::Sqlite
+                        || (kind == ResourceKind::Postgres && database.is_none()))
+                        && provider == ResourceProvider::Opngw;
+                    if !own_database {
+                        self.at(
+                            &b.referenced,
+                            format!("resources.{name}.branch"),
+                            "only SQLite databases and PostgreSQL instances opngw runs for the \
+                             environment are branched for previews",
+                        );
+                    }
+                    own_database.then_some(b.value)
+                });
                 (
                     name,
                     ResourceSpec {
@@ -2035,6 +2127,7 @@ impl Check {
                         queue,
                         workflow,
                         durable_object,
+                        branch,
                     },
                 )
             })
