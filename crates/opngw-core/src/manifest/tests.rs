@@ -413,7 +413,8 @@ fn parses_units() {
     assert_eq!(parse_size("Gi"), None);
     assert_eq!(parse_duration("90s"), Some(90));
     assert_eq!(parse_duration("2h"), Some(7200));
-    assert_eq!(parse_duration("1d"), None);
+    assert_eq!(parse_duration("1d"), Some(86_400));
+    assert_eq!(parse_duration("1w"), None);
     assert!(is_cron("*/15 0-6,22-23 * 1-12 1-5"));
     assert!(is_cron("0 3 1 * 7"));
     assert!(!is_cron("0 3 * *"));
@@ -1696,6 +1697,138 @@ fn triggers_workflows_and_service_bindings() {
         assert!(
             found.iter().any(|p| p.contains(expected)),
             "{resource}: {found:?}"
+        );
+    }
+}
+
+/// ADR-0090: KV namespaces, queues and their consumers.
+#[test]
+#[allow(clippy::too_many_lines)] // one case per line of the table
+fn kv_namespaces_queues_and_consumers() {
+    let yaml = "version: 1\nname: shop\ncomponents:\n  api:\n    kind: api\n    image: api\n    port: 8080\n  worker:\n    kind: worker\n    image: w\n    port: 8081\n    triggers:\n      queues:\n        - jobs\n        - { queue: mails, batch_size: 50, max_wait: 30s, retries: 5, retry_delay: 1m, dead_letter: dlq, concurrency: 4 }\n  edge:\n    kind: isolate\n    image: edge\n    isolate: { compatibility_date: 2026-11-01 }\n    triggers: { queues: [dlq] }\nresources:\n  config: { kind: kv }\n  jobs: { kind: queue }\n  mails: { kind: queue, delivery_delay: 10s, retention: 2d }\n  dlq: { kind: queue }\n";
+    let manifest = parse(yaml).unwrap_or_else(|e| panic!("{e:?}"));
+    let worker = manifest
+        .components
+        .iter()
+        .find(|c| c.name == "worker")
+        .unwrap();
+    assert_eq!(worker.consumers[0], QueueConsumer::new("jobs"));
+    assert_eq!(
+        worker.consumers[1],
+        QueueConsumer {
+            queue: "mails".into(),
+            batch_size: 50,
+            max_wait_ms: 30_000,
+            retries: 5,
+            retry_delay_seconds: 60,
+            dead_letter: Some("dlq".into()),
+            concurrency: 4,
+        }
+    );
+    assert_eq!(worker.cron, Vec::<String>::new());
+    assert!(manifest.resources["config"].is_binding());
+    assert!(manifest.resources["jobs"].is_binding());
+    assert_eq!(manifest.resources["config"].queue, None);
+    assert_eq!(
+        manifest.resources["jobs"].queue,
+        Some(QueueSettings::default())
+    );
+    assert_eq!(
+        manifest.resources["mails"].queue,
+        Some(QueueSettings {
+            delivery_delay_seconds: 10,
+            retention_seconds: 2 * 86_400,
+        })
+    );
+    // Neither provides variables or secrets: only the bindings proxy uses their tokens.
+    assert!(
+        !manifest
+            .resource_variables()
+            .iter()
+            .any(|v| v.starts_with("jobs"))
+    );
+    assert!(
+        !manifest
+            .resource_secrets()
+            .iter()
+            .any(|v| v.starts_with("config"))
+    );
+
+    let with = |components: &str, resources: &str| {
+        format!("version: 1\nname: shop\ncomponents:\n{components}resources:\n{resources}")
+    };
+    let queue = "  jobs: { kind: queue }\n  dlq: { kind: queue }\n  config: { kind: kv }\n";
+    for (components, resources, expected) in [
+        (
+            "  w:\n    kind: worker\n    image: w\n    triggers: { queues: [jobs] }\n",
+            queue,
+            "needs an HTTP port",
+        ),
+        (
+            "  w:\n    kind: workflow\n    image: w\n    port: 80\n    workflow: { api: true }\n    triggers: { queues: [jobs] }\n",
+            queue,
+            "is not a workflow",
+        ),
+        (
+            "  w:\n    kind: api\n    image: w\n    port: 80\n    triggers: { queues: [config] }\n",
+            queue,
+            "config is not a queue resource",
+        ),
+        (
+            "  w:\n    kind: api\n    image: w\n    port: 80\n    triggers: { queues: [jobs] }\n  v:\n    kind: api\n    image: v\n    port: 80\n    triggers: { queues: [jobs] }\n",
+            queue,
+            "jobs already has a consumer",
+        ),
+        (
+            "  w:\n    kind: api\n    image: w\n    port: 80\n    triggers: { queues: [jobs, jobs] }\n",
+            queue,
+            "listed twice",
+        ),
+        (
+            "  w:\n    kind: api\n    image: w\n    port: 80\n    triggers: { queues: [{ queue: jobs, dead_letter: jobs }] }\n",
+            queue,
+            "another queue than the consumed one",
+        ),
+        (
+            "  w:\n    kind: api\n    image: w\n    port: 80\n    triggers: { queues: [{ queue: jobs, dead_letter: nope }] }\n",
+            queue,
+            "nope is not a queue resource",
+        ),
+        (
+            "  w:\n    kind: api\n    image: w\n    port: 80\n    triggers: { queues: [{ queue: jobs, batch_size: 101 }] }\n",
+            queue,
+            "batch_size: 1 to 100",
+        ),
+        (
+            "  w:\n    kind: api\n    image: w\n    port: 80\n    triggers: { queues: [{ queue: jobs, max_wait: 2m }] }\n",
+            queue,
+            "max_wait",
+        ),
+        (
+            "  w:\n    kind: api\n    image: w\n    port: 80\n",
+            "  jobs: { kind: queue, retention: 30d }\n",
+            "resources.jobs.retention",
+        ),
+        (
+            "  w:\n    kind: api\n    image: w\n    port: 80\n",
+            "  config: { kind: kv, retention: 1d }\n",
+            "only queues (kind: queue) have it",
+        ),
+        (
+            "  w:\n    kind: api\n    image: w\n    port: 80\n",
+            "  config: { kind: kv, provider: external }\n",
+            "always opngw's",
+        ),
+        (
+            "  jobs:\n    kind: api\n    image: w\n    port: 80\n",
+            "  jobs: { kind: queue }\n",
+            "a component has the same name",
+        ),
+    ] {
+        let found = problems(&with(components, resources));
+        assert!(
+            found.iter().any(|p| p.contains(expected)),
+            "{components}{resources}: {found:?}"
         );
     }
 }

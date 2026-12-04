@@ -8569,3 +8569,112 @@ async fn service_bindings_stay_in_the_tenant_and_respect_callers() {
         );
     }
 }
+
+/// ADR-0090: a KV namespace becomes a database of kind `kv`, the environment's queues one
+/// database of kind `queues`; their tokens are secrets no component receives; a consumer gets
+/// the invocation token; redeploying reuses them; without bindings they are refused.
+#[tokio::test]
+async fn kv_namespaces_and_queues_are_provisioned_as_databases() {
+    use opngw_control::store::HostingStore;
+
+    let h = harness_bindings("database:9100".into()).await;
+    let base = format!("/api/v1/tenants/{}/applications", h.tenant);
+    let image = format!("ghcr.io/acme/x@sha256:{}", "e".repeat(64));
+    let manifest = format!(
+        "version: 1\nname: shop\ncomponents:\n  api:\n    kind: api\n    image: {image}\n    port: 8080\n    triggers:\n      queues: [{{ queue: jobs, dead_letter: dlq }}]\nresources:\n  config: {{ kind: kv }}\n  jobs: {{ kind: queue }}\n  dlq: {{ kind: queue }}\n"
+    );
+    let (status, created) = call(
+        &h.app,
+        "POST",
+        &base,
+        Some(&h.admin),
+        Some(json!({ "manifest": manifest })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let id = created["id"].as_str().unwrap().to_owned();
+    for _ in 0..2 {
+        // Preparation runs; there is no runner to deploy to.
+        let (status, error) = call(
+            &h.app,
+            "POST",
+            &format!("{base}/{id}/deployments"),
+            Some(&h.admin),
+            Some(json!({ "environment": "production" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{error}");
+        assert_eq!(error["error"], "no_runner");
+    }
+    let (status, page) = call(
+        &h.app,
+        "GET",
+        &format!("/api/v1/tenants/{}/databases", h.tenant),
+        Some(&h.admin),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    let mut databases: Vec<(String, String)> = page["databases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| {
+            (
+                d["name"].as_str().unwrap().to_owned(),
+                d["kind"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect();
+    databases.sort();
+    assert_eq!(
+        databases,
+        [
+            ("shop-production-config".to_owned(), "kv".to_owned()),
+            ("shop-production-queues".to_owned(), "queues".to_owned()),
+        ]
+    );
+    let application: Uuid = id.parse().unwrap();
+    let secrets: Vec<String> = h
+        .store
+        .app_secrets(application)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|s| s.name)
+        .collect();
+    for name in [
+        "opngw-kv-config-token",
+        "opngw-queues-token",
+        "opngw-invocation-token",
+    ] {
+        assert!(secrets.iter().any(|s| s == name), "{name}: {secrets:?}");
+    }
+
+    let plain = harness(true).await;
+    let base = format!("/api/v1/tenants/{}/applications", plain.tenant);
+    let (_, created) = call(
+        &plain.app,
+        "POST",
+        &base,
+        Some(&plain.admin),
+        Some(json!({ "manifest": manifest })),
+    )
+    .await;
+    let (status, error) = call(
+        &plain.app,
+        "POST",
+        &format!("{base}/{}/deployments", created["id"].as_str().unwrap()),
+        Some(&plain.admin),
+        Some(json!({ "environment": "production" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{error}");
+    assert!(
+        error["message"]
+            .as_str()
+            .unwrap()
+            .contains("bindings proxy"),
+        "{error}"
+    );
+}

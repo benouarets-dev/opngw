@@ -27,6 +27,7 @@ pub(crate) async fn resources(
     let mut bindings = Vec::new();
     let mut variables = buckets(state, scope, manifest, present, audit, &mut bindings).await?;
     variables.extend(databases(state, scope, manifest, present, audit, &mut bindings).await?);
+    kv_and_queues(state, scope, manifest, present, audit, &mut bindings).await?;
     variables.extend(postgres(state, scope, manifest, present, audit).await?);
     variables.extend(standalone(state, scope, manifest, present, audit, &mut bindings).await?);
     variables.extend(external(state, scope, manifest, present, audit).await?);
@@ -295,7 +296,7 @@ async fn databases(
                 let (id, secret) = bind_database(
                     state,
                     (tenant, application, environment, resource),
-                    &manifest.name,
+                    (&manifest.name, resource, "sqlite"),
                     existing.map(|d| d.database_id),
                     audit,
                 )
@@ -334,12 +335,122 @@ async fn databases(
     Ok(variables)
 }
 
-/// Creates a new token for a resource's database (and the database, if it has none yet).
-/// Returns the database id and the token.
+/// The link of an environment's KV namespace `<r>` (ADR-0090) in `application_databases`, and
+/// the secret of its token; the prefix keeps both apart from SQLite resources.
+#[must_use]
+pub fn kv_link(resource: &str) -> (String, String) {
+    (
+        format!("opngw-kv-{resource}"),
+        format!("opngw-kv-{resource}-token"),
+    )
+}
+
+/// The link of an environment's queue database (ADR-0090) and the secret of its token.
+pub const QUEUES_LINK: &str = "opngw-queues";
+pub const QUEUES_SECRET: &str = "opngw-queues-token";
+
+/// A database `kv_and_queues` provides: link, secret, name label, database kind, and the
+/// bindings that lead to it with their kind.
+type Wanted = (
+    String,
+    String,
+    String,
+    &'static str,
+    Vec<(String, &'static str)>,
+);
+
+/// Provides the KV namespaces (one database each) and the queue database of the environment
+/// (one for all its queues) of the manifest (ADR-0090): created on first use like SQLite
+/// resources, their tokens kept as secrets that no component receives; only the bindings proxy
+/// uses them.
+async fn kv_and_queues(
+    state: &AppState,
+    (tenant, application, environment): (Uuid, Uuid, &str),
+    manifest: &Manifest,
+    present: &BTreeSet<String>,
+    audit: &(dyn Fn(&'static str) -> crate::audit::AuditEntry + Sync),
+    bindings: &mut Vec<crate::store::EnvironmentBinding>,
+) -> Result<(), PrepareError> {
+    let mut wanted: Vec<Wanted> = Vec::new();
+    for (name, spec) in &manifest.resources {
+        if spec.kind == ResourceKind::Kv {
+            let (link, secret) = kv_link(name);
+            wanted.push((link, secret, name.clone(), "kv", vec![(name.clone(), "kv")]));
+        }
+    }
+    let queues: Vec<(String, &'static str)> = manifest
+        .resources
+        .iter()
+        .filter(|(_, spec)| spec.kind == ResourceKind::Queue)
+        .map(|(name, _)| (name.clone(), "queue"))
+        .collect();
+    if !queues.is_empty() {
+        wanted.push((
+            QUEUES_LINK.to_owned(),
+            QUEUES_SECRET.to_owned(),
+            "queues".to_owned(),
+            "queues",
+            queues,
+        ));
+    }
+    if wanted.is_empty() {
+        return Ok(());
+    }
+    let config = bindings_config(state).ok_or_else(|| {
+        PrepareError::Refused(
+            "KV namespaces and queues are reached through the bindings proxy; this installation has none ([hosting.bindings])".into(),
+        )
+    })?;
+    let vault = state.vault.as_ref().ok_or(PrepareError::NoVault)?;
+    for (link, secret_name, label, kind, names) in wanted {
+        let existing = state
+            .databases
+            .app_database(application, environment, &link)
+            .await
+            .map_err(|e| PrepareError::Internal(e.to_string()))?;
+        let database_id = match existing {
+            Some(d) if d.token_exists && present.contains(&secret_name) => d.database_id,
+            existing => {
+                let (id, secret) = bind_database(
+                    state,
+                    (tenant, application, environment, &link),
+                    (&manifest.name, &label, kind),
+                    existing.map(|d| d.database_id),
+                    audit,
+                )
+                .await?;
+                crate::hosting::store_secret(
+                    state,
+                    vault,
+                    (application, environment, &secret_name),
+                    &secret,
+                    audit("application.secret.generate"),
+                )
+                .await?;
+                state.database_hub.notify();
+                id
+            }
+        };
+        for (name, kind) in names {
+            bindings.push(crate::store::EnvironmentBinding {
+                name,
+                kind: kind.into(),
+                target: database_id.to_string(),
+                address: Some(config.database.clone()),
+                workload: None,
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Creates a new token for a resource's database (and the database, if it has none yet): named
+/// `<application>-<environment>-<label>`, of `kind`, linked under `resource`. Returns the
+/// database id and the token.
 async fn bind_database(
     state: &AppState,
     (tenant, application, environment, resource): (Uuid, Uuid, &str, &str),
-    app_name: &str,
+    (app_name, label, kind): (&str, &str, &str),
     existing: Option<Uuid>,
     audit: &(dyn Fn(&'static str) -> crate::audit::AuditEntry + Sync),
 ) -> Result<(Uuid, String), PrepareError> {
@@ -350,10 +461,11 @@ async fn bind_database(
             crate::store::HostedDatabase {
                 id: Uuid::new_v4(),
                 tenant_id: tenant,
-                name: resource_name([app_name, environment, resource], suffix.as_deref()),
+                name: resource_name([app_name, environment, label], suffix.as_deref()),
                 max_bytes: crate::databases::DEFAULT_MAX_BYTES,
                 created_at: crate::clock::now(),
                 restore: None,
+                kind: kind.to_owned(),
             }
         });
         let database_id = existing
@@ -363,7 +475,7 @@ async fn bind_database(
         let token = crate::store::DatabaseToken {
             id: Uuid::new_v4(),
             database_id,
-            name: format!("{app_name}/{environment}/{resource}"),
+            name: format!("{app_name}/{environment}/{label}"),
             created_at: crate::clock::now(),
         };
         let entry = audit("application.database.bind").after(serde_json::json!({

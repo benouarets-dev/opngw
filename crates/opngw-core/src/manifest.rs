@@ -349,6 +349,11 @@ pub enum ResourceKind {
     /// A component of another application of the tenant, reached through the bindings proxy
     /// without a public route (ADR-0087).
     Service,
+    /// A KV namespace (like Workers KV), reached through the bindings RPC (ADR-0090).
+    Kv,
+    /// A queue (like Cloudflare Queues), reached through the bindings RPC; consumers list it under
+    /// `triggers.queues` (ADR-0090).
+    Queue,
 }
 
 /// Who provides a resource.
@@ -381,6 +386,7 @@ impl ResourceKind {
             Self::Mysql => &MYSQL_VARIABLES,
             Self::Oidc => &OIDC_VARIABLES,
             Self::Service => &SERVICE_VARIABLES,
+            Self::Kv | Self::Queue => &[],
         }
     }
 
@@ -393,7 +399,7 @@ impl ResourceKind {
             Self::Postgres => &POSTGRES_SECRETS,
             Self::Mysql => &MYSQL_SECRETS,
             Self::Oidc => &[OIDC_SECRET],
-            Self::Service => &[],
+            Self::Service | Self::Kv | Self::Queue => &[],
         }
     }
 }
@@ -423,7 +429,74 @@ pub struct ResourceSpec {
     /// The component a `kind: service` resource binds (ADR-0087).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub service: Option<ServiceTarget>,
+    /// Settings of a `kind: queue` resource (ADR-0090).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queue: Option<QueueSettings>,
 }
+
+/// Settings of a queue (ADR-0090).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QueueSettings {
+    /// Delay of messages sent without their own, in seconds (`delivery_delay`, 0–12 h).
+    pub delivery_delay_seconds: u64,
+    /// How long a message is kept, delivered or not (`retention`, 60 s–14 days; default 4 days).
+    pub retention_seconds: u64,
+}
+
+impl Default for QueueSettings {
+    fn default() -> Self {
+        Self {
+            delivery_delay_seconds: 0,
+            retention_seconds: QUEUE_RETENTION,
+        }
+    }
+}
+
+/// Default retention of a queue's messages: 4 days.
+pub const QUEUE_RETENTION: u64 = 4 * 86_400;
+/// Longest retention: 14 days.
+pub const QUEUE_MAX_RETENTION: u64 = 14 * 86_400;
+/// Longest delay of a message or a retry: 12 hours.
+pub const QUEUE_MAX_DELAY: u64 = 12 * 3600;
+
+/// A component's consumer of a queue of the manifest (`triggers.queues`, ADR-0090).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QueueConsumer {
+    /// The queue resource.
+    pub queue: String,
+    /// Most messages per batch (1–100, default 10).
+    pub batch_size: u32,
+    /// Longest wait for a full batch, in milliseconds (0–60 s, default 5 s).
+    pub max_wait_ms: u64,
+    /// Retries after the first delivery (0–100, default 3).
+    pub retries: u32,
+    /// Delay of a retried message without its own, in seconds (0–12 h, default 0).
+    pub retry_delay_seconds: u64,
+    /// The queue that takes messages after their last retry; none: they are deleted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dead_letter: Option<String>,
+    /// Batches delivered at once (1–10, default 1).
+    pub concurrency: u32,
+}
+
+impl QueueConsumer {
+    /// A consumer of `queue` with the defaults.
+    #[must_use]
+    pub fn new(queue: &str) -> Self {
+        Self {
+            queue: queue.to_owned(),
+            batch_size: 10,
+            max_wait_ms: 5_000,
+            retries: 3,
+            retry_delay_seconds: 0,
+            dead_letter: None,
+            concurrency: 1,
+        }
+    }
+}
+
+/// Most queues one component consumes.
+pub const MAX_CONSUMERS: usize = 8;
 
 /// The component of another application a service binding reaches (ADR-0087).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -516,7 +589,11 @@ impl ResourceSpec {
     pub fn is_binding(&self) -> bool {
         self.provider == ResourceProvider::Opngw
             && match self.kind {
-                ResourceKind::Bucket | ResourceKind::Sqlite | ResourceKind::Service => true,
+                ResourceKind::Bucket
+                | ResourceKind::Sqlite
+                | ResourceKind::Service
+                | ResourceKind::Kv
+                | ResourceKind::Queue => true,
                 ResourceKind::Postgres => self.database.is_some(),
                 ResourceKind::Mysql | ResourceKind::Oidc => false,
             }
@@ -686,6 +763,7 @@ pub fn postgres_component(
         openapi: None,
         cron: Vec::new(),
         callers: None,
+        consumers: Vec::new(),
     }
 }
 
@@ -761,7 +839,11 @@ fn external_secrets(
                     );
                 }
             }
-            ResourceKind::Sqlite | ResourceKind::Oidc | ResourceKind::Service => {}
+            ResourceKind::Sqlite
+            | ResourceKind::Oidc
+            | ResourceKind::Service
+            | ResourceKind::Kv
+            | ResourceKind::Queue => {}
         }
     }
 }
@@ -947,6 +1029,9 @@ pub struct Component {
     /// `None`: every application of the tenant.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub callers: Option<Vec<String>>,
+    /// Queues of the manifest the component consumes (`triggers.queues`, ADR-0090).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub consumers: Vec<QueueConsumer>,
 }
 
 /// Most cron expressions of one component.
@@ -1424,6 +1509,8 @@ struct RawResource {
     scopes: Option<Spanned<Vec<String>>>,
     application: Option<Spanned<String>>,
     environment: Option<Spanned<String>>,
+    delivery_delay: Option<Spanned<String>>,
+    retention: Option<Spanned<String>>,
 }
 
 /// The sign-in fields of a resource, taken apart from the rest.
@@ -1489,6 +1576,28 @@ struct RawComponent {
 struct RawTriggers {
     #[serde(default)]
     cron: Vec<Spanned<String>>,
+    #[serde(default)]
+    queues: Vec<Spanned<RawConsumer>>,
+}
+
+/// `queues: [jobs]` or `queues: [{ queue: jobs, batch_size: 10, … }]` (ADR-0090).
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum RawConsumer {
+    Queue(String),
+    Settings(Box<RawConsumerSettings>),
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawConsumerSettings {
+    queue: String,
+    batch_size: Option<u64>,
+    max_wait: Option<Spanned<String>>,
+    retries: Option<u64>,
+    retry_delay: Option<Spanned<String>>,
+    dead_letter: Option<String>,
+    concurrency: Option<u64>,
 }
 
 /// `openapi: ./openapi.yaml` or `openapi: { path: …, validation: monitor }`.
@@ -1678,6 +1787,7 @@ impl Check {
         self.cycles(&components, &raw.components.referenced);
         let environments = self.environments(raw.environments, &components);
         self.sign_in_component(&mut resources, &components, &raw.components.referenced);
+        self.queue_consumers(&resources, &components, &raw.components.referenced);
         let mut variables = self.declared_variables(raw.variables);
         self.external_variables(&resources, &mut variables, &raw.components.referenced);
         let mut components = components;
@@ -1775,6 +1885,10 @@ impl Check {
                                 "SQLite databases are always opngw's; use postgres or mysql for an \
                              external database",
                             ),
+                            (
+                                ResourceKind::Kv | ResourceKind::Queue,
+                                ResourceProvider::External,
+                            ) => Some("KV namespaces and queues are always opngw's"),
                             _ => None,
                         };
                         if let Some(message) = refused {
@@ -1849,6 +1963,12 @@ impl Check {
                     scopes: resource.value.scopes,
                 };
                 let sign_in = self.sign_in(&name, kind, (provider, provider_at), raw, application);
+                let queue = self.queue_settings(
+                    &name,
+                    kind,
+                    resource.value.delivery_delay.as_ref(),
+                    resource.value.retention.as_ref(),
+                );
                 (
                     name,
                     ResourceSpec {
@@ -1860,10 +1980,47 @@ impl Check {
                         sign_in,
                         database,
                         service,
+                        queue,
                     },
                 )
             })
             .collect()
+    }
+
+    /// The settings of a `kind: queue` resource; refused on other kinds.
+    fn queue_settings(
+        &mut self,
+        name: &str,
+        kind: ResourceKind,
+        delivery_delay: Option<&Spanned<String>>,
+        retention: Option<&Spanned<String>>,
+    ) -> Option<QueueSettings> {
+        if kind != ResourceKind::Queue {
+            for (field, value) in [("delivery_delay", delivery_delay), ("retention", retention)] {
+                if let Some(value) = value {
+                    self.at(
+                        &value.referenced,
+                        format!("resources.{name}.{field}"),
+                        "only queues (kind: queue) have it",
+                    );
+                }
+            }
+            return None;
+        }
+        Some(QueueSettings {
+            delivery_delay_seconds: self.duration(
+                delivery_delay,
+                &format!("resources.{name}.delivery_delay"),
+                0,
+                0..=QUEUE_MAX_DELAY,
+            ),
+            retention_seconds: self.duration(
+                retention,
+                &format!("resources.{name}.retention"),
+                QUEUE_RETENTION,
+                60..=QUEUE_MAX_RETENTION,
+            ),
+        })
     }
 
     /// The target of a `kind: service` resource (ADR-0087): an application of the same tenant
@@ -2609,11 +2766,11 @@ impl Check {
             })
         });
         let http = port.is_some() && !tcp || isolate;
-        let cron = self.triggers(
+        let (cron, consumers) = self.triggers(
             raw.triggers,
             workflow_settings.as_ref(),
             (&path, &at),
-            kind == ComponentKind::Workflow || http,
+            (kind == ComponentKind::Workflow || http, http && !workflow),
         );
         if let Some(settings) = &workflow_settings
             && cron.is_empty()
@@ -2696,22 +2853,28 @@ impl Check {
             openapi,
             cron,
             callers,
+            consumers,
         }
     }
 
-    /// The cron expressions of a component: `triggers.cron`, or a workflow's `schedules`
-    /// (ADR-0087).
+    /// The cron expressions of a component (`triggers.cron`, or a workflow's `schedules`,
+    /// ADR-0087) and the queues it consumes (`triggers.queues`, ADR-0090).
     fn triggers(
         &mut self,
         raw: Option<Spanned<RawTriggers>>,
         workflow: Option<&Workflow>,
         (path, at): (&str, &Location),
-        callable: bool,
-    ) -> Vec<String> {
+        (callable, deliverable): (bool, bool),
+    ) -> (Vec<String>, Vec<QueueConsumer>) {
         let schedules = workflow.map_or(&[][..], |w| w.schedules.as_slice());
-        let Some(raw) = raw else {
-            return schedules.to_vec();
+        let Some(mut raw) = raw else {
+            return (schedules.to_vec(), Vec::new());
         };
+        let queues = std::mem::take(&mut raw.value.queues);
+        let consumers = self.consumers(queues, path, deliverable);
+        if raw.value.cron.is_empty() {
+            return (schedules.to_vec(), consumers);
+        }
         let cron_path = format!("{path}.triggers.cron");
         if !callable {
             self.at(
@@ -2753,7 +2916,139 @@ impl Check {
                 cron.push(value);
             }
         }
-        cron
+        (cron, consumers)
+    }
+
+    /// The queues a component consumes (`triggers.queues`, ADR-0090); whether each names a queue
+    /// of the manifest is checked once all resources are known.
+    fn consumers(
+        &mut self,
+        raw: Vec<Spanned<RawConsumer>>,
+        path: &str,
+        callable: bool,
+    ) -> Vec<QueueConsumer> {
+        let path = format!("{path}.triggers.queues");
+        if let Some(first) = raw.first() {
+            if !callable {
+                self.at(
+                    &first.referenced,
+                    &path,
+                    "queues deliver batches over HTTP: the consumer needs an HTTP port (or isolate settings) and is not a workflow",
+                );
+            }
+            if raw.len() > MAX_CONSUMERS {
+                self.at(
+                    &first.referenced,
+                    &path,
+                    format!("at most {MAX_CONSUMERS} queues"),
+                );
+            }
+        }
+        let mut out: Vec<QueueConsumer> = Vec::new();
+        for (i, entry) in raw.into_iter().enumerate() {
+            let at = entry.referenced;
+            let item = format!("{path}[{i}]");
+            let consumer = match entry.value {
+                RawConsumer::Queue(queue) => QueueConsumer::new(&queue),
+                RawConsumer::Settings(settings) => {
+                    let mut c = QueueConsumer::new(&settings.queue);
+                    let mut number = |value: Option<u64>,
+                                      field: &str,
+                                      range: std::ops::RangeInclusive<u64>,
+                                      default: u64| match value
+                    {
+                        None => default,
+                        Some(v) if range.contains(&v) => v,
+                        Some(_) => {
+                            self.at(
+                                &at,
+                                format!("{item}.{field}"),
+                                format!("{} to {}", range.start(), range.end()),
+                            );
+                            default
+                        }
+                    };
+                    let to_u32 = |v: u64| u32::try_from(v).unwrap_or(u32::MAX);
+                    c.batch_size = to_u32(number(settings.batch_size, "batch_size", 1..=100, 10));
+                    c.retries = to_u32(number(settings.retries, "retries", 0..=100, 3));
+                    c.concurrency = to_u32(number(settings.concurrency, "concurrency", 1..=10, 1));
+                    c.max_wait_ms = self.duration(
+                        settings.max_wait.as_ref(),
+                        &format!("{item}.max_wait"),
+                        5,
+                        0..=60,
+                    ) * 1000;
+                    c.retry_delay_seconds = self.duration(
+                        settings.retry_delay.as_ref(),
+                        &format!("{item}.retry_delay"),
+                        0,
+                        0..=QUEUE_MAX_DELAY,
+                    );
+                    c.dead_letter = settings.dead_letter;
+                    c
+                }
+            };
+            if !is_label(&consumer.queue) {
+                self.at(&at, format!("{item}.queue"), LABEL);
+            } else if out.iter().any(|o| o.queue == consumer.queue) {
+                self.at(&at, format!("{item}.queue"), "listed twice");
+            } else {
+                out.push(consumer);
+            }
+        }
+        out
+    }
+
+    /// Each consumer names a queue of the manifest, each queue has at most one consumer, and a
+    /// dead-letter queue is another queue of the manifest (ADR-0090).
+    fn queue_consumers(
+        &mut self,
+        resources: &BTreeMap<String, ResourceSpec>,
+        components: &[Component],
+        at: &Location,
+    ) {
+        let is_queue = |name: &str| {
+            resources
+                .get(name)
+                .is_some_and(|spec| spec.kind == ResourceKind::Queue)
+        };
+        let mut consumed: BTreeMap<&str, &str> = BTreeMap::new();
+        for component in components {
+            for (i, consumer) in component.consumers.iter().enumerate() {
+                let path = format!("components.{}.triggers.queues[{i}]", component.name);
+                if !is_queue(&consumer.queue) {
+                    self.at(
+                        at,
+                        format!("{path}.queue"),
+                        format!(
+                            "{} is not a queue resource (kind: queue) of this manifest",
+                            consumer.queue
+                        ),
+                    );
+                } else if let Some(other) = consumed.insert(&consumer.queue, &component.name) {
+                    self.at(
+                        at,
+                        format!("{path}.queue"),
+                        format!("{} already has a consumer: {other}", consumer.queue),
+                    );
+                }
+                if let Some(dead_letter) = &consumer.dead_letter {
+                    if dead_letter == &consumer.queue {
+                        self.at(
+                            at,
+                            format!("{path}.dead_letter"),
+                            "another queue than the consumed one",
+                        );
+                    } else if !is_queue(dead_letter) {
+                        self.at(
+                            at,
+                            format!("{path}.dead_letter"),
+                            format!("{dead_letter} is not a queue resource (kind: queue) of this manifest"),
+                        );
+                    }
+                }
+            }
+        }
     }
 
     /// Settings an isolate cannot have: it is not a process with a port, a start command or a
@@ -3765,6 +4060,7 @@ fn parse_duration(value: &str) -> Option<u64> {
         's' => 1,
         'm' => 60,
         'h' => 3600,
+        'd' => 86_400,
         _ => return None,
     };
     value[..value.len() - 1]

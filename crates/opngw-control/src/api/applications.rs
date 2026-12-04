@@ -197,6 +197,8 @@ const fn kind_name(kind: ResourceKind) -> &'static str {
         ResourceKind::Mysql => "mysql",
         ResourceKind::Oidc => "oidc",
         ResourceKind::Service => "service",
+        ResourceKind::Kv => "kv",
+        ResourceKind::Queue => "queue",
     }
 }
 

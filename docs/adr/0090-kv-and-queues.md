@@ -50,7 +50,7 @@ protocol, no provided variables):
   ADR-0083's §"Isolation of databases" at no extra cost per namespace or queue.
 - The databases are tenant databases like any other: `databases.kind` (`sqlite`, `kv`,
   `queues`; migration 0093) tells them apart, the database editor can read them, and deleting the
-  application keeps them (ADR-0066). The token is the environment's secret `opngw-<resource>-token`
+  application keeps them (ADR-0066). The token is the environment's secret `opngw-kv-<resource>-token`
   (KV) or `opngw-queues-token` (queues); it is never provided to components: only the bindings
   proxy uses it.
 - **Schema:** the proxy and the control plane create it on first use

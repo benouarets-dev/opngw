@@ -135,14 +135,17 @@ pub const INVOCATION_TOKEN: &str = "opngw-invocation-token";
 /// The variable that carries it.
 pub const INVOCATION_TOKEN_VARIABLE: &str = "OPNGW_INVOCATION_TOKEN";
 
-/// Whether the control plane calls a component of the manifest: a cron trigger or a workflow.
+/// Whether the control plane calls a component of the manifest: a cron trigger, a queue consumer
+/// or a workflow.
 #[must_use]
 pub fn invoked(manifest: &Manifest) -> bool {
     manifest.components.iter().any(component_invoked)
 }
 
 fn component_invoked(component: &opngw_core::manifest::Component) -> bool {
-    !component.cron.is_empty() || component.kind == ComponentKind::Workflow
+    !component.cron.is_empty()
+        || !component.consumers.is_empty()
+        || component.kind == ComponentKind::Workflow
 }
 
 /// Secrets the components reference without declaring them: asked for like declared inputs.
@@ -887,6 +890,10 @@ fn bindings_description(
                 }
                 opngw_core::manifest::ResourceKind::Service => {
                     serde_json::json!({ "kind": "service" })
+                }
+                opngw_core::manifest::ResourceKind::Kv => serde_json::json!({ "kind": "kv" }),
+                opngw_core::manifest::ResourceKind::Queue => {
+                    serde_json::json!({ "kind": "queue" })
                 }
                 _ => {
                     let value = |suffix: &str| variables.get(&format!("{name}-{suffix}")).cloned();

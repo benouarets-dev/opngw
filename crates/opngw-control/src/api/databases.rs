@@ -53,6 +53,8 @@ pub struct DatabaseView {
     pub created_at: String,
     /// The time of the last requested point-in-time restore.
     pub restored_to: Option<String>,
+    /// `sqlite`; `kv` for a KV namespace, `queues` for an environment's queues (ADR-0090).
+    pub kind: String,
 }
 
 /// A page of databases by name.
@@ -112,6 +114,7 @@ fn view(d: HostedDatabase) -> DatabaseView {
         max_bytes: d.max_bytes,
         created_at: crate::clock::format(d.created_at),
         restored_to: d.restore.map(|(_, at)| crate::clock::format(at)),
+        kind: d.kind,
     }
 }
 
@@ -204,6 +207,7 @@ pub async fn create_database(
         max_bytes,
         created_at: crate::clock::now(),
         restore: None,
+        kind: "sqlite".into(),
     };
     let entry = audit(
         &authed,

@@ -695,6 +695,20 @@ async fn credentials(
                     .await?
                     .unwrap_or_default();
             }
+            // KV namespaces and queues (ADR-0090): their database and its token, which only the
+            // proxy holds.
+            "kv" | "queue" => {
+                let secret = if binding.kind == "kv" {
+                    crate::provision::kv_link(&binding.name).1
+                } else {
+                    crate::provision::QUEUES_SECRET.to_owned()
+                };
+                binding.database_id.clone_from(&b.target);
+                binding.token = bindings
+                    .secret(hosting.as_ref(), (scope.0, scope.1, &secret))
+                    .await?
+                    .unwrap_or_default();
+            }
             _ => {}
         }
     }

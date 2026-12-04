@@ -24,6 +24,8 @@ pub struct HostedDatabase {
     pub created_at: OffsetDateTime,
     /// The last requested point-in-time restore: request id and time.
     pub restore: Option<(Uuid, OffsetDateTime)>,
+    /// `sqlite`, `kv` (a KV namespace) or `queues` (an environment's queues, ADR-0090).
+    pub kind: String,
 }
 
 /// A token that may query a database (without the token itself).
@@ -145,10 +147,11 @@ type DatabaseRow = (
     String,
     Option<String>,
     Option<String>,
+    String,
 );
 
 fn database_row(
-    (id, tenant, name, max_bytes, created, restore_id, restore_at): DatabaseRow,
+    (id, tenant, name, max_bytes, created, restore_id, restore_at, kind): DatabaseRow,
 ) -> StoreResult<HostedDatabase> {
     let restore = match (restore_id, restore_at) {
         (Some(id), Some(at)) => Some((uuid(&id)?, ts(&at)?)),
@@ -162,6 +165,7 @@ fn database_row(
             .map_err(|_| StoreError::Corrupt(format!("max_bytes {max_bytes}")))?,
         created_at: ts(&created)?,
         restore,
+        kind,
     })
 }
 
@@ -179,7 +183,7 @@ impl DatabaseStore for SqliteStore {
         limit: i64,
     ) -> StoreResult<(Vec<HostedDatabase>, i64)> {
         let rows: Vec<DatabaseRow> = sqlx::query_as(
-            "SELECT id, tenant_id, name, max_bytes, created_at, restore_id, restore_at FROM databases \
+            "SELECT id, tenant_id, name, max_bytes, created_at, restore_id, restore_at, kind FROM databases \
              WHERE tenant_id = ? AND instr(lower(name), lower(?)) > 0 \
              ORDER BY name LIMIT ? OFFSET ?",
         )
@@ -206,7 +210,7 @@ impl DatabaseStore for SqliteStore {
 
     async fn database(&self, tenant: Uuid, id: Uuid) -> StoreResult<Option<HostedDatabase>> {
         let row: Option<DatabaseRow> = sqlx::query_as(
-            "SELECT id, tenant_id, name, max_bytes, created_at, restore_id, restore_at FROM databases \
+            "SELECT id, tenant_id, name, max_bytes, created_at, restore_id, restore_at, kind FROM databases \
              WHERE tenant_id = ? AND id = ?",
         )
         .bind(tenant.to_string())
@@ -223,14 +227,15 @@ impl DatabaseStore for SqliteStore {
     ) -> StoreResult<()> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         sqlx::query(
-            "INSERT INTO databases (id, tenant_id, name, max_bytes, created_at) \
-             VALUES (?, ?, ?, ?, ?)",
+            "INSERT INTO databases (id, tenant_id, name, max_bytes, created_at, kind) \
+             VALUES (?, ?, ?, ?, ?, ?)",
         )
         .bind(database.id.to_string())
         .bind(database.tenant_id.to_string())
         .bind(&database.name)
         .bind(i64::try_from(database.max_bytes).unwrap_or(i64::MAX))
         .bind(clock::format(database.created_at))
+        .bind(&database.kind)
         .execute(&mut *tx)
         .await
         .map_err(map_conflict)?;
@@ -383,14 +388,15 @@ impl DatabaseStore for SqliteStore {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         if let Some(database) = new_database {
             sqlx::query(
-                "INSERT INTO databases (id, tenant_id, name, max_bytes, created_at) \
-                 VALUES (?, ?, ?, ?, ?)",
+                "INSERT INTO databases (id, tenant_id, name, max_bytes, created_at, kind) \
+                 VALUES (?, ?, ?, ?, ?, ?)",
             )
             .bind(database.id.to_string())
             .bind(database.tenant_id.to_string())
             .bind(&database.name)
             .bind(i64::try_from(database.max_bytes).unwrap_or(i64::MAX))
             .bind(clock::format(database.created_at))
+            .bind(&database.kind)
             .execute(&mut *tx)
             .await
             .map_err(map_conflict)?;
@@ -498,7 +504,7 @@ impl DatabaseStore for SqliteStore {
             .fetch_one(&mut *tx)
             .await?;
         let rows: Vec<DatabaseRow> = sqlx::query_as(
-            "SELECT id, tenant_id, name, max_bytes, created_at, restore_id, restore_at FROM databases ORDER BY id",
+            "SELECT id, tenant_id, name, max_bytes, created_at, restore_id, restore_at, kind FROM databases ORDER BY id",
         )
         .fetch_all(&mut *tx)
         .await?;
