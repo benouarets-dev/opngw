@@ -298,6 +298,9 @@ The console work found gaps in §6; closed without a migration:
   (`409 shared_dead_letter`); a queue whose consumer has no dead-letter queue answers
   `409 no_dead_letter`. A redriven message keeps its id and its send time, so the queue's
   retention counts from the original send. Audited as `application.queue.redrive`.
+- **KV expiration:** a put through the API takes `expiration` (seconds since the epoch) as well as
+  `expiration_ttl`, with the bindings RPC's rules (at least 60 s ahead, not both); a read answers
+  `expiration`. The bindings RPC and both SDKs had it already; their contract tests now cover it.
 - **OpenAPI:** the KV key page is the schema `KvKeyPage`; it had the same name as the storage
   access keys' `KeyPage`, and the generated document kept only one of them.
 

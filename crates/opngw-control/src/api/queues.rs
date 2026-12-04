@@ -113,8 +113,10 @@ pub struct ValueInput {
     /// Any JSON value, at most 1024 bytes.
     #[schema(value_type = Option<Object>)]
     pub metadata: Option<Value>,
-    /// Seconds from now; at least 60.
+    /// Seconds from now; at least 60. Not with `expiration`.
     pub expiration_ttl: Option<u64>,
+    /// Seconds since the epoch; at least 60 seconds ahead. Not with `expiration_ttl`.
+    pub expiration: Option<i64>,
 }
 
 /// A queue's consumer.
@@ -541,12 +543,24 @@ pub async fn put_value(
     if metadata.as_ref().is_some_and(|m| m.len() > KV_MAX_METADATA) {
         return Err(ApiError::bad_request("metadata has at most 1024 bytes"));
     }
-    let expiration = match input.expiration_ttl {
-        Some(ttl) if ttl < 60 => {
+    let now = now_seconds();
+    let expiration = match (input.expiration, input.expiration_ttl) {
+        (Some(_), Some(_)) => {
+            return Err(ApiError::bad_request(
+                "give expiration or expiration_ttl, not both",
+            ));
+        }
+        (Some(at), None) if at < now + 60 => {
+            return Err(ApiError::bad_request(
+                "expiration lies at least 60 seconds ahead",
+            ));
+        }
+        (Some(at), None) => Some(at),
+        (None, Some(ttl)) if ttl < 60 => {
             return Err(ApiError::bad_request("expiration_ttl is at least 60"));
         }
-        Some(ttl) => Some(now_seconds().saturating_add(i64::try_from(ttl).unwrap_or(i64::MAX))),
-        None => None,
+        (None, Some(ttl)) => Some(now.saturating_add(i64::try_from(ttl).unwrap_or(i64::MAX))),
+        (None, None) => None,
     };
     crate::queues::query(
         &state,

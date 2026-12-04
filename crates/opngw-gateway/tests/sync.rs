@@ -11405,6 +11405,40 @@ async fn queues_deliver_batches_to_consumers_through_the_runner() {
     .await;
     assert_eq!(keys["keys"][0]["name"], "flags/beta", "{keys}");
     assert_eq!(keys["list_complete"], true);
+    // An absolute expiration (seconds since the epoch), as Workers KV takes it.
+    let at = time::OffsetDateTime::now_utc().unix_timestamp() + 7200;
+    let (status, _) = call(
+        app,
+        session,
+        "PUT",
+        &format!("{kv}/config/values/flags/until?api-version=1"),
+        Some(json!({ "text": "on", "expiration": at })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (_, value) = call(
+        app,
+        session,
+        "GET",
+        &format!("{kv}/config/values/flags/until?api-version=1"),
+        None,
+    )
+    .await;
+    assert_eq!(value["expiration"], at, "{value}");
+    for refused in [
+        json!({ "text": "on", "expiration": at, "expiration_ttl": 3600 }),
+        json!({ "text": "on", "expiration": at - 7170 }),
+    ] {
+        let (status, _) = call(
+            app,
+            session,
+            "PUT",
+            &format!("{kv}/config/values/flags/until?api-version=1"),
+            Some(refused),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
     let (status, _) = call(
         app,
         session,
