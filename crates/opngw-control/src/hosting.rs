@@ -777,6 +777,7 @@ pub fn workloads(
             postgres_backup: component.postgres,
             postgres_restore: None,
             isolate: None,
+            asleep: false,
         };
         if let Some(isolate) = &component.isolate {
             // An isolate in the tenant's workerd host (ADR-0086): its budget is the default

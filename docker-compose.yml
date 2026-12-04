@@ -190,6 +190,9 @@ services:
       # its Docker name, whose sockets/<tenant> directories the hosts mount for their bindings.
       OPNGW_WORKERD_IMAGE: ${OPNGW_WORKERD_IMAGE:-}
       OPNGW_BINDINGS_VOLUME: opngw_bindings
+      # How long a tenant's isolate host stays warm after all its isolates went to sleep
+      # (ADR-0086, warm isolate hosts); they wake in milliseconds meanwhile.
+      OPNGW_ISOLATE_HOST_IDLE: ${OPNGW_ISOLATE_HOST_IDLE:-30m}
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
       - shared:/shared:ro

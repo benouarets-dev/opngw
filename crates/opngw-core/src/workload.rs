@@ -92,6 +92,10 @@ pub struct Workload {
     /// compute the fingerprint with it appended.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub isolate: Option<crate::manifest::Isolate>,
+    /// An isolate of a sleeping environment (ADR-0086, warm isolate hosts): the runner keeps it
+    /// loaded but it gets no traffic. Only on isolates; not part of the fingerprint.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub asleep: bool,
 }
 
 /// A point-in-time restore of a PostgreSQL instance.
@@ -251,6 +255,8 @@ impl Workload {
         }
         if let Some(isolate) = &self.isolate {
             check_isolate(self, isolate)?;
+        } else if self.asleep {
+            return Err("only an isolate sleeps loaded".into());
         } else if self.publish && self.port.is_none_or(|p| p == 0) {
             return Err("a published workload needs a port".into());
         }
@@ -303,11 +309,13 @@ impl Workload {
     }
 
     /// SHA-256 (hex) of everything that shapes a container; a change replaces the containers.
-    /// The number of replicas is left out, so scaling keeps the running ones.
+    /// The number of replicas is left out, so scaling keeps the running ones, and so is whether an
+    /// isolate sleeps.
     #[must_use]
     pub fn fingerprint(&self) -> String {
         let shape = Self {
             replicas: 0,
+            asleep: false,
             ..self.clone()
         };
         let bytes = serde_json::to_vec(&shape).unwrap_or_default();
@@ -446,5 +454,39 @@ mod tests {
         other.command = vec!["web".into(), "--verbose".into()];
         assert_ne!(web().fingerprint(), other.fingerprint());
         assert_eq!(web().fingerprint(), web().fingerprint());
+    }
+
+    /// ADR-0086, warm isolate hosts: only isolates sleep loaded, and sleeping changes neither the
+    /// fingerprint nor the JSON of an awake workload.
+    #[test]
+    fn only_isolates_sleep_and_sleeping_keeps_the_fingerprint() {
+        let mut container = web();
+        container.asleep = true;
+        assert!(container.check().unwrap_err().contains("isolate"));
+        let edge = Workload {
+            port: None,
+            replicas: 1,
+            health: None,
+            isolate: Some(crate::manifest::Isolate {
+                main: "index.js".into(),
+                compatibility_date: "2026-11-01".into(),
+                compatibility_flags: Vec::new(),
+            }),
+            ..web()
+        };
+        assert_eq!(edge.check(), Ok(()));
+        let asleep = Workload {
+            asleep: true,
+            ..edge.clone()
+        };
+        assert_eq!(asleep.check(), Ok(()));
+        assert_eq!(asleep.fingerprint(), edge.fingerprint());
+        let json = serde_json::to_string(&edge).unwrap();
+        assert!(!json.contains("asleep"), "{json}");
+        assert!(json.ends_with('}') && json.contains("\"isolate\":{"));
+        let json = serde_json::to_string(&asleep).unwrap();
+        assert!(json.ends_with(",\"asleep\":true}"), "{json}");
+        let parsed: Workload = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed, asleep);
     }
 }

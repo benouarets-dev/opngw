@@ -23,13 +23,25 @@ pub const STOP_GRACE: time::Duration = time::Duration::seconds(10);
 /// idle period starts over); the gateway has answered its held requests with 503 long before.
 pub const START_LIMIT: time::Duration = time::Duration::minutes(5);
 
-/// The services of an environment while it is idle: everything but the participants.
+/// The services of an environment while it is idle: everything but the participants, except
+/// that participating isolates stay, marked asleep, so their warm host keeps them loaded and a
+/// wake needs no new generation (ADR-0086, warm isolate hosts).
 #[must_use]
-pub fn awake_only(services: &[Workload], participants: &[String]) -> Vec<Workload> {
+pub fn while_idle(services: &[Workload], participants: &[String]) -> Vec<Workload> {
     services
         .iter()
-        .filter(|w| !participants.contains(&w.component))
-        .cloned()
+        .filter_map(|w| {
+            if !participants.contains(&w.component) {
+                Some(w.clone())
+            } else if w.isolate.is_some() {
+                Some(Workload {
+                    asleep: true,
+                    ..w.clone()
+                })
+            } else {
+                None
+            }
+        })
         .collect()
 }
 
@@ -262,7 +274,7 @@ async fn step(
             if now - row.changed_at >= STOP_GRACE
                 && transition(ScaleState::Stopping, ScaleState::Idle).await?
             {
-                assign(state, d, &awake_only(&d.services, &row.config.participants)).await?;
+                assign(state, d, &while_idle(&d.services, &row.config.participants)).await?;
                 tracing::info!(%application, environment, "environment asleep");
             }
         }
@@ -371,6 +383,9 @@ async fn wake_row(state: &AppState, row: &EnvironmentScale, reason: &str) -> Res
                 if let Some(d) = d {
                     assign(state, &d, &d.services).await?;
                 }
+                // Sleeping isolates are loaded and reported ready: the next pass routes them
+                // without waiting for the runner (ADR-0086, warm isolate hosts).
+                state.runner_hub.kick();
                 tracing::info!(%application, environment, reason, "waking environment");
             }
         }
@@ -494,10 +509,21 @@ mod tests {
 
     #[test]
     fn idle_environments_keep_only_what_does_not_sleep() {
-        let d = deployment(MANIFEST);
-        let kept = awake_only(&d.services, &["web".to_owned()]);
+        let mut d = deployment(MANIFEST);
+        let kept = while_idle(&d.services, &["web".to_owned()]);
         assert_eq!(kept.len(), 1);
         assert_eq!(kept[0].component, "api");
+        assert!(!kept[0].asleep);
+        // A sleeping isolate stays loaded in its warm host (ADR-0086).
+        d.services[0].isolate = Some(opngw_core::manifest::Isolate {
+            main: "index.js".into(),
+            compatibility_date: "2026-11-01".into(),
+            compatibility_flags: Vec::new(),
+        });
+        let kept = while_idle(&d.services, &["web".to_owned()]);
+        assert_eq!(kept.len(), 2);
+        assert_eq!((kept[0].component.as_str(), kept[0].asleep), ("web", true));
+        assert_eq!((kept[1].component.as_str(), kept[1].asleep), ("api", false));
     }
 
     #[test]

@@ -236,6 +236,7 @@ pub fn standalone_workload(
         postgres_backup: true,
         postgres_restore: None,
         isolate: None,
+        asleep: false,
         id: workload_id,
     }
 }

@@ -3698,6 +3698,11 @@ struct FakeRunner {
 
 impl FakeRunner {
     async fn join(dir: &Path, control: &Control) -> Self {
+        Self::join_as(dir, control, "").await
+    }
+
+    /// Joins and watches as a runner of this agent version (isolates need 0.1.5, ADR-0086).
+    async fn join_as(dir: &Path, control: &Control, version: &str) -> Self {
         let (status, created) = call(
             &control.app,
             &control.session,
@@ -3729,7 +3734,10 @@ impl FakeRunner {
         let mut client = opngw_proto::runner::runner_client::RunnerClient::new(channel);
         let stream = client
             .watch(bearer(
-                opngw_proto::runner::WatchRequest::default(),
+                opngw_proto::runner::WatchRequest {
+                    known_version: 0,
+                    software_version: version.into(),
+                },
                 &joined.token,
             ))
             .await
@@ -10280,6 +10288,153 @@ async fn idle_environments_sleep_and_wake_on_the_next_request() {
     assert_eq!(listed[0]["state"], "running");
     assert_eq!(listed[0]["components"], json!(["web"]));
     assert_eq!(listed[0]["cold_starts"], 1);
+}
+
+/// ADR-0086, warm isolate hosts: a sleeping environment's isolate stays assigned (asleep) and
+/// reported ready by its warm host; the gateway's pool is empty until a request wakes the
+/// environment, which then routes to the loaded isolate without waiting for the runner.
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn sleeping_isolates_stay_loaded_and_wake_without_the_runner() {
+    let dir = temp_dir("warm-isolates");
+    let target = upstream("isolate").await;
+    let control = control(&dir).await;
+    let (app, session) = (&control.app, control.session.as_str());
+    let (_stop, stop_rx) = watch::channel(false);
+    tokio::spawn(opngw_control::hosting::run(
+        Arc::clone(&control.state),
+        stop_rx,
+    ));
+    let (status, node) = call(
+        app,
+        session,
+        "POST",
+        "/api/v1/nodes",
+        Some(json!({ "name": "gw-warm", "role": "gateway" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{node}");
+    let gw = gateway(
+        &dir,
+        &control,
+        node["signing_key"].as_str().unwrap(),
+        node["token"].as_str().unwrap(),
+    )
+    .await;
+    let mut runner = FakeRunner::join_as(&dir, &control, "0.1.5").await;
+
+    let base = format!("/api/tenants/{}/applications", control.tenant);
+    let manifest = format!(
+        "version: 1\nname: edge\ncomponents:\n  edge:\n    kind: isolate\n    image: ghcr.io/acme/edge@sha256:{}\n    isolate: {{ main: index.js, compatibility_date: 2026-11-01 }}\n    routes:\n      - {{ host: edge.example.com, access: {{ public: true }} }}\nenvironments:\n  production:\n    scale_to_zero: {{ idle: 1m }}\n",
+        "e".repeat(64)
+    );
+    let (status, created) = call(
+        app,
+        session,
+        "POST",
+        &format!("{base}?api-version=1"),
+        Some(json!({ "manifest": manifest })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let id = created["id"].as_str().unwrap().to_owned();
+    let application: Uuid = id.parse().unwrap();
+    let (status, first) = call(
+        app,
+        session,
+        "POST",
+        &format!("{base}/{id}/deployments?api-version=1"),
+        Some(json!({ "environment": "production" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{first}");
+    let services = runner.next().await;
+    assert_eq!(services.len(), 1);
+    assert!(services[0].isolate.is_some() && !services[0].asleep);
+    runner
+        .report_at(&services, "healthy", &target.to_string())
+        .await;
+    deployment_status(
+        &control,
+        &format!(
+            "{base}/{id}/deployments/{}?api-version=1",
+            first["id"].as_str().unwrap()
+        ),
+        "succeeded",
+    )
+    .await;
+    let edge = [("host", "edge.example.com")];
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let (status, body) = get_with(&gw, "/", &edge).await;
+        if status == StatusCode::OK {
+            assert_eq!(body, "isolate /");
+            break;
+        }
+        assert!(Instant::now() < deadline, "not routed: {status} {body}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    // Asleep: the isolate stays in the assignment, marked asleep, with the same fingerprint, and
+    // the runner keeps reporting it ready; the gateway's pool is empty all the same.
+    let runners = &control.state.runners;
+    let past = clock::now() - time::Duration::minutes(5);
+    assert!(
+        runners
+            .transition_scale(
+                application,
+                "production",
+                opngw_control::store::ScaleState::Running,
+                opngw_control::store::ScaleState::Stopping,
+                past,
+            )
+            .await
+            .unwrap()
+    );
+    let asleep = runner.next().await;
+    assert_eq!(asleep.len(), 1, "{asleep:?}");
+    assert!(asleep[0].asleep);
+    assert_eq!(asleep[0].fingerprint(), services[0].fingerprint());
+    runner
+        .report_at(&asleep, "healthy", &target.to_string())
+        .await;
+    let scaled = runners.scaled_environments().await.unwrap();
+    assert_eq!(scaled[0].state, opngw_control::store::ScaleState::Idle);
+    let pool = opngw_control::hosting::pool_name(application, "production", "edge");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while gw
+        .routing
+        .pool(&pool)
+        .is_none_or(|p| !p.wake() || !p.targets().is_empty())
+    {
+        assert!(Instant::now() < deadline, "pool not emptied");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    // A request wakes it and is answered before the runner says anything new: the hosting loop
+    // runs at once instead of after its tick (2 s).
+    let started = Instant::now();
+    let (status, body) =
+        tokio::time::timeout(Duration::from_secs(10), get_with(&gw, "/held", &edge))
+            .await
+            .expect("held request answered");
+    assert_eq!((status, body.as_str()), (StatusCode::OK, "isolate /held"));
+    let waited = started.elapsed();
+    assert!(waited < Duration::from_millis(1500), "waited {waited:?}");
+    let woken = runner.next().await;
+    assert_eq!(woken.len(), 1);
+    assert!(!woken[0].asleep);
+    assert_eq!(woken[0].fingerprint(), services[0].fingerprint());
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let scaled = runners.scaled_environments().await.unwrap();
+        if scaled[0].state == opngw_control::store::ScaleState::Running {
+            assert_eq!(scaled[0].cold_starts, 1);
+            break;
+        }
+        assert!(Instant::now() < deadline, "{:?}", scaled[0].state);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
 }
 
 /// ADR-0087: a workflow component runs only while the engine has work for it. The control plane
