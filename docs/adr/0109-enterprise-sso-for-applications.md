@@ -172,5 +172,4 @@ subject, address, groups or the error) and in the audit log. The browser lands o
   directory until it is removed there.
 - Deactivation by SCIM disables the whole account in the directory, also its memberships in other
   organizations — the account belongs to the domain's owner.
-- Not yet: signed SAML requests, encrypted assertions, single logout, SCIM bulk, a page for the
-  setup link in the sign-in application (the API exists).
+- Not yet: signed SAML requests, encrypted assertions, single logout, SCIM bulk.
