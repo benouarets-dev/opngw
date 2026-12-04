@@ -8376,10 +8376,8 @@ async fn bucket_objects_are_browsed_uploaded_and_removed() {
     assert_eq!(status, StatusCode::BAD_REQUEST);
 }
 
-/// Needs storage nodes with opngw-storage v0.1.1 (ADR-0107): the workspace still pins v0.1.0 until
-/// that tag is published; run with the local engine through a `[patch]` (see HANDOFF.md).
+/// Storage nodes with opngw-storage v0.1.1 or later (ADR-0107).
 #[tokio::test]
-#[ignore = "needs opngw-storage v0.1.1"]
 async fn bucket_versioning_and_lifecycle_through_the_api() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!("http://{}", listener.local_addr().unwrap());
