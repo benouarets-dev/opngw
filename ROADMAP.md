@@ -40,7 +40,7 @@
 | [M29 – Global network](#m29--global-network) | ⚪ not started (0/8) |
 | [M30 – More platform products](#m30--more-platform-products) | ⚪ not started (0/3) |
 | [M31 – Database platform (Supabase-style)](#m31--database-platform-supabase-style) | ⚪ not started (0/11) |
-| [M32 – Vulnerability scanning & SBOM monitoring (v0.2.1)](#m32--vulnerability-scanning--sbom-monitoring-v021) | ⚪ not started (0/8) |
+| [M32 – Vulnerability scanning & SBOM monitoring (v0.2.1)](#m32--vulnerability-scanning--sbom-monitoring-v021) | ⚪ not started (0/9) |
 | [Later](#later) | ⚪ not started (0/2) |
 
 Legend: ⚪ not started · 🟡 in progress · 🟢 done. Counts are top-level items (outcome included);
@@ -974,8 +974,12 @@ SBOMs and attestations of the release pipeline (ADR-0004, ADR-0026) and on M18's
 - [ ] GitHub issues for findings: the opngw GitHub App opens (and updates or closes) an issue in the
   application's repository for each new finding, with the affected package, CVE and fixed version
   (later, after 0.2.1)
-- [ ] Console: findings per deployment and application, a tenant overview of affected applications,
-  SBOM download, policy and exceptions; API and SDK access to the same data
+- [ ] Vulnerability dashboard in the consoles: the CVEs in opngw's database (search by id, package,
+  severity, date) and, for each CVE, the applications, deployments and images it affects; counts by
+  severity and trend over time; the tenant console shows the tenant's applications, the platform
+  console the whole installation
+- [ ] Console: findings per deployment and application, SBOM download, policy and exceptions; API
+  and SDK access to the same data
 - [ ] **Outcome:** a deployment with a critical vulnerability is stopped or flagged before it goes
   live, and a vulnerability published later in a running application's dependencies alerts its
   tenant without a new deployment
