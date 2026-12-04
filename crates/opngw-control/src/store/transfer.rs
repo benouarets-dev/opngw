@@ -245,6 +245,10 @@ pub const EXCLUDED: &[(&str, &str)] = &[
         "runs of workflows in this installation; they call its deployments (ADR-0087)",
     ),
     (
+        "queue_deliveries",
+        "history of queue deliveries in this installation (ADR-0090)",
+    ),
+    (
         "application_deployments",
         "images live in this installation's registry",
     ),

@@ -25,6 +25,7 @@ http-body-util.workspace = true
 hyper.workspace = true
 hyper-util.workspace = true
 opngw-identity.workspace = true
+opngw-database.workspace = true
 opngw-proto.workspace = true
 opngw-proxy = { workspace = true, features = ["test-util"] }
 opngw-storage.workspace = true

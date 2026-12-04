@@ -171,6 +171,8 @@ a live deployment that has queues:
    migration 0094: queue, time, messages, acked, retried, dead, status, duration, error ≤ 4 KiB;
    the 100 newest per queue).
 
+- **Busy queues:** a delivery task keeps leasing and delivering while batches are due (for up
+  to 5 minutes), so a busy queue is not paced by the 2 s pass; the next pass starts a new task.
 - **At least once.** A message is deleted only after its consumer acknowledged it. A control
   plane that stops during a call leaves the lease to run out; the message is delivered again and
   the interrupted attempt counts.

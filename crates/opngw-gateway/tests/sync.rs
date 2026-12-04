@@ -103,6 +103,16 @@ async fn control_inner(
     rollout: Option<sync::RolloutPolicy>,
     github_api: &str,
 ) -> Control {
+    control_full(dir, rollout, github_api, None).await
+}
+
+/// Control plane with bindings (ADR-0083): `bindings` says where the data services are.
+async fn control_full(
+    dir: &Path,
+    rollout: Option<sync::RolloutPolicy>,
+    github_api: &str,
+    bindings: Option<opngw_control::config::BindingsConfig>,
+) -> Control {
     let store = Arc::new(SqliteStore::open("sqlite::memory:").await.unwrap());
     let admin = User {
         id: Uuid::now_v7(),
@@ -192,7 +202,7 @@ async fn control_inner(
             )]),
             postgres_domain: None,
             postgres_port: 5432,
-            bindings: None,
+            bindings,
             github_api: github_api.into(),
             github_web: github_api.into(),
         }),
@@ -10668,4 +10678,309 @@ async fn workflows_run_on_demand_through_the_runner() {
     .await;
     assert_eq!(status, StatusCode::OK, "{runs}");
     assert_eq!(runs["total"], 0);
+}
+
+/// ADR-0090: queues deliver batches to their consumer through the runner's invocations, with
+/// acknowledgements, retries and a dead-letter queue; KV namespaces and queues are browsed and
+/// changed through the API. A real database engine serves the queue and KV databases.
+#[tokio::test]
+#[allow(clippy::too_many_lines)] // one scenario
+async fn queues_deliver_batches_to_consumers_through_the_runner() {
+    use opngw_control::store::AppDatabase;
+    use opngw_proto::runner::{InvocationAnswer, InvocationsRequest};
+
+    let dir = temp_dir("queues");
+    // The database node: a real engine; its databases are synced by hand below.
+    let engine =
+        opngw_database::Databases::open(&dir.join("databases"), opngw_database::Limits::default())
+            .await
+            .unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let database = listener.local_addr().unwrap();
+    let served = engine.clone();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, opngw_database::router(served)).await;
+    });
+    let control = control_full(
+        &dir,
+        None,
+        "http://127.0.0.1:9",
+        Some(opngw_control::config::BindingsConfig {
+            address: "127.0.0.1:9".into(),
+            storage: "127.0.0.1:9".into(),
+            database: database.to_string(),
+        }),
+    )
+    .await;
+    let (app, session) = (&control.app, control.session.as_str());
+    let (_stop, stop_rx) = watch::channel(false);
+    tokio::spawn(opngw_control::hosting::run(
+        Arc::clone(&control.state),
+        stop_rx,
+    ));
+    let mut runner = FakeRunner::join(&dir, &control).await;
+    let mut calls = runner
+        .client
+        .invocations(bearer(InvocationsRequest {}, &runner.token))
+        .await
+        .unwrap()
+        .into_inner();
+
+    let base = format!("/api/tenants/{}/applications", control.tenant);
+    let manifest = format!(
+        "version: 1\nname: shop\ncomponents:\n  worker:\n    kind: api\n    image: ghcr.io/acme/worker@sha256:{}\n    port: 8080\n    triggers:\n      queues:\n        - {{ queue: jobs, batch_size: 2, max_wait: 3s, retries: 1, dead_letter: dlq }}\nresources:\n  jobs: {{ kind: queue }}\n  dlq: {{ kind: queue }}\n  config: {{ kind: kv }}\n",
+        "d".repeat(64)
+    );
+    let (status, created) = call(
+        app,
+        session,
+        "POST",
+        &format!("{base}?api-version=1"),
+        Some(json!({ "manifest": manifest })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let id = created["id"].as_str().unwrap().to_owned();
+    let application: Uuid = id.parse().unwrap();
+    let (status, first) = call(
+        app,
+        session,
+        "POST",
+        &format!("{base}/{id}/deployments?api-version=1"),
+        Some(json!({ "environment": "production" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{first}");
+    let services = runner.next().await;
+    assert_eq!(services.len(), 1);
+    assert!(services[0].secrets.contains_key("OPNGW_INVOCATION_TOKEN"));
+    let bindings: Value = serde_json::from_str(&services[0].env["OPNGW_BINDINGS"]).unwrap();
+    assert_eq!(
+        bindings,
+        json!({ "config": { "kind": "kv" }, "dlq": { "kind": "queue" }, "jobs": { "kind": "queue" } })
+    );
+    runner.report(&services, "running").await;
+    deployment_status(
+        &control,
+        &format!(
+            "{base}/{id}/deployments/{}?api-version=1",
+            first["id"].as_str().unwrap()
+        ),
+        "succeeded",
+    )
+    .await;
+
+    // The database node learns the databases with the control plane's editor token.
+    let vault = control.state.vault.clone().unwrap();
+    let mut specs = Vec::new();
+    for link in ["opngw-queues", "opngw-kv-config"] {
+        let linked: AppDatabase = control
+            .state
+            .databases
+            .app_database(application, "production", link)
+            .await
+            .unwrap()
+            .unwrap();
+        let token = opngw_control::storage::editor_token(
+            control.state.storage.as_ref(),
+            &vault,
+            linked.database_id,
+        )
+        .await
+        .unwrap();
+        specs.push(opngw_database::DatabaseSpec {
+            id: linked.database_id,
+            tenant: control.tenant,
+            token_hashes: vec![opngw_database::token_hash(&token)],
+            max_bytes: 16 << 20,
+            restore: None,
+        });
+    }
+    engine.sync(specs).await;
+
+    // Three messages: a full batch of two at once (max_wait is 3 s), then the rest.
+    let queue = format!("{base}/{id}/environments/production/queues");
+    for body in [json!({ "n": 1 }), json!({ "n": 2 }), json!({ "n": 3 })] {
+        let (status, sent) = call(
+            app,
+            session,
+            "POST",
+            &format!("{queue}/jobs/messages?api-version=1"),
+            Some(json!({ "body": body })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{sent}");
+    }
+    let mut next_call = async || {
+        let invocation = tokio::time::timeout(Duration::from_secs(20), calls.message())
+            .await
+            .expect("a batch in time")
+            .unwrap()
+            .unwrap();
+        assert_eq!(invocation.path, "/.opngw/v1/queue");
+        assert_eq!(invocation.workload, services[0].id);
+        let body: Value = serde_json::from_slice(&invocation.body).unwrap();
+        (invocation.id, body)
+    };
+    let mut answer = async |id: String, status: u32, reply: Value| {
+        runner
+            .client
+            .invocation_result(bearer(
+                InvocationAnswer {
+                    id,
+                    status,
+                    body: reply.to_string().into_bytes(),
+                    error: String::new(),
+                    duration_ms: 1.0,
+                },
+                &runner.token,
+            ))
+            .await
+            .unwrap();
+    };
+    let ns = |body: &Value| -> Vec<i64> {
+        body["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["body"]["n"].as_i64().unwrap())
+            .collect()
+    };
+    let (call_id, batch) = next_call().await;
+    assert_eq!(batch["queue"], "jobs");
+    assert_eq!(ns(&batch), [1, 2]);
+    assert_eq!(batch["messages"][0]["attempts"], 1);
+    assert_eq!(batch["messages"][0]["content_type"], "json");
+    // 1 is acknowledged (by not being retried), 2 is retried at once.
+    let retried = batch["messages"][1]["id"].clone();
+    answer(
+        call_id,
+        200,
+        json!({ "ack": [], "retry": [{ "id": retried, "delay_seconds": 0 }] }),
+    )
+    .await;
+    // Then 3 and the retried 2; the consumer fails: both are retried, 2 has no attempt left.
+    let (call_id, batch) = next_call().await;
+    let mut seen = ns(&batch);
+    seen.sort_unstable();
+    assert_eq!(seen, [2, 3], "{batch}");
+    answer(call_id, 500, json!({ "error": "down" })).await;
+    let (call_id, batch) = next_call().await;
+    assert_eq!(ns(&batch), [3], "{batch}");
+    assert_eq!(batch["messages"][0]["attempts"], 2);
+    answer(call_id, 200, json!({})).await;
+
+    // 2 is in the dead-letter queue; jobs is empty; the deliveries are recorded.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let (status, list) =
+            call(app, session, "GET", &format!("{queue}?api-version=1"), None).await;
+        assert_eq!(status, StatusCode::OK, "{list}");
+        let of = |name: &str| {
+            list["queues"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|q| q["name"] == name)
+                .cloned()
+                .unwrap()
+        };
+        if of("jobs")["total"] == 0 && of("dlq")["total"] == 1 {
+            assert_eq!(of("jobs")["consumer"]["component"], "worker");
+            assert_eq!(of("jobs")["dead_lettered"], 1);
+            assert_eq!(of("jobs")["failed_deliveries"], 1);
+            assert_eq!(of("dlq")["consumer"], Value::Null);
+            break;
+        }
+        assert!(Instant::now() < deadline, "{list}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let (_, dead) = call(
+        app,
+        session,
+        "GET",
+        &format!("{queue}/dlq/messages?api-version=1"),
+        None,
+    )
+    .await;
+    assert_eq!(dead["messages"][0]["body"]["n"], 2, "{dead}");
+    assert_eq!(dead["messages"][0]["attempts"], 0);
+    let (_, deliveries) = call(
+        app,
+        session,
+        "GET",
+        &format!("{queue}/jobs/deliveries?api-version=1"),
+        None,
+    )
+    .await;
+    let deliveries = deliveries["deliveries"].as_array().unwrap().clone();
+    assert_eq!(deliveries.len(), 3, "{deliveries:?}");
+    assert_eq!(deliveries[1]["http_status"], 500);
+    assert_eq!(deliveries[1]["retried"], 2);
+    assert_eq!(deliveries[1]["dead_lettered"], 1);
+    assert_eq!(deliveries[2]["acked"], 1);
+    assert_eq!(deliveries[2]["retried"], 1);
+    let (status, purged) = call(
+        app,
+        session,
+        "POST",
+        &format!("{queue}/dlq/purge?api-version=1"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{purged}");
+    assert_eq!(purged["deleted"], 1);
+
+    // KV through the API: put, read, list by prefix, delete.
+    let kv = format!("{base}/{id}/environments/production/kv");
+    let (_, namespaces) = call(app, session, "GET", &format!("{kv}?api-version=1"), None).await;
+    assert_eq!(namespaces["namespaces"][0]["name"], "config");
+    let (status, _) = call(
+        app,
+        session,
+        "PUT",
+        &format!("{kv}/config/values/flags/beta?api-version=1"),
+        Some(json!({ "text": "on", "metadata": { "by": "ann" }, "expiration_ttl": 3600 })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, value) = call(
+        app,
+        session,
+        "GET",
+        &format!("{kv}/config/values/flags/beta?api-version=1"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert_eq!(value["text"], "on");
+    assert_eq!(value["metadata"]["by"], "ann");
+    let (_, keys) = call(
+        app,
+        session,
+        "GET",
+        &format!("{kv}/config/keys?prefix=flags/&api-version=1"),
+        None,
+    )
+    .await;
+    assert_eq!(keys["keys"][0]["name"], "flags/beta", "{keys}");
+    assert_eq!(keys["list_complete"], true);
+    let (status, _) = call(
+        app,
+        session,
+        "DELETE",
+        &format!("{kv}/config/values/flags/beta?api-version=1"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, _) = call(
+        app,
+        session,
+        "GET",
+        &format!("{kv}/config/values/flags/beta?api-version=1"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
 }

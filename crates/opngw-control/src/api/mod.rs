@@ -8,6 +8,7 @@ mod apps;
 mod environments;
 mod github;
 mod hosting;
+mod queues;
 mod workflows;
 pub(crate) use config::republish;
 pub(crate) use hosting::redeploy_environment;
@@ -527,6 +528,8 @@ async fn require_api_version(request: Request, next: Next) -> Response {
         environments::logs_stream, environments::deployment_events, environments::metrics,
         workflows::create, workflows::instances, workflows::instance, workflows::event,
         workflows::terminate, workflows::triggers,
+        queues::namespaces, queues::keys, queues::value, queues::put_value, queues::delete_value,
+        queues::queues, queues::deliveries, queues::messages, queues::send, queues::purge,
         hosting::logs, hosting::scale, hosting::managed_routes, hosting::set_sign_in, github::app, github::manifest, github::conversion, github::delete_app,
         github::connection, github::repositories, github::organization,
         github::bind_organization, github::unbind_organization, github::personal,
@@ -1147,6 +1150,7 @@ pub fn router(state: AppStateRef) -> Router {
         .merge(applications::routes())
         .merge(hosting::routes())
         .merge(workflows::routes())
+        .merge(queues::routes())
         .merge(environments::routes())
         .merge(postgres::routes())
         .merge(storage::routes())

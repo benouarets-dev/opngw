@@ -32,12 +32,12 @@
 | [M21 – Usage & billing](#m21--usage--billing) | ⚪ not started (0/7) |
 | [M22 – Managed DNS & Email Sending](#m22--managed-dns--email-sending) | ⚪ not started (0/13) |
 | [M23 – Bindings & runtime](#m23--bindings--runtime) | 🟡 in progress (8/12) |
-| [M24 – KV & Queues](#m24--kv--queues) | ⚪ not started (0/3) |
+| [M24 – KV & Queues](#m24--kv--queues) | 🟡 in progress (2/4) |
 | [M25 – Durable Objects & Workflows](#m25--durable-objects--workflows) | ⚪ not started (0/3) |
 | [M26 – Email Routing](#m26--email-routing) | ⚪ not started (0/6) |
 | [M27 – Realtime & TURN](#m27--realtime--turn) | ⚪ not started (0/4) |
 | [M28 – Browser Run](#m28--browser-run) | ⚪ not started (0/3) |
-| [M29 – Global network](#m29--global-network) | ⚪ not started (0/7) |
+| [M29 – Global network](#m29--global-network) | ⚪ not started (0/8) |
 | [M30 – More platform products](#m30--more-platform-products) | ⚪ not started (0/3) |
 | [M31 – Database platform (Supabase-style)](#m31--database-platform-supabase-style) | ⚪ not started (0/11) |
 | [Later](#later) | ⚪ not started (0/2) |
@@ -814,10 +814,15 @@ through bindings, a common SDK and more load per node.
 
 ## M24 – KV & Queues
 
-- [ ] KV namespaces (`kind: kv`): writes on the region's database node, cached reads on runners
-  and edges, changes over the sync stream, TTLs, list by prefix, console browser
-- [ ] Queues (`kind: queue`): durable, at-least-once, batches, retries with backoff, dead-letter
-  queues, consumers as components or on-demand isolates, console with depth and failures
+- [x] KV namespaces (`kind: kv`): one SQLite database per namespace on the database node,
+  strongly consistent reads, `cacheTtl` cached on the runner's bindings proxy, TTLs, metadata,
+  list by prefix with cursors, a management API to browse and change values (ADR-0090; cached
+  reads on edges over the sync stream come with the global network, M29)
+- [x] Queues (`kind: queue`): durable on the database node, at-least-once, batches with
+  `max_wait`, retries with delays, dead-letter queues, concurrency, consumers as components or
+  isolates called on demand through the runner's invocations, pull consumers, an API with depth,
+  deliveries and failures (ADR-0090)
+- [ ] Console pages: KV browser, queues with depth, deliveries and failures (the API is there)
 - [ ] **Outcome:** configuration, sessions and background jobs without running an extra service
 
 ## M25 – Durable Objects & Workflows
@@ -877,6 +882,8 @@ domain onboarding and verification).
 - [ ] Placement near users or data (like Smart Placement), on top of data regions (ADR-0042)
 - [ ] A new PoP is a VM with `install.sh --role edge` and a setup key; the control plane adds it
   to anycast, DNS and steering
+- [ ] KV reads on the edge: a cache per PoP filled over the sync stream, eventually consistent
+  with `cacheTtl` as the bound, like Workers KV (ADR-0090)
 - [ ] **Outcome:** a network of PoPs that grows by adding nodes, like Cloudflare's (needs: several
   PoP locations)
 

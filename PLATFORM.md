@@ -225,8 +225,8 @@ network carries it the same way. Milestones are in [ROADMAP.md](ROADMAP.md) (M23
 | D1 | SQLite databases | `kind: sqlite`, `env.cache.prepare()` | ADR-0064–0067 | done, M23 (editor, bindings) |
 | R2 | Buckets | `kind: bucket`, `env.files.get/put()` | ADR-0060–0063 | done, M23 (bindings) |
 | Hyperdrive | Pooling in the bindings proxy, managed and external PostgreSQL | `kind: postgres`, `env.db.connectionString` | ADR-0068–0070, 0073, 0083 | M23 |
-| **KV** | Key-value namespaces: writes go to the region's database node, reads come from a cache on every runner and edge, and changes spread over the sync stream (eventually consistent, like Workers KV). | `kind: kv`, `env.config.get/put/list()` | Database nodes, sync API (ADR-0010) | M24 |
-| **Queues** | Durable queues on database nodes, at-least-once, batches, retries with backoff, dead-letter queues; consumers are components or isolates started on demand. | `kind: queue`, `env.jobs.send()`, `queue()` handler | Database nodes, scale to zero | M24 |
+| **KV** | Key-value namespaces, one SQLite database each on a database node: reads go to it (strongly consistent in a region), `cacheTtl` caches values on the runner; edges in other locations cache over the sync stream later (M29, eventually consistent like Workers KV). | `kind: kv`, `env.config.get/put/list()` | Database nodes, the bindings proxy (ADR-0090) | M24 |
+| **Queues** | Durable queues on database nodes, at-least-once, batches, retries with delays, dead-letter queues, pull consumers; consumers are components or isolates called on demand through the runner. | `kind: queue`, `env.jobs.send()`, `queue()` handler | Database nodes, invocations (ADR-0087, ADR-0090) | M24 |
 | **Durable Objects** | Single-instance actors per id with their own SQLite storage. One placement per object; the gateway routes by object id; WebSockets with hibernation; alarms. workerd runs them natively. | `kind: durable_object`, `env.rooms.get(id)` | Isolate runtime, SQLite, placement on runners | M25 |
 | **Workflows** | Durable multi-step runs (`step.do`, `step.sleep`, `waitForEvent`), with their state in Durable Objects or the control plane. | `kind: workflow`, `env.checkout.create()` | Durable Objects, Queues | M25 |
 | **Email Service** | Both halves of Cloudflare's Email Service. **Email Sending:** the M22 send API, SMTP submission and an `email` binding (allowed senders and destinations), DKIM/SPF/DMARC through one domain onboarding, a suppression list for bounces and complaints, delivery events, metrics and webhooks. **Email Routing:** inbound MX on the edge, custom addresses, catch-all and subaddressing, forward (verified destinations, SRS), drop or an `email()` handler (`forward`, `reply`, `setReject`), with an activity log. | `kind: email`, `env.mail.send()`, `email()` handler | M22, edge tier, DNS (M14) | M22, M26 |
@@ -302,7 +302,8 @@ Only the rows marked **new** are milestone M31.
    in `env`.
 7. Workflows and cron on demand; service bindings between applications (ADR-0087: control
    plane and agent done; SDK helpers and a run on a real Docker host open).
-8. KV and Queues (M24), Durable Objects and Workflows (M25).
+8. KV and Queues (M24, ADR-0090: platform, agent and SDKs done; console pages open), Durable
+   Objects and Workflows (M25).
 9. Email routing (M26, after M22's sending), Realtime with TURN and the SFU (M27), Browser Run (M28).
 10. Database branching and the other Supabase-style features (M31), branching first.
 11. The network: anycast PoPs, backbone, tunnels, Spectrum (M29); later products (M30).

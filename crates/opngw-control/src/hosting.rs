@@ -1502,6 +1502,9 @@ pub async fn run(state: Arc<AppState>, mut stop: watch::Receiver<bool>) {
         if let Err(error) = crate::workflows::tick(&state).await {
             tracing::error!(error, "workflow pass failed");
         }
+        if let Err(error) = crate::queues::tick(&state).await {
+            tracing::error!(error, "queue delivery pass failed");
+        }
         if let Err(error) = sync_routing(&state, &mut published).await {
             tracing::error!(error, "cannot update the application routing");
         }

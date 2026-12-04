@@ -2565,6 +2565,7 @@ dependencies = [
  "hyper-util",
  "opngw-control",
  "opngw-core",
+ "opngw-database",
  "opngw-identity",
  "opngw-pki",
  "opngw-proto",
