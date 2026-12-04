@@ -160,10 +160,11 @@ step_build() {
     mkdir -p matrix/ts/node_modules/@opngw/sdk
     cp -R sdk/js/sdk/dist sdk/js/sdk/package.json matrix/ts/node_modules/@opngw/sdk/
     rm -rf matrix/py/opngw && cp -R sdk/python/src/opngw matrix/py/opngw
-    (cd matrix/go && go mod edit -replace "github.com/benouarets-dev/opngw-sdk=$PWD/../../sdk" \
-      -replace "github.com/benouarets-dev/opngw-sdk/objects=$PWD/../../sdk/objects" \
+    sdk=$PWD/sdk
+    (cd matrix/go && go mod edit -replace "github.com/benouarets-dev/opngw-sdk=$sdk" \
+      -replace "github.com/benouarets-dev/opngw-sdk/objects=$sdk/objects" \
       && GOFLAGS=-mod=mod CGO_ENABLED=0 go build -trimpath -o matrix-go .)
-    (cd matrix/rs && sed -i "s#__SDK__#$PWD/../../sdk/rust#" Cargo.toml && cargo build -q --release)
+    (cd matrix/rs && sed -i "s#__SDK__#$sdk/rust#" Cargo.toml && cargo build -q --release)
     cp "$CARGO_TARGET_DIR/release/matrix-rs" matrix/rs/matrix-rs
     (cd matrix/edge && npm install --silent --no-audit --no-fund \
       && npx esbuild index.js --bundle --format=esm --platform=neutral --conditions=workerd,worker \
