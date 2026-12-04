@@ -41,7 +41,7 @@
 | [M30 – More platform products](#m30--more-platform-products) | ⚪ not started (0/3) |
 | [M31 – Database platform (Supabase-style)](#m31--database-platform-supabase-style) | 🟡 in progress (2/13) |
 | [M32 – Vulnerability scanning & SBOM monitoring (v0.2.1)](#m32--vulnerability-scanning--sbom-monitoring-v021) | ⚪ not started (0/9) |
-| [M33 – Consoles, design system & developer sites](#m33--consoles-design-system--developer-sites) | 🟡 in progress (6/11) |
+| [M33 – Consoles, design system & developer sites](#m33--consoles-design-system--developer-sites) | 🟡 in progress (7/11) |
 | [Later](#later) | ⚪ not started (0/2) |
 
 Legend: ⚪ not started · 🟡 in progress · 🟢 done. Counts are top-level items (outcome included);
@@ -1067,8 +1067,9 @@ UI, the documentation sites, the CLI and the demos (decided 2026-12-03/04).
 - [x] Demo applications (opngw-demo, MIT): shop, help desk, document management and chat, each
   with its own `opngw.yaml`, staff pages behind Zero Trust and a verified identity header; the
   Demos area on developers.opngw.com
-- [ ] Reserved domains: the installation's own domains (opngw.com) only for organizations a
+- [x] Reserved domains: the installation's own domains (opngw.com) only for organizations a
   platform admin marks as admin organization in the platform console (ADR-0113)
+  (opngw a2af710, platform 394422d)
 - [ ] GitHub Action `benouarets-dev/opngw-action`: deploys on push, previews on pull requests,
   GitHub OIDC instead of stored secrets (ADR-0113); workflows for every site under opngw.com
 - [ ] ui.opngw.com, developers.opngw.com, strata.opngw.com and the demos live on the opngw.com
