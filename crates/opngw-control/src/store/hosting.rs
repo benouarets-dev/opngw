@@ -287,6 +287,8 @@ pub trait HostingStore: Send + Sync + std::fmt::Debug {
     /// Hands out the queued builds of a runner (they become `running`). With `restart`, builds
     /// the runner had taken before are queued again first (it lost them when it restarted).
     async fn claim_builds(&self, node: Uuid, restart: bool) -> StoreResult<Vec<AppBuild>>;
+    /// A build of this runner that is running (it may send output; ADR-0102).
+    async fn running_build(&self, node: Uuid, id: Uuid) -> StoreResult<Option<AppBuild>>;
     /// Records the result of a running build of this runner; false if there is none.
     async fn finish_build(
         &self,
@@ -820,6 +822,19 @@ impl HostingStore for SqliteStore {
         .await?;
         tx.commit().await?;
         rows.into_iter().map(BuildRow::into_build).collect()
+    }
+
+    async fn running_build(&self, node: Uuid, id: Uuid) -> StoreResult<Option<AppBuild>> {
+        let row: Option<BuildRow> = sqlx::query_as(concat!(
+            "SELECT ",
+            build_columns!(),
+            " FROM application_builds WHERE id = ? AND node_id = ? AND status = 'running'"
+        ))
+        .bind(id.to_string())
+        .bind(node.to_string())
+        .fetch_optional(&self.pool)
+        .await?;
+        row.map(BuildRow::into_build).transpose()
     }
 
     async fn finish_build(

@@ -1211,14 +1211,33 @@ pub async fn logs_stream(
     Ok(sse)
 }
 
+/// Output of a running build, as streamed with the deployment (ADR-0102).
+#[derive(Debug, Serialize, ToSchema)]
+pub struct BuildOutputEvent {
+    pub build: Uuid,
+    pub component: String,
+    /// The text replaces what the client has for this build (the first event of a build, or
+    /// output in between was no longer kept); otherwise it is appended.
+    pub reset: bool,
+    pub text: String,
+    /// Output is missing: earlier output was dropped (only the last 64 KiB are kept) or a
+    /// runner skipped some.
+    pub truncated: bool,
+    /// No more live output follows (1 MiB per build); the end of the log comes with the build's
+    /// result.
+    pub capped: bool,
+}
+
 /// Follows a deployment as server-sent events: `event: deployment` with the deployment, its
 /// containers and its builds (status and the end of each build's output) whenever something
-/// changes, until it is finished (succeeded, failed or superseded) or 30 minutes passed.
+/// changes, and `event: build_output` ([`BuildOutputEvent`]) with the output of running builds
+/// as it arrives (from runners that send it), until the deployment is finished (succeeded,
+/// failed or superseded) or 30 minutes passed.
 #[utoipa::path(get,
     path = "/api/v1/tenants/{tenant}/applications/{id}/deployments/{deployment}/events",
     tag = "applications",
     params(("tenant" = Uuid, Path), ("id" = Uuid, Path), ("deployment" = Uuid, Path)),
-    responses((status = 200, content_type = "text/event-stream")))]
+    responses((status = 200, content_type = "text/event-stream", body = BuildOutputEvent)))]
 pub async fn deployment_events(
     State(state): State<AppStateRef>,
     authed: Authed,
@@ -1234,25 +1253,52 @@ pub async fn deployment_events(
     let (tx, sse) = stream_channel();
     tokio::spawn(async move {
         let started = tokio::time::Instant::now();
+        let mut output = state.runner_hub.build_output.subscribe();
+        // Offset of each build's output the client has.
+        let mut sent = std::collections::HashMap::new();
         let mut last = String::new();
+        let mut next_view = started;
         while started.elapsed() < STREAM_LIFETIME && !tx.is_closed() {
-            let Ok(Some(view)) = super::hosting::deployment_view(&state, id, deployment).await
-            else {
-                return;
-            };
-            let finished = matches!(view.status, "succeeded" | "failed" | "superseded");
-            let text = serde_json::to_string(&view).unwrap_or_default();
-            if text != last {
-                let event = Event::default().event("deployment").data(text.clone());
+            for (build, delta) in state.runner_hub.build_output.since(deployment, &sent) {
+                sent.insert(build, delta.end);
+                let event = BuildOutputEvent {
+                    build,
+                    component: delta.component,
+                    reset: delta.reset,
+                    text: delta.text,
+                    truncated: delta.truncated,
+                    capped: delta.capped,
+                };
+                let Ok(event) = Event::default().event("build_output").json_data(&event) else {
+                    continue;
+                };
                 if tx.send(Ok(event)).await.is_err() {
                     return;
                 }
-                last = text;
             }
-            if finished {
-                return;
+            if tokio::time::Instant::now() >= next_view {
+                let Ok(Some(view)) = super::hosting::deployment_view(&state, id, deployment).await
+                else {
+                    return;
+                };
+                let finished = matches!(view.status, "succeeded" | "failed" | "superseded");
+                let text = serde_json::to_string(&view).unwrap_or_default();
+                if text != last {
+                    let event = Event::default().event("deployment").data(text.clone());
+                    if tx.send(Ok(event)).await.is_err() {
+                        return;
+                    }
+                    last = text;
+                }
+                if finished {
+                    return;
+                }
+                next_view = tokio::time::Instant::now() + STREAM_POLL;
             }
-            tokio::time::sleep(STREAM_POLL).await;
+            tokio::select! {
+                result = output.changed() => if result.is_err() { return },
+                () = tokio::time::sleep_until(next_view) => {}
+            }
         }
     });
     Ok(sse)

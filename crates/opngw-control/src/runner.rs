@@ -9,12 +9,13 @@ use opngw_core::workload::Assignment;
 use opngw_proto::runner::runner_server::Runner;
 use opngw_proto::runner::{
     BackupTargetRequest, BackupTargetResponse, Binding, BindingEnvironment, BindingSet,
-    BindingsRequest, BuildJob, BuildReport, BuildReportResponse, BuildsRequest, Invocation,
-    InvocationAnswer, InvocationAnswerResponse, InvocationsRequest, LogAnswer, LogLine, LogQuery,
-    ObjectBackupDue, ObjectBackupsRequest, ObjectBackupsResponse, PostgresJob, PostgresJobReport,
-    PostgresJobReportResponse, PostgresJobsRequest, QueriesRequest, Query, QueryAnswer,
-    QueryAnswerResponse, QueueSentRequest, QueueSentResponse, RunnerReport, RunnerReportResponse,
-    SecretsRequest, SecretsResponse, SignedAssignment, WatchRequest,
+    BindingsRequest, BuildJob, BuildOutputChunk, BuildOutputResponse, BuildReport,
+    BuildReportResponse, BuildsRequest, Invocation, InvocationAnswer, InvocationAnswerResponse,
+    InvocationsRequest, LogAnswer, LogLine, LogQuery, ObjectBackupDue, ObjectBackupsRequest,
+    ObjectBackupsResponse, PostgresJob, PostgresJobReport, PostgresJobReportResponse,
+    PostgresJobsRequest, QueriesRequest, Query, QueryAnswer, QueryAnswerResponse, QueueSentRequest,
+    QueueSentResponse, RunnerReport, RunnerReportResponse, SecretsRequest, SecretsResponse,
+    SignedAssignment, WatchRequest,
 };
 use tokio::sync::{mpsc, watch};
 use tokio_stream::wrappers::ReceiverStream;
@@ -53,6 +54,8 @@ pub struct RunnerHub {
     kick: tokio::sync::Notify,
     /// Queue sends that the dispatcher looks at at once (ADR-0090).
     pub queues: crate::queues::Signals,
+    /// Output of running builds (ADR-0102).
+    pub build_output: crate::build_output::BuildOutputs,
 }
 
 impl Default for RunnerHub {
@@ -64,6 +67,7 @@ impl Default for RunnerHub {
             invocations: CallRouter::default(),
             kick: tokio::sync::Notify::new(),
             queues: crate::queues::Signals::default(),
+            build_output: crate::build_output::BuildOutputs::default(),
         }
     }
 }
@@ -1379,8 +1383,47 @@ impl Runner for RunnerService {
                 "no running build with this id on this runner",
             ));
         }
+        self.hub.build_output.finish(id);
         tracing::info!(node = %node.name, build = %id, ok = digest.is_some(), "build finished");
         Ok(Response::new(BuildReportResponse {}))
+    }
+
+    async fn build_output(
+        &self,
+        request: Request<BuildOutputChunk>,
+    ) -> Result<Response<BuildOutputResponse>, Status> {
+        let node = self.authenticate(&request).await?;
+        let chunk = request.into_inner();
+        let id: Uuid = chunk
+            .id
+            .parse()
+            .map_err(|_| Status::invalid_argument("invalid build id"))?;
+        let outputs = &self.hub.build_output;
+        if !outputs.known(id) {
+            let (hosting, _) = self
+                .secrets
+                .as_ref()
+                .ok_or_else(|| Status::failed_precondition("builds are not configured"))?;
+            let build = hosting.running_build(node.id, id).await.map_err(|err| {
+                tracing::error!(error = %err, "cannot read a build");
+                Status::internal("internal error")
+            })?;
+            let Some(build) = build else {
+                return Ok(Response::new(BuildOutputResponse { stop: true }));
+            };
+            outputs.start(id, node.id, build.deployment_id, build.component);
+        }
+        let more = outputs.push(
+            id,
+            node.id,
+            &crate::build_output::Chunk {
+                seq: chunk.seq,
+                text: chunk.text,
+                truncated: chunk.truncated,
+                last: chunk.last,
+            },
+        );
+        Ok(Response::new(BuildOutputResponse { stop: !more }))
     }
 
     async fn watch(

@@ -586,7 +586,9 @@ DNS) and, for Kubernetes, M16.
 - [ ] Build and runtime logs and metrics streamed to the console
   - [x] Live runtime logs (SSE), deployment progress with build results, health per component
     and cold starts in the console (ADR-0102)
-  - [ ] Build output while the build runs (agent), request metrics per application
+  - [ ] Build output while the build runs: control plane and console stream it (ADR-0102
+    addendum); the agent sends it from 0.1.6
+  - [ ] Request metrics per application
 - [ ] Console: "Applications" (connect repository, builds, environments, logs, secrets, rollback)
   - [x] Deployments with status and containers, deploy with image digests, rollback, secrets
   - [x] Repository connection (import, token), builds with status and log tail

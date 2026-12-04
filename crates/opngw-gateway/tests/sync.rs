@@ -4668,6 +4668,235 @@ async fn applications_build_from_their_repository() {
     );
 }
 
+/// Server-sent events of a response body, read as they arrive.
+struct Events {
+    body: Body,
+    buffer: String,
+}
+
+impl Events {
+    async fn open(control: &Control, path: &str) -> Self {
+        let request = Request::builder()
+            .uri(path)
+            .header("cookie", format!("{SESSION_COOKIE}={}", control.session))
+            .header("origin", ORIGIN)
+            .body(Body::empty())
+            .unwrap();
+        let response = control.app.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        Self {
+            body: response.into_body(),
+            buffer: String::new(),
+        }
+    }
+
+    /// The next event of this kind (others are skipped), as JSON.
+    async fn next(&mut self, kind: &str) -> Value {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+        loop {
+            while let Some(end) = self.buffer.find("\n\n") {
+                let event: String = self.buffer.drain(..end + 2).collect();
+                let mut name = "message";
+                let mut data = String::new();
+                for line in event.lines() {
+                    if let Some(n) = line.strip_prefix("event: ") {
+                        name = n;
+                    } else if let Some(d) = line.strip_prefix("data: ") {
+                        data.push_str(d);
+                    }
+                }
+                if name == kind {
+                    return serde_json::from_str(&data).unwrap();
+                }
+            }
+            let frame = tokio::time::timeout_at(deadline, self.body.frame())
+                .await
+                .unwrap_or_else(|_| panic!("no {kind} event"))
+                .unwrap_or_else(|| panic!("the stream ended before a {kind} event"))
+                .unwrap();
+            if let Ok(data) = frame.into_data() {
+                self.buffer.push_str(&String::from_utf8_lossy(&data));
+            }
+        }
+    }
+}
+
+/// ADR-0102: a runner sends a build's output while it runs; the deployment events carry it,
+/// bounded, and the end of the log is stored from the result as before. A runner that sends no
+/// output (agents before live output) still gets its log stored.
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn builds_stream_their_output_while_they_run() {
+    let manifest = "version: 1\nname: shop\ncomponents:\n  api:\n    kind: api\n    build:\n      context: .\n      dockerfile: Dockerfile\n    port: 8080\n".to_owned();
+    let github = fake_github(manifest).await;
+    let dir = temp_dir("build-output");
+    let control = control_inner(&dir, None, &github).await;
+    let (app, session) = (&control.app, control.session.as_str());
+    let base = format!("/api/tenants/{}/applications", control.tenant);
+    let (_stop, stop_rx) = watch::channel(false);
+    tokio::spawn(opngw_control::hosting::run(
+        Arc::clone(&control.state),
+        stop_rx,
+    ));
+    let (_, created) = call(
+        app,
+        session,
+        "POST",
+        &format!("{base}/import?api-version=1"),
+        Some(json!({ "repository": "https://github.com/acme/shop", "branch": "main", "token": "ghs_test" })),
+    )
+    .await;
+    let id = created["id"].as_str().unwrap().to_owned();
+    let runner = FakeRunner::join(&dir, &control).await;
+    let mut client = runner.client.clone();
+    let mut builds = client
+        .builds(bearer(opngw_proto::runner::BuildsRequest {}, &runner.token))
+        .await
+        .unwrap()
+        .into_inner();
+    let deploy = || async {
+        let (status, started) = call(
+            app,
+            session,
+            "POST",
+            &format!("{base}/{id}/deployments?api-version=1"),
+            Some(json!({ "environment": "production" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{started}");
+        started["id"].as_str().unwrap().to_owned()
+    };
+    let deployment = deploy().await;
+    let job = tokio::time::timeout(Duration::from_secs(10), builds.message())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let mut events = Events::open(
+        &control,
+        &format!("{base}/{id}/deployments/{deployment}/events?api-version=1"),
+    )
+    .await;
+    assert_eq!(events.next("deployment").await["status"], "building");
+
+    let live = client.clone();
+    let send = |seq: u64, text: String| {
+        let mut client = live.clone();
+        let request = bearer(
+            opngw_proto::runner::BuildOutputChunk {
+                id: job.id.clone(),
+                seq,
+                text,
+                ..Default::default()
+            },
+            &runner.token,
+        );
+        async move { client.build_output(request).await.unwrap().into_inner() }
+    };
+    assert!(
+        !send(0, "#1 [internal] load build definition\n".into())
+            .await
+            .stop
+    );
+    let first = events.next("build_output").await;
+    assert_eq!(first["component"], "api");
+    assert_eq!(first["build"], job.id.as_str());
+    assert_eq!(first["reset"], true);
+    assert_eq!(first["text"], "#1 [internal] load build definition\n");
+    assert_eq!(first["truncated"], false);
+    assert!(!send(1, "#2 RUN go build\n".into()).await.stop);
+    let next = events.next("build_output").await;
+    assert_eq!(next["reset"], false, "appended: {next}");
+    assert_eq!(next["text"], "#2 RUN go build\n");
+
+    // A chunk over 16 KiB keeps its end and marks the output as incomplete.
+    let long = format!("{}#3 DONE\n", "x".repeat(20 * 1024));
+    assert!(!send(2, long).await.stop);
+    let cut = events.next("build_output").await;
+    assert_eq!(cut["truncated"], true);
+    let text = cut["text"].as_str().unwrap();
+    assert!(
+        text.len() <= 16 * 1024 && text.ends_with("#3 DONE\n"),
+        "{}",
+        text.len()
+    );
+
+    // Output of a build that isn't running on this runner is refused.
+    let unknown = client
+        .build_output(bearer(
+            opngw_proto::runner::BuildOutputChunk {
+                id: Uuid::now_v7().to_string(),
+                text: "x".into(),
+                ..Default::default()
+            },
+            &runner.token,
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(unknown.stop);
+
+    // The result stores the end of the log as before; later output is not taken.
+    client
+        .build_result(bearer(
+            opngw_proto::runner::BuildReport {
+                id: job.id.clone(),
+                digest: String::new(),
+                error: "the build failed (exit status: 1)".into(),
+                log: "#3 DONE\nERROR: exit 1".into(),
+            },
+            &runner.token,
+        ))
+        .await
+        .unwrap();
+    assert!(send(3, "late\n".into()).await.stop);
+    let failed = loop {
+        let view = events.next("deployment").await;
+        if view["status"] == "failed" {
+            break view;
+        }
+    };
+    assert_eq!(failed["builds"][0]["log"], "#3 DONE\nERROR: exit 1");
+
+    // An agent without live output: no build_output events, the log arrives with the result.
+    let deployment = deploy().await;
+    let job = tokio::time::timeout(Duration::from_secs(10), builds.message())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let mut events = Events::open(
+        &control,
+        &format!("{base}/{id}/deployments/{deployment}/events?api-version=1"),
+    )
+    .await;
+    assert_eq!(events.next("deployment").await["status"], "building");
+    client
+        .build_result(bearer(
+            opngw_proto::runner::BuildReport {
+                id: job.id,
+                digest: String::new(),
+                error: "the build failed".into(),
+                log: "only the end".into(),
+            },
+            &runner.token,
+        ))
+        .await
+        .unwrap();
+    let mut body = String::new();
+    while let Some(frame) = tokio::time::timeout(Duration::from_secs(15), events.body.frame())
+        .await
+        .unwrap()
+    {
+        if let Ok(data) = frame.unwrap().into_data() {
+            body.push_str(&String::from_utf8_lossy(&data));
+        }
+    }
+    body.insert_str(0, &events.buffer);
+    assert!(!body.contains("event: build_output"), "{body}");
+    assert!(body.contains(r#""log":"only the end""#), "{body}");
+}
+
 type SyncClient = opngw_proto::sync::sync_client::SyncClient<tonic::transport::Channel>;
 
 /// A raw sync API client (what a node does on the wire).

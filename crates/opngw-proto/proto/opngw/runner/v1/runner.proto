@@ -56,6 +56,11 @@ service Runner {
   // of the backups it took since; the answer lists the environments pinned to it whose backup is
   // due (by the control plane's schedule, or requested).
   rpc ObjectBackups(ObjectBackupsRequest) returns (ObjectBackupsResponse);
+  // Output of a build while it runs (ADR-0102 addendum): the runner sends what the build wrote
+  // since its previous call, in order, one call at a time. Optional: a control plane without it
+  // answers UNIMPLEMENTED and the runner stops sending; BuildResult still carries the end of the
+  // log. Any error or `stop` ends the live output of that build, never the build.
+  rpc BuildOutput(BuildOutputChunk) returns (BuildOutputResponse);
 }
 
 message ObjectBackupsRequest {
@@ -374,3 +379,25 @@ message Container {
 }
 
 message RunnerReportResponse {}
+
+// Part of a running build's output (ADR-0102 addendum).
+message BuildOutputChunk {
+  // Id of the build (BuildJob.id), running on this runner.
+  string id = 1;
+  // 0 for the first chunk of a build, then one more per chunk. A repeated number is ignored; a
+  // skipped one marks the output as incomplete.
+  uint64 seq = 2;
+  // UTF-8 text, whole lines where possible; at most 16 KiB (the control plane keeps the end of a
+  // longer one and marks the output as incomplete).
+  string text = 3;
+  // Output before this chunk's text was dropped by the runner (its buffer was full).
+  bool truncated = 4;
+  // The runner sends no more output for this build (it reached its limit of 1 MiB per build);
+  // the end of the log follows with BuildResult.
+  bool last = 5;
+}
+
+message BuildOutputResponse {
+  // The control plane takes no more output for this build (unknown, finished or over its limit).
+  bool stop = 1;
+}
