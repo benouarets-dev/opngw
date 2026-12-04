@@ -1194,13 +1194,13 @@ def matrix_manifest():
     port: 8080
     health: {{ path: /healthz, interval: 10s, timeout: 2s }}
     routes:
-      - {{ host: {comp}.matrix.{DOMAIN}, access: {{ public: true }} }}""")
+      - {{ host: {comp}.matrix.{DOMAIN}, access: {{ public: true }}, websocket: true }}""")
     components.append(f"""  edge:
     kind: isolate
     image: {images["edge"]}
     isolate: {{ main: index.js, compatibility_date: 2026-11-01 }}
     routes:
-      - {{ host: edge.matrix.{DOMAIN}, access: {{ public: true }} }}""")
+      - {{ host: edge.matrix.{DOMAIN}, access: {{ public: true }}, websocket: true }}""")
     return f"""version: 1
 name: matrix
 resources:
@@ -1284,9 +1284,15 @@ def ws_recv(tls):
 
 def matrix_deploy(state):
     tenant = state["tenant"]
-    created = tenant_api(state, "POST", f"/tenants/{tenant}/applications?api-version=1",
-                         {"manifest": matrix_manifest()})
-    app = created["id"]
+    app = state.get("apps", {}).get("matrix")
+    if app:
+        # Run again on a kept installation: the new manifest, a new deployment.
+        tenant_api(state, "PUT", f"/tenants/{tenant}/applications/{app}?api-version=1",
+                   {"manifest": matrix_manifest()})
+    else:
+        created = tenant_api(state, "POST", f"/tenants/{tenant}/applications?api-version=1",
+                             {"manifest": matrix_manifest()})
+        app = created["id"]
     d = tenant_api(state, "POST", f"/tenants/{tenant}/applications/{app}/deployments?api-version=1",
                    {"environment": "production"})
     done = wait_deployment(state, app, d["id"])

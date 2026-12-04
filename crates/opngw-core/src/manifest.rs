@@ -3447,10 +3447,27 @@ impl Check {
         at: &Location,
     ) {
         let mut classes: BTreeMap<(&str, &str), &str> = BTreeMap::new();
+        // A class name is a namespace's storage key (`<application>-<environment>-<class>`), so
+        // two components may not define classes of one name (ADR-0121).
+        let mut keys: BTreeMap<&str, &str> = BTreeMap::new();
         for (name, spec) in resources {
             let Some(object) = &spec.durable_object else {
                 continue;
             };
+            if let Some(other) = keys.insert(object.class_name.as_str(), object.component.as_str())
+                && other != object.component
+            {
+                self.at(
+                    at,
+                    format!("resources.{name}.class_name"),
+                    format!(
+                        "{other} defines a class {} as well; class names are the namespaces' \
+                         storage keys and unique in a manifest",
+                        object.class_name
+                    ),
+                );
+                continue;
+            }
             if !components
                 .iter()
                 .any(|c| c.name == object.component && object_runtime(c).is_some())

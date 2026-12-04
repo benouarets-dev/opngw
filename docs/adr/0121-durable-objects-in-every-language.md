@@ -142,13 +142,14 @@ an application skip work a class host does not need).
   `objects`). Each implements the same storage format (§5) and the same object protocol (§4),
   checked by shared contract tests.
 
-**Lifecycle (runner):** the class host follows the environment: it runs while the environment
-is awake, starts with it, and its generations **never overlap**: on a new fingerprint the old one
-is stopped (`SIGTERM`, at most 10 s, then killed) before the new one starts (ADR-0091 §1). While
-the environment sleeps it stays up for the runner's host idle time and is kept, or started 5 s
-early, for an alarm due within that time (the runner reads `metadata.sqlite` as it does for
-workerd's hosts). Restores of ADR-0092 stop every object host of the environment first, both
-kinds.
+**Lifecycle (runner):** the class host runs while its component's workload is assigned to the
+runner (also while the environment sleeps, so alarms fire and held WebSockets reach their objects),
+and its generations **never overlap**: on a new fingerprint the old one is stopped (`SIGTERM`, at
+most 20 s, then killed) before the new one starts (ADR-0091 §1), and before workerd's object host
+of the environment starts, so a restore of ADR-0092 finds every host of the environment stopped;
+the first host that starts applies the restore, once. Stopping an idle class host while its
+environment sleeps (and starting it 5 s before an alarm, as for workerd's hosts) is left for later:
+it saves the component's memory, at the cost of a cold start of the language runtime.
 
 ### 3. Routing and the single-instance guarantee
 
@@ -415,7 +416,24 @@ The SDK's `parity.toml` drops the known gap `durable-objects-in-containers` and 
 Go, Python, Rust and TypeScript on Node, each defining a class (`Counter`) and calling the others'
 (by name, RPC and `fetch`), using key-value and SQL storage, an alarm, a hibernating WebSocket
 (evicted while connected, woken by the next message) and PostgreSQL from the isolate through the
-pool; a backup and a restore of an environment with a class host.
+pool; a backup and a restore of an environment with a class host. The classes are `GoCounter`,
+`PyCounter`, `RsCounter`, `TsCounter` and `JsCounter` (a class name is a namespace's storage key,
+so one manifest cannot define one name twice).
+
+**Verified on a real Docker host** (2026-12-04; opngw-dev, Docker 29, x86_64, 2 CPUs; agent
+0.1.6-dev at opngw-agent 1513ed9, opngw-sdk 7768437): the five object hosts of `matrix` reported
+`running` with their languages about 1.5 s after the class hosts started; all 25 caller → class
+cells answered RPC (1, 2), `whoami` and `fetch` (RPC through the gateway p50 5.5 ms); one object
+counted the calls of all five runtimes (1…5 in every namespace); class-to-class calls across
+languages (go → python → rust → typescript → javascript → go) returned 1; key-value and SQL
+storage agreed; an alarm 2 s ahead fired once in every runtime; WebSockets through the Go, Python
+and TypeScript class hosts and workerd answered before and after 15 s without events (the
+instance evicted, the socket held); the isolate queried PostgreSQL with the `postgres` driver over
+`env.db.connectionString` through the pool (42); a backup on request (105 files) was restored over
+a later write (`applied`, counters back at 3 and 1, first answer 40–48 s after the request). Found
+and fixed on the way: containers never got `OPNGW_INVOCATION_TOKEN`; routes need
+`websocket: true`; uvicorn needs `websockets`; Rust's `forward_upgrade` needed a port for
+`http://opngw-bindings` (opngw-sdk 11bea2f): the Rust WebSocket cell is the one not re-run since.
 
 ### 16. API for the console
 

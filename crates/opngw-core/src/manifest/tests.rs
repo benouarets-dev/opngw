@@ -2029,6 +2029,10 @@ fn durable_object_namespaces() {
             "already is the namespace of chat.Room",
         ),
         (
+            "  rooms: { kind: durable_object, class_name: Room, component: chat }\n  again: { kind: durable_object, class_name: Room, component: api }\n",
+            "defines a class Room as well",
+        ),
+        (
             "  rooms: { kind: kv, class_name: Room }\n",
             "only Durable Object namespaces",
         ),

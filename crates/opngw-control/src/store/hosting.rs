@@ -1316,7 +1316,7 @@ impl HostingStore for SqliteStore {
             "DELETE FROM application_previews WHERE application_id = ? AND environment = ?",
             // What else the environment had (ADR-0120 addendum): bindings, sleep state, demand,
             // cron runs, workflow instances (their steps, events and history cascade), Durable
-            // Object storage and backup records, queue deliveries, restore requests.
+            // Object storage, backup and host records, queue deliveries, restore requests.
             "DELETE FROM environment_bindings WHERE application_id = ? AND environment = ?",
             "DELETE FROM environment_scale WHERE application_id = ? AND environment = ?",
             "DELETE FROM component_demand WHERE application_id = ? AND environment = ?",
@@ -1324,6 +1324,8 @@ impl HostingStore for SqliteStore {
             "DELETE FROM workflow_instances WHERE application_id = ? AND environment = ?",
             "DELETE FROM object_storage WHERE application_id = ? AND environment = ?",
             "DELETE FROM object_backups WHERE application_id = ? AND environment = ?",
+            // Its object hosts as the runner last reported them (ADR-0121).
+            "DELETE FROM object_hosts WHERE application_id = ? AND environment = ?",
             "DELETE FROM queue_deliveries WHERE application_id = ? AND environment = ?",
             "DELETE FROM application_postgres_restores WHERE application_id = ? \
              AND environment = ?",
