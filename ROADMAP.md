@@ -824,7 +824,9 @@ through bindings, a common SDK and more load per node.
 - [x] Database editor for SQLite and PostgreSQL in the console (read-only by default, audited)
 - [x] `@opngw/sdk` for TypeScript (`env.<binding>`), in its own repository `opngw-sdk` with its
   own npm release
-- [ ] `@opngw/sdk` for Go, then Python, Rust, .NET and Java
+- [ ] `@opngw/sdk` for Go, then Python, Rust, .NET and Java (Go done; Python done: `opngw-sdk` on
+  PyPI from `python/` in opngw-sdk, sync and async API, `Invocations` for ASGI/WSGI, contract
+  tests against the bindings RPC test server; Rust, .NET and Java open)
 - [x] Strata, the opngw ORM (`@opngw/strata`): schema as code for SQLite and PostgreSQL, typed
   queries, generated SQL migrations for the release step (`strata generate`/`strata migrate`),
   tenant context for RLS; in its own repository `opngw-strata` with its own npm release
