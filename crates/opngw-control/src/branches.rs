@@ -754,7 +754,8 @@ async fn import(
         .ok_or("no PostgreSQL backup bucket is configured ([hosting] backup_endpoint)")?;
     let id = Uuid::new_v4();
     let target = format!("postgres/{}/imports/{id}", branch.workload_id);
-    let dir = std::env::temp_dir().join(format!("opngw-branch-{id}"));
+    // The control plane's writable directory (its root file system is read-only).
+    let dir = state.transfer_dir.join(format!("branch-{id}"));
     tokio::fs::create_dir_all(&dir)
         .await
         .map_err(|e| e.to_string())?;
