@@ -1075,6 +1075,19 @@ async fn builds(
     if let Some(reference) = reference {
         reference.clone_into(&mut source.branch);
     }
+    // Runners build a generated Dockerfile from agent 0.1.6 on (ADR-0101).
+    let generates = state
+        .config
+        .nodes()
+        .await
+        .ok()
+        .and_then(|nodes| nodes.into_iter().find(|n| n.id == node))
+        .is_some_and(|n| {
+            crate::hosting::version_at_least(
+                n.software_version.as_deref(),
+                crate::hosting::PRESET_RUNNER,
+            )
+        });
     let tenant = app.tenant_id.simple().to_string();
     let tag = deployment.simple().to_string();
     let now = crate::clock::now();
@@ -1093,6 +1106,15 @@ async fn builds(
             &tag[tag.len() - 12..]
         );
         match crate::hosting::build_spec(component, &source, image) {
+            Ok(spec) if !spec.dockerfile_text.is_empty() && !generates => problems.push(format!(
+                "components.{}: building preset {} needs a runner from agent {} on; update the \
+                 runner or add build.dockerfile",
+                component.name,
+                component
+                    .preset
+                    .map_or("", opngw_core::manifest::Preset::as_str),
+                crate::hosting::PRESET_RUNNER
+            )),
             Ok(spec) => builds.push(crate::store::AppBuild {
                 id: Uuid::now_v7(),
                 deployment_id: deployment,

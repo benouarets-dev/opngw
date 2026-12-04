@@ -171,6 +171,130 @@ impl Preset {
     }
 }
 
+/// Installs Node.js dependencies with the package manager whose lock file the context has.
+const NODE_INSTALL: &str = "RUN corepack enable \\\n    && if [ -f pnpm-lock.yaml ]; then pnpm install --frozen-lockfile; \\\n    elif [ -f yarn.lock ]; then yarn install --frozen-lockfile; \\\n    elif [ -f package-lock.json ]; then npm ci; \\\n    else npm install; fi\n";
+
+/// A `package.json` script run with the package manager of the lock file; absent scripts are
+/// skipped.
+fn node_script(script: &str) -> String {
+    format!(
+        "if node -e 'process.exit(require(\"./package.json\").scripts?.{script} ? 0 : 1)'; then \
+         if [ -f pnpm-lock.yaml ]; then pnpm run {script}; \
+         elif [ -f yarn.lock ]; then yarn run {script}; else npm run {script}; fi; fi"
+    )
+}
+
+/// `CMD` in exec form running `command` through `sh -c`.
+fn shell_cmd(command: &str) -> String {
+    format!("[\"sh\", \"-c\", {}]", serde_json::Value::from(command))
+}
+
+impl Preset {
+    /// The Dockerfile a build of this preset uses (ADR-0101): `build` replaces the build step,
+    /// `start` the start command. `None` for the workflow presets (not built as images).
+    #[must_use]
+    pub fn dockerfile(self, build: Option<&str>, start: Option<&str>) -> Option<String> {
+        let node = |port: u16, default_start: &str| {
+            let build = build.map_or_else(|| node_script("build"), str::to_owned);
+            format!(
+                "FROM node:22-alpine\nWORKDIR /app\nCOPY . .\n{NODE_INSTALL}RUN {build}\n\
+                 ENV NODE_ENV=production PORT={port} HOST=0.0.0.0 HOSTNAME=0.0.0.0\n\
+                 EXPOSE {port}\nCMD {}\n",
+                shell_cmd(start.unwrap_or(default_start))
+            )
+        };
+        Some(match self {
+            Self::Nextjs | Self::Vinext | Self::Hono | Self::Express => node(3000, "npm start"),
+            Self::Astro => node(4321, "node ./dist/server/entry.mjs"),
+            Self::Angular => node(4000, "node \"$(ls dist/*/server/server.mjs | head -n 1)\""),
+            Self::Static => {
+                let build = build.map_or_else(
+                    || format!("if [ -f package.json ]; then {}; fi", node_script("build")),
+                    str::to_owned,
+                );
+                format!(
+                    "FROM node:22-alpine AS build\nWORKDIR /app\nCOPY . .\n\
+                     RUN if [ -f package.json ]; then corepack enable \
+                     && (npm ci || npm install); fi\nRUN {build}\n\
+                     RUN mkdir /site && for d in dist build out public; do \
+                     if [ -d \"$d\" ]; then cp -r \"$d\"/. /site/ && exit 0; fi; done; \
+                     cp -r . /site/\n\
+                     FROM busybox:1.37\nCOPY --from=build /site /www\nEXPOSE 8080\nCMD {}\n",
+                    shell_cmd(start.unwrap_or("httpd -f -v -p 8080 -h /www"))
+                )
+            }
+            Self::Go => format!(
+                "FROM golang:1.25-alpine AS build\nWORKDIR /src\nCOPY . .\nRUN {}\n\
+                 FROM gcr.io/distroless/static-debian12:nonroot\nCOPY --from=build /out/ /app/\n\
+                 ENV PORT=8080\nEXPOSE 8080\nCMD {}\n",
+                build.unwrap_or("mkdir -p /out && CGO_ENABLED=0 go build -trimpath -o /out/server ."),
+                start.map_or_else(|| "[\"/app/server\"]".to_owned(), shell_cmd)
+            ),
+            Self::Fastapi => format!(
+                "FROM python:3.13-slim\nWORKDIR /app\nCOPY . .\nRUN {}\n\
+                 ENV PORT=8000 PYTHONUNBUFFERED=1\nEXPOSE 8000\nCMD {}\n",
+                build.unwrap_or(
+                    "if [ -f requirements.txt ]; then pip install --no-cache-dir -r requirements.txt; \
+                     elif [ -f pyproject.toml ]; then pip install --no-cache-dir .; fi \
+                     && pip install --no-cache-dir 'uvicorn[standard]'"
+                ),
+                shell_cmd(start.unwrap_or("uvicorn main:app --host 0.0.0.0 --port 8000"))
+            ),
+            Self::Python | Self::Typescript => return None,
+        })
+    }
+}
+
+/// Files [`detect_preset`] looks at, relative to the build context.
+pub const DETECT_FILES: [&str; 5] = [
+    "package.json",
+    "go.mod",
+    "requirements.txt",
+    "pyproject.toml",
+    "index.html",
+];
+
+/// The preset a repository directory most likely needs, from the contents of the
+/// [`DETECT_FILES`] it has (ADR-0101). Frameworks win over plain runtimes; `None` when nothing
+/// fits (a Dockerfile or image is needed then).
+#[must_use]
+pub fn detect_preset(files: &BTreeMap<String, String>) -> Option<Preset> {
+    if let Some(package) = files.get("package.json") {
+        let json: serde_json::Value = serde_json::from_str(package).unwrap_or_default();
+        let has = |name: &str| {
+            ["dependencies", "devDependencies"]
+                .iter()
+                .any(|section| json[section].get(name).is_some())
+        };
+        for (dependency, preset) in [
+            ("vinext", Preset::Vinext),
+            ("next", Preset::Nextjs),
+            ("astro", Preset::Astro),
+            ("@angular/core", Preset::Angular),
+            ("hono", Preset::Hono),
+            ("express", Preset::Express),
+        ] {
+            if has(dependency) {
+                return Some(preset);
+            }
+        }
+        if has("vite") || files.contains_key("index.html") {
+            return Some(Preset::Static);
+        }
+    }
+    if files.contains_key("go.mod") {
+        return Some(Preset::Go);
+    }
+    let python = ["requirements.txt", "pyproject.toml"]
+        .iter()
+        .filter_map(|f| files.get(*f))
+        .any(|text| text.to_ascii_lowercase().contains("fastapi"));
+    if python {
+        return Some(Preset::Fastapi);
+    }
+    files.contains_key("index.html").then_some(Preset::Static)
+}
+
 /// Protocol other components use to call a component by its internal name.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

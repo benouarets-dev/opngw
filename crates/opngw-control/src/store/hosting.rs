@@ -118,8 +118,11 @@ pub struct BuildSpec {
     pub reference: String,
     /// Context directory inside the repository.
     pub context: String,
-    /// Dockerfile relative to the context.
+    /// Dockerfile relative to the context; empty when `dockerfile_text` is used.
     pub dockerfile: String,
+    /// A generated Dockerfile (framework presets, ADR-0101).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub dockerfile_text: String,
     #[serde(default)]
     pub args: BTreeMap<String, String>,
     /// Name the image is pushed under (build registry).

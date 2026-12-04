@@ -34,6 +34,10 @@ pub(super) fn routes() -> Router<AppStateRef> {
             get(environments),
         )
         .route(
+            "/tenants/{tenant}/applications/detect",
+            axum::routing::post(detect),
+        )
+        .route(
             "/tenants/{tenant}/applications/{id}/previews/{number}",
             axum::routing::delete(delete_preview),
         )
@@ -848,9 +852,170 @@ pub async fn delete_preview(
     }
 }
 
+/// A repository directory to look at.
+#[derive(Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DetectInput {
+    /// HTTPS URL of a GitHub repository.
+    pub repository: String,
+    #[serde(default = "default_branch")]
+    pub branch: String,
+    /// Directory of the application inside the repository; empty for the root.
+    #[serde(default)]
+    pub path: String,
+    /// Read through this GitHub installation of the tenant (private repositories).
+    #[serde(default)]
+    pub installation_id: Option<i64>,
+    /// Or with this token (private repositories without an installation); never stored.
+    #[serde(default)]
+    pub token: Option<String>,
+}
+
+impl std::fmt::Debug for DetectInput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DetectInput")
+            .field("repository", &self.repository)
+            .field("branch", &self.branch)
+            .field("path", &self.path)
+            .field("installation_id", &self.installation_id)
+            .finish_non_exhaustive()
+    }
+}
+
+fn default_branch() -> String {
+    "main".into()
+}
+
+/// What a repository directory holds.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct DetectView {
+    /// The directory has an `opngw.yaml`; it takes precedence over any preset.
+    pub manifest: bool,
+    /// Suggested framework preset (`nextjs`, `astro`, `vinext`, `angular`, `static`, `go`,
+    /// `fastapi`, `hono`, `express`), if one fits.
+    pub preset: Option<String>,
+    /// `application` or `api`, from the preset.
+    pub kind: Option<String>,
+    /// Port of the generated image.
+    pub port: Option<u16>,
+    /// A starter `opngw.yaml` with the preset (none when the repository has a manifest).
+    pub starter: Option<String>,
+}
+
+/// An application name from a repository name: a DNS label.
+fn app_name(repository: &str) -> String {
+    let raw = repository
+        .trim_end_matches('/')
+        .trim_end_matches(".git")
+        .rsplit('/')
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let mut name: String = raw
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect::<String>()
+        .trim_matches('-')
+        .chars()
+        .take(63)
+        .collect();
+    if !name.starts_with(|c: char| c.is_ascii_lowercase()) {
+        name.insert_str(0, "app-");
+        name.truncate(63);
+    }
+    name.trim_end_matches('-').to_owned()
+}
+
+/// Suggests a framework preset for a GitHub repository directory (ADR-0101): a checked-in
+/// `opngw.yaml` wins; else `package.json`, `go.mod`, `requirements.txt`, `pyproject.toml` and
+/// `index.html` decide, and a starter manifest with the preset is returned.
+#[utoipa::path(post, path = "/api/v1/tenants/{tenant}/applications/detect",
+    tag = "applications", request_body = DetectInput, params(("tenant" = Uuid, Path)),
+    responses((status = 200, body = DetectView)))]
+pub async fn detect(
+    State(state): State<AppStateRef>,
+    authed: Authed,
+    Path(tenant): Path<Uuid>,
+    Json(input): Json<DetectInput>,
+) -> ApiResult<Json<DetectView>> {
+    let (_, scope) = tenant_scope(&state, &authed, tenant).await?;
+    authed.require(Permission::ConfigWrite, scope)?;
+    if let Some(id) = input.installation_id
+        && !state
+            .github
+            .tenant_github_installations(tenant, None)
+            .await?
+            .iter()
+            .any(|i| i.installation_id == id)
+    {
+        return Err(ApiError::forbidden());
+    }
+    let repository = crate::github::Repository::parse(&input.repository).ok_or_else(|| {
+        ApiError::bad_request("repository: a https://github.com/<owner>/<repo> URL")
+    })?;
+    let token = match input.installation_id {
+        Some(id) => Some(
+            super::github::installation_token(&state, id)
+                .await
+                .map_err(|e| ApiError::new(StatusCode::BAD_GATEWAY, "repository_unreachable", e))?,
+        ),
+        None => input.token.clone().filter(|t| !t.is_empty()),
+    };
+    let api = state
+        .hosting_config
+        .as_ref()
+        .map_or("https://api.github.com", |h| h.github_api.as_str());
+    let github = crate::github::GitHub::new(api);
+    let path = input.path.trim_matches('/');
+    let read = |file: &str| {
+        let file = join_path(path, file);
+        let (github, repository, branch, token) =
+            (&github, &repository, &input.branch, token.as_deref());
+        async move {
+            github
+                .file(repository, branch, &file, token)
+                .await
+                .map_err(|e| ApiError::new(StatusCode::BAD_GATEWAY, "repository_unreachable", e))
+        }
+    };
+    if read("opngw.yaml").await?.is_some() {
+        return Ok(Json(DetectView {
+            manifest: true,
+            preset: None,
+            kind: None,
+            port: None,
+            starter: None,
+        }));
+    }
+    let mut files = BTreeMap::new();
+    for file in opngw_core::manifest::DETECT_FILES {
+        if let Some(text) = read(file).await? {
+            files.insert(file.to_owned(), text);
+        }
+    }
+    let preset = opngw_core::manifest::detect_preset(&files);
+    let starter = preset
+        .map(|p| opngw_core::manifest::starter(&app_name(&input.repository), p.kind(), Some(p)))
+        .transpose()
+        .map_err(ApiError::bad_request)?;
+    Ok(Json(DetectView {
+        manifest: false,
+        preset: preset.map(|p| p.as_str().to_owned()),
+        kind: preset.map(|p| p.kind().as_str().to_owned()),
+        port: preset.and_then(opngw_core::manifest::Preset::port),
+        starter,
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn application_names_come_from_the_repository() {
+        assert_eq!(app_name("https://github.com/acme/My_Shop.git"), "my-shop");
+        assert_eq!(app_name("https://github.com/acme/42"), "app-42");
+    }
 
     #[test]
     fn pull_request_events_name_head_base_and_forks() {

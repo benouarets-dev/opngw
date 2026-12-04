@@ -1507,3 +1507,76 @@ fn previews_take_the_settings_of_the_pull_request_environment() {
         None
     );
 }
+
+#[test]
+fn presets_generate_their_dockerfile() {
+    for preset in [
+        Preset::Nextjs,
+        Preset::Astro,
+        Preset::Vinext,
+        Preset::Angular,
+        Preset::Static,
+        Preset::Go,
+        Preset::Fastapi,
+        Preset::Hono,
+        Preset::Express,
+    ] {
+        let text = preset.dockerfile(None, None).unwrap();
+        assert!(text.starts_with("FROM "), "{preset:?}");
+        let port = preset.port().unwrap();
+        assert!(
+            text.contains(&format!("EXPOSE {port}")),
+            "{preset:?}: {text}"
+        );
+        assert!(text.contains("\nCMD ["), "{preset:?}");
+    }
+    assert!(Preset::Python.dockerfile(None, None).is_none());
+    let custom = Preset::Nextjs
+        .dockerfile(Some("pnpm turbo build"), Some("node server.js"))
+        .unwrap();
+    assert!(custom.contains("RUN pnpm turbo build\n"));
+    assert!(custom.contains(r#"CMD ["sh", "-c", "node server.js"]"#));
+}
+
+#[test]
+fn repositories_suggest_a_preset() {
+    let files = |pairs: &[(&str, &str)]| {
+        pairs
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect::<BTreeMap<_, _>>()
+    };
+    let package = |deps: &str| format!("{{\"dependencies\": {{{deps}}}}}");
+    for (deps, preset) in [
+        ("\"next\": \"15\", \"react\": \"19\"", Preset::Nextjs),
+        ("\"vinext\": \"1\", \"next\": \"15\"", Preset::Vinext),
+        ("\"astro\": \"5\"", Preset::Astro),
+        ("\"@angular/core\": \"20\"", Preset::Angular),
+        ("\"hono\": \"4\"", Preset::Hono),
+        ("\"express\": \"5\"", Preset::Express),
+        ("\"vite\": \"7\"", Preset::Static),
+    ] {
+        assert_eq!(
+            detect_preset(&files(&[("package.json", &package(deps))])),
+            Some(preset),
+            "{deps}"
+        );
+    }
+    assert_eq!(
+        detect_preset(&files(&[("go.mod", "module x")])),
+        Some(Preset::Go)
+    );
+    assert_eq!(
+        detect_preset(&files(&[("requirements.txt", "FastAPI==0.115\n")])),
+        Some(Preset::Fastapi)
+    );
+    assert_eq!(
+        detect_preset(&files(&[("index.html", "<html>")])),
+        Some(Preset::Static)
+    );
+    assert_eq!(
+        detect_preset(&files(&[("requirements.txt", "flask")])),
+        None
+    );
+    assert_eq!(detect_preset(&BTreeMap::new()), None);
+}

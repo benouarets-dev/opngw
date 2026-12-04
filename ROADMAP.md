@@ -26,7 +26,7 @@
 | [M15 – Infrastructure providers & internal DNS](#m15--infrastructure-providers--internal-dns) | 🟡 in progress (4/14) |
 | [M16 – Kubernetes](#m16--kubernetes) | ⚪ not started (0/5) |
 | [M17 – User directory](#m17--user-directory) | 🟢 done (20/20) |
-| [M18 – Application hosting](#m18--application-hosting) | 🟡 in progress (10/24) |
+| [M18 – Application hosting](#m18--application-hosting) | 🟡 in progress (12/24) |
 | [M19 – Data services](#m19--data-services) | 🟡 in progress (7/12) |
 | [M20 – Enterprise SSO for applications](#m20--enterprise-sso-for-applications) | ⚪ not started (0/7) |
 | [M21 – Usage & billing](#m21--usage--billing) | ⚪ not started (0/7) |
@@ -480,7 +480,7 @@ DNS) and, for Kubernetes, M16.
   contexts, dependencies, routes, internal names, and environment-specific settings.
   (`opngw_core::manifest`, ADR-0052, offline `opngw app validate`,
   [guide](https://developers.opngw.com/developers/applications/manifest))
-- [ ] Application creation asks for **API**, **Application**, **Workflow**, or **Import from
+- [x] Application creation asks for **API**, **Application**, **Workflow**, or **Import from
   `opngw.yaml`**. Repository detection may suggest a preset, but a checked-in manifest takes
   precedence; a monorepo can mix all three component types in one application/deployment.
   - [x] Applications per tenant with stored, validated manifests (management API, audit log) and a
@@ -488,14 +488,15 @@ DNS) and, for Kubernetes, M16.
   - [x] Import from a GitHub repository (reads `opngw.yaml`, connects the source)
   - [x] One-click deployment from a link to a public repository or from a connected GitHub
     repository (`/deploy?repository=…`)
-  - [ ] Repository detection suggests a preset (needs the Git connection)
-- [ ] Framework presets: Next.js, Astro, vinext, Angular and static sites for frontends;
+  - [x] Repository detection suggests a preset (`POST …/applications/detect`, console import
+    without `opngw.yaml`, ADR-0101)
+- [x] Framework presets: Next.js, Astro, vinext, Angular and static sites for frontends;
   Go, Python/FastAPI, Hono and Express for APIs; Python and TypeScript for workflows. Preserve
   Dockerfile/image and custom build-command escape hatches so the model is framework-neutral.
   - [x] Presets in `opngw.yaml` and the starters (`opngw_core::manifest::Preset`), Dockerfile,
     image and build-command escape hatches
-  - [ ] Builds generate the preset's Dockerfile (deployments refuse presets today,
-    `hosting.rs`)
+  - [x] Builds generate the preset's Dockerfile (`Preset::dockerfile`, `BuildJob.dockerfile_text`;
+    runners from agent 0.1.6, ADR-0101)
 - [ ] Late M18 migration path for `wrangler.jsonc` (and `wrangler.json`): parse JSONC, preview
   a field-by-field mapping to `opngw.yaml`, then import name/entry point, static assets, build,
   routes, environments, non-secret variables, secret references, service bindings and schedules

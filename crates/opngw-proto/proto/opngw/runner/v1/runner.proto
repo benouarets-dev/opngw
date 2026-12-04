@@ -218,6 +218,9 @@ message BuildJob {
   string image = 7;
   // Token for a private repository; used as a BuildKit secret only.
   string git_token = 8;
+  // A generated Dockerfile (framework presets, ADR-0101); `dockerfile` is empty then. Runners
+  // from agent 0.1.6 on build with it.
+  string dockerfile_text = 9;
 }
 
 message BuildReport {

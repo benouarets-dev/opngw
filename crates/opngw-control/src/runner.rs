@@ -787,6 +787,7 @@ impl RunnerService {
             reference: build.spec.reference,
             context: build.spec.context,
             dockerfile: build.spec.dockerfile,
+            dockerfile_text: build.spec.dockerfile_text,
             args: build.spec.args.into_iter().collect(),
             image: build.spec.image,
             git_token,

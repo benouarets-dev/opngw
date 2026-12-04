@@ -530,6 +530,20 @@ fn plan(
     (images, unbuilt, problems)
 }
 
+/// The first agent release whose runner builds a generated Dockerfile (ADR-0101).
+pub const PRESET_RUNNER: &str = "0.1.6";
+
+/// Whether a software version (`0.1.6`, `v0.2.0-beta.1`) is at least `need`.
+#[must_use]
+pub fn version_at_least(version: Option<&str>, need: &str) -> bool {
+    let parse = |v: &str| -> Option<(u64, u64, u64)> {
+        let core = v.trim().trim_start_matches('v').split(['-', '+']).next()?;
+        let mut parts = core.split('.').map(|p| p.parse::<u64>().ok());
+        Some((parts.next()??, parts.next()??, parts.next()??))
+    };
+    matches!((version.and_then(parse), parse(need)), (Some(have), Some(need)) if have >= need)
+}
+
 /// A repository address as a Git source for `BuildKit`: an `https` address without `.git` would
 /// be fetched as a web page (GitHub's HTML) and read as the Dockerfile.
 fn git_url(repository: &str) -> String {
@@ -545,8 +559,8 @@ fn git_url(repository: &str) -> String {
 ///
 /// # Errors
 ///
-/// A component without a Dockerfile (presets are not built yet) or with a path outside the
-/// repository.
+/// A component with a ready image, or without a Dockerfile and a preset that builds an image.
+/// A preset's Dockerfile is generated (ADR-0101) and sent with the build.
 pub fn build_spec(
     component: &opngw_core::manifest::Component,
     source: &crate::store::AppSource,
@@ -555,11 +569,26 @@ pub fn build_spec(
     let opngw_core::manifest::Source::Build(build) = &component.source else {
         return Err(format!("components.{}: uses a ready image", component.name));
     };
-    let Some(dockerfile) = &build.dockerfile else {
-        return Err(format!(
-            "components.{}: presets cannot be built yet; add build.dockerfile",
-            component.name
-        ));
+    let (dockerfile, dockerfile_text) = match (&build.dockerfile, component.preset) {
+        (Some(dockerfile), _) => (dockerfile.clone(), String::new()),
+        (None, Some(preset)) => {
+            let text = preset
+                .dockerfile(build.command.as_deref(), component.start.as_deref())
+                .ok_or_else(|| {
+                    format!(
+                        "components.{}: preset {} is not built as an image",
+                        component.name,
+                        preset.as_str()
+                    )
+                })?;
+            (String::new(), text)
+        }
+        (None, None) => {
+            return Err(format!(
+                "components.{}: add build.dockerfile or a preset",
+                component.name
+            ));
+        }
     };
     let join = |base: &str, rel: &str| {
         let parts: Vec<&str> = base
@@ -573,7 +602,8 @@ pub fn build_spec(
         repository: git_url(&source.repository),
         reference: source.branch.clone(),
         context: join(&source.path, &build.context),
-        dockerfile: dockerfile.clone(),
+        dockerfile,
+        dockerfile_text,
         args: build.args.clone(),
         image,
     })
@@ -2094,6 +2124,34 @@ environments:
         );
         // The whole routing still passes the gateway's checks.
         opngw_core::config::validate_routing(&routing.pools, &mut routing.routes).unwrap();
+    }
+
+    #[test]
+    fn presets_build_with_a_generated_dockerfile() {
+        let manifest = opngw_core::manifest::parse(MANDUO).unwrap();
+        let web = manifest
+            .components
+            .iter()
+            .find(|c| c.name == "web")
+            .unwrap();
+        let source = crate::store::AppSource {
+            application_id: Uuid::nil(),
+            repository: "https://github.com/acme/manduo".into(),
+            branch: "main".into(),
+            path: "apps".into(),
+            sealed_token: None,
+            installation_id: None,
+            auto_deploy: false,
+            updated_at: crate::clock::now(),
+        };
+        let spec = build_spec(web, &source, "registry/x:1".into()).unwrap();
+        assert_eq!(spec.dockerfile, "");
+        assert!(spec.dockerfile_text.starts_with("FROM node:22-alpine"));
+        assert_eq!(spec.context, "apps");
+        assert!(version_at_least(Some("0.1.6"), PRESET_RUNNER));
+        assert!(version_at_least(Some("v0.2.0-rc.1"), PRESET_RUNNER));
+        assert!(!version_at_least(Some("0.1.5"), PRESET_RUNNER));
+        assert!(!version_at_least(None, PRESET_RUNNER));
     }
 
     #[test]
