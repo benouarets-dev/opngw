@@ -328,6 +328,14 @@ environment with queues even when nothing was sent. A send now tells the dispatc
   signals for 5 minutes.
 - **Not pushed:** messages that become visible later (a send's delay, a retry's delay) and pull
   consumers' retries are found by the pass.
+- **Measured** (`scripts/e2e-devhost.sh` step `kvq` on the same dev host, 2026-12-04; control
+  93417a7, agent 22d9620 reporting 0.1.5; the driver now looks every 0.1 s instead of 0.5 s):
+  three messages from the isolate's `sendBatch` (`max_wait: 1s`) were consumed **1.04 s** after
+  the send (before: 3.0 s); three messages sent through the API to the sleeping environment woke
+  it (cold start 2 ms) and were consumed **1.04 s** after the send (before: 3.0 s). With
+  `max_wait: 1s` that is the wait itself plus the call: a batch now goes out when it is due. The
+  awake case does not prove the proxy's signal on its own (a pass that falls into the first
+  second also sets the wake-up); the gateway test covers the runner's `QueueSent` path.
 
 ## Consequences
 
