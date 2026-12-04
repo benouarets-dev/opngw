@@ -12,8 +12,8 @@ use opngw_proto::runner::{
     BindingsRequest, BuildJob, BuildReport, BuildReportResponse, BuildsRequest, Invocation,
     InvocationAnswer, InvocationAnswerResponse, InvocationsRequest, LogAnswer, LogLine, LogQuery,
     PostgresJob, PostgresJobReport, PostgresJobReportResponse, PostgresJobsRequest, QueriesRequest,
-    Query, QueryAnswer, QueryAnswerResponse, RunnerReport, RunnerReportResponse, SecretsRequest,
-    SecretsResponse, SignedAssignment, WatchRequest,
+    Query, QueryAnswer, QueryAnswerResponse, QueueSentRequest, QueueSentResponse, RunnerReport,
+    RunnerReportResponse, SecretsRequest, SecretsResponse, SignedAssignment, WatchRequest,
 };
 use tokio::sync::{mpsc, watch};
 use tokio_stream::wrappers::ReceiverStream;
@@ -50,6 +50,8 @@ pub struct RunnerHub {
     invocations: CallRouter<Invocation, InvocationAnswer>,
     /// Wakes the hosting loop (a runner reported, an environment woke; ADR-0085).
     kick: tokio::sync::Notify,
+    /// Queue sends that the dispatcher looks at at once (ADR-0090).
+    pub queues: crate::queues::Signals,
 }
 
 impl Default for RunnerHub {
@@ -60,6 +62,7 @@ impl Default for RunnerHub {
             queries: CallRouter::default(),
             invocations: CallRouter::default(),
             kick: tokio::sync::Notify::new(),
+            queues: crate::queues::Signals::default(),
         }
     }
 }
@@ -1014,6 +1017,26 @@ impl Runner for RunnerService {
         let node = self.authenticate(&request).await?;
         self.hub.invocations.answer(node.id, request.into_inner());
         Ok(Response::new(InvocationAnswerResponse {}))
+    }
+
+    async fn queue_sent(
+        &self,
+        request: Request<QueueSentRequest>,
+    ) -> Result<Response<QueueSentResponse>, Status> {
+        let node = self.authenticate(&request).await?;
+        let sent = request.into_inner();
+        let application = sent
+            .application
+            .parse::<Uuid>()
+            .map_err(|_| Status::invalid_argument("application is not an id"))?;
+        if sent.environment.is_empty() || sent.environment.len() > 64 {
+            return Err(Status::invalid_argument("environment is not a name"));
+        }
+        // The dispatcher checks that the runner hosts the environment.
+        self.hub
+            .queues
+            .sent(application, &sent.environment, Some(node.id));
+        Ok(Response::new(QueueSentResponse {}))
     }
 
     async fn bindings(

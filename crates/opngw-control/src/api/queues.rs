@@ -864,6 +864,7 @@ pub async fn send(
     )
     .after(json!({ "environment": env, "queue": name, "message": message_id }));
     state.store.record_audit(entry).await?;
+    state.runner_hub.queues.sent(id, &env, None);
     Ok((StatusCode::CREATED, Json(SentView { id: message_id })))
 }
 
@@ -958,6 +959,6 @@ pub async fn redrive(
     )
     .after(json!({ "environment": env, "queue": name, "dead_letter": dead_letter, "moved": moved, "ids": input.ids }));
     state.store.record_audit(entry).await?;
-    state.runner_hub.kick();
+    state.runner_hub.queues.sent(id, &env, None);
     Ok(Json(RedrivenView { dead_letter, moved }))
 }

@@ -11103,7 +11103,7 @@ async fn workflow_bindings_start_and_steer_instances_from_code() {
 #[allow(clippy::too_many_lines)] // one scenario
 async fn queues_deliver_batches_to_consumers_through_the_runner() {
     use opngw_control::store::AppDatabase;
-    use opngw_proto::runner::{InvocationAnswer, InvocationsRequest};
+    use opngw_proto::runner::{InvocationAnswer, InvocationsRequest, QueueSentRequest};
 
     let dir = temp_dir("queues");
     // The database node: a real engine; its databases are synced by hand below.
@@ -11229,6 +11229,7 @@ async fn queues_deliver_batches_to_consumers_through_the_runner() {
         .await;
         assert_eq!(status, StatusCode::CREATED, "{sent}");
     }
+    let (mut signals, signal_token) = (runner.client.clone(), runner.token.clone());
     let mut next_call = async || {
         let invocation = tokio::time::timeout(Duration::from_secs(20), calls.message())
             .await
@@ -11469,6 +11470,55 @@ async fn queues_deliver_batches_to_consumers_through_the_runner() {
     )
     .await;
     assert_eq!(redriven["moved"], 0, "{redriven}");
+
+    // A runner's signal (its bindings proxy sent a message) makes the dispatcher look at once;
+    // the batch that waits for max_wait (3 s) goes out when it ends, not at a later pass.
+    let refused = signals
+        .queue_sent(bearer(
+            QueueSentRequest {
+                application: "nope".into(),
+                environment: "production".into(),
+                queues: vec!["jobs".into()],
+            },
+            &signal_token,
+        ))
+        .await;
+    assert_eq!(refused.unwrap_err().code(), tonic::Code::InvalidArgument);
+    let queues_db: AppDatabase = control
+        .state
+        .databases
+        .app_database(application, "production", "opngw-queues")
+        .await
+        .unwrap()
+        .unwrap();
+    opngw_control::queues::send(
+        &control.state,
+        queues_db.database_id,
+        "jobs",
+        &[json!({ "id": "signalled", "body": "7b226e223a397d", "content_type": "json" })],
+    )
+    .await
+    .unwrap();
+    let sent = Instant::now();
+    signals
+        .queue_sent(bearer(
+            QueueSentRequest {
+                application: id.clone(),
+                environment: "production".into(),
+                queues: vec!["jobs".into()],
+            },
+            &signal_token,
+        ))
+        .await
+        .unwrap();
+    let (call_id, batch) = next_call().await;
+    let waited = sent.elapsed();
+    assert_eq!(ns(&batch), [9], "{batch}");
+    assert!(
+        waited >= Duration::from_millis(2_800) && waited < Duration::from_millis(3_800),
+        "{waited:?}"
+    );
+    answer(call_id, 200, json!({})).await;
 
     // KV through the API: put, read, list by prefix, delete.
     let kv = format!("{base}/{id}/environments/production/kv");

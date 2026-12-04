@@ -183,8 +183,7 @@ a live deployment that has queues:
   after the last one (ADR-0087 §3); an isolate consumer runs in its tenant's isolate host and
   starts in milliseconds. Nothing waits for messages while a queue is empty.
 - **Cost of the dispatcher:** one request to the database node per environment with queues every
-  2 s, plus one per batch. A notification from the bindings proxy when a message is sent (so empty
-  queues need not be polled) is left for later.
+  2 s, plus one per batch. A send also pushes a signal (addendum "Queue sends push").
 - **Isolates and containers:** the isolate entry module (ADR-0087) calls the main module's
   `queue(batch, env, ctx)`; containers use the SDK's handler (`opngw.handle(request, { queue })`,
   the Go SDK's `http.Handler`), which checks `OPNGW_INVOCATION_TOKEN` like the other invocations.
@@ -301,8 +300,34 @@ The console work found gaps in §6; closed without a migration:
 - **KV expiration:** a put through the API takes `expiration` (seconds since the epoch) as well as
   `expiration_ttl`, with the bindings RPC's rules (at least 60 s ahead, not both); a read answers
   `expiration`. The bindings RPC and both SDKs had it already; their contract tests now cover it.
+- **Push instead of waiting for the pass:** see "Queue sends push" below.
 - **OpenAPI:** the KV key page is the schema `KvKeyPage`; it had the same name as the storage
   access keys' `KeyPage`, and the generated document kept only one of them.
+
+### Queue sends push (addendum, 2026-12-04)
+
+The 2 s pass put up to 2 s (plus `max_wait`) between a send and its delivery, and polled every
+environment with queues even when nothing was sent. A send now tells the dispatcher:
+
+- **From the bindings proxy:** after a successful `POST /v1/queue/{name}/messages`, the proxy
+  sends a datagram `{"environment": "<application>/<environment>", "queue"}` to
+  `queue-signal.sock` in the directory it shares with its runner (`--bindings-dir`, where the
+  isolates' sockets already are). The runner gathers what arrives within 10 ms and passes it on
+  per environment with the new unary `Runner/QueueSent {application, environment, queues}` over
+  its authenticated connection. The proxy never waits for this: a missing socket (an older
+  runner) or a lost datagram only costs latency.
+- **From the control plane itself:** the API's send and redrive signal in the process.
+- **Dispatcher:** signals collect per control plane (`RunnerHub.queues`); a listener (started by
+  the first pass) runs the same per-environment pass at once — upkeep, state, delivery tasks for
+  due batches — one at a time per environment (a signal during a pass runs it once more). A
+  runner's signal counts only for an environment whose live deployment is on that runner. A
+  queue with messages that waits for `max_wait` gets a wake-up for the moment its oldest message
+  has waited long enough, so a batch goes out when it is due, not at the next pass.
+- **Fallback:** the 2 s pass stays as it was (delays, retries with a delay, lost signals, older
+  runners and proxies). An older control plane answers `Unimplemented`; the runner then drops
+  signals for 5 minutes.
+- **Not pushed:** messages that become visible later (a send's delay, a retry's delay) and pull
+  consumers' retries are found by the pass.
 
 ## Consequences
 
@@ -312,6 +337,6 @@ The console work found gaps in §6; closed without a migration:
   applications that pass `cacheTtl` get Workers' trade-off on purpose.
 - Values above 2 MiB and messages above 128 KiB do not fit; buckets carry large data.
 - Queues add one request per environment with queues every 2 s to the database node and the
-  control plane; a push notification from the proxy is the next step when that grows.
+  control plane; sends push (addendum above), so the pass could become rarer when that grows.
 - Older agents (before this ADR's proxy) answer `404 unknown_call` for the new kinds; consumers
   need the `Invocations` stream (ADR-0087) like cron triggers.

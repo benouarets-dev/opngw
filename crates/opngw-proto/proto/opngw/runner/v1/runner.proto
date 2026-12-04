@@ -49,7 +49,19 @@ service Runner {
   rpc Invocations(InvocationsRequest) returns (stream Invocation);
   // The answer to an invocation.
   rpc InvocationResult(InvocationAnswer) returns (InvocationAnswerResponse);
+  // The host's bindings proxy sent messages to queues of an environment (ADR-0090): the control
+  // plane's dispatcher looks at the environment's queues at once instead of at its next pass.
+  rpc QueueSent(QueueSentRequest) returns (QueueSentResponse);
 }
+
+message QueueSentRequest {
+  string application = 1;
+  string environment = 2;
+  // The queues' binding names.
+  repeated string queues = 3;
+}
+
+message QueueSentResponse {}
 
 message InvocationsRequest {}
 

@@ -6,10 +6,16 @@
 //! (`POST /.opngw/v1/queue`, ADR-0087's invocation path) and settles the answer, as long as
 //! batches are due.
 //!
+//! Besides that pass, a send pushes (ADR-0090 addendum): the API's sends and redrives, and the
+//! runners' `QueueSent` (their bindings proxy sent messages), go to [`Signals`]; a listener per
+//! control plane looks at that environment's queues at once, and wakes itself when a waiting
+//! batch's `max_wait` ends. The pass stays as the fallback.
+//!
 //! The statements mirror opngw-agent's bindings proxy (`bindings_rpc/queue.rs`), which sends,
 //! pulls and settles with the same schema.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -355,6 +361,155 @@ async fn queue_database(
         .map(|d| d.database_id))
 }
 
+/// An environment: application and name.
+type EnvKey = (Uuid, String);
+
+/// Queue sends the dispatcher looks at at once, per control plane (in [`crate::runner::RunnerHub`]).
+#[derive(Debug, Default)]
+pub struct Signals {
+    /// Environments with new messages, and the runner that reported them (`None`: this process).
+    pending: Mutex<BTreeSet<(Uuid, String, Option<Uuid>)>>,
+    notify: tokio::sync::Notify,
+    /// Whether the listener of this control plane runs.
+    started: AtomicBool,
+    /// Environments being looked at; `true`: once more afterwards.
+    running: Mutex<HashMap<EnvKey, bool>>,
+    /// The earliest wake-up scheduled per environment (ms since the epoch).
+    timers: Mutex<HashMap<EnvKey, i64>>,
+}
+
+fn locked<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+impl Signals {
+    /// Messages were sent to queues of an environment (by a runner's proxy: `node`).
+    pub fn sent(&self, application: Uuid, environment: &str, node: Option<Uuid>) {
+        locked(&self.pending).insert((application, environment.to_owned(), node));
+        self.notify.notify_one();
+    }
+
+    /// The environments signalled since the last call; waits for one.
+    async fn next(&self) -> BTreeSet<(Uuid, String, Option<Uuid>)> {
+        loop {
+            let taken = std::mem::take(&mut *locked(&self.pending));
+            if !taken.is_empty() {
+                return taken;
+            }
+            self.notify.notified().await;
+        }
+    }
+
+    /// Whether `key` may be looked at now; otherwise it is looked at again after the running look.
+    fn begin(&self, key: &EnvKey) -> bool {
+        let mut running = locked(&self.running);
+        if let Some(again) = running.get_mut(key) {
+            *again = true;
+            return false;
+        }
+        running.insert(key.clone(), false);
+        true
+    }
+
+    /// Ends a look at `key`; returns whether to look again.
+    fn end(&self, key: &EnvKey) -> bool {
+        let mut running = locked(&self.running);
+        if running.get(key).copied().unwrap_or(false) {
+            running.insert(key.clone(), false);
+            return true;
+        }
+        running.remove(key);
+        false
+    }
+
+    /// Whether a wake-up at `at` is needed (none earlier is scheduled); records it.
+    fn schedule(&self, key: &EnvKey, at: i64) -> bool {
+        let mut timers = locked(&self.timers);
+        if timers.get(key).is_some_and(|t| *t <= at) {
+            return false;
+        }
+        timers.insert(key.clone(), at);
+        true
+    }
+
+    /// The wake-up at `at` happened.
+    fn fired(&self, key: &EnvKey, at: i64) {
+        let mut timers = locked(&self.timers);
+        if timers.get(key) == Some(&at) {
+            timers.remove(key);
+        }
+    }
+}
+
+/// Starts the listener of this control plane once; it ends with the control plane.
+fn listen(state: &Arc<AppState>) {
+    if state.runner_hub.queues.started.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let hub = Arc::clone(&state.runner_hub);
+    let state = Arc::downgrade(state);
+    tokio::spawn(async move {
+        loop {
+            let signalled = hub.queues.next().await;
+            let Some(state) = state.upgrade() else {
+                return;
+            };
+            for (application, environment, node) in signalled {
+                let key = (application, environment);
+                if !hub.queues.begin(&key) {
+                    continue;
+                }
+                let state = Arc::clone(&state);
+                tokio::spawn(async move {
+                    loop {
+                        if let Err(error) = signalled_pass(&state, &key, node).await {
+                            tracing::debug!(application = %key.0, environment = key.1, error, "queue signal failed");
+                        }
+                        if !state.runner_hub.queues.end(&key) {
+                            break;
+                        }
+                    }
+                });
+            }
+        }
+    });
+}
+
+/// Looks at the queues of an environment that got messages, when its live deployment runs on
+/// `node` (a runner's signal) or anywhere (this process's).
+async fn signalled_pass(
+    state: &Arc<AppState>,
+    (application, environment): &EnvKey,
+    node: Option<Uuid>,
+) -> Result<(), String> {
+    let Some(d) = state
+        .hosting
+        .live_app_deployment(*application, environment)
+        .await
+        .map_err(|e| e.to_string())?
+    else {
+        return Ok(());
+    };
+    if node.is_some_and(|node| node != d.node_id) {
+        return Err("a runner signalled an environment it does not host".into());
+    }
+    pass(state, &d).await
+}
+
+/// Wakes the listener for `key` at `at` (ms since the epoch), when a waiting batch is due then.
+fn wake_at(state: &Arc<AppState>, key: EnvKey, at: i64) {
+    if !state.runner_hub.queues.schedule(&key, at) {
+        return;
+    }
+    let hub = Arc::clone(&state.runner_hub);
+    let delay = u64::try_from(at.saturating_sub(now_ms())).unwrap_or(0);
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(delay)).await;
+        hub.queues.fired(&key, at);
+        hub.queues.sent(key.0, &key.1, None);
+    });
+}
+
 /// One pass: upkeep of every environment with queues, delivery tasks for due batches.
 ///
 /// # Errors
@@ -369,27 +524,41 @@ pub async fn tick(state: &Arc<AppState>) -> Result<(), String> {
     {
         return Ok(());
     }
+    listen(state);
     let live = state
         .hosting
         .live_app_deployments()
         .await
         .map_err(|e| e.to_string())?;
     for d in live {
+        pass(state, &d).await?;
+    }
+    Ok(())
+}
+
+/// Upkeep of one live deployment's queues and delivery tasks for its due batches; a batch that
+/// waits for `max_wait` wakes the listener when it is due.
+///
+/// # Errors
+///
+/// A store error.
+async fn pass(state: &Arc<AppState>, d: &AppDeployment) -> Result<(), String> {
+    {
         let Ok(manifest) = opngw_core::manifest::parse(&d.manifest) else {
-            continue;
+            return Ok(());
         };
         let queues = queues_of(&manifest);
         if queues.is_empty() {
-            continue;
+            return Ok(());
         }
         let Some(database) = queue_database(state, d.application_id, &d.environment).await? else {
-            continue;
+            return Ok(());
         };
         let states = match maintain(state, database, &queues).await {
             Ok(states) => states,
             Err(error) => {
                 tracing::debug!(application = %d.application_id, environment = d.environment, error, "queue upkeep failed");
-                continue;
+                return Ok(());
             }
         };
         let now = now_ms();
@@ -400,9 +569,18 @@ pub async fn tick(state: &Arc<AppState>) -> Result<(), String> {
             let Some(queue_state) = states.get(&name) else {
                 continue;
             };
-            if !due(queue_state, &consumer, now)
-                || queue_state.leases >= u64::from(consumer.concurrency)
-            {
+            if queue_state.leases >= u64::from(consumer.concurrency) {
+                continue;
+            }
+            if !due(queue_state, &consumer, now) {
+                if let Some(since) = queue_state.ready_since.filter(|_| queue_state.ready > 0) {
+                    let wait = i64::try_from(consumer.max_wait_ms).unwrap_or(i64::MAX);
+                    wake_at(
+                        state,
+                        (d.application_id, d.environment.clone()),
+                        since.saturating_add(wait),
+                    );
+                }
                 continue;
             }
             let key = (d.application_id, d.environment.clone(), name.clone());

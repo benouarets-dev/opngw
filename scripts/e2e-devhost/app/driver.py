@@ -422,7 +422,7 @@ def delivered(state, run, count, limit=120):
         keys = [k["name"] for k in page.get("keys", [])]
         if len(keys) >= count:
             break
-        time.sleep(0.5)
+        time.sleep(0.1)
     return {"keys": len(keys), "seconds": round(time.time() - started, 2)}
 
 
