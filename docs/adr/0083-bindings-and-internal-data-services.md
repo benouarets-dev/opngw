@@ -364,6 +364,31 @@ PLATFORM.md §3.6 and §5 item 5: like D1 for Workers, a new application starts 
   databases (ADR-0100); an application that needs previews before then is created with
   `database: none` and binds a database later.
 
+### Conditional requests in RPC v1 (addendum, 2026-12-04)
+
+R2's `onlyIf` for reads and writes, as additions within v1 (old SDKs send none of them):
+
+- **Headers** on `GET`, `HEAD` and `PUT …/objects/{key}`: `if-match` and `if-none-match`
+  (entity tag lists or `*`), `if-unmodified-since` and `if-modified-since` (IMF-fixdate,
+  `Sun, 06 Nov 1994 08:49:37 GMT`, to the second; R2's `uploadedBefore` / `uploadedAfter`). A
+  date that is not an IMF-fixdate is `400 invalid` (the storage node would ignore it). Evaluated
+  in RFC 9110's order: a date condition yields to the entity tag condition of its side.
+- **Reads:** the storage node evaluates them; `if-match` / `if-unmodified-since` →
+  `412 precondition_failed`, `if-none-match` / `if-modified-since` → `304` (with `etag` and
+  `last-modified`).
+- **Writes:** a condition that does not hold → `412 precondition_failed`, nothing stored. The
+  storage node checks only `If-Match: <etag>` and `If-None-Match: *` atomically, so the proxy
+  reads the current object (`HEAD`), evaluates every condition itself (a date condition needs an
+  existing object; `if-match: *` needs one, `if-none-match: *` needs none) and pins what it read
+  with `If-Match: "<etag>"` or `If-None-Match: *` on the `PUT` or, for a body stored in parts,
+  on the completion of the multipart upload. An object that changes between the read and the
+  write fails with `412` as well, so the write is never based on a state that is gone.
+- The SDKs map them to R2's shape: a failed condition on `get` returns the object without a
+  body, on `put` returns `null` (TypeScript); Go fails with `ErrPreconditionFailed` /
+  `ErrNotModified`.
+- The PostgreSQL accessor's `connection_string` percent-encodes user, password and database
+  (it did not before; the SDKs rebuilt an escaped one).
+
 ## Consequences
 
 - No data service has a public address by default; applications reach exactly their bindings.
