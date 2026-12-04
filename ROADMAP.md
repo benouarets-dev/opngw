@@ -28,7 +28,7 @@
 | [M17 – User directory](#m17--user-directory) | 🟢 done (20/20) |
 | [M18 – Application hosting](#m18--application-hosting) | 🟡 in progress (12/24) |
 | [M19 – Data services](#m19--data-services) | 🟡 in progress (8/12) |
-| [M20 – Enterprise SSO for applications](#m20--enterprise-sso-for-applications) | 🟡 in progress (4/7) |
+| [M20 – Enterprise SSO for applications](#m20--enterprise-sso-for-applications) | 🟡 in progress (5/7) |
 | [M21 – Usage & billing](#m21--usage--billing) | ⚪ not started (0/7) |
 | [M22 – Managed DNS & Email Sending](#m22--managed-dns--email-sending) | 🟡 in progress (2/13) |
 | [M23 – Bindings & runtime](#m23--bindings--runtime) | 🟡 in progress (9/12) |
@@ -704,12 +704,12 @@ Enterprise customers of a tenant sign in to the tenant's application with their 
 ordinary users keep passkeys or passwords (PLAN §5.12); builds on M17 and on the SAML verifier of M9
 (D18).
 
-- [ ] SSO connection per directory organization: SAML 2.0 and OIDC, set up by the tenant admin or
+- [x] SSO connection per directory organization: SAML 2.0 and OIDC, set up by the tenant admin or
   self-service by the customer's IT (setup link)
   - [x] One SAML 2.0 or OIDC connection per organization, management API, certificates with expiry,
     test sign-in, audit trail (ADR-0109)
   - [x] Setup link (1 h–7 d, revocable) and its API on the sign-in listener (`/login/v1/sso-setup`)
-  - [ ] Page for the setup link in the sign-in application (`/sso-setup?token=…`)
+  - [x] Page for the setup link in the sign-in application (`/sso-setup?token=…`, opngw-login)
 - [x] Domain verification (DNS TXT) and home realm discovery by e-mail domain
 - [x] Just-in-time provisioning, attribute and group → role mapping per connection
 - [x] SCIM 2.0 server per organization (users and groups created, updated and deactivated by the
