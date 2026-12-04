@@ -35,6 +35,7 @@ head on `opened`, `reopened` and `synchronize` and removed on `closed` (merged o
   generated secrets, templates and an own PostgreSQL instance (with its own volume) are its own.
   Buckets, SQLite databases and sign-in resources would be created per pull request and outlive
   it, so an application with one of them gets no previews until database branching (M31).
+  ADR-0120 lifts this for SQLite: a preview gets a branch of the base's databases.
 - **Removal.** Closing the pull request (or `DELETE …/applications/{id}/previews/{number}`)
   supersedes the environment's deployments, removes its workloads from the runners and deletes
   its secrets, variables, replica overrides and preview record (`application_previews`, not part
