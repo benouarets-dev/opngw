@@ -166,6 +166,9 @@ per isolate (replicas as placement) come with multi-runner placement.
   plus a process start: 7 ms for a host with up to 10 isolates, 0.3 s with 100.
 - Idle isolates are evicted per environment, not per isolate inside a running process (workerd
   cannot unload one worker); finer eviction needs workerd changes and is not planned.
+- **Superseded by the addendum "Warm isolate hosts" below:** a sleeping environment's isolates
+  stay loaded in the tenant's host, unrouted, and waking needs no new generation; the host stops
+  only after all its isolates slept for the runner's host idle time.
 
 ### Runner and control plane versions
 
@@ -263,6 +266,74 @@ bucket binding, a public route and `scale_to_zero: { idle: 1m }`.
   item), KV (M24), Cache API persistence, Python and Rust workers, WebSocket hibernation.
 - Per-request CPU limits and per-isolate eviction inside a process (workerd limitations above).
 - Multi-runner placement of one isolate.
+
+### Warm isolate hosts (addendum, 2026-12-04)
+
+The end-to-end run above measured an isolate's cold start after scale to zero at p50 1050 ms
+against 588 ms for a container (ADR-0085): sleeping took the isolate out of the assignment, so the
+tenant's host got a new generation without it (or, with no awake isolate left, was removed), and
+waking created one again — about 740 ms of Docker (create, config copy, start) and 280 ms to the
+first answer and the report. The workerd process itself is ready in 7 ms. Isolates should wake in
+milliseconds, as on Cloudflare.
+
+**Options.** workerd fixes a process's workers at start (no config reload), so the choice is
+between changing the process and not changing it:
+
+1. *Evict the isolate (a new generation without it) and load it again on wake.* Every sleep and
+   wake is a generation: waking waits for a new process in a new container, and the tenant's
+   other isolates restart twice. Reusing the container (a second workerd process via `exec`) would
+   save Docker's create but not the probe, report and routing passes, and it breaks the
+   one-process-per-container model of the watchdog and the logs.
+2. *A pre-warmed standby generation per host* that already contains every isolate: twice the
+   memory of every host, and still a switch of generations per wake.
+3. *workerd's Worker Loader* (dynamic workers: a supervisor worker loads a worker's modules at
+   runtime, workerd caches and evicts them). Checked with workerd 1.20261006.1: a dynamic worker
+   loads in 11 ms and is cached afterwards — true per-isolate eviction inside a running process.
+   But the binding is experimental (workerd refuses it without `--experimental`), and the loaded
+   worker's `env` comes from the supervisor: the per-environment sockets, wrapped bindings,
+   secrets and outbound rules of the config generation above would have to be rebuilt in a
+   supervisor worker that holds every environment's capabilities. Revisit when the API is stable.
+4. **Chosen: a sleeping isolate stays loaded in the host, unrouted.** Its environment sleeps as
+   before (ADR-0085: the gateway's pool is empty, requests are held and wake it), but the host's
+   config does not change, so neither sleeping nor waking makes a generation.
+
+**Mechanics.**
+
+- **Control plane:** when an environment goes `idle`, its container participants leave the
+  runner's assignment as before; its isolate participants stay with `asleep: true` (a new
+  workload field, allowed only on isolates, not part of the fingerprint, so the version the
+  runner reports does not change). Waking assigns them without it.
+- **Runner:** `asleep` is not part of a host's config, so the serving generation stays. While the
+  host runs, the runner keeps reporting a sleeping isolate `healthy` with its address; the control
+  plane ignores that for routing while the environment is `stopping` or `idle` (the pool stays
+  empty). On `Sync.Wake` the control plane moves the environment to `starting` and runs the
+  hosting loop's next pass at once: the participants are ready already, so the environment is
+  `running` and the pool has its target in the same pass, and the gateway forwards the held
+  request. The wake path has no runner round trip and no Docker call.
+- **Host idle time:** a host whose isolates have *all* been asleep for the runner's host idle
+  time (`--isolate-host-idle` / `OPNGW_ISOLATE_HOST_IDLE`, default `30m`, `0` stops a host as
+  soon as all of its isolates sleep) is removed. Its sleeping isolates are then left out of the
+  report, like a sleeping container, and a group whose isolates all sleep never gets a new host;
+  the next wake starts one (the cold start of before, about 1 s). The time is counted from the
+  runner's start after a restart, so a restart never stops a host early.
+- **Changes while asleep:** a deployment wakes the environment anyway (ADR-0085). A new secret
+  value or another change of a sleeping isolate's config makes a new generation as before, so the
+  host stays warm with the new version.
+- **Cron, workflows and invocations** (ADR-0087) wake the environment through the control plane
+  first, unchanged.
+
+**Trade-offs.**
+
+- A sleeping isolate keeps its memory until the host idle time: about 1.9 MiB for a small worker
+  (the table above), plus whatever its heap grew to while it served. Scale to zero of isolates
+  therefore frees memory only per tenant and after the host idle time; containers still free it
+  at once. An operator who prefers memory over latency sets a short host idle time.
+- A warm host costs the workerd process and its loaded isolates (measured below); with the
+  default, a tenant whose isolates all sleep keeps one process for 30 minutes.
+- Sleeping isolates still restart with their host (a deployment of another isolate of the
+  tenant, the watchdog); that costs milliseconds and is invisible while they get no traffic.
+- The field ships with agent 0.1.5, the first release with isolate hosts; the agent takes it out
+  of the assignment before parsing, like `isolate`, until it depends on an opngw tag that knows it.
 
 ## Consequences
 

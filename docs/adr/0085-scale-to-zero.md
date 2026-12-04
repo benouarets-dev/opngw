@@ -203,7 +203,9 @@ public port, ten times in a row.
 - **Isolates** (ADR-0086, a `kind: isolate` component in a workerd host, same host and method,
   2026-12-04): p50 1050 ms, p95 1127 ms for the client; a new generation of the tenant's host
   takes about 0.74 s of it (10.8 s before agent 18e9fa6, which made the pass after starting a
-  generation fast as well).
+  generation fast as well). ADR-0086's addendum "Warm isolate hosts" keeps sleeping isolates
+  loaded in their tenant's host, unrouted, so waking one needs neither Docker nor a runner round
+  trip; the host stops after all its isolates slept for the runner's host idle time.
 - **Bindings across sleep and wake:** an environment with SQLite, a bucket and a standalone
   PostgreSQL database slept, the bindings proxy container was recreated meanwhile (the runner
   attached it again to the sleeping environment's network at once), and after the wake every
@@ -220,4 +222,7 @@ public port, ten times in a row.
 - Gateways and control plane must be of the same version: an older gateway rejects a snapshot with
   an empty pool. Runners of any version work, fast cold starts need agent 0.1.5.
 - Not covered: scaling between 1 and `replicas` by load, waking on a schedule, holding TCP
-  connections, and isolates (workerd), whose cold starts are milliseconds and need no hold.
+  connections.
+- Isolates (workerd) sleep with their environment like containers, but stay loaded in a warm
+  host while it sleeps (ADR-0086, addendum "Warm isolate hosts"); their wake still goes through
+  the hold, which is then short.
