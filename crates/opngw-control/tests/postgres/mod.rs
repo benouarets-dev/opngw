@@ -785,3 +785,256 @@ async fn standalone_databases_are_created_reached_and_removed() {
         assert!(text.contains(&format!("\"{action}\"")), "{action}: {text}");
     }
 }
+
+/// Reports replica 0 of a standalone database's container as the runner would.
+async fn report(h: &Harness, node: Uuid, workload: &str, state: &str, fingerprint: &str) {
+    use opngw_control::store::ContainerState;
+    let (version, _) = h.store.assignment(node).await.unwrap();
+    h.store
+        .report_containers(
+            node,
+            version,
+            None,
+            &[ContainerState {
+                node_id: node,
+                workload_id: workload.to_owned(),
+                replica: 0,
+                state: state.into(),
+                fingerprint: fingerprint.into(),
+                address: Some("10.1.2.3:40000".into()),
+                exit_code: None,
+                message: (state == "failed").then(|| "the server crashed".to_owned()),
+                updated_at: clock::now(),
+            }],
+        )
+        .await
+        .unwrap();
+}
+
+/// Moves an upgrade's switch back in time, as if the new container had run for a while.
+async fn age_switch(h: &Harness, workload: &str) {
+    use opngw_control::store::PostgresUpgradeStore as _;
+    let mut upgrade = h
+        .store
+        .active_postgres_upgrades()
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
+    assert_eq!(upgrade.workload_id, workload);
+    upgrade.switched_at = Some(clock::now() - time::Duration::minutes(1));
+    assert!(
+        h.store
+            .advance_postgres_upgrade(&upgrade, "switching", None)
+            .await
+            .unwrap()
+    );
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)] // one scenario
+async fn standalone_databases_get_planned_minor_upgrades() {
+    use opngw_control::store::PostgresInstanceStore as _;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let h = harness_full(true, None, Some(endpoint)).await;
+    storage_node(h.store.clone(), listener).await;
+    let base = format!("/api/v1/tenants/{}/postgres", h.tenant);
+    let (_, runner) = call(
+        &h.app,
+        "POST",
+        "/api/v1/nodes",
+        Some(&h.admin),
+        Some(json!({ "name": "runner-1", "role": "runner" })),
+    )
+    .await;
+    let node = Uuid::parse_str(runner["node"]["id"].as_str().unwrap()).unwrap();
+    h.store
+        .approve_node(node, AuditEntry::new(None, "test", "t"))
+        .await
+        .unwrap();
+    let (status, created) = call(
+        &h.app,
+        "POST",
+        &base,
+        Some(&h.admin),
+        Some(json!({ "name": "shop" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let id = created["id"].as_str().unwrap().to_owned();
+    let upgrades = format!("{base}/{id}/upgrades");
+
+    // Created with the configured image: nothing to upgrade.
+    let (status, view) = call(&h.app, "GET", &upgrades, Some(&h.admin), None).await;
+    assert_eq!(status, StatusCode::OK, "{view}");
+    assert_eq!(view["upgrade_available"], false, "{view}");
+    let configured = view["configured_image"].as_str().unwrap().to_owned();
+    let (status, error) = call(
+        &h.app,
+        "POST",
+        &upgrades,
+        Some(&h.admin),
+        Some(json!({ "confirm": "shop" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(error["error"], "current");
+
+    // The installation was updated since: the database runs an older image.
+    let old = format!(
+        "docker.io/library/postgres:18-alpine@sha256:{}",
+        "0".repeat(64)
+    );
+    let mut instance = h
+        .store
+        .postgres_instance_by_workload(&id)
+        .await
+        .unwrap()
+        .unwrap();
+    instance.spec.image.clone_from(&old);
+    h.store
+        .update_postgres_instance(&instance, AuditEntry::new(None, "test", "t"))
+        .await
+        .unwrap();
+    let old_fingerprint = instance.spec.fingerprint();
+    report(&h, node, &id, "running", &old_fingerprint).await;
+    let (_, view) = call(&h.app, "GET", &upgrades, Some(&h.admin), None).await;
+    assert_eq!(view["current_image"], old.as_str());
+    assert_eq!(view["upgrade_available"], true);
+
+    for (input, status) in [
+        (
+            json!({ "confirm": "other" }),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        (
+            json!({ "confirm": "shop", "at": "2099-01-01T00:00:00Z" }),
+            StatusCode::BAD_REQUEST,
+        ),
+    ] {
+        let (got, body) = call(&h.app, "POST", &upgrades, Some(&h.admin), Some(input)).await;
+        assert_eq!(got, status, "{body}");
+    }
+    let (status, planned) = call(
+        &h.app,
+        "POST",
+        &upgrades,
+        Some(&h.admin),
+        Some(json!({ "confirm": "shop" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{planned}");
+    assert_eq!(planned["status"], "scheduled");
+    assert_eq!(planned["to_image"], configured.as_str());
+    let (status, _) = call(
+        &h.app,
+        "POST",
+        &upgrades,
+        Some(&h.admin),
+        Some(json!({ "confirm": "shop" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+
+    // First an export; the image does not change before it succeeded.
+    opngw_control::postgres_upgrade::advance(&h.state).await;
+    let (_, view) = call(&h.app, "GET", &upgrades, Some(&h.admin), None).await;
+    assert_eq!(view["upgrades"][0]["status"], "backing_up", "{view}");
+    let job = Uuid::parse_str(view["upgrades"][0]["backup_job"].as_str().unwrap()).unwrap();
+    let claimed = h.store.claim_postgres_jobs(node, false).await.unwrap();
+    assert_eq!(claimed[0].id, job);
+    assert_eq!(claimed[0].kind, "export");
+    opngw_control::postgres_upgrade::advance(&h.state).await;
+    let (_, workloads) = h.store.assignment(node).await.unwrap();
+    assert_eq!(workloads.iter().find(|w| w.id == id).unwrap().image, old);
+    h.store
+        .finish_postgres_job(node, job, None, Some(10))
+        .await
+        .unwrap();
+
+    // Then the new image on the same volume; it runs, so the upgrade succeeded.
+    opngw_control::postgres_upgrade::advance(&h.state).await;
+    let (_, workloads) = h.store.assignment(node).await.unwrap();
+    let new = workloads.iter().find(|w| w.id == id).unwrap().clone();
+    assert_eq!(new.image, configured);
+    assert_eq!(new.volumes, instance.spec.volumes);
+    report(&h, node, &id, "running", &new.fingerprint()).await;
+    opngw_control::postgres_upgrade::advance(&h.state).await;
+    let (_, view) = call(&h.app, "GET", &upgrades, Some(&h.admin), None).await;
+    assert_eq!(
+        view["upgrades"][0]["status"], "switching",
+        "settles first: {view}"
+    );
+    age_switch(&h, &id).await;
+    opngw_control::postgres_upgrade::advance(&h.state).await;
+    let (_, view) = call(&h.app, "GET", &upgrades, Some(&h.admin), None).await;
+    assert_eq!(view["upgrades"][0]["status"], "succeeded", "{view}");
+    assert_eq!(view["current_image"], configured.as_str());
+    assert_eq!(view["upgrade_available"], false);
+
+    // A new image that does not start is rolled back.
+    let mut instance = h
+        .store
+        .postgres_instance_by_workload(&id)
+        .await
+        .unwrap()
+        .unwrap();
+    instance.spec.image.clone_from(&old);
+    h.store
+        .update_postgres_instance(&instance, AuditEntry::new(None, "test", "t"))
+        .await
+        .unwrap();
+    report(&h, node, &id, "running", &instance.spec.fingerprint()).await;
+    let (status, _) = call(
+        &h.app,
+        "POST",
+        &upgrades,
+        Some(&h.admin),
+        Some(json!({ "confirm": "shop" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    opngw_control::postgres_upgrade::advance(&h.state).await;
+    let job = h.store.claim_postgres_jobs(node, false).await.unwrap()[0].id;
+    h.store
+        .finish_postgres_job(node, job, None, Some(10))
+        .await
+        .unwrap();
+    opngw_control::postgres_upgrade::advance(&h.state).await;
+    let (_, workloads) = h.store.assignment(node).await.unwrap();
+    let new = workloads.iter().find(|w| w.id == id).unwrap().clone();
+    report(&h, node, &id, "failed", &new.fingerprint()).await;
+    opngw_control::postgres_upgrade::advance(&h.state).await;
+    let (_, view) = call(&h.app, "GET", &upgrades, Some(&h.admin), None).await;
+    assert_eq!(view["upgrades"][0]["status"], "rolled_back", "{view}");
+    assert!(
+        view["upgrades"][0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("the server crashed"),
+        "{view}"
+    );
+    let (_, workloads) = h.store.assignment(node).await.unwrap();
+    assert_eq!(workloads.iter().find(|w| w.id == id).unwrap().image, old);
+
+    // A planned upgrade can be cancelled before it starts.
+    let (_, planned) = call(
+        &h.app,
+        "POST",
+        &upgrades,
+        Some(&h.admin),
+        Some(json!({ "confirm": "shop", "at": crate_time_in_a_day() })),
+    )
+    .await;
+    let cancel = format!("{upgrades}/{}", planned["id"].as_str().unwrap());
+    let (status, _) = call(&h.app, "DELETE", &cancel, Some(&h.admin), None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (_, view) = call(&h.app, "GET", &upgrades, Some(&h.admin), None).await;
+    assert_eq!(view["upgrades"][0]["status"], "cancelled");
+}
+
+fn crate_time_in_a_day() -> String {
+    clock::format(clock::now() + time::Duration::days(1))
+}

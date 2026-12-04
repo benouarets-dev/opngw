@@ -27,7 +27,7 @@
 | [M16 – Kubernetes](#m16--kubernetes) | ⚪ not started (0/5) |
 | [M17 – User directory](#m17--user-directory) | 🟢 done (20/20) |
 | [M18 – Application hosting](#m18--application-hosting) | 🟡 in progress (12/24) |
-| [M19 – Data services](#m19--data-services) | 🟡 in progress (7/12) |
+| [M19 – Data services](#m19--data-services) | 🟡 in progress (8/12) |
 | [M20 – Enterprise SSO for applications](#m20--enterprise-sso-for-applications) | ⚪ not started (0/7) |
 | [M21 – Usage & billing](#m21--usage--billing) | ⚪ not started (0/7) |
 | [M22 – Managed DNS & Email Sending](#m22--managed-dns--email-sending) | ⚪ not started (0/13) |
@@ -645,7 +645,7 @@ managed PostgreSQL instances via `containerd`/Docker — for hosted applications
       point-in-time restore through API and console (ADR-0067)
   - [ ] Asynchronous read replicas pulling WAL frames with optional session LSN/bookmark tokens
     for read-your-own-writes consistency (writes transparently routed to the primary)
-- [ ] Managed PostgreSQL instances per application and environment provisioned via `opngw-agent`
+- [x] Managed PostgreSQL instances per application and environment provisioned via `opngw-agent`
   (`containerd` / Docker runtime): isolated volumes, automated base backups + WAL archiving to
   opngw S3 object storage, connection pooling, and rolling minor upgrades
   - [x] `resources: { db: { kind: postgres } }`: instance per environment on the runner (Docker),
@@ -658,7 +658,8 @@ managed PostgreSQL instances via `containerd`/Docker — for hosted applications
   - [x] Connection pooling for standalone databases in the bindings proxy (ADR-0083)
   - [ ] ~~Connection pooling of an application's own instance~~ — not pooled by decision; its
     components connect directly inside the environment network (ADR-0083)
-  - [ ] Rolling minor upgrades (open since ADR-0068)
+  - [x] Minor upgrades: images pinned per instance, planned upgrade with an export first and a
+    rollback when the new image does not come up, audited (ADR-0106)
 - [x] Strict database network isolation: databases are never exposed publicly; access is allowed
   **only** via the authenticated HTTP/JSON query API or directly inside the application's private
   virtual network (CNI/overlay + internal DNS, e.g. `db.<app>.internal`, with optional mTLS)

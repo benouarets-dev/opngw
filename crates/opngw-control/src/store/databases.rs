@@ -56,6 +56,7 @@ pub struct DatabaseState {
 pub trait DatabaseStore:
     super::PostgresJobStore
     + super::PostgresInstanceStore
+    + super::PostgresUpgradeStore
     + super::BindingStore
     + Send
     + Sync

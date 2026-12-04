@@ -19,6 +19,7 @@ mod nodes;
 mod pki;
 mod postgres_instances;
 mod postgres_jobs;
+mod postgres_upgrades;
 mod privacy;
 mod realm;
 mod realm_attributes;
@@ -43,6 +44,7 @@ pub use databases::{AppDatabase, DatabaseState, DatabaseStore, DatabaseToken, Ho
 pub use domains::JitMember;
 pub use postgres_instances::{PostgresInstance, PostgresInstanceStore};
 pub use postgres_jobs::{EXPORT_DAYS as POSTGRES_EXPORT_DAYS, PostgresJob, PostgresJobStore};
+pub use postgres_upgrades::{PostgresUpgrade, PostgresUpgradeStore};
 pub use privacy::CredentialErasure;
 pub use realm::{
     Asset, AuthRequest, Grant, LinkKind, RealmKey, RealmLink, RealmPasskey, RealmSession,

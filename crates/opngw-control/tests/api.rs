@@ -56,6 +56,8 @@ struct Harness {
     mails: Arc<opngw_control::mail::Recorder>,
     /// Listener of the organizations' registry (404 without `[registry]`).
     registry: Router,
+    /// State of the platform surface, for loops the server runs (PostgreSQL upgrades).
+    state: Arc<AppState>,
 }
 
 fn user(email: &str, super_admin: bool) -> User {
@@ -307,6 +309,7 @@ async fn harness_inner(
         tenant_app: api::router(state(Surface::Tenant)),
         registry: opngw_control::registry::router(state(Surface::Tenant)),
         login: api::login::router(state(Surface::Tenant)),
+        state: state(Surface::Platform),
         store,
         hub,
         org: org_id,

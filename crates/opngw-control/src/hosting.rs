@@ -1458,6 +1458,7 @@ pub async fn run(state: Arc<AppState>, mut stop: watch::Receiver<bool>) {
             Err(err) => tracing::error!(error = %err, "cannot list deployments"),
         }
         crate::postgres::maintain(&state).await;
+        crate::postgres_upgrade::advance(&state).await;
         tokio::select! {
             () = tokio::time::sleep(TICK) => {}
             () = state.runner_hub.kicked() => {}

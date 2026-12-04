@@ -9,6 +9,7 @@ mod environments;
 mod github;
 mod hosting;
 pub(crate) use config::republish;
+pub(crate) use hosting::redeploy_environment;
 mod bucket_objects;
 mod cache;
 mod cli_login;
@@ -32,6 +33,7 @@ mod pki;
 mod platform;
 mod portal;
 mod postgres;
+mod postgres_upgrades;
 mod privacy;
 mod realm_attributes;
 mod realm_federation;
@@ -533,6 +535,7 @@ async fn require_api_version(request: Request, next: Next) -> Response {
         bucket_objects::complete_upload, bucket_objects::abort_upload,
         bucket_objects::versioning, bucket_objects::set_versioning, bucket_objects::lifecycle,
         bucket_objects::set_lifecycle,
+        postgres_upgrades::upgrades, postgres_upgrades::schedule, postgres_upgrades::cancel,
         databases::databases, databases::database, databases::create_database,
         databases::delete_database, databases::tokens, databases::create_token,
         databases::delete_token, databases::restore, transfer::export, transfer::import,
@@ -1143,6 +1146,7 @@ pub fn router(state: AppStateRef) -> Router {
         .merge(postgres::routes())
         .merge(storage::routes())
         .merge(bucket_objects::routes())
+        .merge(postgres_upgrades::routes())
         .merge(databases::routes())
         .merge(editor::routes())
         .merge(transfer::routes())

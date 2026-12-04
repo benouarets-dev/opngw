@@ -823,6 +823,10 @@ pub(super) enum Deployer<'a> {
     Push {
         delivery: &'a str,
     },
+    /// The control plane itself, e.g. a PostgreSQL minor upgrade (ADR-0106).
+    System {
+        reason: &'a str,
+    },
 }
 
 impl Deployer<'_> {
@@ -832,13 +836,16 @@ impl Deployer<'_> {
             Self::Push { delivery } => AuditEntry::new(None, action, subject)
                 .tenant(tenant)
                 .before(serde_json::json!({ "github_delivery": delivery })),
+            Self::System { reason } => AuditEntry::new(None, action, subject)
+                .tenant(tenant)
+                .before(serde_json::json!({ "reason": reason })),
         }
     }
 
     fn user(&self) -> Option<Uuid> {
         match self {
             Self::Person { authed, .. } => Some(authed.actor.user.id),
-            Self::Push { .. } => None,
+            Self::Push { .. } | Self::System { .. } => None,
         }
     }
 }
@@ -868,6 +875,72 @@ fn postgres_images(
         images.insert(name.clone(), image.clone());
     }
     Ok(images)
+}
+
+/// Each PostgreSQL instance keeps the image it is pinned to (ADR-0106): a newer configured image
+/// reaches it only through an upgrade.
+async fn pin_postgres_images(
+    state: &AppStateRef,
+    app: &Application,
+    environment: &str,
+    manifest: &opngw_core::manifest::Manifest,
+    images: &mut BTreeMap<String, String>,
+) -> ApiResult<()> {
+    for (name, spec) in &manifest.resources {
+        if !spec.runs_postgres() {
+            continue;
+        }
+        let Some(configured) = images.get(name).cloned() else {
+            continue;
+        };
+        let version = spec
+            .version
+            .clone()
+            .unwrap_or_else(|| opngw_core::manifest::POSTGRES_DEFAULT.to_owned());
+        let workload = crate::hosting::workload_id(app.id, environment, name);
+        let image = crate::postgres_upgrade::deployment_image(
+            state,
+            (app.tenant_id, &workload),
+            &version,
+            &configured,
+        )
+        .await?;
+        images.insert(name.clone(), image);
+    }
+    Ok(())
+}
+
+/// Deploys an environment again with the images of its newest deployment, as the control plane
+/// (ADR-0106: a PostgreSQL instance's image changed). Returns the new deployment's id.
+///
+/// # Errors
+///
+/// The application or a deployment of the environment is missing, or the deployment is refused.
+pub(crate) async fn redeploy_environment(
+    state: &AppStateRef,
+    (tenant, id): (Uuid, Uuid),
+    environment: &str,
+    reason: &str,
+) -> ApiResult<Uuid> {
+    let app = application(state, tenant, id).await?;
+    let (deployments, _) = state.hosting.app_deployments(id, 0, 200).await?;
+    let earlier = deployments
+        .into_iter()
+        .find(|d| d.environment == environment)
+        .ok_or_else(|| ApiError::bad_request("the environment has no deployment"))?;
+    let input = DeployInput {
+        environment: earlier.environment,
+        images: earlier.images,
+    };
+    let deployment = start(
+        state,
+        &Deployer::System { reason },
+        &app,
+        &app.manifest,
+        input,
+    )
+    .await?;
+    Ok(deployment.id)
 }
 
 /// Images of the organization's own registry are pulled from the internal registry by the runners
@@ -939,7 +1012,8 @@ pub(super) async fn start_at(
     };
     let manifest = opngw_core::manifest::parse(manifest_text)
         .map_err(|problems| invalid(problems.iter().map(ToString::to_string).collect()))?;
-    let requested = postgres_images(state, &manifest, &input.images).map_err(invalid)?;
+    let mut requested = postgres_images(state, &manifest, &input.images).map_err(invalid)?;
+    pin_postgres_images(state, app, &input.environment, &manifest, &mut requested).await?;
     let (images, unbuilt) = crate::hosting::plan_images(&manifest, &requested).map_err(invalid)?;
     let images = organization_images(state, app.tenant_id, images)
         .await?

@@ -257,6 +257,14 @@ pub const EXCLUDED: &[(&str, &str)] = &[
         "postgres_jobs",
         "exports and imports of this installation; their files are not part of the backups",
     ),
+    (
+        "postgres_pins",
+        "images this installation's runners run; pinned again by the next deployment",
+    ),
+    (
+        "postgres_upgrades",
+        "upgrades of this installation's instances (ADR-0106)",
+    ),
     ("acme_challenges", "certificate orders in progress"),
     ("realm_sessions", "sign-ins in progress"),
     ("realm_grants", "sign-ins in progress"),

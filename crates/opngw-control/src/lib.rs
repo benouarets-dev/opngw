@@ -23,6 +23,7 @@ pub mod hosting;
 pub mod live;
 pub mod mail;
 pub mod postgres;
+pub mod postgres_upgrade;
 pub mod providers;
 mod provision;
 pub mod realm;
