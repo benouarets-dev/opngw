@@ -433,6 +433,45 @@ pool; a backup and a restore of an environment with a class host.
   appended); the control plane keeps the last report per host (migration in the 0130–0159 block)
   and drops it with the environment.
 
+### 17. Names in the SDKs (settled 2026-12-04, for the console and the docs)
+
+- **Registering classes** where the application answers invocations:
+  - TypeScript on Node: classes extend `DurableObject` from **`@opngw/sdk/objects`** (Node only,
+    `node:sqlite`; `@opngw/sdk/workers` imports `cloudflare:workers` and stays for isolates) and
+    are registered with `opngwMiddleware({ objects: { Counter } })` or
+    `handleOpngw(request, { objects: { Counter } })`;
+  - Go: package `opngw-sdk/objects`: `objects.New(env).Register("Counter", NewCounter)` with
+    `NewCounter(state *objects.State, env *opngw.Env) objects.DurableObject`, handed to
+    `opngw.Invocations{Objects: classes}`;
+  - Python: classes extend `opngw.objects.DurableObject`, `Invocations(objects=[Counter])`
+    (registered under the class's `__name__`);
+  - Rust: trait `opngw::objects::DurableObject` (`fetch`, `rpc(method, args)`, `alarm`,
+    `web_socket_message`, `web_socket_close`, `web_socket_error`), registered with
+    `Invocations::new().object::<Counter>("Counter")` (feature `objects`).
+- **Storage in TypeScript on Node** is workerd's shape: the key-value calls (`get`, `put`,
+  `delete`, `deleteAll`, `list`, `getAlarm`, `setAlarm`, `deleteAlarm`) return promises that are
+  already settled when they return (the work is done synchronously, so the input gate of §5
+  holds), `sql.exec` and `transactionSync` are synchronous, `transaction(async fn)` is async. Go,
+  Python and Rust call storage synchronously (Rust's `ctx.storage()` methods are not `async`).
+- **Accepting a WebSocket** takes the request in every language: TypeScript
+  `this.ctx.acceptWebSocket(request, tags)`, Go `state.AcceptWebSocket(w, r, tags...)`, Python
+  `self.ctx.accept_web_socket(request, tags=[…])`, Rust `ctx.accept_web_socket(&request, tags)`;
+  each returns the socket's handle, and the `fetch` event then answers `101` (what `fetch`
+  returns afterwards is ignored; Go's call writes the `101`). In isolates `new WebSocketPair()`
+  with `ctx.acceptWebSocket(server, tags)` stays workerd's.
+- **RPC results:** TypeScript `await stub.method(…)` (the decoded value); Go
+  `stub.Call(ctx, "method", args...)` → `(*opngw.RPCResult, error)` with `Decode(&v)` and
+  `Raw()`; Python `stub.call("method", …)` / `stub.method(…)` → the decoded value; Rust
+  `stub.call("method", args)` → `serde_json::Value` (and `call_as::<T>`). A thrown exception
+  comes back as the language's error with the remote `name` and `message` (Go
+  `*opngw.ObjectError`, Python `opngw.ObjectError`, Rust `ErrorKind::Object`, TypeScript an
+  `Error` with that `name`).
+- **Hosts API:** for workerd's host `language` is `"javascript"`, `sdk_version` and `component`
+  are `null`; `message` is `null` unless the host failed; `language` and `sdk_version` of a class
+  host are `null` until its SDK answered; `runner.name` is `null` when the runner is gone.
+- **`reach`** of a `durable_object` resource is `environment` (every component but workflows,
+  ADR-0091's `isolates` is no longer answered); `reachable_by` lists the components.
+
 ## Consequences
 
 - A Durable Object class can be written in every SDK language with the same storage, alarms,
