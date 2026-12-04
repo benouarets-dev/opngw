@@ -68,6 +68,12 @@ pub struct EnvironmentScale {
     pub woken_at: Option<OffsetDateTime>,
     pub cold_starts: u64,
     pub last_cold_start_ms: Option<u64>,
+    /// Why it was last woken: `request` or `invocation` (ADR-0087).
+    pub woken_for: Option<String>,
+    /// Invocations of its components in flight (ADR-0087).
+    pub invocations: u64,
+    /// When the last invocation ended.
+    pub invoked_at: Option<OffsetDateTime>,
 }
 
 #[async_trait]
@@ -120,6 +126,9 @@ struct Row {
     woken_at: Option<String>,
     cold_starts: i64,
     last_cold_start_ms: Option<i64>,
+    woken_for: Option<String>,
+    invocations: i64,
+    invoked_at: Option<String>,
 }
 
 impl Row {
@@ -142,6 +151,9 @@ impl Row {
             woken_at: self.woken_at.as_deref().map(ts).transpose()?,
             cold_starts: number(self.cold_starts)?,
             last_cold_start_ms: self.last_cold_start_ms.map(number).transpose()?,
+            woken_for: self.woken_for,
+            invocations: number(self.invocations)?,
+            invoked_at: self.invoked_at.as_deref().map(ts).transpose()?,
         })
     }
 }
@@ -155,8 +167,8 @@ impl ScaleStore for SqliteStore {
     async fn scaled_environments(&self) -> StoreResult<Vec<EnvironmentScale>> {
         let rows: Vec<Row> = sqlx::query_as(
             "SELECT application_id, environment, tenant_id, node_id, participants, idle_seconds, \
-             state, last_activity_at, changed_at, woken_at, cold_starts, last_cold_start_ms \
-             FROM environment_scale ORDER BY application_id, environment",
+             state, last_activity_at, changed_at, woken_at, cold_starts, last_cold_start_ms, \
+             woken_for, invocations, invoked_at FROM environment_scale ORDER BY application_id, environment",
         )
         .fetch_all(&self.pool)
         .await?;

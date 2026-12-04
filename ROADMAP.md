@@ -804,7 +804,11 @@ through bindings, a common SDK and more load per node.
 - [x] Isolate runtime: workerd on runners for JS/TS/Wasm components, Workers-compatible `fetch`
   handler with bindings in `env` (ADR-0086; checked on a real Docker host with
   `scripts/e2e-devhost.sh`: deploy, gateway, D1/R2-like bindings, scale to zero)
-- [ ] Workflows and cron on demand instead of permanently running containers
+- [ ] Workflows and cron on demand instead of permanently running containers (ADR-0087: cron
+  triggers, the durable workflow engine with retries, sleeps and events, on-demand workflow
+  components, wakes of sleeping environments, service bindings between applications; done in
+  the control plane and the agent. Open: the SDK helpers for `scheduled` and workflows, a run on
+  a real Docker host, the console pages)
 - [ ] **Outcome:** an application written for Workers runs on opngw with few changes, and a node
   carries many more idle and small applications
 

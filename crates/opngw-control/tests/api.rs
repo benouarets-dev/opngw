@@ -8487,3 +8487,85 @@ async fn bucket_versioning_and_lifecycle_through_the_api() {
     .await;
     assert_eq!(none, json!({ "rules": [] }));
 }
+
+/// ADR-0087: a service binding names a component with an HTTP port of an application of the same
+/// tenant, which may limit its callers; anything else is refused when the environment is
+/// prepared.
+#[tokio::test]
+async fn service_bindings_stay_in_the_tenant_and_respect_callers() {
+    let h = harness_bindings("database:9100".into()).await;
+    let base = format!("/api/v1/tenants/{}/applications", h.tenant);
+    let create = |manifest: String| {
+        let (app, admin, base) = (&h.app, &h.admin, &base);
+        async move {
+            let (status, created) = call(
+                app,
+                "POST",
+                base,
+                Some(admin),
+                Some(json!({ "manifest": manifest })),
+            )
+            .await;
+            assert_eq!(status, StatusCode::CREATED, "{created}");
+            created["id"].as_str().unwrap().to_owned()
+        }
+    };
+    let image = format!("ghcr.io/acme/x@sha256:{}", "e".repeat(64));
+    create(format!(
+        "version: 1\nname: billing\ncomponents:\n  api:\n    kind: api\n    image: {image}\n    port: 8080\n    callers: [shop]\n  worker:\n    kind: worker\n    image: {image}\n"
+    ))
+    .await;
+    let caller = |name: &str, target: &str| {
+        format!(
+            "version: 1\nname: {name}\ncomponents:\n  web:\n    kind: application\n    image: {image}\n    port: 3000\nresources:\n  payments:\n    kind: service\n    {target}\n"
+        )
+    };
+    let deploy = |id: String| {
+        let (app, admin, base) = (&h.app, &h.admin, &base);
+        async move {
+            call(
+                app,
+                "POST",
+                &format!("{base}/{id}/deployments"),
+                Some(admin),
+                Some(json!({ "environment": "production" })),
+            )
+            .await
+        }
+    };
+    // Allowed: preparation passes (no runner exists here).
+    let shop = create(caller("shop", "application: billing\n    component: api")).await;
+    let (status, error) = deploy(shop).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{error}");
+    assert_eq!(error["error"], "no_runner");
+    for (name, target, expected) in [
+        (
+            "other",
+            "application: billing\n    component: api",
+            "does not list other",
+        ),
+        (
+            "lost",
+            "application: nowhere\n    component: api",
+            "no application",
+        ),
+        (
+            "tcp",
+            "application: billing\n    component: worker",
+            "with an HTTP port",
+        ),
+        (
+            "stage",
+            "application: billing\n    component: api\n    environment: staging",
+            "no environment",
+        ),
+    ] {
+        let id = create(caller(name, target)).await;
+        let (status, error) = deploy(id).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{name}: {error}");
+        assert!(
+            error["message"].as_str().unwrap().contains(expected),
+            "{name}: {error}"
+        );
+    }
+}

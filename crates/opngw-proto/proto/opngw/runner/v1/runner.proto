@@ -43,7 +43,46 @@ service Runner {
   rpc Queries(QueriesRequest) returns (stream Query);
   // The answer to a statement of Queries.
   rpc QueryResult(QueryAnswer) returns (QueryAnswerResponse);
+  // Calls of the control plane on workloads of this runner for cron triggers and workflow steps
+  // (ADR-0087): the runner keeps the stream open, sends each as an HTTP request to a ready
+  // instance of the workload and answers with InvocationResult.
+  rpc Invocations(InvocationsRequest) returns (stream Invocation);
+  // The answer to an invocation.
+  rpc InvocationResult(InvocationAnswer) returns (InvocationAnswerResponse);
 }
+
+message InvocationsRequest {}
+
+// One HTTP call: POST <path> with `authorization: Bearer <token>` and
+// `content-type: application/json` to a ready instance of the workload (a container's published
+// address or an isolate's socket), never through a route.
+message Invocation {
+  string id = 1;
+  // The workload's id.
+  string workload = 2;
+  // `/.opngw/v1/scheduled` or `/.opngw/v1/workflow`.
+  string path = 3;
+  // JSON, at most 1 MiB.
+  bytes body = 4;
+  // The longest the call may take; the runner answers with an error after it.
+  uint64 timeout_ms = 5;
+  // OPNGW_INVOCATION_TOKEN of the workload's environment.
+  string token = 6;
+}
+
+message InvocationAnswer {
+  string id = 1;
+  // The HTTP status; 0 when no answer arrived.
+  uint32 status = 2;
+  // The answer's body, at most 1 MiB (cut after it).
+  bytes body = 3;
+  // Why there is no answer: `not_running` (no ready instance), `timeout`, `unreachable`, or a
+  // message.
+  string error = 4;
+  double duration_ms = 5;
+}
+
+message InvocationAnswerResponse {}
 
 message QueriesRequest {}
 
@@ -124,7 +163,7 @@ message BindingEnvironment {
 message Binding {
   // Resource name; the binding's name in the environment's network.
   string name = 1;
-  // "bucket", "sqlite" or "postgres".
+  // "bucket", "sqlite", "postgres" or "service" (ADR-0087).
   string kind = 2;
   // PostgreSQL: database, roles and passwords (the SDK endpoint hands them out; the proxy will
   // authenticate clients and pool server connections with them).
@@ -140,6 +179,10 @@ message Binding {
   // SQLite: the database id and the environment's token (the proxy sends the SDK's queries).
   string database_id = 11;
   string token = 12;
+  // Service (ADR-0087): the target component's name (the proxy sends it as `host`) and the
+  // caller, `<application id>/<environment>` (the proxy sends it as `x-opngw-caller`).
+  string component = 13;
+  string caller = 14;
 }
 
 message PostgresJobsRequest {}

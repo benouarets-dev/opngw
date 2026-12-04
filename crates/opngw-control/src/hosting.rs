@@ -129,6 +129,22 @@ impl From<crate::api::ApiError> for PrepareError {
     }
 }
 
+/// The environment's secret that authenticates the runner's calls on its components
+/// (`OPNGW_INVOCATION_TOKEN`, ADR-0087).
+pub const INVOCATION_TOKEN: &str = "opngw-invocation-token";
+/// The variable that carries it.
+pub const INVOCATION_TOKEN_VARIABLE: &str = "OPNGW_INVOCATION_TOKEN";
+
+/// Whether the control plane calls a component of the manifest: a cron trigger or a workflow.
+#[must_use]
+pub fn invoked(manifest: &Manifest) -> bool {
+    manifest.components.iter().any(component_invoked)
+}
+
+fn component_invoked(component: &opngw_core::manifest::Component) -> bool {
+    !component.cron.is_empty() || component.kind == ComponentKind::Workflow
+}
+
 /// Secrets the components reference without declaring them: asked for like declared inputs.
 pub(crate) fn referenced(manifest: &Manifest) -> BTreeSet<String> {
     manifest
@@ -155,6 +171,7 @@ pub(crate) fn referenced(manifest: &Manifest) -> BTreeSet<String> {
 /// # Errors
 ///
 /// Missing inputs, no vault (when secrets are needed) or a store failure.
+#[allow(clippy::too_many_lines)]
 pub async fn prepare(
     state: &AppState,
     (tenant, application): (Uuid, Uuid),
@@ -225,6 +242,18 @@ pub async fn prepare(
     }
     if !missing.is_empty() {
         return Err(PrepareError::Missing(missing));
+    }
+    if invoked(manifest) && !present.contains(INVOCATION_TOKEN) {
+        // The token the runner presents when it calls a component (ADR-0087).
+        let vault = state.vault.as_ref().ok_or(PrepareError::NoVault)?;
+        store_secret(
+            state,
+            vault,
+            (application, environment, INVOCATION_TOKEN),
+            &generate_value(Generate::Hex, 32),
+            audit("application.secret.generate"),
+        )
+        .await?;
     }
     if manifest.secrets.is_empty() {
         return Ok(variables);
@@ -506,9 +535,6 @@ fn plan(
     }
     let mut images = BTreeMap::new();
     for component in &manifest.components {
-        if component.kind == ComponentKind::Workflow {
-            continue;
-        }
         let image = requested
             .get(&component.name)
             .cloned()
@@ -638,9 +664,13 @@ pub fn workloads(
     let mut releases = Vec::new();
     let mut services = Vec::new();
     for component in &manifest.components {
-        if component.kind == ComponentKind::Workflow {
+        if component.kind == ComponentKind::Workflow
+            && component.port.is_none()
+            && component.isolate.is_none()
+        {
             problems.push(format!(
-                "components.{}: workflows cannot be deployed yet",
+                "components.{}: the workflow engine calls a workflow over HTTP; set port (or \
+                 isolate settings)",
                 component.name
             ));
             continue;
@@ -696,6 +726,13 @@ pub fn workloads(
                 }
             }
         }
+        let invoked = component_invoked(component);
+        if invoked {
+            refs.insert(
+                INVOCATION_TOKEN_VARIABLE.to_owned(),
+                INVOCATION_TOKEN.to_owned(),
+            );
+        }
         let mut revision = String::new();
         for (key, name) in &refs {
             match secrets.get(name) {
@@ -745,7 +782,7 @@ pub fn workloads(
             // An isolate in the tenant's workerd host (ADR-0086): its budget is the default
             // isolate's unless the manifest sets one.
             services.push(Workload {
-                publish: !component.routes.is_empty(),
+                publish: !component.routes.is_empty() || invoked,
                 memory_bytes: Some(resources.memory_bytes.unwrap_or(ISOLATE_MEMORY)),
                 cpu_millis: Some(resources.cpu_millis.unwrap_or(ISOLATE_CPU_MILLIS)),
                 isolate: Some(isolate.clone()),
@@ -766,6 +803,9 @@ pub fn workloads(
             });
         }
         let routed = !component.routes.is_empty() && component.protocol != Protocol::Tcp;
+        // The runner calls invoked components on their published port (ADR-0087); a workflow
+        // runs one instance while it has work.
+        let workflow = component.kind == ComponentKind::Workflow;
         services.push(Workload {
             command: if component.command.is_empty() {
                 component.start.as_deref().map_or_else(Vec::new, |s| {
@@ -775,10 +815,14 @@ pub fn workloads(
                 component.command.clone()
             },
             port: component.port,
-            publish: routed,
-            replicas: overrides
-                .and_then(|o| o.replicas)
-                .unwrap_or(component.replicas),
+            publish: routed || (invoked && component.port.is_some()),
+            replicas: if workflow {
+                1
+            } else {
+                overrides
+                    .and_then(|o| o.replicas)
+                    .unwrap_or(component.replicas)
+            },
             volumes: component
                 .volumes
                 .iter()
@@ -839,6 +883,9 @@ fn bindings_description(
                 }
                 opngw_core::manifest::ResourceKind::Sqlite => {
                     serde_json::json!({ "kind": "sqlite" })
+                }
+                opngw_core::manifest::ResourceKind::Service => {
+                    serde_json::json!({ "kind": "service" })
                 }
                 _ => {
                     let value = |suffix: &str| variables.get(&format!("{name}-{suffix}")).cloned();
@@ -1440,6 +1487,12 @@ pub async fn run(state: Arc<AppState>, mut stop: watch::Receiver<bool>) {
     loop {
         if let Err(error) = crate::scale::tick(&state).await {
             tracing::error!(error, "scale to zero pass failed");
+        }
+        if let Err(error) = crate::triggers::tick(&state).await {
+            tracing::error!(error, "cron and on-demand pass failed");
+        }
+        if let Err(error) = crate::workflows::tick(&state).await {
+            tracing::error!(error, "workflow pass failed");
         }
         if let Err(error) = sync_routing(&state, &mut published).await {
             tracing::error!(error, "cannot update the application routing");

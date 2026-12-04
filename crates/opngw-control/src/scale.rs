@@ -84,6 +84,26 @@ fn participants_ready(
     })
 }
 
+/// How long an environment woken only for invocations stays awake after the last one ended
+/// (ADR-0087).
+pub const INVOCATION_LINGER: time::Duration = time::Duration::seconds(30);
+
+/// Whether an environment woken for invocations may sleep again: none runs, no request arrived
+/// since the wake, and the linger after the last one passed.
+#[must_use]
+pub fn invocations_done(scale: &EnvironmentScale, now: OffsetDateTime) -> bool {
+    scale.woken_for.as_deref() == Some("invocation")
+        && scale.invocations == 0
+        && scale
+            .last_activity_at
+            .is_none_or(|a| scale.woken_at.is_some_and(|w| a <= w))
+        && now
+            - scale
+                .invoked_at
+                .map_or(scale.changed_at, |i| i.max(scale.changed_at))
+            >= INVOCATION_LINGER
+}
+
 /// What to do with a `running` environment at `now`.
 #[must_use]
 pub fn idle_elapsed(scale: &EnvironmentScale, now: OffsetDateTime) -> bool {
@@ -230,7 +250,9 @@ async fn step(
     };
     match row.state {
         ScaleState::Running => {
-            if idle_elapsed(row, now)
+            // An invocation in flight keeps the environment awake (ADR-0087).
+            if row.invocations == 0
+                && (idle_elapsed(row, now) || invocations_done(row, now))
                 && transition(ScaleState::Running, ScaleState::Stopping).await?
             {
                 tracing::info!(%application, environment, "environment idle, stopping");
@@ -289,8 +311,44 @@ pub async fn wake(state: &AppState, pool: &str) -> Result<Wake, String> {
     let Some(row) = by_pool(&rows, pool) else {
         return Ok(Wake::Unknown);
     };
+    wake_row(state, row, "request").await
+}
+
+/// Wakes an environment for an invocation of one of its components (ADR-0087); it sleeps again
+/// soon after its invocations end unless a request arrives meanwhile.
+///
+/// # Errors
+///
+/// Returns store errors.
+pub async fn wake_for_invocation(
+    state: &AppState,
+    application: Uuid,
+    environment: &str,
+) -> Result<Wake, String> {
+    let rows = state
+        .runners
+        .scaled_environments()
+        .await
+        .map_err(|e| e.to_string())?;
+    let Some(row) = rows
+        .iter()
+        .find(|r| r.config.application == application && r.config.environment == environment)
+    else {
+        return Ok(Wake::Unknown);
+    };
+    wake_row(state, row, "invocation").await
+}
+
+async fn wake_row(state: &AppState, row: &EnvironmentScale, reason: &str) -> Result<Wake, String> {
     let (application, environment) = (row.config.application, row.config.environment.as_str());
     let now = crate::clock::now();
+    if matches!(row.state, ScaleState::Idle | ScaleState::Stopping) {
+        state
+            .runners
+            .set_woken_for((application, environment), reason)
+            .await
+            .map_err(|e| e.to_string())?;
+    }
     match row.state {
         ScaleState::Idle => {
             if state
@@ -313,7 +371,7 @@ pub async fn wake(state: &AppState, pool: &str) -> Result<Wake, String> {
                 if let Some(d) = d {
                     assign(state, &d, &d.services).await?;
                 }
-                tracing::info!(%application, environment, pool, "waking environment");
+                tracing::info!(%application, environment, reason, "waking environment");
             }
         }
         ScaleState::Stopping => {
@@ -328,11 +386,13 @@ pub async fn wake(state: &AppState, pool: &str) -> Result<Wake, String> {
                 )
                 .await
                 .map_err(|e| e.to_string())?;
-            state
-                .runners
-                .record_activity(application, environment, now)
-                .await
-                .map_err(|e| e.to_string())?;
+            if reason == "request" {
+                state
+                    .runners
+                    .record_activity(application, environment, now)
+                    .await
+                    .map_err(|e| e.to_string())?;
+            }
             state.runner_hub.kick();
         }
         ScaleState::Running | ScaleState::Starting => {}
@@ -414,6 +474,9 @@ mod tests {
             woken_at: None,
             cold_starts: 0,
             last_cold_start_ms: None,
+            woken_for: None,
+            invocations: 0,
+            invoked_at: None,
         }
     }
 
@@ -446,6 +509,26 @@ mod tests {
         row.last_activity_at = Some(start + time::Duration::minutes(3));
         assert!(!idle_elapsed(&row, start + time::Duration::minutes(5)));
         assert!(idle_elapsed(&row, start + time::Duration::minutes(8)));
+    }
+
+    #[test]
+    fn an_environment_woken_for_invocations_sleeps_soon_after_them() {
+        let start = OffsetDateTime::UNIX_EPOCH;
+        let mut row = scale(ScaleState::Running);
+        row.woken_for = Some("invocation".into());
+        row.woken_at = Some(start);
+        row.invocations = 1;
+        assert!(!invocations_done(&row, start + time::Duration::minutes(1)));
+        row.invocations = 0;
+        row.invoked_at = Some(start + time::Duration::seconds(40));
+        assert!(!invocations_done(&row, start + time::Duration::seconds(60)));
+        assert!(invocations_done(&row, start + time::Duration::seconds(70)));
+        // A request since the wake makes it an ordinary wake.
+        row.last_activity_at = Some(start + time::Duration::seconds(5));
+        assert!(!invocations_done(&row, start + time::Duration::seconds(70)));
+        row.last_activity_at = None;
+        row.woken_for = Some("request".into());
+        assert!(!invocations_done(&row, start + time::Duration::seconds(70)));
     }
 
     #[test]

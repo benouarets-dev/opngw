@@ -13,12 +13,15 @@ use crate::clock;
 pub struct EnvironmentBinding {
     /// Resource name; the name the binding has in the environment's network.
     pub name: String,
-    /// `bucket`, `sqlite` or `postgres`.
+    /// `bucket`, `sqlite`, `postgres` or `service` (ADR-0087).
     pub kind: String,
-    /// Bucket id, SQLite database id or standalone PostgreSQL instance id.
+    /// Bucket id, SQLite database id, standalone PostgreSQL instance id, or for a service
+    /// `<application id>/<environment>/<component>`.
     pub target: String,
-    /// Where the gateways forward (storage or database node); `None` for PostgreSQL.
+    /// Where the gateways forward (storage or database node); `None` for PostgreSQL and services.
     pub address: Option<String>,
+    /// A service's target workload: the gateways forward to its ready instances.
+    pub workload: Option<String>,
 }
 
 /// A binding as the gateways need it: whose it is and where it leads.
@@ -86,7 +89,7 @@ impl BindingStore for SqliteStore {
         for binding in bindings {
             sqlx::query(
                 "INSERT INTO environment_bindings (application_id, environment, tenant_id, name, \
-                 kind, target, address, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                 kind, target, address, workload, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
             )
             .bind(application.to_string())
             .bind(environment)
@@ -95,6 +98,7 @@ impl BindingStore for SqliteStore {
             .bind(&binding.kind)
             .bind(&binding.target)
             .bind(&binding.address)
+            .bind(&binding.workload)
             .bind(&now)
             .execute(&mut *tx)
             .await?;
@@ -132,7 +136,7 @@ impl BindingStore for SqliteStore {
     async fn runner_bindings(&self, node: Uuid) -> StoreResult<Vec<RunnerEnvironment>> {
         let rows: Vec<RunnerRow> = sqlx::query_as(
             "SELECT b.tenant_id, b.application_id, b.environment, b.name, b.kind, b.target, \
-                 b.address FROM environment_bindings b WHERE EXISTS (SELECT 1 FROM \
+                 b.address, b.workload FROM environment_bindings b WHERE EXISTS (SELECT 1 FROM \
                  runner_workloads w WHERE w.node_id = ?1 AND w.application_id = b.application_id \
                  AND w.environment = b.environment) \
                  OR EXISTS (SELECT 1 FROM environment_scale s WHERE s.node_id = ?1 \
@@ -143,13 +147,14 @@ impl BindingStore for SqliteStore {
         .fetch_all(&self.pool)
         .await?;
         let mut out: Vec<RunnerEnvironment> = Vec::new();
-        for (tenant, application, environment, name, kind, target, address) in rows {
+        for (tenant, application, environment, name, kind, target, address, workload) in rows {
             let (tenant, application) = (uuid(&tenant)?, uuid(&application)?);
             let binding = EnvironmentBinding {
                 name,
                 kind,
                 target,
                 address,
+                workload,
             };
             match out.last_mut() {
                 Some(last)
@@ -185,7 +190,7 @@ type RouteRow = (
     Option<String>,
     Option<String>,
 );
-/// tenant, application, environment, name, kind, target, address
+/// tenant, application, environment, name, kind, target, address, workload
 type RunnerRow = (
     String,
     String,
@@ -194,33 +199,48 @@ type RunnerRow = (
     String,
     String,
     Option<String>,
+    Option<String>,
 );
 
 pub(super) async fn routes(conn: &mut sqlx::SqliteConnection) -> StoreResult<Vec<BindingRoute>> {
     let rows: Vec<RouteRow> = sqlx::query_as(
-        "SELECT b.application_id, b.environment, b.name, b.kind, b.address, c.address \
-             FROM environment_bindings b \
+        "SELECT b.application_id, b.environment, b.name, b.kind, b.address, \
+             COALESCE(c.address, s.address) FROM environment_bindings b \
              LEFT JOIN postgres_instances i ON b.kind = 'postgres' AND i.id = b.target \
              LEFT JOIN runner_containers c ON c.workload_id = i.workload_id \
              AND c.node_id = i.node_id AND c.replica = 0 AND c.address IS NOT NULL \
              AND c.state IN ('running', 'healthy') \
+             LEFT JOIN runner_containers s ON b.kind = 'service' AND s.workload_id = b.workload \
+             AND s.address IS NOT NULL AND s.state IN ('running', 'healthy') \
              WHERE EXISTS (SELECT 1 FROM runner_workloads w \
              WHERE w.application_id = b.application_id AND w.environment = b.environment) \
              ORDER BY b.application_id, b.environment, b.name",
     )
     .fetch_all(&mut *conn)
     .await?;
-    rows.into_iter()
-        .map(
-            |(application, environment, name, kind, address, published)| {
-                Ok(BindingRoute {
-                    application: uuid(&application)?,
-                    environment,
-                    name,
-                    kind,
-                    targets: address.or(published).into_iter().collect(),
-                })
-            },
-        )
-        .collect::<StoreResult<_>>()
+    // A service has a row per ready instance of its target: one route with every target.
+    let mut out: Vec<BindingRoute> = Vec::new();
+    for (application, environment, name, kind, address, published) in rows {
+        let application = uuid(&application)?;
+        let target = address.or(published);
+        match out.last_mut() {
+            Some(last)
+                if last.application == application
+                    && last.environment == environment
+                    && last.name == name =>
+            {
+                last.targets.extend(target);
+                last.targets.sort();
+                last.targets.dedup();
+            }
+            _ => out.push(BindingRoute {
+                application,
+                environment,
+                name,
+                kind,
+                targets: target.into_iter().collect(),
+            }),
+        }
+    }
+    Ok(out)
 }

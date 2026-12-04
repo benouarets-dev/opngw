@@ -1,0 +1,515 @@
+//! Durable workflow instances, their steps and events (ADR-0087).
+
+use async_trait::async_trait;
+use time::OffsetDateTime;
+use uuid::Uuid;
+
+use super::sqlite::{ts, uuid};
+use super::{SqliteStore, StoreError, StoreResult};
+use crate::clock;
+
+/// A workflow instance.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkflowInstance {
+    pub id: Uuid,
+    pub tenant: Uuid,
+    pub application: Uuid,
+    pub environment: String,
+    pub workflow: String,
+    /// `queued`, `running`, `sleeping`, `waiting`, `retrying`, `complete`, `errored` or
+    /// `terminated`.
+    pub status: String,
+    /// JSON.
+    pub params: String,
+    /// JSON.
+    pub output: Option<String>,
+    pub error: Option<String>,
+    pub attempt: u32,
+    pub next_at: Option<OffsetDateTime>,
+    pub wait_step: Option<String>,
+    pub wait_event: Option<String>,
+    pub created_by: Option<Uuid>,
+    pub created_at: OffsetDateTime,
+    pub updated_at: OffsetDateTime,
+    pub finished_at: Option<OffsetDateTime>,
+}
+
+impl WorkflowInstance {
+    /// Whether it has ended.
+    #[must_use]
+    pub fn finished(&self) -> bool {
+        matches!(self.status.as_str(), "complete" | "errored" | "terminated")
+    }
+}
+
+/// One step of an instance.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkflowStep {
+    pub seq: u32,
+    pub name: String,
+    /// `complete`, `failed` (it threw; retried until its limit), `sleeping` or `waiting`.
+    pub status: String,
+    /// JSON.
+    pub output: Option<String>,
+    pub error: Option<String>,
+    pub attempts: u32,
+    pub started_at: OffsetDateTime,
+    pub finished_at: Option<OffsetDateTime>,
+}
+
+/// What a call changed about an instance.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct InstanceUpdate {
+    pub status: String,
+    pub next_at: Option<OffsetDateTime>,
+    pub attempt: u32,
+    pub wait_step: Option<String>,
+    pub wait_event: Option<String>,
+    pub output: Option<String>,
+    pub error: Option<String>,
+}
+
+/// Most steps of one instance.
+pub const MAX_STEPS: u32 = 1024;
+/// How long finished instances are kept.
+pub const HISTORY_DAYS: i64 = 30;
+
+#[async_trait]
+pub trait WorkflowStore: Send + Sync + std::fmt::Debug {
+    /// Records a new instance, `queued` to run now.
+    async fn create_instance(&self, instance: &WorkflowInstance) -> StoreResult<()>;
+    async fn workflow_instance(&self, id: Uuid) -> StoreResult<Option<WorkflowInstance>>;
+    /// Instances of an environment's workflow, newest first, optionally of one status.
+    async fn workflow_instances(
+        &self,
+        (application, environment, workflow): (Uuid, &str, &str),
+        status: Option<&str>,
+        (offset, limit): (i64, i64),
+    ) -> StoreResult<(Vec<WorkflowInstance>, i64)>;
+    async fn workflow_steps(&self, instance: Uuid) -> StoreResult<Vec<WorkflowStep>>;
+    /// Instances whose next call is due and that no call holds, oldest first.
+    async fn due_instances(
+        &self,
+        now: OffsetDateTime,
+        limit: i64,
+    ) -> StoreResult<Vec<WorkflowInstance>>;
+    /// Instances of an environment a call holds now.
+    async fn leased_instances(
+        &self,
+        (application, environment): (Uuid, &str),
+        now: OffsetDateTime,
+    ) -> StoreResult<i64>;
+    /// Holds an instance for a call until `until` unless another call holds it or it ended;
+    /// returns whether this call got it.
+    async fn lease_instance(
+        &self,
+        id: Uuid,
+        until: OffsetDateTime,
+        now: OffsetDateTime,
+    ) -> StoreResult<bool>;
+    /// Records finished steps (in order, after the existing ones) and a step's state; a step of
+    /// the same name is replaced.
+    async fn record_step(&self, instance: Uuid, step: &WorkflowStep) -> StoreResult<()>;
+    /// Applies the outcome of a call and lets go of the instance; a finished status records the
+    /// time it ended. Does nothing to an instance that was terminated meanwhile.
+    async fn update_instance(
+        &self,
+        id: Uuid,
+        update: &InstanceUpdate,
+        now: OffsetDateTime,
+    ) -> StoreResult<()>;
+    /// Ends an instance that has not ended; returns whether it did.
+    async fn terminate_instance(&self, id: Uuid, now: OffsetDateTime) -> StoreResult<bool>;
+    /// Stores an event for an instance; an instance waiting for its type is due at once.
+    async fn add_event(
+        &self,
+        instance: Uuid,
+        kind: &str,
+        payload: &str,
+        now: OffsetDateTime,
+    ) -> StoreResult<Uuid>;
+    /// Takes the oldest unconsumed event of a type.
+    async fn take_event(
+        &self,
+        instance: Uuid,
+        kind: &str,
+        now: OffsetDateTime,
+    ) -> StoreResult<Option<String>>;
+    /// Removes instances that ended before `before`.
+    async fn prune_workflows(&self, before: OffsetDateTime) -> StoreResult<u64>;
+}
+
+#[derive(sqlx::FromRow)]
+struct InstanceRow {
+    id: String,
+    tenant_id: String,
+    application_id: String,
+    environment: String,
+    workflow: String,
+    status: String,
+    params: String,
+    output: Option<String>,
+    error: Option<String>,
+    attempt: i64,
+    next_at: Option<String>,
+    wait_step: Option<String>,
+    wait_event: Option<String>,
+    created_by: Option<String>,
+    created_at: String,
+    updated_at: String,
+    finished_at: Option<String>,
+}
+
+impl InstanceRow {
+    fn into_instance(self) -> StoreResult<WorkflowInstance> {
+        Ok(WorkflowInstance {
+            id: uuid(&self.id)?,
+            tenant: uuid(&self.tenant_id)?,
+            application: uuid(&self.application_id)?,
+            environment: self.environment,
+            workflow: self.workflow,
+            status: self.status,
+            params: self.params,
+            output: self.output,
+            error: self.error,
+            attempt: u32::try_from(self.attempt)
+                .map_err(|_| StoreError::Corrupt(format!("attempt {}", self.attempt)))?,
+            next_at: self.next_at.as_deref().map(ts).transpose()?,
+            wait_step: self.wait_step,
+            wait_event: self.wait_event,
+            created_by: self.created_by.as_deref().map(uuid).transpose()?,
+            created_at: ts(&self.created_at)?,
+            updated_at: ts(&self.updated_at)?,
+            finished_at: self.finished_at.as_deref().map(ts).transpose()?,
+        })
+    }
+}
+
+/// A query of instances: the columns, then `$rest`.
+macro_rules! instances {
+    ($rest:literal) => {
+        concat!(
+            "SELECT id, tenant_id, application_id, environment, workflow, status, params, \
+             output, error, attempt, next_at, wait_step, wait_event, created_by, created_at, \
+             updated_at, finished_at FROM workflow_instances ",
+            $rest
+        )
+    };
+}
+
+/// Instances of an environment's workflow, optionally of one status.
+macro_rules! listed {
+    ($head:literal, $tail:literal) => {
+        concat!(
+            $head,
+            " WHERE application_id = ?1 AND environment = ?2 AND workflow = ?3 \
+             AND (?4 IS NULL OR status = ?4)",
+            $tail
+        )
+    };
+}
+
+#[derive(sqlx::FromRow)]
+struct StepRow {
+    seq: i64,
+    name: String,
+    status: String,
+    output: Option<String>,
+    error: Option<String>,
+    attempts: i64,
+    started_at: String,
+    finished_at: Option<String>,
+}
+
+#[async_trait]
+impl WorkflowStore for SqliteStore {
+    async fn create_instance(&self, i: &WorkflowInstance) -> StoreResult<()> {
+        sqlx::query(
+            "INSERT INTO workflow_instances (id, tenant_id, application_id, environment, \
+             workflow, status, params, attempt, next_at, created_by, created_at, updated_at) \
+             VALUES (?, ?, ?, ?, ?, 'queued', ?, 0, ?, ?, ?, ?)",
+        )
+        .bind(i.id.to_string())
+        .bind(i.tenant.to_string())
+        .bind(i.application.to_string())
+        .bind(&i.environment)
+        .bind(&i.workflow)
+        .bind(&i.params)
+        .bind(clock::format(i.created_at))
+        .bind(i.created_by.map(|u| u.to_string()))
+        .bind(clock::format(i.created_at))
+        .bind(clock::format(i.created_at))
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    async fn workflow_instance(&self, id: Uuid) -> StoreResult<Option<WorkflowInstance>> {
+        let row: Option<InstanceRow> = sqlx::query_as(instances!("WHERE id = ?"))
+            .bind(id.to_string())
+            .fetch_optional(&self.pool)
+            .await?;
+        row.map(InstanceRow::into_instance).transpose()
+    }
+
+    async fn workflow_instances(
+        &self,
+        (application, environment, workflow): (Uuid, &str, &str),
+        status: Option<&str>,
+        (offset, limit): (i64, i64),
+    ) -> StoreResult<(Vec<WorkflowInstance>, i64)> {
+        let total: i64 = sqlx::query_scalar(listed!("SELECT COUNT(*) FROM workflow_instances", ""))
+            .bind(application.to_string())
+            .bind(environment)
+            .bind(workflow)
+            .bind(status)
+            .fetch_one(&self.pool)
+            .await?;
+        let rows: Vec<InstanceRow> = sqlx::query_as(listed!(
+            "SELECT id, tenant_id, application_id, environment, workflow, status, params, \
+             output, error, attempt, next_at, wait_step, wait_event, created_by, created_at, \
+             updated_at, finished_at FROM workflow_instances",
+            " ORDER BY created_at DESC, id LIMIT ?5 OFFSET ?6"
+        ))
+        .bind(application.to_string())
+        .bind(environment)
+        .bind(workflow)
+        .bind(status)
+        .bind(limit)
+        .bind(offset)
+        .fetch_all(&self.pool)
+        .await?;
+        let instances = rows
+            .into_iter()
+            .map(InstanceRow::into_instance)
+            .collect::<StoreResult<_>>()?;
+        Ok((instances, total))
+    }
+
+    async fn workflow_steps(&self, instance: Uuid) -> StoreResult<Vec<WorkflowStep>> {
+        let rows: Vec<StepRow> = sqlx::query_as(
+            "SELECT seq, name, status, output, error, attempts, started_at, finished_at \
+             FROM workflow_steps WHERE instance_id = ? ORDER BY seq",
+        )
+        .bind(instance.to_string())
+        .fetch_all(&self.pool)
+        .await?;
+        rows.into_iter()
+            .map(|r| {
+                Ok(WorkflowStep {
+                    seq: u32::try_from(r.seq)
+                        .map_err(|_| StoreError::Corrupt(format!("seq {}", r.seq)))?,
+                    name: r.name,
+                    status: r.status,
+                    output: r.output,
+                    error: r.error,
+                    attempts: u32::try_from(r.attempts).unwrap_or(u32::MAX),
+                    started_at: ts(&r.started_at)?,
+                    finished_at: r.finished_at.as_deref().map(ts).transpose()?,
+                })
+            })
+            .collect()
+    }
+
+    async fn due_instances(
+        &self,
+        now: OffsetDateTime,
+        limit: i64,
+    ) -> StoreResult<Vec<WorkflowInstance>> {
+        let now = clock::format(now);
+        let rows: Vec<InstanceRow> = sqlx::query_as(instances!(
+            "WHERE status IN ('queued', 'running', 'sleeping', 'waiting', 'retrying') \
+             AND next_at IS NOT NULL AND next_at <= ?1 \
+             AND (lease_until IS NULL OR lease_until <= ?1) ORDER BY next_at, id LIMIT ?2"
+        ))
+        .bind(&now)
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.into_iter().map(InstanceRow::into_instance).collect()
+    }
+
+    async fn leased_instances(
+        &self,
+        (application, environment): (Uuid, &str),
+        now: OffsetDateTime,
+    ) -> StoreResult<i64> {
+        Ok(sqlx::query_scalar(
+            "SELECT COUNT(*) FROM workflow_instances WHERE application_id = ? \
+             AND environment = ? AND lease_until > ?",
+        )
+        .bind(application.to_string())
+        .bind(environment)
+        .bind(clock::format(now))
+        .fetch_one(&self.pool)
+        .await?)
+    }
+
+    async fn lease_instance(
+        &self,
+        id: Uuid,
+        until: OffsetDateTime,
+        now: OffsetDateTime,
+    ) -> StoreResult<bool> {
+        let done = sqlx::query(
+            "UPDATE workflow_instances SET lease_until = ?, updated_at = ? WHERE id = ? \
+             AND status NOT IN ('complete', 'errored', 'terminated') \
+             AND (lease_until IS NULL OR lease_until <= ?)",
+        )
+        .bind(clock::format(until))
+        .bind(clock::format(now))
+        .bind(id.to_string())
+        .bind(clock::format(now))
+        .execute(&self.pool)
+        .await?;
+        Ok(done.rows_affected() == 1)
+    }
+
+    async fn record_step(&self, instance: Uuid, step: &WorkflowStep) -> StoreResult<()> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let existing: Option<i64> =
+            sqlx::query_scalar("SELECT seq FROM workflow_steps WHERE instance_id = ? AND name = ?")
+                .bind(instance.to_string())
+                .bind(&step.name)
+                .fetch_optional(&mut *tx)
+                .await?;
+        let seq = if let Some(seq) = existing {
+            seq
+        } else {
+            let next: i64 = sqlx::query_scalar(
+                "SELECT COALESCE(MAX(seq), 0) + 1 FROM workflow_steps WHERE instance_id = ?",
+            )
+            .bind(instance.to_string())
+            .fetch_one(&mut *tx)
+            .await?;
+            if next > i64::from(MAX_STEPS) {
+                return Err(StoreError::Conflict);
+            }
+            next
+        };
+        sqlx::query(
+            "INSERT INTO workflow_steps (instance_id, seq, name, status, output, error, \
+             attempts, started_at, finished_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) \
+             ON CONFLICT (instance_id, seq) DO UPDATE SET status = excluded.status, \
+             output = excluded.output, error = excluded.error, attempts = excluded.attempts, \
+             finished_at = excluded.finished_at",
+        )
+        .bind(instance.to_string())
+        .bind(seq)
+        .bind(&step.name)
+        .bind(&step.status)
+        .bind(&step.output)
+        .bind(&step.error)
+        .bind(i64::from(step.attempts))
+        .bind(clock::format(step.started_at))
+        .bind(step.finished_at.map(clock::format))
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn update_instance(
+        &self,
+        id: Uuid,
+        u: &InstanceUpdate,
+        now: OffsetDateTime,
+    ) -> StoreResult<()> {
+        let finished = matches!(u.status.as_str(), "complete" | "errored" | "terminated");
+        sqlx::query(
+            "UPDATE workflow_instances SET status = ?, next_at = ?, attempt = ?, wait_step = ?, \
+             wait_event = ?, output = COALESCE(?, output), error = ?, lease_until = NULL, \
+             updated_at = ?, finished_at = CASE WHEN ? THEN ? ELSE finished_at END \
+             WHERE id = ? AND status <> 'terminated'",
+        )
+        .bind(&u.status)
+        .bind(u.next_at.map(clock::format))
+        .bind(i64::from(u.attempt))
+        .bind(&u.wait_step)
+        .bind(&u.wait_event)
+        .bind(&u.output)
+        .bind(&u.error)
+        .bind(clock::format(now))
+        .bind(finished)
+        .bind(clock::format(now))
+        .bind(id.to_string())
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    async fn terminate_instance(&self, id: Uuid, now: OffsetDateTime) -> StoreResult<bool> {
+        let done = sqlx::query(
+            "UPDATE workflow_instances SET status = 'terminated', next_at = NULL, \
+             updated_at = ?1, finished_at = ?1 WHERE id = ?2 \
+             AND status NOT IN ('complete', 'errored', 'terminated')",
+        )
+        .bind(clock::format(now))
+        .bind(id.to_string())
+        .execute(&self.pool)
+        .await?;
+        Ok(done.rows_affected() == 1)
+    }
+
+    async fn add_event(
+        &self,
+        instance: Uuid,
+        kind: &str,
+        payload: &str,
+        now: OffsetDateTime,
+    ) -> StoreResult<Uuid> {
+        let id = Uuid::new_v4();
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        sqlx::query(
+            "INSERT INTO workflow_events (id, instance_id, type, payload, created_at) \
+             VALUES (?, ?, ?, ?, ?)",
+        )
+        .bind(id.to_string())
+        .bind(instance.to_string())
+        .bind(kind)
+        .bind(payload)
+        .bind(clock::format(now))
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "UPDATE workflow_instances SET next_at = ? WHERE id = ? AND status = 'waiting' \
+             AND wait_event = ?",
+        )
+        .bind(clock::format(now))
+        .bind(instance.to_string())
+        .bind(kind)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(id)
+    }
+
+    async fn take_event(
+        &self,
+        instance: Uuid,
+        kind: &str,
+        now: OffsetDateTime,
+    ) -> StoreResult<Option<String>> {
+        let row: Option<(String, String)> = sqlx::query_as(
+            "UPDATE workflow_events SET consumed_at = ? WHERE id = (SELECT id FROM \
+             workflow_events WHERE instance_id = ? AND type = ? AND consumed_at IS NULL \
+             ORDER BY created_at, id LIMIT 1) RETURNING id, payload",
+        )
+        .bind(clock::format(now))
+        .bind(instance.to_string())
+        .bind(kind)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.map(|(_, payload)| payload))
+    }
+
+    async fn prune_workflows(&self, before: OffsetDateTime) -> StoreResult<u64> {
+        let done = sqlx::query(
+            "DELETE FROM workflow_instances WHERE finished_at IS NOT NULL AND finished_at < ?",
+        )
+        .bind(clock::format(before))
+        .execute(&self.pool)
+        .await?;
+        Ok(done.rows_affected())
+    }
+}

@@ -148,7 +148,7 @@ fn reports_syntax_errors_with_positions() {
     assert_eq!(
         problems(&component("    kind: api\n    prt: 80\n")),
         [
-            "6:5: unknown field `prt`, expected one of kind, preset, build, image, start, release, port, protocol, replicas, resources, health, volumes, env, secrets, depends_on, routes, workflow, scale_to_zero, isolate, openapi"
+            "6:5: unknown field `prt`, expected one of kind, preset, build, image, start, release, port, protocol, replicas, resources, health, volumes, env, secrets, depends_on, routes, workflow, scale_to_zero, isolate, openapi, triggers, callers"
         ]
     );
     let unknown_kind = problems(&component("    kind: job\n"));
@@ -230,15 +230,15 @@ fn checks_workflows() {
     for (body, expected) in [
         (
             "    kind: workflow\n    preset: python\n",
-            "need workflow settings",
+            "declare a trigger",
         ),
         (
             "    kind: workflow\n    preset: python\n    workflow: { entry: main.py }\n",
             "declare a trigger",
         ),
         (
-            "    kind: workflow\n    preset: python\n    port: 80\n    workflow: { entry: main.py, api: true }\n",
-            "workflows have no port",
+            "    kind: workflow\n    preset: python\n    port: 80\n    protocol: grpc\n    workflow: { api: true }\n",
+            "workflows are not called by internal name",
         ),
         (
             "    kind: workflow\n    preset: python\n    replicas: 2\n    workflow: { entry: main.py, api: true }\n",
@@ -1593,4 +1593,109 @@ fn repositories_suggest_a_preset() {
         None
     );
     assert_eq!(detect_preset(&BTreeMap::new()), None);
+}
+
+/// ADR-0087: cron triggers, workflows called by the engine, service bindings.
+#[test]
+fn triggers_workflows_and_service_bindings() {
+    let yaml = "version: 1\nname: shop\ncomponents:\n  api:\n    kind: api\n    image: api\n    port: 8080\n    callers: [billing]\n    triggers:\n      cron: ['*/15 * * * *', '0  3 * * *']\n  checkout:\n    kind: workflow\n    image: wf\n    port: 8080\n    workflow: { api: true, timeout: 10m }\n  edge:\n    kind: workflow\n    image: edge\n    isolate: { compatibility_date: 2026-11-01 }\n    workflow: { schedules: ['0 * * * *'] }\nresources:\n  payments:\n    kind: service\n    application: billing\n    component: api\n";
+    let manifest = parse(yaml).unwrap_or_else(|e| panic!("{e:?}"));
+    let api = &manifest.components[0];
+    assert_eq!(api.cron, ["*/15 * * * *", "0 3 * * *"]);
+    assert_eq!(api.callers.as_deref(), Some(&["billing".to_owned()][..]));
+    let checkout = manifest
+        .components
+        .iter()
+        .find(|c| c.name == "checkout")
+        .unwrap();
+    let settings = checkout.workflow.as_ref().unwrap();
+    assert_eq!((settings.retries, settings.timeout_seconds), (3, 600));
+    assert_eq!(checkout.port, Some(8080));
+    let edge = manifest
+        .components
+        .iter()
+        .find(|c| c.name == "edge")
+        .unwrap();
+    assert!(edge.isolate.is_some());
+    assert_eq!(edge.cron, ["0 * * * *"]);
+    let payments = &manifest.resources["payments"];
+    assert!(payments.is_binding());
+    assert_eq!(
+        payments.service,
+        Some(ServiceTarget {
+            application: "billing".into(),
+            component: "api".into(),
+            environment: None,
+        })
+    );
+    assert!(manifest.resource_variables().contains("payments-url"));
+
+    for (body, expected) in [
+        (
+            "    kind: worker\n    image: w\n    triggers: { cron: ['* * * * *'] }\n",
+            "it needs an HTTP port",
+        ),
+        (
+            "    kind: api\n    image: a\n    port: 80\n    triggers: { cron: ['* * *'] }\n",
+            "five fields",
+        ),
+        (
+            "    kind: api\n    image: a\n    port: 80\n    triggers: { cron: ['* * * * *', '*  * * * *'] }\n",
+            "listed twice",
+        ),
+        (
+            "    kind: workflow\n    image: a\n    port: 80\n    triggers: { cron: ['* * * * *'] }\n    workflow: { schedules: ['* * * * *'] }\n",
+            "old name of triggers.cron",
+        ),
+        (
+            "    kind: worker\n    image: a\n    callers: [billing]\n",
+            "called as a service",
+        ),
+        (
+            "    kind: api\n    image: a\n    port: 80\n    callers: [Billing]\n",
+            "lower-case",
+        ),
+    ] {
+        let found = problems(&component(body));
+        assert!(
+            found.iter().any(|p| p.contains(expected)),
+            "{body}: {found:?}"
+        );
+    }
+    for (resource, expected) in [
+        (
+            "{ kind: service, component: api }",
+            "resources.pay.application: required",
+        ),
+        (
+            "{ kind: service, application: billing }",
+            "resources.pay.component: required",
+        ),
+        (
+            "{ kind: service, application: billing, component: api, provider: external }",
+            "leave provider out",
+        ),
+        (
+            "{ kind: sqlite, application: billing }",
+            "only service resources",
+        ),
+        (
+            "{ kind: service, application: billing, component: api, version: '18' }",
+            "version",
+        ),
+    ] {
+        let yaml = format!(
+            "version: 1\nname: shop\ncomponents:\n  api:\n    kind: api\n    image: a\n    port: 80\nresources:\n  pay: {resource}\n"
+        );
+        let found: Vec<String> = parse(&yaml)
+            .err()
+            .unwrap_or_default()
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        assert!(
+            found.iter().any(|p| p.contains(expected)),
+            "{resource}: {found:?}"
+        );
+    }
 }

@@ -623,6 +623,7 @@ async fn standalone_databases_are_created_reached_and_removed() {
                     kind: "postgres".into(),
                     target: instance_id.to_string(),
                     address: None,
+                    workload: None,
                 }],
             )
             .await
@@ -721,6 +722,7 @@ async fn standalone_databases_are_created_reached_and_removed() {
                     kind: "sqlite".into(),
                     target: database.clone(),
                     address: Some("database:9100".into()),
+                    workload: None,
                 }],
             )
             .await

@@ -233,6 +233,18 @@ pub const EXCLUDED: &[(&str, &str)] = &[
         "runtime state, recreated from the live deployments",
     ),
     (
+        "component_demand",
+        "runtime state, recreated from the live deployments (ADR-0087)",
+    ),
+    (
+        "cron_runs",
+        "history of cron fires in this installation (ADR-0087)",
+    ),
+    (
+        "workflow_instances",
+        "runs of workflows in this installation; they call its deployments (ADR-0087)",
+    ),
+    (
         "application_deployments",
         "images live in this installation's registry",
     ),

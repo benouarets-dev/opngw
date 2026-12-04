@@ -28,7 +28,9 @@ pub struct ContainerState {
 }
 
 #[async_trait]
-pub trait RunnerStore: super::ScaleStore + Send + Sync + std::fmt::Debug {
+pub trait RunnerStore:
+    super::ScaleStore + super::TriggerStore + super::WorkflowStore + Send + Sync + std::fmt::Debug
+{
     /// The version and the workloads assigned to a runner, by id.
     async fn assignment(&self, node: Uuid) -> StoreResult<(u64, Vec<Workload>)>;
     /// Replaces the workloads of one application environment on a runner and increases the
@@ -113,9 +115,13 @@ impl RunnerStore for SqliteStore {
         .fetch_optional(&self.pool)
         .await?;
         let current = version(current.ok_or(StoreError::NotFound)?)?;
-        // Workloads of application deployments and standalone PostgreSQL instances (ADR-0081).
+        // Workloads of application deployments and standalone PostgreSQL instances (ADR-0081);
+        // components that run on demand only while they have it (ADR-0087).
         let specs: Vec<String> = sqlx::query_scalar(
-            "SELECT spec FROM runner_workloads WHERE node_id = ?1 \
+            "SELECT spec FROM runner_workloads w WHERE node_id = ?1 AND NOT EXISTS (SELECT 1 \
+             FROM component_demand d WHERE d.application_id = w.application_id \
+             AND d.environment = w.environment \
+             AND d.component = json_extract(w.spec, '$.component') AND d.until IS NULL) \
              UNION ALL SELECT spec FROM postgres_instances WHERE node_id = ?1",
         )
         .bind(node.to_string())

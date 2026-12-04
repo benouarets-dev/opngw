@@ -300,7 +300,8 @@ Only the rows marked **new** are milestone M31.
    ADR-0083 addendum: starters declare a SQLite `db`, `postgres` or `none` on request).
 6. Isolate runtime (ADR-0086): workerd on runners, a component kind for JS/TS/Wasm, and bindings
    in `env`.
-7. Workflows and cron on demand; service bindings between applications.
+7. Workflows and cron on demand; service bindings between applications (ADR-0087: control
+   plane and agent done; SDK helpers and a run on a real Docker host open).
 8. KV and Queues (M24), Durable Objects and Workflows (M25).
 9. Email routing (M26, after M22's sending), Realtime with TURN and the SFU (M27), Browser Run (M28).
 10. Database branching and the other Supabase-style features (M31), branching first.

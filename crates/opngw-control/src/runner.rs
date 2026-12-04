@@ -9,10 +9,11 @@ use opngw_core::workload::Assignment;
 use opngw_proto::runner::runner_server::Runner;
 use opngw_proto::runner::{
     BackupTargetRequest, BackupTargetResponse, Binding, BindingEnvironment, BindingSet,
-    BindingsRequest, BuildJob, BuildReport, BuildReportResponse, BuildsRequest, LogAnswer, LogLine,
-    LogQuery, PostgresJob, PostgresJobReport, PostgresJobReportResponse, PostgresJobsRequest,
-    QueriesRequest, Query, QueryAnswer, QueryAnswerResponse, RunnerReport, RunnerReportResponse,
-    SecretsRequest, SecretsResponse, SignedAssignment, WatchRequest,
+    BindingsRequest, BuildJob, BuildReport, BuildReportResponse, BuildsRequest, Invocation,
+    InvocationAnswer, InvocationAnswerResponse, InvocationsRequest, LogAnswer, LogLine, LogQuery,
+    PostgresJob, PostgresJobReport, PostgresJobReportResponse, PostgresJobsRequest, QueriesRequest,
+    Query, QueryAnswer, QueryAnswerResponse, RunnerReport, RunnerReportResponse, SecretsRequest,
+    SecretsResponse, SignedAssignment, WatchRequest,
 };
 use tokio::sync::{mpsc, watch};
 use tokio_stream::wrappers::ReceiverStream;
@@ -45,7 +46,8 @@ const STATES: [&str; 7] = [
 pub struct RunnerHub {
     changed: watch::Sender<u64>,
     logs: LogRouter,
-    queries: QueryRouter,
+    queries: CallRouter<Query, QueryAnswer>,
+    invocations: CallRouter<Invocation, InvocationAnswer>,
     /// Wakes the hosting loop (a runner reported, an environment woke; ADR-0085).
     kick: tokio::sync::Notify,
 }
@@ -55,26 +57,71 @@ impl Default for RunnerHub {
         Self {
             changed: watch::channel(0).0,
             logs: LogRouter::default(),
-            queries: QueryRouter::default(),
+            queries: CallRouter::default(),
+            invocations: CallRouter::default(),
             kick: tokio::sync::Notify::new(),
         }
     }
 }
 
-/// Open query streams of runners and the editor's statements waiting for an answer
-/// (ADR-0083).
-#[derive(Debug, Default)]
-struct QueryRouter {
+/// A call the control plane sends to a runner over a stream and answered by id: the editor's
+/// statements (ADR-0083) and invocations (ADR-0087).
+trait Call {
+    fn set_id(&mut self, id: String);
+}
+
+/// The answer to a [`Call`].
+trait Answer {
+    fn id(&self) -> &str;
+}
+
+impl Call for Query {
+    fn set_id(&mut self, id: String) {
+        self.id = id;
+    }
+}
+
+impl Answer for QueryAnswer {
+    fn id(&self) -> &str {
+        &self.id
+    }
+}
+
+impl Call for Invocation {
+    fn set_id(&mut self, id: String) {
+        self.id = id;
+    }
+}
+
+impl Answer for InvocationAnswer {
+    fn id(&self) -> &str {
+        &self.id
+    }
+}
+
+/// Open call streams of runners and the calls waiting for an answer.
+#[derive(Debug)]
+struct CallRouter<Q, A> {
     next: std::sync::atomic::AtomicU64,
-    runners: std::sync::Mutex<std::collections::HashMap<Uuid, (u64, mpsc::Sender<Query>)>>,
-    /// Statement id → the runner asked and where its answer goes.
+    runners: std::sync::Mutex<std::collections::HashMap<Uuid, (u64, mpsc::Sender<Q>)>>,
+    /// Call id → the runner asked and where its answer goes.
     waiting: std::sync::Mutex<
-        std::collections::HashMap<String, (Uuid, tokio::sync::oneshot::Sender<QueryAnswer>)>,
+        std::collections::HashMap<String, (Uuid, tokio::sync::oneshot::Sender<A>)>,
     >,
 }
 
-impl QueryRouter {
-    fn register(&self, node: Uuid, sender: mpsc::Sender<Query>) -> u64 {
+impl<Q, A> Default for CallRouter<Q, A> {
+    fn default() -> Self {
+        Self {
+            next: std::sync::atomic::AtomicU64::default(),
+            runners: std::sync::Mutex::default(),
+            waiting: std::sync::Mutex::default(),
+        }
+    }
+}
+
+impl<Q: Call, A: Answer> CallRouter<Q, A> {
+    fn register(&self, node: Uuid, sender: mpsc::Sender<Q>) -> u64 {
         let generation = self.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
         self.runners
             .lock()
@@ -93,19 +140,59 @@ impl QueryRouter {
         }
     }
 
-    /// Passes on an answer of `node`; answers to statements sent to another runner are ignored.
-    fn answer(&self, node: Uuid, answer: QueryAnswer) {
+    /// Passes on an answer of `node`; answers to calls sent to another runner are ignored.
+    fn answer(&self, node: Uuid, answer: A) {
         let mut waiting = self
             .waiting
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if waiting
-            .get(&answer.id)
+            .get(answer.id())
             .is_some_and(|(asked, _)| *asked == node)
-            && let Some((_, sender)) = waiting.remove(&answer.id)
+            && let Some((_, sender)) = waiting.remove(answer.id())
         {
             let _ = sender.send(answer);
         }
+    }
+
+    /// Sends a call to `node` and waits up to `limit` for its answer.
+    async fn call(
+        &self,
+        node: Uuid,
+        mut call: Q,
+        limit: Duration,
+        missing: &str,
+    ) -> Result<A, String> {
+        let sender = self
+            .runners
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&node)
+            .map(|(_, sender)| sender.clone())
+            .ok_or_else(|| missing.to_owned())?;
+        let id = Uuid::new_v4().to_string();
+        call.set_id(id.clone());
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.waiting
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(id.clone(), (node, tx));
+        let result = async {
+            sender
+                .send(call)
+                .await
+                .map_err(|_| "the runner is not connected".to_owned())?;
+            tokio::time::timeout(limit, rx)
+                .await
+                .map_err(|_| "the runner did not answer in time".to_owned())?
+                .map_err(|_| "the runner closed the stream".to_owned())
+        }
+        .await;
+        self.waiting
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&id);
+        result
     }
 }
 
@@ -232,42 +319,39 @@ impl RunnerHub {
     pub async fn query(
         &self,
         node: Uuid,
-        mut query: Query,
+        query: Query,
         limit: Duration,
     ) -> Result<QueryAnswer, String> {
-        let sender = self
-            .queries
-            .runners
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(&node)
-            .map(|(_, sender)| sender.clone())
-            .ok_or("the runner takes no statements (agent before 0.1.5, or not connected)")?;
-        query.id = Uuid::new_v4().to_string();
-        let id = query.id.clone();
-        let (tx, rx) = tokio::sync::oneshot::channel();
         self.queries
-            .waiting
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(id.clone(), (node, tx));
-        let result = async {
-            sender
-                .send(query)
-                .await
-                .map_err(|_| "the runner is not connected".to_owned())?;
-            tokio::time::timeout(limit, rx)
-                .await
-                .map_err(|_| "the runner did not answer in time".to_owned())?
-                .map_err(|_| "the runner closed the stream".to_owned())
-        }
-        .await;
-        self.queries
-            .waiting
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(&id);
-        result
+            .call(
+                node,
+                query,
+                limit,
+                "the runner takes no statements (agent before 0.1.5, or not connected)",
+            )
+            .await
+    }
+
+    /// Sends an invocation (ADR-0087) to the runner of its workload and waits up to `limit`
+    /// for the answer.
+    ///
+    /// # Errors
+    ///
+    /// The runner is not connected (or too old to take invocations) or does not answer in time.
+    pub async fn invoke(
+        &self,
+        node: Uuid,
+        invocation: Invocation,
+        limit: Duration,
+    ) -> Result<InvocationAnswer, String> {
+        self.invocations
+            .call(
+                node,
+                invocation,
+                limit,
+                "the runner takes no invocations (an older agent, or not connected)",
+            )
+            .await
     }
 
     /// Tells every connected runner to check its assignment.
@@ -614,6 +698,11 @@ async fn credentials(
             _ => {}
         }
     }
+    if binding.kind == "service" {
+        // The target component (the proxy sends it as host) and who calls (ADR-0087).
+        binding.component = b.target.rsplit('/').next().unwrap_or_default().to_owned();
+        binding.caller = format!("{application}/{environment}");
+    }
     if binding.kind == "postgres"
         && let Ok(id) = b.target.parse::<Uuid>()
         && let Some(instance) = store
@@ -674,7 +763,7 @@ async fn binding_set(
                     env.environment,
                     binding.name,
                     binding.kind,
-                    binding.database,
+                    binding.database.clone() + &binding.component,
                     ring::digest::digest(
                         &ring::digest::SHA256,
                         format!(
@@ -831,6 +920,7 @@ impl Runner for RunnerService {
     type PostgresJobsStream = ReceiverStream<Result<PostgresJob, Status>>;
     type BindingsStream = ReceiverStream<Result<BindingSet, Status>>;
     type QueriesStream = ReceiverStream<Result<Query, Status>>;
+    type InvocationsStream = ReceiverStream<Result<Invocation, Status>>;
 
     async fn queries(
         &self,
@@ -863,6 +953,39 @@ impl Runner for RunnerService {
         let node = self.authenticate(&request).await?;
         self.hub.queries.answer(node.id, request.into_inner());
         Ok(Response::new(QueryAnswerResponse {}))
+    }
+
+    async fn invocations(
+        &self,
+        request: Request<InvocationsRequest>,
+    ) -> Result<Response<Self::InvocationsStream>, Status> {
+        let node = self.authenticate(&request).await?;
+        let (tx, mut rx) = mpsc::channel::<Invocation>(16);
+        let (out_tx, out_rx) = mpsc::channel::<Result<Invocation, Status>>(16);
+        let generation = self.hub.invocations.register(node.id, tx);
+        let hub = Arc::clone(&self.hub);
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    invocation = rx.recv() => match invocation {
+                        Some(invocation) => if out_tx.send(Ok(invocation)).await.is_err() { break },
+                        None => break,
+                    },
+                    () = out_tx.closed() => break,
+                }
+            }
+            hub.invocations.unregister(node.id, generation);
+        });
+        Ok(Response::new(ReceiverStream::new(out_rx)))
+    }
+
+    async fn invocation_result(
+        &self,
+        request: Request<InvocationAnswer>,
+    ) -> Result<Response<InvocationAnswerResponse>, Status> {
+        let node = self.authenticate(&request).await?;
+        self.hub.invocations.answer(node.id, request.into_inner());
+        Ok(Response::new(InvocationAnswerResponse {}))
     }
 
     async fn bindings(

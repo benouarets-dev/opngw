@@ -346,6 +346,9 @@ pub enum ResourceKind {
     /// Sign-in through a user directory of the tenant: an OpenID Connect client for the
     /// application, created (with the directory, if needed) at the first deployment (ADR-0076).
     Oidc,
+    /// A component of another application of the tenant, reached through the bindings proxy
+    /// without a public route (ADR-0087).
+    Service,
 }
 
 /// Who provides a resource.
@@ -377,6 +380,7 @@ impl ResourceKind {
             Self::Postgres => &POSTGRES_VARIABLES,
             Self::Mysql => &MYSQL_VARIABLES,
             Self::Oidc => &OIDC_VARIABLES,
+            Self::Service => &SERVICE_VARIABLES,
         }
     }
 
@@ -389,6 +393,7 @@ impl ResourceKind {
             Self::Postgres => &POSTGRES_SECRETS,
             Self::Mysql => &MYSQL_SECRETS,
             Self::Oidc => &[OIDC_SECRET],
+            Self::Service => &[],
         }
     }
 }
@@ -415,7 +420,25 @@ pub struct ResourceSpec {
     /// none: an instance of the environment.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub database: Option<String>,
+    /// The component a `kind: service` resource binds (ADR-0087).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service: Option<ServiceTarget>,
 }
+
+/// The component of another application a service binding reaches (ADR-0087).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServiceTarget {
+    /// Application of the same tenant, by name.
+    pub application: String,
+    /// Its component with an HTTP port.
+    pub component: String,
+    /// Its environment; `None`: the caller's environment name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub environment: Option<String>,
+}
+
+/// Values a service binding provides as variables: `${<resource>-url}` = `http://<resource>`.
+pub const SERVICE_VARIABLES: [&str; 1] = ["url"];
 
 /// The OpenID Connect client a `kind: oidc` resource asks for.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -488,12 +511,12 @@ impl ResourceSpec {
     }
 
     /// Reached through the bindings proxy under its name (ADR-0083): an opngw bucket, a SQLite
-    /// database or a standalone PostgreSQL database.
+    /// database, a standalone PostgreSQL database or another application's component (ADR-0087).
     #[must_use]
     pub fn is_binding(&self) -> bool {
         self.provider == ResourceProvider::Opngw
             && match self.kind {
-                ResourceKind::Bucket | ResourceKind::Sqlite => true,
+                ResourceKind::Bucket | ResourceKind::Sqlite | ResourceKind::Service => true,
                 ResourceKind::Postgres => self.database.is_some(),
                 ResourceKind::Mysql | ResourceKind::Oidc => false,
             }
@@ -661,6 +684,8 @@ pub fn postgres_component(
         workflow: None,
         scale_to_zero: None,
         openapi: None,
+        cron: Vec::new(),
+        callers: None,
     }
 }
 
@@ -736,7 +761,7 @@ fn external_secrets(
                     );
                 }
             }
-            ResourceKind::Sqlite | ResourceKind::Oidc => {}
+            ResourceKind::Sqlite | ResourceKind::Oidc | ResourceKind::Service => {}
         }
     }
 }
@@ -914,7 +939,20 @@ pub struct Component {
     /// The API's OpenAPI document (`kind: api` only, ADR-0082).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub openapi: Option<OpenApi>,
+    /// Cron expressions (five fields, UTC) that call the component on demand (`triggers.cron`,
+    /// or `workflow.schedules` of a workflow; ADR-0087).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cron: Vec<String>,
+    /// Applications of the tenant that may bind the component as a service (ADR-0087), by name;
+    /// `None`: every application of the tenant.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub callers: Option<Vec<String>>,
 }
+
+/// Most cron expressions of one component.
+pub const MAX_CRON: usize = 8;
+/// Most callers a component lists.
+pub const MAX_CALLERS: usize = 32;
 
 /// Settings of an isolate component (ADR-0086).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1059,22 +1097,27 @@ pub struct OpenApi {
     pub validation: WafMode,
 }
 
-/// How a workflow is invoked.
+/// Settings of a durable workflow (ADR-0087): the engine in the control plane calls the
+/// component for each piece of work.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Workflow {
-    /// Entry point relative to the build context.
+    /// Entry point relative to the build context (ADR-0052; accepted and not used, ADR-0087).
     pub entry: String,
-    /// Cron expressions (five fields, UTC).
+    /// Cron expressions (five fields, UTC); the old name of the component's `triggers.cron`,
+    /// which carries them as well.
     pub schedules: Vec<String>,
-    /// Event names that start a run.
+    /// Event names that start a run (reserved for Queues, M24).
     pub events: Vec<String>,
-    /// Can be started through the management API.
+    /// Instances can be started through the management API.
     pub api: bool,
-    /// Retries of a failed run.
+    /// Default retry limit of a failed step or call.
     pub retries: u32,
-    /// Longest run in seconds.
+    /// Longest call in seconds.
     pub timeout_seconds: u64,
 }
+
+/// Default retry limit of a workflow's steps (ADR-0087).
+pub const DEFAULT_WORKFLOW_RETRIES: u32 = 3;
 
 /// A deployment environment.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1244,8 +1287,7 @@ pub enum StarterDatabase {
 pub const STARTER_DATABASE: &str = "db";
 
 /// A starter manifest for a new application with one component of `kind` and a SQLite database
-/// `db`, as the creation wizard offers it. Without a preset, APIs and applications build from a
-/// Dockerfile and workflows use the Python preset.
+/// `db`, as the creation wizard offers it. Without a preset, components build from a Dockerfile.
 ///
 /// # Errors
 ///
@@ -1301,7 +1343,7 @@ fn starter_component(
     let (component, preset) = match kind {
         ComponentKind::Api => ("api", preset),
         ComponentKind::Application => ("web", preset),
-        ComponentKind::Workflow => ("jobs", preset.or(Some(Preset::Python))),
+        ComponentKind::Workflow => ("jobs", preset),
         ComponentKind::Worker => ("worker", preset),
         ComponentKind::Isolate => ("edge", preset),
     };
@@ -1318,12 +1360,15 @@ fn starter_component(
         }
     };
     let rest = match (kind, preset) {
-        (ComponentKind::Workflow, Some(Preset::Typescript)) => {
-            "    workflow:\n      entry: src/main.ts\n      api: true\n".to_owned()
-        }
-        (ComponentKind::Workflow, _) => {
-            "    workflow:\n      entry: main.py\n      api: true\n".to_owned()
-        }
+        // The engine calls a workflow on its port (ADR-0087).
+        (ComponentKind::Workflow, preset) => format!(
+            "{}    workflow:\n      api: true\n    # triggers:\n    #   cron: [\"0 3 * * *\"]\n",
+            if preset.and_then(Preset::port).is_none() && preset.is_some() {
+                "    port: 8080\n"
+            } else {
+                ""
+            }
+        ),
         (ComponentKind::Api, _) => {
             "    health:\n      path: /healthz\n    # routes:\n    #   - host: api.example.com\n    #     access: { api_key: {} }\n".to_owned()
         }
@@ -1377,6 +1422,8 @@ struct RawResource {
     component: Option<Spanned<String>>,
     redirect: Option<Spanned<String>>,
     scopes: Option<Spanned<Vec<String>>>,
+    application: Option<Spanned<String>>,
+    environment: Option<Spanned<String>>,
 }
 
 /// The sign-in fields of a resource, taken apart from the rest.
@@ -1433,6 +1480,15 @@ struct RawComponent {
     scale_to_zero: Option<Spanned<bool>>,
     isolate: Option<Spanned<RawIsolate>>,
     openapi: Option<Spanned<RawOpenApi>>,
+    triggers: Option<Spanned<RawTriggers>>,
+    callers: Option<Spanned<Vec<Spanned<String>>>>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawTriggers {
+    #[serde(default)]
+    cron: Vec<Spanned<String>>,
 }
 
 /// `openapi: ./openapi.yaml` or `openapi: { path: …, validation: monitor }`.
@@ -1517,7 +1573,7 @@ struct RawRoute {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawWorkflow {
-    entry: Spanned<String>,
+    entry: Option<Spanned<String>>,
     #[serde(default)]
     schedules: Vec<Spanned<String>>,
     #[serde(default)]
@@ -1770,10 +1826,25 @@ impl Check {
                     }
                     o.value
                 });
+                let (service_component, sign_in_component) = if kind == ResourceKind::Service {
+                    (resource.value.component, None)
+                } else {
+                    (None, resource.value.component)
+                };
+                let service = self.service_target(
+                    &name,
+                    (kind, provider_at),
+                    [
+                        resource.value.application,
+                        service_component,
+                        resource.value.environment,
+                    ],
+                    &resource.referenced,
+                );
                 let raw = RawSignIn {
                     directory: resource.value.directory,
                     domain: resource.value.domain,
-                    component: resource.value.component,
+                    component: sign_in_component,
                     redirect: resource.value.redirect,
                     scopes: resource.value.scopes,
                 };
@@ -1788,10 +1859,63 @@ impl Check {
                         owner,
                         sign_in,
                         database,
+                        service,
                     },
                 )
             })
             .collect()
+    }
+
+    /// The target of a `kind: service` resource (ADR-0087): an application of the same tenant
+    /// and its component, optionally its environment; the fields are refused on other kinds.
+    fn service_target(
+        &mut self,
+        name: &str,
+        (kind, provider_at): (ResourceKind, Option<Location>),
+        [application, component, environment]: [Option<Spanned<String>>; 3],
+        at: &Location,
+    ) -> Option<ServiceTarget> {
+        let path = |field: &str| format!("resources.{name}.{field}");
+        if kind != ResourceKind::Service {
+            for (field, value) in [("application", application), ("environment", environment)] {
+                if let Some(value) = value {
+                    self.at(
+                        &value.referenced,
+                        path(field),
+                        "only service resources (kind: service) have it",
+                    );
+                }
+            }
+            return None;
+        }
+        if let Some(provider_at) = provider_at {
+            self.at(
+                &provider_at,
+                path("provider"),
+                "a service binding reaches an application of this tenant; leave provider out",
+            );
+        }
+        let mut label = |value: Option<Spanned<String>>, field: &str, required: bool| match value {
+            Some(v) if is_label(&v.value) => Some(v.value),
+            Some(v) => {
+                self.at(&v.referenced, path(field), LABEL);
+                None
+            }
+            None => {
+                if required {
+                    self.at(at, path(field), "required for a service binding");
+                }
+                None
+            }
+        };
+        let application = label(application, "application", true);
+        let component = label(component, "component", true);
+        let environment = label(environment, "environment", false);
+        Some(ServiceTarget {
+            application: application?,
+            component: component?,
+            environment,
+        })
     }
 
     /// The standalone database a PostgreSQL resource binds (ADR-0083): PostgreSQL run by opngw
@@ -2224,9 +2348,11 @@ impl Check {
             self.at(&at, &path, "names starting with opngw are reserved");
         }
         let kind = raw.kind.value;
-        let isolate = kind == ComponentKind::Isolate;
+        let workflow = kind == ComponentKind::Workflow;
+        // A workflow with isolate settings runs in the tenant's isolate host (ADR-0087).
+        let isolate = kind == ComponentKind::Isolate || (workflow && raw.isolate.is_some());
         if isolate {
-            self.isolate_rejects(&path, &raw);
+            self.isolate_rejects(&path, &raw, workflow);
         }
         if let Some(preset) = &raw.preset
             && !isolate
@@ -2249,7 +2375,6 @@ impl Check {
             self.command(&start, &format!("{path}.start"));
             start.value
         });
-        let workflow = kind == ComponentKind::Workflow;
         let worker = kind == ComponentKind::Worker;
         let release = raw.release.map(|release| {
             if workflow {
@@ -2262,16 +2387,10 @@ impl Check {
             self.release(release.value, &format!("{path}.release"))
         });
 
+        // A workflow listens for the engine's calls (ADR-0087); deploying one needs a port or
+        // isolate settings, parsing does not (manifests from before keep parsing).
         let port = match (raw.port, workflow) {
-            (Some(port), true) => {
-                self.at(
-                    &port.referenced,
-                    format!("{path}.port"),
-                    "workflows have no port",
-                );
-                None
-            }
-            (Some(port), false) => {
+            (Some(port), _) => {
                 if (1..=65_535).contains(&port.value) {
                     u16::try_from(port.value).ok()
                 } else {
@@ -2343,13 +2462,7 @@ impl Check {
             );
         }
         let health = raw.health.map(|health| {
-            if workflow {
-                self.at(
-                    &health.referenced,
-                    format!("{path}.health"),
-                    "workflows have no readiness check",
-                );
-            } else if (port.is_none() || tcp) && !isolate {
+            if (port.is_none() || tcp) && !isolate {
                 self.at(
                     &health.referenced,
                     format!("{path}.health"),
@@ -2401,7 +2514,7 @@ impl Check {
                     self.at(
                         &route.referenced,
                         route_path,
-                        "workflows have no public route; start them with api: true or put an api component in front",
+                        "workflows have no public route; start them with workflow.api: true, triggers.cron or an api component in front",
                     );
                     return None;
                 }
@@ -2432,15 +2545,7 @@ impl Check {
                 );
                 None
             }
-            (None, true) => {
-                self.at(
-                    &at,
-                    &path,
-                    "workflow components need workflow settings (entry and a trigger)",
-                );
-                None
-            }
-            (None, false) => None,
+            (None, _) => None,
         };
         let isolate_settings = match raw.isolate {
             Some(settings) if isolate => {
@@ -2451,13 +2556,13 @@ impl Check {
                     &settings.referenced,
                     format!("{path}.isolate"),
                     format!(
-                        "only isolate components take isolate settings, not a {}",
+                        "only isolate and workflow components take isolate settings, not a {}",
                         kind.as_str()
                     ),
                 );
                 None
             }
-            None if isolate => {
+            None if isolate && !workflow => {
                 self.at(
                     &at,
                     &path,
@@ -2503,6 +2608,58 @@ impl Check {
                 validation: validation.unwrap_or(WafMode::Block),
             })
         });
+        let http = port.is_some() && !tcp || isolate;
+        let cron = self.triggers(
+            raw.triggers,
+            workflow_settings.as_ref(),
+            (&path, &at),
+            kind == ComponentKind::Workflow || http,
+        );
+        if let Some(settings) = &workflow_settings
+            && cron.is_empty()
+            && settings.events.is_empty()
+            && !settings.api
+        {
+            self.at(
+                &at,
+                format!("{path}.workflow"),
+                "declare a trigger: triggers.cron or workflow.api: true",
+            );
+        } else if workflow && workflow_settings.is_none() && cron.is_empty() {
+            self.at(
+                &at,
+                &path,
+                "declare a trigger: triggers.cron or workflow.api: true",
+            );
+        }
+        let callers = raw.callers.map(|list| {
+            let callers_path = format!("{path}.callers");
+            if !http || workflow {
+                self.at(
+                    &list.referenced,
+                    &callers_path,
+                    "only components with an HTTP port (or isolates) are called as a service",
+                );
+            }
+            if list.value.len() > MAX_CALLERS {
+                self.at(
+                    &list.referenced,
+                    &callers_path,
+                    format!("at most {MAX_CALLERS} applications"),
+                );
+            }
+            let mut names: Vec<String> = Vec::new();
+            for caller in list.value {
+                if !is_label(&caller.value) {
+                    self.at(&caller.referenced, &callers_path, LABEL);
+                } else if names.contains(&caller.value) {
+                    self.at(&caller.referenced, &callers_path, "listed twice");
+                } else {
+                    names.push(caller.value);
+                }
+            }
+            names
+        });
         let scale_to_zero = raw.scale_to_zero.map(|choice| {
             if workflow && choice.value {
                 self.at(
@@ -2537,12 +2694,71 @@ impl Check {
             scale_to_zero,
             isolate: isolate_settings,
             openapi,
+            cron,
+            callers,
         }
+    }
+
+    /// The cron expressions of a component: `triggers.cron`, or a workflow's `schedules`
+    /// (ADR-0087).
+    fn triggers(
+        &mut self,
+        raw: Option<Spanned<RawTriggers>>,
+        workflow: Option<&Workflow>,
+        (path, at): (&str, &Location),
+        callable: bool,
+    ) -> Vec<String> {
+        let schedules = workflow.map_or(&[][..], |w| w.schedules.as_slice());
+        let Some(raw) = raw else {
+            return schedules.to_vec();
+        };
+        let cron_path = format!("{path}.triggers.cron");
+        if !callable {
+            self.at(
+                &raw.referenced,
+                format!("{path}.triggers"),
+                "cron calls the component over HTTP: it needs an HTTP port (or isolate settings)",
+            );
+        }
+        if !schedules.is_empty() {
+            self.at(
+                at,
+                format!("{path}.workflow.schedules"),
+                "schedules is the old name of triggers.cron; use one of them",
+            );
+        }
+        if raw.value.cron.len() > MAX_CRON {
+            self.at(
+                &raw.referenced,
+                &cron_path,
+                format!("at most {MAX_CRON} expressions"),
+            );
+        }
+        let mut cron: Vec<String> = Vec::new();
+        for expression in raw.value.cron {
+            let value = expression
+                .value
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ");
+            if !is_cron(&value) {
+                self.at(
+                    &expression.referenced,
+                    &cron_path,
+                    "cron expression with five fields (minute hour day month weekday, UTC), e.g. \"0 3 * * *\"",
+                );
+            } else if cron.contains(&value) {
+                self.at(&expression.referenced, &cron_path, "listed twice");
+            } else {
+                cron.push(value);
+            }
+        }
+        cron
     }
 
     /// Settings an isolate cannot have: it is not a process with a port, a start command or a
     /// file system (ADR-0086).
-    fn isolate_rejects(&mut self, path: &str, raw: &RawComponent) {
+    fn isolate_rejects(&mut self, path: &str, raw: &RawComponent, workflow: bool) {
         let reject: [(&str, Option<&Location>, &str); 7] = [
             (
                 "port",
@@ -2576,7 +2792,10 @@ impl Check {
             ),
             (
                 "workflow",
-                raw.workflow.as_ref().map(|v| &v.referenced),
+                raw.workflow
+                    .as_ref()
+                    .filter(|_| !workflow)
+                    .map(|v| &v.referenced),
                 "isolates take isolate settings, not workflow settings",
             ),
         ];
@@ -3147,13 +3366,15 @@ impl Check {
     }
 
     fn workflow(&mut self, raw: RawWorkflow, path: &str) -> Workflow {
-        self.relative(&raw.entry, &format!("{path}.entry"));
-        if raw.entry.value == "." {
-            self.at(
-                &raw.entry.referenced,
-                format!("{path}.entry"),
-                "name the entry file",
-            );
+        if let Some(entry) = &raw.entry {
+            self.relative(entry, &format!("{path}.entry"));
+            if entry.value == "." {
+                self.at(
+                    &entry.referenced,
+                    format!("{path}.entry"),
+                    "name the entry file",
+                );
+            }
         }
         for schedule in &raw.schedules {
             if !is_cron(&schedule.value) {
@@ -3179,16 +3400,8 @@ impl Check {
                 );
             }
         }
-        if raw.schedules.is_empty() && raw.events.is_empty() && !raw.api {
-            self.at(
-                &raw.entry.referenced,
-                path,
-                "declare a trigger: schedules, events or api: true",
-            );
-        }
-        let retries = raw
-            .retries
-            .map_or(0, |retries| match u32::try_from(retries.value) {
+        let retries = raw.retries.map_or(DEFAULT_WORKFLOW_RETRIES, |retries| {
+            match u32::try_from(retries.value) {
                 Ok(n) if n <= MAX_RETRIES => n,
                 _ => {
                     self.at(
@@ -3198,7 +3411,8 @@ impl Check {
                     );
                     0
                 }
-            });
+            }
+        });
         let timeout_seconds = self.duration(
             raw.timeout.as_ref(),
             &format!("{path}.timeout"),
@@ -3206,7 +3420,7 @@ impl Check {
             1..=MAX_WORKFLOW_SECONDS,
         );
         Workflow {
-            entry: raw.entry.value,
+            entry: raw.entry.map_or_else(String::new, |e| e.value),
             schedules: raw.schedules.into_iter().map(|s| s.value).collect(),
             events: raw.events.into_iter().map(|e| e.value).collect(),
             api: raw.api,
@@ -3561,28 +3775,7 @@ fn parse_duration(value: &str) -> Option<u64> {
 
 /// A cron expression with five fields: numbers, `*`, ranges, lists and steps.
 fn is_cron(expression: &str) -> bool {
-    const RANGES: [(u32, u32); 5] = [(0, 59), (0, 23), (1, 31), (1, 12), (0, 7)];
-    let fields: Vec<&str> = expression.split_whitespace().collect();
-    fields.len() == 5
-        && fields.iter().zip(RANGES).all(|(field, (min, max))| {
-            field.split(',').all(|part| {
-                let (range, step) = match part.split_once('/') {
-                    Some((range, step)) => match step.parse::<u32>() {
-                        Ok(step) if (1..=max).contains(&step) => (range, true),
-                        _ => return false,
-                    },
-                    None => (part, false),
-                };
-                let number = |s: &str| s.parse::<u32>().ok().filter(|n| (min..=max).contains(n));
-                match range.split_once('-') {
-                    _ if range == "*" => true,
-                    Some((from, to)) => {
-                        matches!((number(from), number(to)), (Some(a), Some(b)) if a <= b)
-                    }
-                    None => number(range).is_some() && !step,
-                }
-            })
-        })
+    crate::cron::Schedule::parse(expression).is_some()
 }
 
 #[cfg(test)]

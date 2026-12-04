@@ -115,7 +115,7 @@ pub struct ComponentView {
 pub struct ResourceView {
     /// Name; the prefix of the variables and secrets it provides.
     pub name: String,
-    /// `bucket`, `sqlite`, `postgres`, `mysql` or `oidc`.
+    /// `bucket`, `sqlite`, `postgres`, `mysql`, `oidc` or `service`.
     pub kind: &'static str,
     /// `opngw` (created and run by opngw) or `external` (connection details asked for).
     pub provider: &'static str,
@@ -196,6 +196,7 @@ const fn kind_name(kind: ResourceKind) -> &'static str {
         ResourceKind::Postgres => "postgres",
         ResourceKind::Mysql => "mysql",
         ResourceKind::Oidc => "oidc",
+        ResourceKind::Service => "service",
     }
 }
 

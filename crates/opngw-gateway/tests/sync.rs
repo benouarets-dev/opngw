@@ -10281,3 +10281,236 @@ async fn idle_environments_sleep_and_wake_on_the_next_request() {
     assert_eq!(listed[0]["components"], json!(["web"]));
     assert_eq!(listed[0]["cold_starts"], 1);
 }
+
+/// ADR-0087: a workflow component runs only while the engine has work for it. The control plane
+/// leaves it out of the runner's assignment after the rollout, assigns it again for an instance,
+/// calls it through the runner's `Invocations` stream (step outputs replayed, a step retried, an
+/// event awaited) and lets it go once its demand has passed.
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn workflows_run_on_demand_through_the_runner() {
+    use opngw_proto::runner::{InvocationAnswer, InvocationsRequest};
+
+    let dir = temp_dir("workflows");
+    let control = control(&dir).await;
+    let (app, session) = (&control.app, control.session.as_str());
+    let (_stop, stop_rx) = watch::channel(false);
+    tokio::spawn(opngw_control::hosting::run(
+        Arc::clone(&control.state),
+        stop_rx,
+    ));
+    let mut runner = FakeRunner::join(&dir, &control).await;
+    let mut calls = runner
+        .client
+        .invocations(bearer(InvocationsRequest {}, &runner.token))
+        .await
+        .unwrap()
+        .into_inner();
+
+    let base = format!("/api/tenants/{}/applications", control.tenant);
+    let manifest = format!(
+        "version: 1\nname: shop\ncomponents:\n  checkout:\n    kind: workflow\n    image: ghcr.io/acme/checkout@sha256:{}\n    port: 8080\n    workflow: {{ api: true, retries: 1 }}\n",
+        "d".repeat(64)
+    );
+    let (status, created) = call(
+        app,
+        session,
+        "POST",
+        &format!("{base}?api-version=1"),
+        Some(json!({ "manifest": manifest })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let id = created["id"].as_str().unwrap().to_owned();
+    let application: Uuid = id.parse().unwrap();
+    let (status, first) = call(
+        app,
+        session,
+        "POST",
+        &format!("{base}/{id}/deployments?api-version=1"),
+        Some(json!({ "environment": "production" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{first}");
+    // The rollout runs the workflow once (it proves the version starts).
+    let services = runner.next().await;
+    assert_eq!(services.len(), 1);
+    assert!(services[0].publish, "the runner calls it on its port");
+    assert!(services[0].secrets.contains_key("OPNGW_INVOCATION_TOKEN"));
+    runner.report(&services, "running").await;
+    deployment_status(
+        &control,
+        &format!(
+            "{base}/{id}/deployments/{}?api-version=1",
+            first["id"].as_str().unwrap()
+        ),
+        "succeeded",
+    )
+    .await;
+    // Then it runs only on demand.
+    let idle = runner.next().await;
+    assert!(idle.is_empty(), "{idle:?}");
+    runner.report(&[], "running").await;
+
+    let workflows = format!("{base}/{id}/environments/production/workflows/checkout/instances");
+    let (status, instance) = call(
+        app,
+        session,
+        "POST",
+        &format!("{workflows}?api-version=1"),
+        Some(json!({ "params": { "order": 7 } })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{instance}");
+    let instance_id = instance["id"].as_str().unwrap().to_owned();
+    // The engine asks for the workflow: the runner gets it again.
+    let woken = runner.next().await;
+    assert_eq!(woken.len(), 1);
+    runner.report(&woken, "running").await;
+
+    let mut next_call = async || {
+        let invocation = tokio::time::timeout(Duration::from_secs(20), calls.message())
+            .await
+            .expect("a call in time")
+            .unwrap()
+            .unwrap();
+        assert_eq!(invocation.path, "/.opngw/v1/workflow");
+        assert_eq!(invocation.workload, woken[0].id);
+        assert_eq!(invocation.token.len(), 64);
+        let body: Value = serde_json::from_slice(&invocation.body).unwrap();
+        (invocation.id, body)
+    };
+    let mut answer = async |id: String, reply: Value| {
+        runner
+            .client
+            .invocation_result(bearer(
+                InvocationAnswer {
+                    id,
+                    status: 200,
+                    body: reply.to_string().into_bytes(),
+                    error: String::new(),
+                    duration_ms: 1.0,
+                },
+                &runner.token,
+            ))
+            .await
+            .unwrap();
+    };
+    // 1: nothing recorded yet; one step done, the next one throws.
+    let (call_id, body) = next_call().await;
+    assert_eq!(body["instance"]["params"]["order"], 7);
+    assert_eq!(body["steps"], json!({}));
+    answer(
+        call_id,
+        json!({
+            "steps": [{ "name": "reserve", "output": { "id": 1 } }],
+            "next": { "kind": "retry", "name": "pay", "error": "card declined",
+                      "retries": { "limit": 2, "delay_ms": 10, "backoff": "constant" } }
+        }),
+    )
+    .await;
+    // 2: the finished step is replayed, the failed one runs again; then it waits for an event.
+    let (call_id, body) = next_call().await;
+    assert_eq!(body["steps"]["reserve"]["output"]["id"], 1);
+    assert_eq!(body["steps"]["pay"], json!({ "attempts": 1 }));
+    answer(
+        call_id,
+        json!({
+            "steps": [{ "name": "pay", "output": "paid" }],
+            "next": { "kind": "wait", "name": "approval", "event": "approved", "timeout_ms": 60000 }
+        }),
+    )
+    .await;
+    let instance_url = format!("{workflows}/{instance_id}?api-version=1");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let (_, read) = call(app, session, "GET", &instance_url, None).await;
+        if read["status"] == "waiting" {
+            assert_eq!(read["waiting_for"], "approved");
+            break;
+        }
+        assert!(Instant::now() < deadline, "{read}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let (status, _) = call(
+        app,
+        session,
+        "POST",
+        &format!("{workflows}/{instance_id}/events?api-version=1"),
+        Some(json!({ "type": "approved", "payload": { "by": "ann" } })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    // 3: the event is the waiting step's output; the workflow completes.
+    let (call_id, body) = next_call().await;
+    assert_eq!(body["steps"]["approval"]["output"]["by"], "ann");
+    assert_eq!(body["steps"]["pay"]["output"], "paid");
+    answer(
+        call_id,
+        json!({ "next": { "kind": "complete", "output": { "done": true } } }),
+    )
+    .await;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let read = loop {
+        let (_, read) = call(app, session, "GET", &instance_url, None).await;
+        if read["status"] == "complete" {
+            break read;
+        }
+        assert!(Instant::now() < deadline, "{read}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    assert_eq!(read["output"], json!({ "done": true }));
+    let steps: Vec<(&str, &str, u64)> = read["steps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| {
+            (
+                s["name"].as_str().unwrap(),
+                s["status"].as_str().unwrap(),
+                s["attempts"].as_u64().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        steps,
+        [
+            ("reserve", "complete", 1),
+            ("pay", "complete", 2),
+            ("approval", "complete", 1)
+        ]
+    );
+    let (_, page) = call(
+        app,
+        session,
+        "GET",
+        &format!("{workflows}?status=complete&api-version=1"),
+        None,
+    )
+    .await;
+    assert_eq!(page["total"], 1);
+
+    // Once its demand has passed (moved back instead of waiting out the linger), the workflow
+    // leaves the runner again.
+    control
+        .state
+        .runners
+        .release_demand(
+            (application, "production", "checkout"),
+            clock::now() - time::Duration::seconds(1),
+        )
+        .await
+        .unwrap();
+    let gone = runner.next().await;
+    assert!(gone.is_empty(), "{gone:?}");
+    let (status, runs) = call(
+        app,
+        session,
+        "GET",
+        &format!("{base}/{id}/triggers?api-version=1"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{runs}");
+    assert_eq!(runs["total"], 0);
+}

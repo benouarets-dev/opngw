@@ -31,6 +31,7 @@ pub(crate) async fn resources(
     variables.extend(standalone(state, scope, manifest, present, audit, &mut bindings).await?);
     variables.extend(external(state, scope, manifest, present, audit).await?);
     variables.extend(sign_in(state, scope, manifest, present, audit).await?);
+    variables.extend(services(state, scope, manifest, &mut bindings).await?);
     if bindings_config(state).is_some() {
         state
             .databases
@@ -159,6 +160,7 @@ async fn buckets(
                 kind: "bucket".into(),
                 target: bucket.clone(),
                 address: Some(config.storage.clone()),
+                workload: None,
             });
         }
         variables.insert(format!("{resource}-bucket"), bucket);
@@ -316,6 +318,7 @@ async fn databases(
                 kind: "sqlite".into(),
                 target: database_id.to_string(),
                 address: Some(config.database.clone()),
+                workload: None,
             });
         }
         let endpoint = endpoint.as_deref().map_or_else(
@@ -551,6 +554,7 @@ async fn standalone(
             kind: "postgres".into(),
             target: instance.id.to_string(),
             address: None,
+            workload: None,
         });
         variables.insert(format!("{resource}-host"), resource.clone());
         variables.insert(format!("{resource}-port"), "5432".to_owned());
@@ -952,6 +956,98 @@ pub(crate) async fn postgres_restores(
             });
     }
     Ok(())
+}
+
+/// Service bindings (ADR-0087): each names a component with an HTTP port of an application of
+/// the same tenant, which may limit its callers. Provides `${<resource>-url}` = `http://<resource>`.
+async fn services(
+    state: &AppState,
+    (tenant, _, environment): (Uuid, Uuid, &str),
+    manifest: &Manifest,
+    bindings: &mut Vec<crate::store::EnvironmentBinding>,
+) -> Result<BTreeMap<String, String>, PrepareError> {
+    let mut variables = BTreeMap::new();
+    let services: Vec<(&String, &opngw_core::manifest::ServiceTarget)> = manifest
+        .resources
+        .iter()
+        .filter_map(|(name, spec)| spec.service.as_ref().map(|t| (name, t)))
+        .collect();
+    if services.is_empty() {
+        return Ok(variables);
+    }
+    if bindings_config(state).is_none() {
+        return Err(PrepareError::Refused(
+            "service bindings go through the bindings proxy, which this installation does not \
+             have yet ([hosting.bindings])"
+                .into(),
+        ));
+    }
+    for (resource, target) in services {
+        let (found, _) = state
+            .applications
+            .applications(tenant, &target.application, 0, 200)
+            .await
+            .map_err(|e| PrepareError::Internal(e.to_string()))?;
+        // Only applications of this tenant are found: bindings never cross tenants.
+        let other = found
+            .into_iter()
+            .find(|a| a.name == target.application)
+            .ok_or_else(|| {
+                PrepareError::Refused(format!(
+                    "resources.{resource}: the tenant has no application {:?}",
+                    target.application
+                ))
+            })?;
+        let other_manifest = opngw_core::manifest::parse(&other.manifest).map_err(|_| {
+            PrepareError::Refused(format!(
+                "resources.{resource}: the manifest of {} is not valid",
+                other.name
+            ))
+        })?;
+        let environment_name = target.environment.as_deref().unwrap_or(environment);
+        let component = other_manifest
+            .components
+            .iter()
+            .find(|c| c.name == target.component)
+            .filter(|c| {
+                c.kind != opngw_core::manifest::ComponentKind::Workflow
+                    && (c.isolate.is_some()
+                        || (c.port.is_some() && c.protocol != opngw_core::manifest::Protocol::Tcp))
+            })
+            .ok_or_else(|| {
+                PrepareError::Refused(format!(
+                    "resources.{resource}: {} has no component {:?} with an HTTP port",
+                    other.name, target.component
+                ))
+            })?;
+        if other_manifest.environment(environment_name).is_none() {
+            return Err(PrepareError::Refused(format!(
+                "resources.{resource}: {} has no environment {environment_name:?}",
+                other.name
+            )));
+        }
+        if let Some(callers) = &component.callers
+            && !callers.contains(&manifest.name)
+        {
+            return Err(PrepareError::Refused(format!(
+                "resources.{resource}: {}.{} does not list {} among its callers",
+                other.name, component.name, manifest.name
+            )));
+        }
+        bindings.push(crate::store::EnvironmentBinding {
+            name: resource.clone(),
+            kind: "service".into(),
+            target: format!("{}/{environment_name}/{}", other.id, component.name),
+            address: None,
+            workload: Some(crate::hosting::workload_id(
+                other.id,
+                environment_name,
+                &component.name,
+            )),
+        });
+        variables.insert(format!("{resource}-url"), format!("http://{resource}"));
+    }
+    Ok(variables)
 }
 
 #[cfg(test)]
