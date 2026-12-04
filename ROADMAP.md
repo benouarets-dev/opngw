@@ -31,7 +31,7 @@
 | [M20 – Enterprise SSO for applications](#m20--enterprise-sso-for-applications) | 🟡 in progress (6/7) |
 | [M21 – Usage & billing](#m21--usage--billing) | ⚪ not started (0/7) |
 | [M22 – Managed DNS & Email Sending](#m22--managed-dns--email-sending) | 🟡 in progress (2/13) |
-| [M23 – Bindings & runtime](#m23--bindings--runtime) | 🟡 in progress (9/12) |
+| [M23 – Bindings & runtime](#m23--bindings--runtime) | 🟡 in progress (10/12) |
 | [M24 – KV & Queues](#m24--kv--queues) | 🟢 done (4/4) |
 | [M25 – Durable Objects & Workflows](#m25--durable-objects--workflows) | 🟡 in progress (4/5) |
 | [M26 – Email Routing](#m26--email-routing) | ⚪ not started (0/6) |
@@ -817,7 +817,9 @@ through bindings, a common SDK and more load per node.
 - [x] Strata, the opngw ORM (`@opngw/strata`): schema as code for SQLite and PostgreSQL, typed
   queries, generated SQL migrations for the release step (`strata generate`/`strata migrate`),
   tenant context for RLS; in its own repository `opngw-strata` with its own npm release
-- [ ] Strata: Go code generation from the schema
+- [x] Strata: Go code generation from the schema (`strata generate go`; runtime in the Go SDK
+  module, package `github.com/benouarets-dev/opngw-sdk/strata`: typed rows, filters, cursor
+  pagination and tenancy on the SQLite binding and PostgreSQL; opngw-strata `docs/go.md`)
 - [x] Scale to zero for containers: idle stop, the gateway holds requests during a cold start
   (ADR-0085)
 - [x] SQLite as the default database of new applications (starters declare a SQLite `db`;
