@@ -663,11 +663,21 @@ pub async fn deployment(
 ) -> ApiResult<Json<DeploymentView>> {
     tenant_scope(&state, &authed, tenant).await?;
     application(&state, tenant, id).await?;
-    let d = state
-        .hosting
-        .app_deployment(id, deployment)
+    deployment_view(&state, id, deployment)
         .await?
-        .ok_or_else(ApiError::not_found)?;
+        .map(Json)
+        .ok_or_else(ApiError::not_found)
+}
+
+/// A deployment with its containers and builds; `None` when the application has no such one.
+pub(super) async fn deployment_view(
+    state: &AppStateRef,
+    id: Uuid,
+    deployment: Uuid,
+) -> ApiResult<Option<DeploymentView>> {
+    let Some(d) = state.hosting.app_deployment(id, deployment).await? else {
+        return Ok(None);
+    };
     let fingerprints: BTreeMap<String, (String, String)> = d
         .releases
         .iter()
@@ -707,7 +717,7 @@ pub async fn deployment(
             updated_at: crate::clock::format(b.updated_at),
         })
         .collect();
-    Ok(Json(DeploymentView {
+    Ok(Some(DeploymentView {
         containers: Some(containers),
         builds: Some(builds),
         ..view(d)

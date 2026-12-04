@@ -1,11 +1,13 @@
 //! Environments of hosted applications (M18): the environments view, pull request previews
+//! (ADR-0100), live logs, deployment events and health (ADR-0102),
 //! (ADR-0100), replicas changed without a commit and the OpenAPI documents of `api` components
 //! (ADR-0082).
 
 use std::collections::BTreeMap;
 
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
+use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::routing::get;
 use axum::{Json, Router};
 use opngw_core::manifest::{ComponentKind, Manifest, ResourceKind, SecretSource};
@@ -37,6 +39,15 @@ pub(super) fn routes() -> Router<AppStateRef> {
             "/tenants/{tenant}/applications/detect",
             axum::routing::post(detect),
         )
+        .route(
+            "/tenants/{tenant}/applications/{id}/logs/stream",
+            get(logs_stream),
+        )
+        .route(
+            "/tenants/{tenant}/applications/{id}/deployments/{deployment}/events",
+            get(deployment_events),
+        )
+        .route("/tenants/{tenant}/applications/{id}/metrics", get(metrics))
         .route(
             "/tenants/{tenant}/applications/{id}/previews/{number}",
             axum::routing::delete(delete_preview),
@@ -1004,6 +1015,294 @@ pub async fn detect(
         kind: preset.map(|p| p.kind().as_str().to_owned()),
         port: preset.and_then(opngw_core::manifest::Preset::port),
         starter,
+    }))
+}
+
+/// How often the streams look again.
+const STREAM_POLL: std::time::Duration = std::time::Duration::from_secs(2);
+/// Longest stream; clients reconnect after it.
+const STREAM_LIFETIME: std::time::Duration = std::time::Duration::from_mins(30);
+
+type EventStream = Sse<
+    axum::response::sse::KeepAliveStream<
+        tokio_stream::wrappers::ReceiverStream<Result<Event, std::convert::Infallible>>,
+    >,
+>;
+
+/// Which output to follow.
+#[derive(Debug, Deserialize, utoipa::IntoParams)]
+pub struct StreamQuery {
+    /// Default: the first environment of the manifest.
+    pub environment: Option<String>,
+    pub component: String,
+}
+
+/// A line of a component's output, as streamed.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, ToSchema)]
+pub struct StreamLine {
+    pub component: String,
+    pub replica: u32,
+    /// `stdout` or `stderr`.
+    pub stream: String,
+    pub time: String,
+    pub text: String,
+}
+
+fn stream_channel() -> (
+    tokio::sync::mpsc::Sender<Result<Event, std::convert::Infallible>>,
+    EventStream,
+) {
+    let (tx, rx) = tokio::sync::mpsc::channel(64);
+    let sse = Sse::new(tokio_stream::wrappers::ReceiverStream::new(rx))
+        .keep_alive(KeepAlive::new().interval(std::time::Duration::from_secs(15)));
+    (tx, sse)
+}
+
+/// Follows a component's output live as server-sent events (`event: line`, JSON
+/// [`StreamLine`]): the last 100 lines first, then new ones every two seconds, for at most 30
+/// minutes. An `event: error` with a message ends the stream when the runner can't be reached.
+/// Needs `config:deploy` like the logs.
+#[utoipa::path(get, path = "/api/v1/tenants/{tenant}/applications/{id}/logs/stream",
+    tag = "applications", params(("tenant" = Uuid, Path), ("id" = Uuid, Path), StreamQuery),
+    responses((status = 200, content_type = "text/event-stream", body = StreamLine)))]
+pub async fn logs_stream(
+    State(state): State<AppStateRef>,
+    authed: Authed,
+    Path((tenant, id)): Path<(Uuid, Uuid)>,
+    Query(query): Query<StreamQuery>,
+) -> ApiResult<EventStream> {
+    let (_, scope) = tenant_scope(&state, &authed, tenant).await?;
+    authed.require(Permission::ConfigDeploy, scope)?;
+    let app = application(&state, tenant, id).await?;
+    let environment = match query.environment {
+        Some(env) => env,
+        None => parsed(&app)?
+            .environments
+            .first()
+            .map_or_else(String::new, |e| e.name.clone()),
+    };
+    let deployment = state
+        .hosting
+        .live_app_deployment(id, &environment)
+        .await?
+        .ok_or_else(|| {
+            ApiError::new(
+                StatusCode::NOT_FOUND,
+                "not_deployed",
+                format!("{environment} has no live deployment"),
+            )
+        })?;
+    let workload = deployment
+        .services
+        .iter()
+        .find(|w| w.component == query.component)
+        .ok_or_else(|| ApiError::bad_request(format!("no component {:?}", query.component)))?
+        .id
+        .clone();
+    let (tx, sse) = stream_channel();
+    let component = query.component;
+    tokio::spawn(async move {
+        let started = tokio::time::Instant::now();
+        // Lines of the last answer: a line is sent once, when it first shows up.
+        let mut previous = std::collections::HashSet::new();
+        let mut tail = 100;
+        while started.elapsed() < STREAM_LIFETIME && !tx.is_closed() {
+            match state
+                .runner_hub
+                .logs(deployment.node_id, &workload, tail)
+                .await
+            {
+                Ok(mut lines) => {
+                    lines.sort_by(|a, b| a.time.cmp(&b.time));
+                    let mut current = std::collections::HashSet::new();
+                    for l in lines {
+                        let line = StreamLine {
+                            component: component.clone(),
+                            replica: l.replica,
+                            stream: l.stream,
+                            time: l.time,
+                            text: l.text,
+                        };
+                        if !current.insert(line.clone()) || previous.contains(&line) {
+                            continue;
+                        }
+                        let Ok(event) = Event::default().event("line").json_data(&line) else {
+                            continue;
+                        };
+                        if tx.send(Ok(event)).await.is_err() {
+                            return;
+                        }
+                    }
+                    previous = current;
+                }
+                Err(message) => {
+                    let _ = tx
+                        .send(Ok(Event::default().event("error").data(message)))
+                        .await;
+                    return;
+                }
+            }
+            tail = 200;
+            tokio::time::sleep(STREAM_POLL).await;
+        }
+    });
+    Ok(sse)
+}
+
+/// Follows a deployment as server-sent events: `event: deployment` with the deployment, its
+/// containers and its builds (status and the end of each build's output) whenever something
+/// changes, until it is finished (succeeded, failed or superseded) or 30 minutes passed.
+#[utoipa::path(get,
+    path = "/api/v1/tenants/{tenant}/applications/{id}/deployments/{deployment}/events",
+    tag = "applications",
+    params(("tenant" = Uuid, Path), ("id" = Uuid, Path), ("deployment" = Uuid, Path)),
+    responses((status = 200, content_type = "text/event-stream")))]
+pub async fn deployment_events(
+    State(state): State<AppStateRef>,
+    authed: Authed,
+    Path((tenant, id, deployment)): Path<(Uuid, Uuid, Uuid)>,
+) -> ApiResult<EventStream> {
+    tenant_scope(&state, &authed, tenant).await?;
+    application(&state, tenant, id).await?;
+    state
+        .hosting
+        .app_deployment(id, deployment)
+        .await?
+        .ok_or_else(ApiError::not_found)?;
+    let (tx, sse) = stream_channel();
+    tokio::spawn(async move {
+        let started = tokio::time::Instant::now();
+        let mut last = String::new();
+        while started.elapsed() < STREAM_LIFETIME && !tx.is_closed() {
+            let Ok(Some(view)) = super::hosting::deployment_view(&state, id, deployment).await
+            else {
+                return;
+            };
+            let finished = matches!(view.status, "succeeded" | "failed" | "superseded");
+            let text = serde_json::to_string(&view).unwrap_or_default();
+            if text != last {
+                let event = Event::default().event("deployment").data(text.clone());
+                if tx.send(Ok(event)).await.is_err() {
+                    return;
+                }
+                last = text;
+            }
+            if finished {
+                return;
+            }
+            tokio::time::sleep(STREAM_POLL).await;
+        }
+    });
+    Ok(sse)
+}
+
+/// Health of one component in an environment.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct ComponentMetrics {
+    pub component: String,
+    /// Instances the live version asks for.
+    pub replicas: u32,
+    /// Containers of the live version that run.
+    pub running: u32,
+    /// Containers that pass their readiness check (or run, without one).
+    pub ready: u32,
+    /// Containers that exited, failed or are unhealthy.
+    pub failing: u32,
+    /// The newest problem a runner reported.
+    pub message: Option<String>,
+}
+
+/// Scale to zero of the environment.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct ScaleMetrics {
+    pub state: crate::store::ScaleState,
+    pub cold_starts: u64,
+    pub last_cold_start_ms: Option<u64>,
+    pub last_activity_at: Option<String>,
+}
+
+/// What the runner and the gateways report about an environment.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct MetricsView {
+    pub environment: String,
+    /// The live deployment.
+    pub deployment: Option<Uuid>,
+    pub components: Vec<ComponentMetrics>,
+    pub scale: Option<ScaleMetrics>,
+}
+
+/// Which environment.
+#[derive(Debug, Deserialize, utoipa::IntoParams)]
+pub struct MetricsQuery {
+    /// Default: the first environment of the manifest.
+    pub environment: Option<String>,
+}
+
+/// Health of an environment's live version: containers per component as the runner reports them,
+/// and scale to zero with its cold starts.
+#[utoipa::path(get, path = "/api/v1/tenants/{tenant}/applications/{id}/metrics",
+    tag = "applications", params(("tenant" = Uuid, Path), ("id" = Uuid, Path), MetricsQuery),
+    responses((status = 200, body = MetricsView)))]
+pub async fn metrics(
+    State(state): State<AppStateRef>,
+    authed: Authed,
+    Path((tenant, id)): Path<(Uuid, Uuid)>,
+    Query(query): Query<MetricsQuery>,
+) -> ApiResult<Json<MetricsView>> {
+    tenant_scope(&state, &authed, tenant).await?;
+    let app = application(&state, tenant, id).await?;
+    let environment = match query.environment {
+        Some(env) => env,
+        None => parsed(&app)?
+            .environments
+            .first()
+            .map_or_else(String::new, |e| e.name.clone()),
+    };
+    let live = state.hosting.live_app_deployment(id, &environment).await?;
+    let mut components = Vec::new();
+    if let Some(live) = &live {
+        let containers = state.runners.application_containers(id).await?;
+        for w in &live.services {
+            let fingerprint = w.fingerprint();
+            let mine: Vec<_> = containers
+                .iter()
+                .filter(|c| c.node_id == live.node_id && c.workload_id == w.id)
+                .collect();
+            let current = mine.iter().filter(|c| c.fingerprint == fingerprint);
+            let count = |f: &dyn Fn(&str) -> bool| {
+                u32::try_from(current.clone().filter(|c| f(&c.state)).count()).unwrap_or(u32::MAX)
+            };
+            components.push(ComponentMetrics {
+                component: w.component.clone(),
+                replicas: w.replicas,
+                running: count(&|s| matches!(s, "running" | "healthy" | "unhealthy")),
+                ready: count(&|s| s == "healthy" || (s == "running" && w.health.is_none())),
+                failing: count(&|s| matches!(s, "exited" | "failed" | "unhealthy")),
+                message: mine
+                    .iter()
+                    .filter(|c| c.message.is_some())
+                    .max_by_key(|c| c.updated_at)
+                    .and_then(|c| c.message.clone()),
+            });
+        }
+    }
+    let scale = state
+        .runners
+        .scaled_environments()
+        .await?
+        .into_iter()
+        .find(|s| s.config.application == id && s.config.environment == environment)
+        .map(|s| ScaleMetrics {
+            state: s.state,
+            cold_starts: s.cold_starts,
+            last_cold_start_ms: s.last_cold_start_ms,
+            last_activity_at: s.last_activity_at.map(crate::clock::format),
+        });
+    Ok(Json(MetricsView {
+        environment,
+        deployment: live.map(|d| d.id),
+        components,
+        scale,
     }))
 }
 

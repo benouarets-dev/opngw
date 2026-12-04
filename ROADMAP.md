@@ -584,6 +584,9 @@ DNS) and, for Kubernetes, M16.
 - [x] Rolling updates gated by health checks, rollback by image digest, deploy history in the audit log
   (release step, drain, `opngw app deploy --wait`, [guide](https://developers.opngw.com/developers/applications/deployments))
 - [ ] Build and runtime logs and metrics streamed to the console
+  - [x] Live runtime logs (SSE), deployment progress with build results, health per component
+    and cold starts in the console (ADR-0102)
+  - [ ] Build output while the build runs (agent), request metrics per application
 - [ ] Console: "Applications" (connect repository, builds, environments, logs, secrets, rollback)
   - [x] Deployments with status and containers, deploy with image digests, rollback, secrets
   - [x] Repository connection (import, token), builds with status and log tail
@@ -599,6 +602,9 @@ DNS) and, for Kubernetes, M16.
   - [ ] OpenAPI document per `api` component (validation, versions, portal), route options
     (`timeout`, `retries`, `cors`, `max_body`, `websocket`) and replica overrides from the
     console and the app (ADR-0082)
+    - [x] `openapi:` validated at the gateway and served per environment, route options in the
+      manifest, replica overrides without a commit in the API and the console (ADR-0082 addendum)
+    - [ ] API versions and developer-portal entries from `openapi:`; replicas in the mobile app
 - [ ] **Outcome:** a push to a connected monorepo with a UI, API and workflow deploys them as one
   application; server-side components call each other by internal name over HTTP or gRPC
 
