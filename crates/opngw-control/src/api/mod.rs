@@ -531,6 +531,8 @@ async fn require_api_version(request: Request, next: Next) -> Response {
         bucket_objects::download, bucket_objects::link, bucket_objects::put_object,
         bucket_objects::delete_object, bucket_objects::create_upload, bucket_objects::upload_part,
         bucket_objects::complete_upload, bucket_objects::abort_upload,
+        bucket_objects::versioning, bucket_objects::set_versioning, bucket_objects::lifecycle,
+        bucket_objects::set_lifecycle,
         databases::databases, databases::database, databases::create_database,
         databases::delete_database, databases::tokens, databases::create_token,
         databases::delete_token, databases::restore, transfer::export, transfer::import,

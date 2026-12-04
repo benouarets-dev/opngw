@@ -628,7 +628,9 @@ managed PostgreSQL instances via `containerd`/Docker — for hosted applications
   the gateways
   - [x] Encryption at rest: AES-256-GCM per blob, key from the bucket's data key (ADR-0060)
   - [x] Quotas per tenant (`[hosting] storage_quota_bytes`, `QuotaExceeded`)
-  - [ ] Versioning, lifecycle rules, public buckets and custom domains via the gateways
+  - [x] Versioning and lifecycle rules (S3 API and console; opngw-storage v0.1.1, storage nodes
+    need an agent built with it) (ADR-0107)
+  - [ ] Public buckets and custom domains via the gateways
 - [ ] SQLite databases (D1 architecture) per application and environment:
   - [x] Single-primary writer per database (WAL mode) with HTTP/JSON query API (bound parameters,
     transactional batches) and strict resource limits (size, statement time, rows)

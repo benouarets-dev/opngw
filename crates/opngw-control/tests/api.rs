@@ -8342,3 +8342,128 @@ async fn bucket_objects_are_browsed_uploaded_and_removed() {
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
 }
+
+/// Needs storage nodes with opngw-storage v0.1.1 (ADR-0107): the workspace still pins v0.1.0 until
+/// that tag is published; run with the local engine through a `[patch]` (see HANDOFF.md).
+#[tokio::test]
+#[ignore = "needs opngw-storage v0.1.1"]
+async fn bucket_versioning_and_lifecycle_through_the_api() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let h = harness_full(true, None, Some(endpoint)).await;
+    storage_node(h.store.clone(), listener).await;
+    let base = format!("/api/v1/tenants/{}/storage/buckets", h.tenant);
+    let (status, _) = call(
+        &h.app,
+        "POST",
+        &base,
+        Some(&h.admin),
+        Some(json!({ "name": "media" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let bucket = format!("{base}/media");
+    let off = eventually(|| async {
+        let (status, body) = call(
+            &h.app,
+            "GET",
+            &format!("{bucket}/versioning"),
+            Some(&h.admin),
+            None,
+        )
+        .await;
+        if status == StatusCode::OK {
+            Ok(body)
+        } else {
+            Err(format!("{status}: {body}"))
+        }
+    })
+    .await;
+    assert_eq!(off, json!({ "status": null }));
+    let (status, body) = call(
+        &h.app,
+        "PUT",
+        &format!("{bucket}/versioning"),
+        Some(&h.admin),
+        Some(json!({ "status": "Enabled" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (_, on) = call(
+        &h.app,
+        "GET",
+        &format!("{bucket}/versioning"),
+        Some(&h.admin),
+        None,
+    )
+    .await;
+    assert_eq!(on["status"], "Enabled");
+    let (status, _) = call(
+        &h.app,
+        "PUT",
+        &format!("{bucket}/versioning"),
+        Some(&h.admin),
+        Some(json!({ "status": "Off" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    let (_, none) = call(
+        &h.app,
+        "GET",
+        &format!("{bucket}/lifecycle"),
+        Some(&h.admin),
+        None,
+    )
+    .await;
+    assert_eq!(none, json!({ "rules": [] }));
+    let rules = json!({ "rules": [{
+        "id": "tmp", "enabled": true, "prefix": "tmp/", "expiration_days": 7,
+        "noncurrent_days": 30, "abort_upload_days": null
+    }] });
+    let (status, body) = call(
+        &h.app,
+        "PUT",
+        &format!("{bucket}/lifecycle"),
+        Some(&h.admin),
+        Some(rules.clone()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (_, stored) = call(
+        &h.app,
+        "GET",
+        &format!("{bucket}/lifecycle"),
+        Some(&h.admin),
+        None,
+    )
+    .await;
+    assert_eq!(stored, rules);
+    let (status, _) = call(
+        &h.app,
+        "PUT",
+        &format!("{bucket}/lifecycle"),
+        Some(&h.admin),
+        Some(json!({ "rules": [{ "prefix": "x/" }] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, _) = call(
+        &h.app,
+        "PUT",
+        &format!("{bucket}/lifecycle"),
+        Some(&h.admin),
+        Some(json!({ "rules": [] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (_, none) = call(
+        &h.app,
+        "GET",
+        &format!("{bucket}/lifecycle"),
+        Some(&h.admin),
+        None,
+    )
+    .await;
+    assert_eq!(none, json!({ "rules": [] }));
+}

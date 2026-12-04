@@ -15,8 +15,8 @@ use uuid::Uuid;
 use super::config::{audit, tenant_scope};
 use super::{ApiError, ApiResult, AppStateRef, Authed};
 use crate::bucket_objects::{
-    BucketClient, BucketListing, BucketObjectInfo, BucketUsage, MAX_LINK_SECONDS, ObjectError,
-    valid_key,
+    BucketClient, BucketListing, BucketObjectInfo, BucketUsage, LifecycleRule, MAX_LINK_SECONDS,
+    ObjectError, valid_key,
 };
 use crate::domain::Permission;
 
@@ -61,6 +61,14 @@ pub(super) fn routes() -> Router<AppStateRef> {
         .route(
             "/tenants/{tenant}/storage/buckets/{name}/uploads/{upload}/complete",
             post(complete_upload),
+        )
+        .route(
+            "/tenants/{tenant}/storage/buckets/{name}/versioning",
+            get(versioning).put(set_versioning),
+        )
+        .route(
+            "/tenants/{tenant}/storage/buckets/{name}/lifecycle",
+            get(lifecycle).put(set_lifecycle),
         )
 }
 
@@ -562,4 +570,137 @@ pub async fn abort_upload(
     let client = client(&state, tenant, &name).await?;
     client.abort_upload(&name, key, &upload).await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// A bucket's versioning.
+#[derive(Debug, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct BucketVersioning {
+    /// `Enabled` or `Suspended`; none when it was never enabled (only in answers).
+    pub status: Option<String>,
+}
+
+/// A bucket's lifecycle rules.
+#[derive(Debug, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct BucketLifecycle {
+    /// Empty: no rules.
+    pub rules: Vec<LifecycleRule>,
+}
+
+/// A bucket's versioning (ADR-0107).
+#[utoipa::path(get, path = "/api/v1/tenants/{tenant}/storage/buckets/{name}/versioning",
+    tag = "storage", params(("tenant" = Uuid, Path), ("name" = String, Path)),
+    responses((status = 200, body = BucketVersioning)))]
+pub async fn versioning(
+    State(state): State<AppStateRef>,
+    authed: Authed,
+    Path((tenant, name)): Path<(Uuid, String)>,
+) -> ApiResult<Json<BucketVersioning>> {
+    tenant_scope(&state, &authed, tenant).await?;
+    let client = client(&state, tenant, &name).await?;
+    Ok(Json(BucketVersioning {
+        status: client.versioning(&name).await?,
+    }))
+}
+
+/// Enables or suspends versioning (ADR-0107); it cannot be switched off again.
+#[utoipa::path(put, path = "/api/v1/tenants/{tenant}/storage/buckets/{name}/versioning",
+    tag = "storage", request_body = BucketVersioning,
+    params(("tenant" = Uuid, Path), ("name" = String, Path)),
+    responses((status = 200, body = BucketVersioning)))]
+pub async fn set_versioning(
+    State(state): State<AppStateRef>,
+    authed: Authed,
+    Path((tenant, name)): Path<(Uuid, String)>,
+    Json(input): Json<BucketVersioning>,
+) -> ApiResult<Json<BucketVersioning>> {
+    let (org, scope) = tenant_scope(&state, &authed, tenant).await?;
+    authed.require(Permission::ConfigWrite, scope)?;
+    let enabled = match input.status.as_deref() {
+        Some("Enabled") => true,
+        Some("Suspended") => false,
+        _ => return Err(ApiError::bad_request("status is Enabled or Suspended")),
+    };
+    let client = client(&state, tenant, &name).await?;
+    client.set_versioning(&name, enabled).await?;
+    let entry = audit(
+        &authed,
+        org,
+        tenant,
+        "storage.bucket.versioning",
+        format!("bucket:{name}"),
+    )
+    .after(serde_json::json!({ "status": input.status }));
+    state.store.record_audit(entry).await?;
+    Ok(Json(input))
+}
+
+/// A bucket's lifecycle rules (ADR-0107).
+#[utoipa::path(get, path = "/api/v1/tenants/{tenant}/storage/buckets/{name}/lifecycle",
+    tag = "storage", params(("tenant" = Uuid, Path), ("name" = String, Path)),
+    responses((status = 200, body = BucketLifecycle)))]
+pub async fn lifecycle(
+    State(state): State<AppStateRef>,
+    authed: Authed,
+    Path((tenant, name)): Path<(Uuid, String)>,
+) -> ApiResult<Json<BucketLifecycle>> {
+    tenant_scope(&state, &authed, tenant).await?;
+    let client = client(&state, tenant, &name).await?;
+    Ok(Json(BucketLifecycle {
+        rules: client.lifecycle(&name).await?,
+    }))
+}
+
+/// Replaces a bucket's lifecycle rules (ADR-0107); an empty list removes them.
+#[utoipa::path(put, path = "/api/v1/tenants/{tenant}/storage/buckets/{name}/lifecycle",
+    tag = "storage", request_body = BucketLifecycle,
+    params(("tenant" = Uuid, Path), ("name" = String, Path)),
+    responses((status = 200, body = BucketLifecycle)))]
+pub async fn set_lifecycle(
+    State(state): State<AppStateRef>,
+    authed: Authed,
+    Path((tenant, name)): Path<(Uuid, String)>,
+    Json(input): Json<BucketLifecycle>,
+) -> ApiResult<Json<BucketLifecycle>> {
+    let (org, scope) = tenant_scope(&state, &authed, tenant).await?;
+    authed.require(Permission::ConfigWrite, scope)?;
+    if input.rules.len() > 100 {
+        return Err(ApiError::bad_request(
+            "a bucket has at most 100 lifecycle rules",
+        ));
+    }
+    for (i, rule) in input.rules.iter().enumerate() {
+        if rule.id.chars().count() > 255 || rule.prefix.len() > 1024 {
+            return Err(ApiError::bad_request(
+                "an id has at most 255 characters, a prefix 1024 bytes",
+            )
+            .at(format!("rules[{i}]")));
+        }
+        let days = [
+            rule.expiration_days,
+            rule.noncurrent_days,
+            rule.abort_upload_days,
+        ];
+        if days.iter().all(Option::is_none) {
+            return Err(
+                ApiError::bad_request("a rule needs at least one action").at(format!("rules[{i}]"))
+            );
+        }
+        if days.iter().flatten().any(|d| *d == 0) {
+            return Err(ApiError::bad_request("days are at least 1").at(format!("rules[{i}]")));
+        }
+    }
+    let client = client(&state, tenant, &name).await?;
+    client.set_lifecycle(&name, &input.rules).await?;
+    let entry = audit(
+        &authed,
+        org,
+        tenant,
+        "storage.bucket.lifecycle",
+        format!("bucket:{name}"),
+    )
+    .after(serde_json::json!({ "rules": input.rules }));
+    state.store.record_audit(entry).await?;
+    Ok(Json(input))
 }

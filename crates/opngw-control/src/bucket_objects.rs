@@ -621,3 +621,187 @@ pub fn presign(
 pub fn valid_key(key: &str) -> bool {
     (1..=1024).contains(&key.len()) && !key.chars().any(char::is_control)
 }
+
+/// A lifecycle rule as the API takes and shows it (the subset the storage engine applies).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct LifecycleRule {
+    /// Name of the rule (up to 255 characters).
+    #[serde(default)]
+    pub id: String,
+    #[serde(default = "enabled")]
+    pub enabled: bool,
+    /// Keys the rule applies to; empty: every key.
+    #[serde(default)]
+    pub prefix: String,
+    /// Delete objects this many days after they were written (behind a delete marker with
+    /// versioning).
+    #[serde(default)]
+    pub expiration_days: Option<u32>,
+    /// Remove noncurrent versions this many days after they were replaced.
+    #[serde(default)]
+    pub noncurrent_days: Option<u32>,
+    /// Abort multipart uploads this many days after they started.
+    #[serde(default)]
+    pub abort_upload_days: Option<u32>,
+}
+
+const fn enabled() -> bool {
+    true
+}
+
+impl BucketClient {
+    /// The bucket's versioning: `Enabled`, `Suspended` or none (never enabled).
+    ///
+    /// # Errors
+    ///
+    /// The object storage refused or is not reachable.
+    pub async fn versioning(&self, bucket: &str) -> Result<Option<String>, ObjectError> {
+        let (_, body) = self
+            .call(
+                Method::GET,
+                &Self::path(bucket, ""),
+                "versioning=",
+                &[],
+                Bytes::new(),
+            )
+            .await?;
+        let xml = opngw_storage::xml::parse(&body)
+            .map_err(|_| ObjectError::Unreachable("invalid answer".into()))?;
+        Ok(xml.text_of("Status").map(str::to_owned))
+    }
+
+    /// Enables or suspends versioning.
+    ///
+    /// # Errors
+    ///
+    /// The object storage refused (a storage node before versioning) or is not reachable.
+    pub async fn set_versioning(&self, bucket: &str, enabled: bool) -> Result<(), ObjectError> {
+        let body = format!(
+            "<VersioningConfiguration><Status>{}</Status></VersioningConfiguration>",
+            if enabled { "Enabled" } else { "Suspended" }
+        );
+        self.call(
+            Method::PUT,
+            &Self::path(bucket, ""),
+            "versioning=",
+            &[],
+            Bytes::from(body),
+        )
+        .await
+        .map(|_| ())
+    }
+
+    /// The bucket's lifecycle rules.
+    ///
+    /// # Errors
+    ///
+    /// The object storage refused or is not reachable.
+    pub async fn lifecycle(&self, bucket: &str) -> Result<Vec<LifecycleRule>, ObjectError> {
+        let body = match self
+            .call(
+                Method::GET,
+                &Self::path(bucket, ""),
+                "lifecycle=",
+                &[],
+                Bytes::new(),
+            )
+            .await
+        {
+            Ok((_, body)) => body,
+            Err(ObjectError::NotFound) => return Ok(Vec::new()),
+            Err(error) => return Err(error),
+        };
+        let xml = opngw_storage::xml::parse(&body)
+            .map_err(|_| ObjectError::Unreachable("invalid answer".into()))?;
+        let days = |rule: &opngw_storage::xml::Element, parent: &str, name: &str| {
+            rule.child(parent)
+                .and_then(|p| p.text_of(name))
+                .and_then(|d| d.parse().ok())
+        };
+        Ok(xml
+            .all("Rule")
+            .map(|rule| LifecycleRule {
+                id: rule.text_of("ID").unwrap_or("").to_owned(),
+                enabled: rule.text_of("Status") == Some("Enabled"),
+                prefix: rule
+                    .child("Filter")
+                    .and_then(|f| f.text_of("Prefix"))
+                    .or_else(|| rule.text_of("Prefix"))
+                    .unwrap_or("")
+                    .to_owned(),
+                expiration_days: days(rule, "Expiration", "Days"),
+                noncurrent_days: days(rule, "NoncurrentVersionExpiration", "NoncurrentDays"),
+                abort_upload_days: days(
+                    rule,
+                    "AbortIncompleteMultipartUpload",
+                    "DaysAfterInitiation",
+                ),
+            })
+            .collect())
+    }
+
+    /// Replaces the bucket's lifecycle rules; none removes them.
+    ///
+    /// # Errors
+    ///
+    /// The object storage refused (a storage node before lifecycle rules) or is not reachable.
+    pub async fn set_lifecycle(
+        &self,
+        bucket: &str,
+        rules: &[LifecycleRule],
+    ) -> Result<(), ObjectError> {
+        if rules.is_empty() {
+            return match self
+                .call(
+                    Method::DELETE,
+                    &Self::path(bucket, ""),
+                    "lifecycle=",
+                    &[],
+                    Bytes::new(),
+                )
+                .await
+            {
+                Ok(_) | Err(ObjectError::NotFound) => Ok(()),
+                Err(error) => Err(error),
+            };
+        }
+        let escape = opngw_storage::xml::escape;
+        let mut xml = String::from("<LifecycleConfiguration>");
+        for rule in rules {
+            let _ = write!(
+                xml,
+                "<Rule><ID>{}</ID><Filter><Prefix>{}</Prefix></Filter><Status>{}</Status>",
+                escape(&rule.id),
+                escape(&rule.prefix),
+                if rule.enabled { "Enabled" } else { "Disabled" }
+            );
+            if let Some(days) = rule.expiration_days {
+                let _ = write!(xml, "<Expiration><Days>{days}</Days></Expiration>");
+            }
+            if let Some(days) = rule.noncurrent_days {
+                let _ = write!(
+                    xml,
+                    "<NoncurrentVersionExpiration><NoncurrentDays>{days}</NoncurrentDays></NoncurrentVersionExpiration>"
+                );
+            }
+            if let Some(days) = rule.abort_upload_days {
+                let _ = write!(
+                    xml,
+                    "<AbortIncompleteMultipartUpload><DaysAfterInitiation>{days}</DaysAfterInitiation></AbortIncompleteMultipartUpload>"
+                );
+            }
+            xml.push_str("</Rule>");
+        }
+        xml.push_str("</LifecycleConfiguration>");
+        self.call(
+            Method::PUT,
+            &Self::path(bucket, ""),
+            "lifecycle=",
+            &[],
+            Bytes::from(xml),
+        )
+        .await
+        .map(|_| ())
+    }
+}
