@@ -41,3 +41,13 @@ state_dir = "/var/lib/opngw/edge"
 # max_connections_per_ip = 8
 # require_tls = false                # refuse MAIL FROM before STARTTLS
 # dnsbl = ["zen.dnsbl.example"]     # DNS blocklists (ADR-0157): listed public clients get 554
+
+# STUN and TURN for WebRTC (ADR-0154): UDP and TCP 3478, TURN over TLS on this HTTPS listener
+# (told apart from HTTP by the first byte), UDP relays from relay_ports. Open these ports.
+# [turn]
+# udp = "[::]:3478"
+# tcp = "[::]:3478"
+# on_https = true
+# relay_address = "203.0.113.10"     # this edge's public address
+# relay_ports = [49152, 65535]
+# allowed_peers = []                 # private networks relays may reach

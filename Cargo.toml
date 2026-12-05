@@ -43,6 +43,9 @@ hyper-util = { version = "0.1", features = ["tokio", "server-auto", "server-grac
 # Inbound mail on edges (ADR-0111): SPF, DKIM and DMARC of received messages; verification only.
 mail-auth = { version = "0.17", default-features = false, features = ["dns-hickory", "rust-crypto"] }
 mail-parser = { version = "1", features = ["full_encoding"] }
+# STUN/TURN on edges (ADR-0154): the long-term credential key and FINGERPRINT.
+md-5 = "0.11"
+crc32fast = "1"
 maxminddb = { version = "0.33", default-features = false }
 prometheus-client = "0.26"
 prost = "0.14"

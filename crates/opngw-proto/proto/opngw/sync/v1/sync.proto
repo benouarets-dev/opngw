@@ -115,6 +115,22 @@ message UsageReport {
   repeated VersionUsage versions = 2;
   // Requests and bytes per tenant and day (ADR-0110); empty from older gateways.
   repeated TenantUsage tenants = 3;
+  // Relayed traffic per TURN key and day (ADR-0154); empty from gateways and older edges.
+  repeated TurnUsage turn = 4;
+}
+
+// TURN relay use of one key on one day counted since the last report (ADR-0154).
+message TurnUsage {
+  string key = 1;
+  string tenant = 2;
+  // UTC day, e.g. 2026-12-05.
+  string day = 3;
+  // Allocations created.
+  uint64 allocations = 4;
+  // Bytes relayed from clients to peers.
+  uint64 bytes_in = 5;
+  // Bytes relayed from peers to clients.
+  uint64 bytes_out = 6;
 }
 
 // Requests and bytes to one tenant on one day counted since the last report (ADR-0110).

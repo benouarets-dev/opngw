@@ -71,6 +71,10 @@ pub struct RoutingSnapshot {
     /// (ADR-0131 §3). Left out while empty, so older gateways accept snapshots without them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub image_hosts: Vec<ImageHost>,
+    /// TURN keys and the master's id for the edges' relay (ADR-0154). Left out while no key
+    /// exists, so older nodes accept snapshots without it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn: Option<crate::turn::TurnSnapshot>,
 }
 
 /// A host whose `/cdn-cgi/image/<options>/<source>` paths the gateway transforms (ADR-0131 §3).
@@ -306,6 +310,7 @@ mod tests {
             dns_zones: Vec::new(),
             bindings: Vec::new(),
             image_hosts: Vec::new(),
+            turn: None,
         };
         let bytes = snapshot.to_json().unwrap();
         assert_eq!(RoutingSnapshot::from_json(&bytes).unwrap(), snapshot);

@@ -204,6 +204,63 @@ pub trait ConfigStore: Send + Sync + std::fmt::Debug {
         &self,
         entries: &[super::billing::TenantUsageCount],
     ) -> StoreResult<()>;
+    /// The installation's TURN master (id and sealed value), if created (ADR-0154).
+    async fn turn_master(&self) -> StoreResult<Option<(String, Vec<u8>)>>;
+    /// Stores the TURN master unless one exists; answers the one in effect.
+    async fn ensure_turn_master(
+        &self,
+        secret_id: &str,
+        sealed: &[u8],
+    ) -> StoreResult<(String, Vec<u8>)>;
+    /// The tenant's TURN keys, newest first, and their number.
+    async fn turn_keys(
+        &self,
+        tenant: Uuid,
+        offset: i64,
+        limit: i64,
+    ) -> StoreResult<(Vec<super::realtime::TurnKey>, i64)>;
+    /// A TURN key by id (of any tenant).
+    async fn turn_key(&self, id: Uuid) -> StoreResult<Option<super::realtime::TurnKey>>;
+    /// The TURN key of an environment's `realtime` binding.
+    async fn environment_turn_key(
+        &self,
+        application: Uuid,
+        environment: &str,
+    ) -> StoreResult<Option<super::realtime::TurnKey>>;
+    /// Stores a new TURN key.
+    async fn create_turn_key(
+        &self,
+        key: &super::realtime::TurnKey,
+        audit: Option<AuditEntry>,
+    ) -> StoreResult<()>;
+    /// Renames a TURN key.
+    async fn rename_turn_key(
+        &self,
+        tenant: Uuid,
+        id: Uuid,
+        name: &str,
+        audit: AuditEntry,
+    ) -> StoreResult<()>;
+    /// Deletes a TURN key.
+    async fn delete_turn_key(&self, tenant: Uuid, id: Uuid, audit: AuditEntry) -> StoreResult<()>;
+    /// Revokes a TURN credential until it expires.
+    async fn revoke_turn_credential(
+        &self,
+        key: Uuid,
+        username: &str,
+        expires: i64,
+    ) -> StoreResult<()>;
+    /// Adds realtime use reported by nodes (unknown tenants are skipped).
+    async fn add_realtime_usage(
+        &self,
+        entries: &[super::realtime::RealtimeUsageCount],
+    ) -> StoreResult<()>;
+    /// A tenant's realtime use from day `since` on.
+    async fn realtime_usage(
+        &self,
+        tenant: Uuid,
+        since: &str,
+    ) -> StoreResult<Vec<super::realtime::RealtimeUsageDay>>;
     /// All metered requests (versioned and unversioned) of a tenant from day `since` on.
     async fn tenant_version_usage(
         &self,
@@ -600,7 +657,9 @@ async fn snapshot_input(tx: &mut Tx) -> StoreResult<SnapshotInput> {
     let bindings = super::bindings::routes(tx).await?;
     let public_buckets = super::storage::public_routing(tx).await?;
     let bucket_cors = super::storage::s3_cors(tx).await?;
+    let turn = super::realtime::snapshot(tx).await?;
     Ok(SnapshotInput {
+        turn,
         applications,
         bindings,
         public_buckets,
@@ -1823,6 +1882,85 @@ impl ConfigStore for SqliteStore {
         entries: &[super::billing::TenantUsageCount],
     ) -> StoreResult<()> {
         super::billing::add_tenant_usage(&self.pool, entries).await
+    }
+
+    async fn turn_master(&self) -> StoreResult<Option<(String, Vec<u8>)>> {
+        super::realtime::master(&self.pool).await
+    }
+
+    async fn ensure_turn_master(
+        &self,
+        secret_id: &str,
+        sealed: &[u8],
+    ) -> StoreResult<(String, Vec<u8>)> {
+        super::realtime::ensure_master(&self.pool, secret_id, sealed).await
+    }
+
+    async fn turn_keys(
+        &self,
+        tenant: Uuid,
+        offset: i64,
+        limit: i64,
+    ) -> StoreResult<(Vec<super::realtime::TurnKey>, i64)> {
+        super::realtime::keys(&self.pool, tenant, offset, limit).await
+    }
+
+    async fn turn_key(&self, id: Uuid) -> StoreResult<Option<super::realtime::TurnKey>> {
+        super::realtime::key(&self.pool, id).await
+    }
+
+    async fn environment_turn_key(
+        &self,
+        application: Uuid,
+        environment: &str,
+    ) -> StoreResult<Option<super::realtime::TurnKey>> {
+        super::realtime::environment_key(&self.pool, application, environment).await
+    }
+
+    async fn create_turn_key(
+        &self,
+        key: &super::realtime::TurnKey,
+        audit: Option<AuditEntry>,
+    ) -> StoreResult<()> {
+        super::realtime::create_key(&self.pool, key, audit).await
+    }
+
+    async fn rename_turn_key(
+        &self,
+        tenant: Uuid,
+        id: Uuid,
+        name: &str,
+        audit: AuditEntry,
+    ) -> StoreResult<()> {
+        super::realtime::rename_key(&self.pool, (tenant, id), name, audit).await
+    }
+
+    async fn delete_turn_key(&self, tenant: Uuid, id: Uuid, audit: AuditEntry) -> StoreResult<()> {
+        super::realtime::delete_key(&self.pool, (tenant, id), audit).await
+    }
+
+    async fn revoke_turn_credential(
+        &self,
+        key: Uuid,
+        username: &str,
+        expires: i64,
+    ) -> StoreResult<()> {
+        super::realtime::revoke(&self.pool, key, username, expires).await
+    }
+
+    async fn add_realtime_usage(
+        &self,
+        entries: &[super::realtime::RealtimeUsageCount],
+    ) -> StoreResult<()> {
+        super::realtime::add_usage(&self.pool, entries).await
+    }
+
+    async fn realtime_usage(
+        &self,
+        tenant: Uuid,
+        since: &str,
+    ) -> StoreResult<Vec<super::realtime::RealtimeUsageDay>> {
+        super::realtime::usage(&self.pool, tenant, since).await
     }
 
     async fn tenant_version_usage(

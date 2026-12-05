@@ -183,8 +183,10 @@ pub async fn state(config: &ControlConfig) -> Result<States, StartError> {
         config.updates.clone(),
         store.clone(),
     ));
+    let realtime = Arc::new(crate::realtime::Realtime::new(config.realtime.clone()));
     let make = |surface: Surface, origin: String, webauthn| {
         Arc::new(AppState {
+            realtime: Arc::clone(&realtime),
             config: store.clone(),
             pki: store.clone(),
             acme: store.clone(),

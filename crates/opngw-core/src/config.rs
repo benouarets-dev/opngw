@@ -155,6 +155,9 @@ pub struct EdgeConfig {
     /// Optional inbound SMTP listener for email routing (M26, ADR-0111).
     #[serde(default)]
     pub smtp: Option<SmtpConfig>,
+    /// Optional STUN/TURN relay (M27, ADR-0154).
+    #[serde(default)]
+    pub turn: Option<crate::turn::TurnServerConfig>,
 }
 
 fn default_smtp_address() -> String {
@@ -329,6 +332,9 @@ impl EdgeConfig {
         config.sync.validate()?;
         if let Some(smtp) = &config.smtp {
             smtp.validate()?;
+        }
+        if let Some(turn) = &config.turn {
+            turn.validate().map_err(ConfigError::Invalid)?;
         }
         for (country, region) in &config.steering.geo_regions {
             let country_ok = country.len() == 2 && country.bytes().all(|b| b.is_ascii_uppercase());

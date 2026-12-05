@@ -128,6 +128,8 @@ pub struct Routing {
     image_hosts: ArcSwap<HashMap<String, Arc<opngw_core::snapshot::ImageHost>>>,
     /// Pools of sleeping components: activity, held requests, wake requests (ADR-0085).
     wakes: Arc<crate::wake::Wakes>,
+    /// TURN keys of the snapshot and relayed traffic not yet reported (ADR-0154).
+    turn: Arc<crate::turn::TurnState>,
     /// Edge node: only certificates and node trust apply, no routes or target pools.
     edge: bool,
 }
@@ -170,6 +172,7 @@ impl Routing {
             image_hosts: ArcSwap::from_pointee(HashMap::new()),
             pool_index: ArcSwap::from_pointee(HashMap::new()),
             wakes: Arc::default(),
+            turn: Arc::default(),
             edge: false,
         }
     }
@@ -200,6 +203,12 @@ impl Routing {
             edge: true,
             ..Self::new(metrics)
         }
+    }
+
+    /// The TURN keys of the snapshot and the relay's meter (ADR-0154).
+    #[must_use]
+    pub fn turn(&self) -> &Arc<crate::turn::TurnState> {
+        &self.turn
     }
 
     /// Gateways an edge forwards to (from the snapshot's node endpoints).
@@ -588,6 +597,7 @@ impl Routing {
             )));
         self.identity_keys
             .store(Arc::new(snapshot.identity_keys.clone()));
+        self.turn.set(snapshot.turn.as_ref());
         self.dns_zones
             .store(Arc::new(crate::dns::DnsZones::from_configs(
                 &snapshot.dns_zones,
@@ -657,6 +667,7 @@ mod tests {
             dns_zones: Vec::new(),
             bindings: Vec::new(),
             image_hosts: Vec::new(),
+            turn: None,
         }
     }
 

@@ -241,6 +241,15 @@ pub const EXCLUDED: &[(&str, &str)] = &[
         "platform infrastructure (ADR-0119): `pool_id` is a node pool, not a tenant resource",
     ),
     (
+        "realtime_turn_keys",
+        "credentials derive from the source installation's TURN master; keys are created again (ADR-0154)",
+    ),
+    (
+        "realtime_turn_revoked",
+        "revocations end with the credentials of the source installation (ADR-0154)",
+    ),
+    ("realtime_usage", "runtime counters (ADR-0154)"),
+    (
         "audit_log",
         "exported as audit.jsonl for reading; the target's hash chain is its own",
     ),

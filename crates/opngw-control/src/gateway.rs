@@ -730,6 +730,8 @@ pub struct SnapshotInput {
     pub public_buckets: Vec<crate::store::PublicBucketRouting>,
     /// Buckets' CORS rules on the S3 endpoint (ADR-0127 addendum).
     pub bucket_cors: Vec<opngw_core::config::BucketCorsConfig>,
+    /// TURN keys for the edges' relay (ADR-0154).
+    pub turn: Option<opngw_core::turn::TurnSnapshot>,
 }
 
 /// Public `DNSSEC` metadata of an authoritative DNS zone (never contains the private key).
@@ -1793,6 +1795,7 @@ pub fn merge(
             })
             .collect(),
         image_hosts: Vec::new(),
+        turn: input.turn.clone(),
     };
     add_platform_routes(&mut snapshot, input, login)?;
     add_applications(&mut snapshot, input);

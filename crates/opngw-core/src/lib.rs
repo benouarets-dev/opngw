@@ -14,6 +14,7 @@ pub mod ratelimit;
 pub mod regional;
 pub mod snapshot;
 pub mod transform;
+pub mod turn;
 pub mod workload;
 
 /// Version of the opngw components: `OPNGW_BUILD_VERSION` at build time when set (a release built

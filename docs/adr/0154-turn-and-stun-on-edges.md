@@ -98,9 +98,11 @@ relay belongs. Cloudflare's model is small and widely used:
 - The snapshot gets `turn: {realm, keys: [{uid, tenant}], revoked: [{username, expires}],
   media_peers: ["ip:port"]}`, left out while no key exists so older edges accept it. Revoked
   usernames leave it when they expire. Gateways ignore the section.
-- The master reaches the edges through a new sync method `TurnSecret` (edges only, like
-  `ListenerKey`); the edge derives each key's secret itself and keeps both in memory. A key that is
-  not in the snapshot, an expired username or a revoked one is answered 401 like a wrong password.
+- The master reaches the edges through the existing sync method `IntrospectionSecret` with the
+  snapshot's `secret_id` (answered to edges only; gateways get 403), so no new method is needed;
+  the edge keeps it with its other secrets (state directory, mode 0600) and derives each key's
+  secret itself. A key that is not in the snapshot, an expired username or a revoked one is
+  answered 401 like a wrong password.
 
 ### 4. Metering
 

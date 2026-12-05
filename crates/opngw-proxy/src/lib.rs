@@ -45,6 +45,7 @@ pub mod spam;
 pub mod sync;
 pub mod tls;
 pub mod transform;
+pub mod turn;
 pub mod upgrade;
 pub mod upstream;
 pub mod usage;

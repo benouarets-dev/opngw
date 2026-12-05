@@ -1105,6 +1105,28 @@ impl Sync for SyncService {
             .await
             .map_err(|_| Status::internal("internal error"))?;
         let Some(sealed) = sealed else {
+            // The TURN master, only for edges (ADR-0154).
+            if let Some((turn_id, sealed)) = self
+                .store
+                .turn_master()
+                .await
+                .map_err(|_| Status::internal("internal error"))?
+                && turn_id == secret_id
+            {
+                if node.role != opngw_core::NodeRole::Edge {
+                    return Err(Status::permission_denied("the TURN secret is for edges"));
+                }
+                let master = pki
+                    .vault
+                    .open(&format!("turn:{turn_id}"), &sealed)
+                    .map_err(|_| Status::internal("internal error"))?;
+                tracing::info!(node = %node.name, "TURN secret delivered");
+                let secret = master.iter().fold(String::new(), |mut out, b| {
+                    let _ = std::fmt::Write::write_fmt(&mut out, format_args!("{b:02x}"));
+                    out
+                });
+                return Ok(Response::new(IntrospectionSecretResponse { secret }));
+            }
             // The read key of a public bucket (ADR-0127), only while the bucket is public.
             let secret = match &self.scale {
                 Some(state) => crate::public_buckets::gateway_secret(state, &secret_id)
@@ -1293,6 +1315,28 @@ impl Sync for SyncService {
         if !tenants.is_empty() {
             self.store
                 .add_tenant_usage(&tenants)
+                .await
+                .map_err(|_| Status::internal("internal error"))?;
+        }
+        // Relayed traffic per TURN key and day from edges (ADR-0154).
+        let turn: Vec<crate::store::RealtimeUsageCount> = report
+            .turn
+            .iter()
+            .filter(|t| is_day(&t.day))
+            .map(|t| crate::store::RealtimeUsageCount {
+                tenant: cut(&t.tenant, 64),
+                day: t.day.clone(),
+                kind: "turn",
+                subject: cut(&t.key, 64),
+                count: t.allocations,
+                bytes_in: t.bytes_in,
+                bytes_out: t.bytes_out,
+                seconds: 0,
+            })
+            .collect();
+        if !turn.is_empty() {
+            self.store
+                .add_realtime_usage(&turn)
                 .await
                 .map_err(|_| Status::internal("internal error"))?;
         }
@@ -1560,6 +1604,7 @@ mod tests {
             dns_zones: Vec::new(),
             bindings: Vec::new(),
             image_hosts: Vec::new(),
+            turn: None,
         }
     }
 

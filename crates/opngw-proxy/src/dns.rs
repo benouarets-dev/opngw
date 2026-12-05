@@ -1485,6 +1485,7 @@ mod tests {
             dns_zones: vec![zone],
             bindings: Vec::new(),
             image_hosts: Vec::new(),
+            turn: None,
         };
         opngw_core::dns::validate_dns_zones(&mut snap.dns_zones).unwrap();
         routing.apply(&snap).unwrap();

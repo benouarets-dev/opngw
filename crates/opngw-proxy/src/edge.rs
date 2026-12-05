@@ -953,6 +953,11 @@ pub struct EdgeServer {
     balancers: Balancers,
     steering: SteeringConfig,
     geoip: Option<Arc<crate::geoip::GeoIp>>,
+    /// STUN/TURN relay (ADR-0154); the listeners are taken when the edge starts.
+    turn: Option<(
+        Arc<crate::turn::TurnServer>,
+        Option<crate::turn::TurnListeners>,
+    )>,
 }
 
 impl EdgeServer {
@@ -1013,7 +1018,22 @@ impl EdgeServer {
             }
             None => None,
         };
+        let turn = match &config.turn {
+            Some(cfg) => {
+                let listeners = crate::turn::TurnListeners::bind(cfg)
+                    .await
+                    .map_err(|(address, source)| ServerError::Bind { address, source })?;
+                let server = crate::turn::TurnServer::new(
+                    cfg.clone(),
+                    Arc::clone(routing.turn()),
+                    Arc::clone(routing.secrets()),
+                );
+                Some((server, Some(listeners)))
+            }
+            None => None,
+        };
         Ok(Self {
+            turn,
             listener,
             h3,
             dns,
@@ -1064,6 +1084,19 @@ impl EdgeServer {
         self.smtp.as_ref().and_then(|s| s.local_addr().ok())
     }
 
+    /// Addresses of the STUN/TURN listeners (UDP, TCP, TLS), if configured.
+    #[must_use]
+    pub fn turn_addrs(
+        &self,
+    ) -> Option<(Option<SocketAddr>, Option<SocketAddr>, Option<SocketAddr>)> {
+        let listeners = self.turn.as_ref()?.1.as_ref()?;
+        Some((
+            listeners.udp_addr(),
+            listeners.tcp_addr(),
+            listeners.tls_addr(),
+        ))
+    }
+
     /// Address of the admin listener.
     ///
     /// # Errors
@@ -1104,6 +1137,15 @@ impl EdgeServer {
         }
         if let Some(smtp) = self.smtp.take() {
             tasks.push(tokio::spawn(smtp.serve(stop.clone())));
+        }
+        if let Some((server, listeners)) = &mut self.turn
+            && let Some(listeners) = listeners.take()
+        {
+            tasks.push(tokio::spawn(Arc::clone(server).serve(
+                listeners,
+                Arc::clone(&self.tls),
+                stop.clone(),
+            )));
         }
         if let Some(http) = self.http.take() {
             tasks.push(tokio::spawn(crate::server::serve_http(
@@ -1146,6 +1188,7 @@ impl EdgeServer {
     }
 
     /// Serves until `shutdown` completes, then drains open connections (at most 30 s).
+    #[allow(clippy::too_many_lines)] // the accept loop, with TURN on this listener (ADR-0154)
     pub async fn run(mut self, shutdown: impl Future<Output = ()>) {
         let (stop_tx, stop_rx) = watch::channel(false);
         let edge = Arc::new(Edge::with_steering(
@@ -1192,6 +1235,12 @@ impl EdgeServer {
             let (builder, watcher) = (builder.clone(), graceful.watcher());
             let (balancers, per_client) = (self.balancers.clone(), per_client.clone());
             let timeout = self.limits.header_timeout();
+            // TURN over TLS on this listener (ADR-0154 §1).
+            let turn = self
+                .turn
+                .as_ref()
+                .filter(|(server, _)| server.on_https())
+                .map(|(server, _)| Arc::clone(server));
             tokio::spawn(async move {
                 let mut stream = stream;
                 let Some((peer, slot)) = balancers
@@ -1206,6 +1255,9 @@ impl EdgeServer {
                     Ok(Ok(tls)) if !crate::server::acme_validation(&tls) => tls,
                     Ok(Ok(_)) => return,
                     _ => return metrics.tls_failure(),
+                };
+                let Some(tls) = turn_or_http(turn, tls, peer, timeout).await else {
+                    return;
                 };
                 metrics.connection_opened();
                 let trusted = balancers.trusted;
@@ -1247,6 +1299,31 @@ impl EdgeServer {
             let _ = task.await;
         }
         tracing::info!("edge stopped");
+    }
+}
+
+/// TURN over TLS on the HTTPS listener (ADR-0154 §1): a connection without ALPN whose first byte
+/// starts a STUN message is served by the relay (`None` once it ends); any other comes back with
+/// the byte read put back in front.
+async fn turn_or_http(
+    turn: Option<Arc<crate::turn::TurnServer>>,
+    mut tls: tokio_rustls::server::TlsStream<tokio::net::TcpStream>,
+    peer: SocketAddr,
+    timeout: Duration,
+) -> Option<crate::turn::Rewind<tokio_rustls::server::TlsStream<tokio::net::TcpStream>>> {
+    let Some(turn) = turn.filter(|_| tls.get_ref().1.alpn_protocol().is_none()) else {
+        return Some(crate::turn::Rewind::new(Vec::new(), tls));
+    };
+    match tokio::time::timeout(timeout, crate::turn::sniff(&mut tls)).await {
+        Ok(Ok((true, first))) => {
+            let local = tls.get_ref().0.local_addr().unwrap_or(peer);
+            let stream = crate::turn::Rewind::new(first, tls);
+            turn.serve_stream(stream, local, peer, crate::turn::Transport::Tls)
+                .await;
+            None
+        }
+        Ok(Ok((false, first))) => Some(crate::turn::Rewind::new(first, tls)),
+        _ => None,
     }
 }
 

@@ -564,6 +564,7 @@ fn file_snapshot(config: &GatewayConfig) -> Result<RoutingSnapshot, ServerError>
         dns_zones: Vec::new(),
         bindings: Vec::new(),
         image_hosts: Vec::new(),
+        turn: None,
     })
 }
 

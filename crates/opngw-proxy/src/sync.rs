@@ -377,6 +377,8 @@ async fn install_introspection_secrets(
                 .filter_map(|r| r.bucket.as_ref())
                 .map(|b| b.secret_id.as_str()),
         )
+        // The TURN master of the edges' relay (ADR-0154).
+        .chain(snapshot.turn.as_ref().map(|t| t.secret_id.as_str()))
         // Used as a file name: only the ids the control plane generates (hex).
         .filter(|id| !id.is_empty() && id.len() <= 64 && id.bytes().all(|b| b.is_ascii_hexdigit()))
         .collect();
@@ -1132,13 +1134,15 @@ async fn send_usage(session: &mut Session, routing: &Routing) {
             "requests not counted in the tenant usage (too many tenants)"
         );
     }
-    if entries.is_empty() && versions.is_empty() && tenants.is_empty() {
+    let turn = routing.turn().take();
+    if entries.is_empty() && versions.is_empty() && tenants.is_empty() && turn.is_empty() {
         return;
     }
     let request = session.request(opngw_proto::sync::UsageReport {
         entries: entries.clone(),
         versions: versions.clone(),
         tenants: tenants.clone(),
+        turn: turn.clone(),
     });
     match session.client.usage(request).await {
         Ok(totals) => routing.quotas().settle(&totals.into_inner().entries),
@@ -1147,6 +1151,7 @@ async fn send_usage(session: &mut Session, routing: &Routing) {
             routing.quotas().unsettle(&entries);
             routing.usage().restore(versions);
             routing.tenant_usage().restore(tenants);
+            routing.turn().restore(turn);
         }
     }
 }

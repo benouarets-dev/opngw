@@ -177,3 +177,11 @@ master_key = "data/pki-master.key"
 # [updates]
 # dir = "/var/lib/opngw/updates"
 # releases_url = "https://api.github.com/repos/benouarets-dev/opngw/releases"
+
+# Realtime (ADR-0154): the edges with [turn] as clients reach them; the TURN credentials API
+# (/realtime/v1/turn/keys/{key}/credentials/generate-ice-servers) answers these URLs.
+# [realtime.turn]
+# hosts = ["turn.example.com"]
+# udp_port = 3478
+# tcp_port = 3478
+# tls_port = 443

@@ -44,6 +44,7 @@ pub mod provisioning;
 pub mod public_buckets;
 pub mod queues;
 pub mod realm;
+pub mod realtime;
 pub mod regional;
 pub mod registry;
 pub mod retention;

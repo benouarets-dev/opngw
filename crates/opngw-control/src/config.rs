@@ -93,6 +93,9 @@ pub struct ControlConfig {
     /// Object storage replication (ADR-0139).
     #[serde(default)]
     pub storage: StorageConfig,
+    /// Realtime (M27): the URLs the TURN credentials API answers (ADR-0154).
+    #[serde(default)]
+    pub realtime: crate::realtime::RealtimeConfig,
 }
 
 /// `[storage]`: replication of buckets over the storage nodes of their region (ADR-0139).

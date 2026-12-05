@@ -70,6 +70,7 @@ mod realm_orgs;
 mod realm_scim;
 mod realm_sso;
 pub(crate) mod realms;
+mod realtime;
 mod registry;
 mod reserved;
 mod retention;
@@ -121,6 +122,8 @@ use opngw_pki::vault::Vault;
 /// Shared state of all handlers.
 #[derive(Debug)]
 pub struct AppState {
+    /// Realtime: TURN credentials (ADR-0154).
+    pub realtime: Arc<crate::realtime::Realtime>,
     /// Persistence of accounts, organizations and audit log.
     pub store: Arc<dyn Store>,
     /// Persistence of the gateway configuration.
@@ -694,7 +697,9 @@ async fn require_api_version(request: Request, next: Next) -> Response {
         firewall::lists, firewall::create_list, firewall::update_list, firewall::delete_list,
         firewall::waf, firewall::set_waf, firewall::security_events, simulate::simulate,
         discovery::list, discovery::schema, scripts::inventory, traffic::traffic,
-        retention::retention, retention::set_retention, browser::limits, browser::set_limits,
+        retention::retention, retention::set_retention, browser::limits, browser::set_limits, realtime::keys, realtime::create_key,
+        realtime::key, realtime::update_key, realtime::delete_key, realtime::usage,
+        realtime::generate_ice_servers, realtime::generate, realtime::revoke,
         stream::list, stream::create, stream::copy, stream::direct_upload, stream::clip,
         stream::video, stream::update_video, stream::delete_video, stream::create_token,
         stream::keys, stream::create_key, stream::delete_key, stream::webhook,
@@ -726,7 +731,8 @@ async fn require_api_version(request: Request, next: Next) -> Response {
          (name = "email-routing", description = "Email routing: routing domains, rules, destination addresses, activity"),
          (name = "logs", description = "Traffic log, retention periods and log export"),
          (name = "browser", description = "Browser Run: limits of a tenant's browser sessions"),
-         (name = "stream", description = "Stream: videos, uploads, signing keys and the webhook (Cloudflare's paths and envelope)"))
+         (name = "stream", description = "Stream: videos, uploads, signing keys and the webhook (Cloudflare's paths and envelope)"),
+         (name = "realtime", description = "Realtime: TURN keys, credentials and usage"))
 )]
 pub struct ApiDoc;
 
@@ -1367,7 +1373,8 @@ pub fn router(state: AppStateRef) -> Router {
         .merge(github_oidc::routes())
         .merge(stream::routes("/tenants/{tenant}/stream"))
         .merge(grants::routes())
-        .merge(dev_bindings::routes());
+        .merge(dev_bindings::routes())
+        .merge(realtime::routes());
     let platform = state.surface == Surface::Platform;
     if platform {
         api = api
@@ -1415,6 +1422,8 @@ pub fn router(state: AppStateRef) -> Router {
         router = router.merge(github::webhook_router());
         // Events of the payment provider (signed, no session; ADR-0110).
         router = router.merge(billing::webhook_router());
+        // The TURN credentials API: the key's token authenticates (ADR-0154).
+        router = router.merge(realtime::public_router());
         // Optional unauthenticated self-hosted developer portal pages.
         router = router.merge(portal::public_router());
         // The command line tool's device login: no credential, no `Origin` (ADR-0089).

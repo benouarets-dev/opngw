@@ -255,6 +255,14 @@ async fn harness_inner(
         .configure("http://console.test", &Signer::ephemeral());
     let state = |surface: Surface| {
         Arc::new(AppState {
+            realtime: Arc::new(opngw_control::realtime::Realtime::new(
+                opngw_control::realtime::RealtimeConfig {
+                    turn: opngw_control::realtime::TurnApiConfig {
+                        hosts: vec!["turn.example.test".into()],
+                        ..Default::default()
+                    },
+                },
+            )),
             config: store.clone(),
             pki: store.clone(),
             acme: store.clone(),
@@ -10480,4 +10488,150 @@ async fn databases_are_placed_by_region() {
     assert_eq!(shop.0.replica_regions, Vec::<String>::new());
     assert_eq!(state.nodes.len(), 3);
     assert_eq!(state.nodes[1].region.as_deref(), Some("eu"));
+}
+
+#[tokio::test]
+async fn turn_keys_credentials_and_usage() {
+    let h = harness(true).await;
+    let keys = format!("/api/v1/tenants/{}/realtime/turn/keys", h.tenant);
+    let (status, _) = call(
+        &h.app,
+        "POST",
+        &keys,
+        Some(&h.admin),
+        Some(json!({ "name": " " })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, created) = call(
+        &h.app,
+        "POST",
+        &keys,
+        Some(&h.admin),
+        Some(json!({ "name": "calls" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let uid = created["uid"].as_str().unwrap().to_owned();
+    let token = created["key"].as_str().unwrap().to_owned();
+    assert!(token.starts_with("opngw_turn_"));
+    let (_, page) = call(&h.app, "GET", &keys, Some(&h.admin), None).await;
+    assert_eq!(page["total"], 1);
+    assert!(
+        page["keys"][0].get("key").is_none(),
+        "the token is shown once"
+    );
+
+    // The edges get the key and the master's id; the master is served to edges only.
+    let snapshot = h.hub.current().unwrap();
+    let parsed = RoutingSnapshot::from_json(&snapshot.bytes).unwrap();
+    let turn = parsed.turn.expect("turn section");
+    assert_eq!(turn.keys.len(), 1);
+    assert_eq!(turn.keys[0].uid, uid);
+    assert_eq!(turn.keys[0].tenant, h.tenant.to_string());
+
+    // Cloudflare's credentials API with the key's token.
+    let path = format!("/realtime/v1/turn/keys/{uid}/credentials/generate-ice-servers");
+    let (status, _) = bearer(
+        &h.tenant_app,
+        "POST",
+        &path,
+        "wrong",
+        Some(json!({ "ttl": 60 })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (status, _) = bearer(
+        &h.tenant_app,
+        "POST",
+        &path,
+        &token,
+        Some(json!({ "ttl": 172_801 })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, ice) = bearer(
+        &h.tenant_app,
+        "POST",
+        &path,
+        &token,
+        Some(json!({ "ttl": 600 })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{ice}");
+    let servers = ice["iceServers"].as_array().unwrap();
+    assert_eq!(servers[0]["urls"], json!(["stun:turn.example.test:3478"]));
+    assert_eq!(
+        servers[1]["urls"],
+        json!([
+            "turn:turn.example.test:3478?transport=udp",
+            "turn:turn.example.test:3478?transport=tcp",
+            "turns:turn.example.test:443?transport=tcp"
+        ])
+    );
+    let username = servers[1]["username"].as_str().unwrap().to_owned();
+    let (expires, key_uid) = opngw_core::turn::parse_username(&username).unwrap();
+    assert_eq!(key_uid, uid);
+    assert!(expires > time::OffsetDateTime::now_utc().unix_timestamp() + 590);
+    // The credential is the one the edges compute from the master.
+    let (_, sealed) = h.store.turn_master().await.unwrap().unwrap();
+    let vault = opngw_pki::vault::Vault::from_key(&[9; 32]).unwrap();
+    let master = vault
+        .open(&format!("turn:{}", turn.secret_id), &sealed)
+        .unwrap();
+    let expected =
+        opngw_core::turn::credential(&opngw_core::turn::key_secret(&master, &uid), &username);
+    assert_eq!(servers[1]["credential"], json!(expected));
+    let single = format!("/realtime/v1/turn/keys/{uid}/credentials/generate");
+    let (status, one) = bearer(&h.tenant_app, "POST", &single, &token, None).await;
+    assert_eq!(status, StatusCode::CREATED, "{one}");
+    assert_eq!(one["iceServers"]["urls"].as_array().unwrap().len(), 4);
+
+    // Revoking puts the username into the snapshot until it expires.
+    let revoke = format!("/realtime/v1/turn/keys/{uid}/credentials/{username}/revoke");
+    let (status, _) = bearer(&h.tenant_app, "POST", &revoke, &token, None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let parsed = RoutingSnapshot::from_json(&h.hub.current().unwrap().bytes).unwrap();
+    assert_eq!(parsed.turn.unwrap().revoked[0].username, username);
+
+    // Usage reported by edges.
+    h.store
+        .add_realtime_usage(&[opngw_control::store::RealtimeUsageCount {
+            tenant: h.tenant.to_string(),
+            day: "2099-01-01".into(),
+            kind: "turn",
+            subject: uid.clone(),
+            count: 2,
+            bytes_in: 100,
+            bytes_out: 300,
+            seconds: 0,
+        }])
+        .await
+        .unwrap();
+    let usage = format!("/api/v1/tenants/{}/realtime/usage?days=90", h.tenant);
+    let (status, used) = call(&h.app, "GET", &usage, Some(&h.admin), None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(used["days"][0]["bytes_out"], 300);
+    assert_eq!(used["days"][0]["kind"], "turn");
+
+    // Renaming and deleting; a deleted key leaves the snapshot.
+    let one_key = format!("{keys}/{uid}");
+    let (status, renamed) = call(
+        &h.app,
+        "PATCH",
+        &one_key,
+        Some(&h.admin),
+        Some(json!({ "name": "rooms" })),
+    )
+    .await;
+    assert_eq!(
+        (status, renamed["name"].clone()),
+        (StatusCode::OK, json!("rooms"))
+    );
+    let (status, _) = call(&h.app, "DELETE", &one_key, Some(&h.admin), None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let parsed = RoutingSnapshot::from_json(&h.hub.current().unwrap().bytes).unwrap();
+    assert!(parsed.turn.is_none());
+    let (status, _) = bearer(&h.tenant_app, "POST", &path, &token, None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
 }
