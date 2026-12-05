@@ -1407,9 +1407,16 @@ async fn raw_mail_attachments_unsubscribe_and_suppression() {
     }))).await;
     assert_eq!(status, StatusCode::ACCEPTED, "{sent}");
     assert_eq!(sent["source"], "api");
-    let (status, body) = call(&h, "POST", &messages, &owner, Some(json!({
-        "from": "other@example.com", "to": "mara@customer.example", "raw": b64(raw.as_bytes()),
-    }))).await;
+    let (status, body) = call(
+        &h,
+        "POST",
+        &messages,
+        &owner,
+        Some(json!({
+            "from": "other@example.com", "to": "mara@customer.example", "raw": b64(raw.as_bytes()),
+        })),
+    )
+    .await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
     let (status, _) = call(&h, "POST", &messages, &owner, Some(json!({
         "from": "noreply@example.com", "to": "a@b.example", "raw": b64(raw.as_bytes()), "subject": "x",
@@ -1418,8 +1425,14 @@ async fn raw_mail_attachments_unsubscribe_and_suppression() {
     assert_eq!(email.deliver_due().await, 1);
     let out = recorder.take();
     let data = String::from_utf8(out[0].data.clone()).unwrap();
-    assert!(data.starts_with("DKIM-Signature: v=1; a=rsa-sha256"), "{data}");
-    assert!(!data.contains("forged") && !data.contains("hidden@"), "{data}");
+    assert!(
+        data.starts_with("DKIM-Signature: v=1; a=rsa-sha256"),
+        "{data}"
+    );
+    assert!(
+        !data.contains("forged") && !data.contains("hidden@"),
+        "{data}"
+    );
     assert_eq!(out[0].to, ["mara@customer.example"]);
 
     // Structured with an attachment and a one-click unsubscribe link.
@@ -1430,15 +1443,32 @@ async fn raw_mail_attachments_unsubscribe_and_suppression() {
     }))).await;
     assert_eq!(status, StatusCode::ACCEPTED, "{sent}");
     let id = sent["id"].as_str().unwrap().to_owned();
-    let (status, _) = call(&h, "POST", &messages, &owner, Some(json!({
-        "from": "news@example.com", "to": ["a@customer.example", "b@customer.example"],
-        "subject": "News", "text": "Hi", "unsubscribe": true,
-    }))).await;
-    assert_eq!(status, StatusCode::BAD_REQUEST, "unsubscribe needs one recipient");
+    let (status, _) = call(
+        &h,
+        "POST",
+        &messages,
+        &owner,
+        Some(json!({
+            "from": "news@example.com", "to": ["a@customer.example", "b@customer.example"],
+            "subject": "News", "text": "Hi", "unsubscribe": true,
+        })),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "unsubscribe needs one recipient"
+    );
     assert_eq!(email.deliver_due().await, 1);
     let data = String::from_utf8(recorder.take()[0].data.clone()).unwrap();
-    assert!(data.contains("List-Unsubscribe-Post: List-Unsubscribe=One-Click"), "{data}");
-    assert!(data.contains("filename=\"report.csv\"") || data.contains("filename=report.csv"), "{data}");
+    assert!(
+        data.contains("List-Unsubscribe-Post: List-Unsubscribe=One-Click"),
+        "{data}"
+    );
+    assert!(
+        data.contains("filename=\"report.csv\"") || data.contains("filename=report.csv"),
+        "{data}"
+    );
     let link = data
         .split("<https://api.example.test/api/v1/email/unsubscribe?token=")
         .nth(1)
@@ -1448,42 +1478,121 @@ async fn raw_mail_attachments_unsubscribe_and_suppression() {
     let anon = Auth::Bearer("none");
     let (status, state) = call(&h, "GET", &path, &anon, None).await;
     assert_eq!(status, StatusCode::OK, "{state}");
-    assert_eq!(state, json!({ "address": "mara@customer.example", "unsubscribed": false }));
-    let (status, _) = call(&h, "GET", "/api/v1/email/unsubscribe?token=forged", &anon, None).await;
+    assert_eq!(
+        state,
+        json!({ "address": "mara@customer.example", "unsubscribed": false })
+    );
+    let (status, _) = call(
+        &h,
+        "GET",
+        "/api/v1/email/unsubscribe?token=forged",
+        &anon,
+        None,
+    )
+    .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
     let (status, state) = call(&h, "POST", &path, &anon, None).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(state["unsubscribed"], true);
 
     // Suppressed: a send fails fast with a clear code.
-    let (status, body) = call(&h, "POST", &messages, &owner, Some(message("noreply@example.com"))).await;
+    let (status, body) = call(
+        &h,
+        "POST",
+        &messages,
+        &owner,
+        Some(message("noreply@example.com")),
+    )
+    .await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
     assert_eq!(body["error"], "recipient_suppressed");
-    assert!(body["message"].as_str().unwrap().contains("mara@customer.example"));
+    assert!(
+        body["message"]
+            .as_str()
+            .unwrap()
+            .contains("mara@customer.example")
+    );
     let suppressions = format!("/api/v1/tenants/{t}/email/suppressions");
-    let (_, list) = call(&h, "GET", &format!("{suppressions}?reason=unsubscribe"), &owner, None).await;
+    let (_, list) = call(
+        &h,
+        "GET",
+        &format!("{suppressions}?reason=unsubscribe"),
+        &owner,
+        None,
+    )
+    .await;
     assert_eq!(list["total"], 1, "{list}");
     assert_eq!(list["suppressions"][0]["message_id"], id.as_str());
     let (_, events) = call(&h, "GET", &format!("{messages}/{id}/events"), &owner, None).await;
-    let kinds: Vec<&str> = events["events"].as_array().unwrap().iter().map(|e| e["type"].as_str().unwrap()).collect();
+    let kinds: Vec<&str> = events["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["type"].as_str().unwrap())
+        .collect();
     assert_eq!(kinds, ["unsubscribed", "sent", "queued"], "{events}");
-    let (status, _) = call(&h, "DELETE", &format!("{suppressions}/mara@customer.example"), &owner, None).await;
+    let (status, _) = call(
+        &h,
+        "DELETE",
+        &format!("{suppressions}/mara@customer.example"),
+        &owner,
+        None,
+    )
+    .await;
     assert_eq!(status, StatusCode::NO_CONTENT);
 
     // Suppressed while queued: the worker drops the recipient.
-    let (status, sent) = call(&h, "POST", &messages, &owner, Some(message("noreply@example.com"))).await;
+    let (status, sent) = call(
+        &h,
+        "POST",
+        &messages,
+        &owner,
+        Some(message("noreply@example.com")),
+    )
+    .await;
     assert_eq!(status, StatusCode::ACCEPTED, "{sent}");
-    let (status, _) = call(&h, "POST", &suppressions, &owner, Some(json!({ "address": "Archive@customer.example", "detail": "asked by phone" }))).await;
+    let (status, _) = call(
+        &h,
+        "POST",
+        &suppressions,
+        &owner,
+        Some(json!({ "address": "Archive@customer.example", "detail": "asked by phone" })),
+    )
+    .await;
     assert_eq!(status, StatusCode::CREATED);
-    let (status, _) = call(&h, "POST", &suppressions, &owner, Some(json!({ "address": "archive@customer.example" }))).await;
+    let (status, _) = call(
+        &h,
+        "POST",
+        &suppressions,
+        &owner,
+        Some(json!({ "address": "archive@customer.example" })),
+    )
+    .await;
     assert_eq!(status, StatusCode::CONFLICT);
     assert_eq!(email.deliver_due().await, 1);
     assert_eq!(recorder.take()[0].to, ["mara@customer.example"]);
-    let (_, events) = call(&h, "GET", &format!("/api/v1/tenants/{t}/email/events?type=suppressed"), &owner, None).await;
-    assert_eq!(events["events"][0]["recipient"], "archive@customer.example", "{events}");
+    let (_, events) = call(
+        &h,
+        "GET",
+        &format!("/api/v1/tenants/{t}/email/events?type=suppressed"),
+        &owner,
+        None,
+    )
+    .await;
+    assert_eq!(
+        events["events"][0]["recipient"], "archive@customer.example",
+        "{events}"
+    );
 
     // Metrics per day and domain.
-    let (status, metrics) = call(&h, "GET", &format!("/api/v1/tenants/{t}/email/metrics?days=1"), &owner, None).await;
+    let (status, metrics) = call(
+        &h,
+        "GET",
+        &format!("/api/v1/tenants/{t}/email/metrics?days=1"),
+        &owner,
+        None,
+    )
+    .await;
     assert_eq!(status, StatusCode::OK, "{metrics}");
     assert_eq!(metrics["totals"][0]["domain"], "example.com");
     assert_eq!(metrics["totals"][0]["sent"], 3, "{metrics}");
@@ -1515,26 +1624,57 @@ async fn webhooks_receive_signed_events() {
                 }
             }),
         )
-        .route("/broken", post(|| async { StatusCode::INTERNAL_SERVER_ERROR }));
+        .route(
+            "/broken",
+            post(|| async { StatusCode::INTERNAL_SERVER_ERROR }),
+        );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     tokio::spawn(async move { axum::serve(listener, server).await.unwrap() });
 
     let hooks = format!("/api/v1/tenants/{t}/email/webhooks");
-    let (status, body) = call(&h, "POST", &hooks, &owner, Some(json!({ "url": "http://example.org/hook" }))).await;
+    let (status, body) = call(
+        &h,
+        "POST",
+        &hooks,
+        &owner,
+        Some(json!({ "url": "http://example.org/hook" })),
+    )
+    .await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
-    let (status, created) = call(&h, "POST", &hooks, &owner, Some(json!({
-        "url": format!("http://127.0.0.1:{}/hook", address.port()), "events": ["sent"],
-    }))).await;
+    let (status, created) = call(
+        &h,
+        "POST",
+        &hooks,
+        &owner,
+        Some(json!({
+            "url": format!("http://127.0.0.1:{}/hook", address.port()), "events": ["sent"],
+        })),
+    )
+    .await;
     assert_eq!(status, StatusCode::CREATED, "{created}");
     let secret = created["secret"].as_str().unwrap().to_owned();
     assert!(secret.starts_with("opngw_whsec_"));
-    let (status, broken) = call(&h, "POST", &hooks, &owner, Some(json!({
-        "url": format!("http://127.0.0.1:{}/broken", address.port()),
-    }))).await;
+    let (status, broken) = call(
+        &h,
+        "POST",
+        &hooks,
+        &owner,
+        Some(json!({
+            "url": format!("http://127.0.0.1:{}/broken", address.port()),
+        })),
+    )
+    .await;
     assert_eq!(status, StatusCode::CREATED);
 
-    let (status, sent) = call(&h, "POST", &format!("/api/v1/tenants/{t}/email/messages"), &owner, Some(message("noreply@example.com"))).await;
+    let (status, sent) = call(
+        &h,
+        "POST",
+        &format!("/api/v1/tenants/{t}/email/messages"),
+        &owner,
+        Some(message("noreply@example.com")),
+    )
+    .await;
     assert_eq!(status, StatusCode::ACCEPTED);
     assert_eq!(email.deliver_due().await, 1);
     // `queued` and `sent` for the broken hook (all types), `sent` for the other.
@@ -1553,7 +1693,10 @@ async fn webhooks_receive_signed_events() {
     signed.extend_from_slice(body.as_bytes());
     let expected = opngw_core::audit::hex(ring::hmac::sign(&key, &signed).as_ref());
     assert_eq!(v1, format!("v1={expected}"));
-    assert_eq!(headers["x-opngw-event-id"].to_str().unwrap(), event["id"].as_str().unwrap());
+    assert_eq!(
+        headers["x-opngw-event-id"].to_str().unwrap(),
+        event["id"].as_str().unwrap()
+    );
 
     // The broken one is retried later and shows its error.
     assert_eq!(email.deliver_webhooks().await, 0, "not due yet");
@@ -1564,11 +1707,28 @@ async fn webhooks_receive_signed_events() {
         .iter()
         .find(|w| w["id"] == broken["id"])
         .unwrap();
-    assert!(broken_view["last_error"].as_str().unwrap().contains("500"), "{list}");
-    let (status, test) = call(&h, "POST", &format!("{hooks}/{}/test", created["id"].as_str().unwrap()), &owner, None).await;
+    assert!(
+        broken_view["last_error"].as_str().unwrap().contains("500"),
+        "{list}"
+    );
+    let (status, test) = call(
+        &h,
+        "POST",
+        &format!("{hooks}/{}/test", created["id"].as_str().unwrap()),
+        &owner,
+        None,
+    )
+    .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(test["ok"], true, "{test}");
-    let (status, _) = call(&h, "DELETE", &format!("{hooks}/{}", broken["id"].as_str().unwrap()), &owner, None).await;
+    let (status, _) = call(
+        &h,
+        "DELETE",
+        &format!("{hooks}/{}", broken["id"].as_str().unwrap()),
+        &owner,
+        None,
+    )
+    .await;
     assert_eq!(status, StatusCode::NO_CONTENT);
 }
 
@@ -1576,7 +1736,9 @@ async fn webhooks_receive_signed_events() {
 /// binding's senders and destinations (ADR-0108 §8).
 #[tokio::test]
 async fn email_bindings_send_with_the_environments_identity() {
-    use opngw_control::store::{AppDeployment, Application, ApplicationStore, DeploymentStatus, HostingStore};
+    use opngw_control::store::{
+        AppDeployment, Application, ApplicationStore, DeploymentStatus, HostingStore,
+    };
     let recorder = Arc::new(RawRecorder::default());
     let h = harness(Some((config(600, 100), recorder.clone()))).await;
     let t = h.tenant;
@@ -1586,7 +1748,14 @@ async fn email_bindings_send_with_the_environments_identity() {
     let now = clock::now();
     h.store
         .create_application(
-            &Application { id: application, tenant_id: t, name: "shop".into(), manifest: manifest.into(), created_at: now, updated_at: now },
+            &Application {
+                id: application,
+                tenant_id: t,
+                name: "shop".into(),
+                manifest: manifest.into(),
+                created_at: now,
+                updated_at: now,
+            },
             AuditEntry::new(None, "test", "test"),
         )
         .await
@@ -1594,11 +1763,20 @@ async fn email_bindings_send_with_the_environments_identity() {
     h.store
         .create_app_deployment(
             &AppDeployment {
-                id: Uuid::now_v7(), tenant_id: t, application_id: application,
-                environment: "production".into(), manifest: manifest.into(),
-                images: std::collections::BTreeMap::default(), releases: Vec::new(), services: Vec::new(),
-                node_id: Uuid::now_v7(), status: DeploymentStatus::Succeeded, message: None,
-                created_by: None, created_at: now, updated_at: now,
+                id: Uuid::now_v7(),
+                tenant_id: t,
+                application_id: application,
+                environment: "production".into(),
+                manifest: manifest.into(),
+                images: std::collections::BTreeMap::default(),
+                releases: Vec::new(),
+                services: Vec::new(),
+                node_id: Uuid::now_v7(),
+                status: DeploymentStatus::Succeeded,
+                message: None,
+                created_by: None,
+                created_at: now,
+                updated_at: now,
             },
             &[],
             AuditEntry::new(None, "test", "test"),
@@ -1606,51 +1784,149 @@ async fn email_bindings_send_with_the_environments_identity() {
         .await
         .unwrap();
     let vault = h.state.vault.clone().unwrap();
-    let sealed = opngw_control::hosting::seal_secret(&vault, application, "production", "opngw-email-token", b"tok").unwrap();
+    let sealed = opngw_control::hosting::seal_secret(
+        &vault,
+        application,
+        "production",
+        "opngw-email-token",
+        b"tok",
+    )
+    .unwrap();
     h.store
-        .set_app_secret(application, "production", "opngw-email-token", &sealed, AuditEntry::new(None, "test", "test"))
+        .set_app_secret(
+            application,
+            "production",
+            "opngw-email-token",
+            &sealed,
+            AuditEntry::new(None, "test", "test"),
+        )
         .await
         .unwrap();
     let bindings = api::email_bindings::router(h.state.clone());
-    let rpc = async |method: &str, path: &str, token: &str, body: Option<Value>, key: Option<&str>| {
-        let mut request = Request::builder()
-            .method(method)
-            .uri(format!("/v1/environments/{application}/production/email/{path}"))
-            .header("authorization", format!("Bearer {token}"))
-            .header("content-type", "application/json");
-        if let Some(key) = key {
-            request = request.header("idempotency-key", key);
-        }
-        let request = request.body(body.map_or_else(Body::empty, |b| Body::from(b.to_string()))).unwrap();
-        let response = bindings.clone().oneshot(request).await.unwrap();
-        let status = response.status();
-        let code = response.headers().get("x-opngw-error").map(|v| v.to_str().unwrap().to_owned());
-        let bytes = response.into_body().collect().await.unwrap().to_bytes();
-        (status, code, serde_json::from_slice::<Value>(&bytes).unwrap_or(Value::Null))
-    };
+    let rpc =
+        async |method: &str, path: &str, token: &str, body: Option<Value>, key: Option<&str>| {
+            let mut request = Request::builder()
+                .method(method)
+                .uri(format!(
+                    "/v1/environments/{application}/production/email/{path}"
+                ))
+                .header("authorization", format!("Bearer {token}"))
+                .header("content-type", "application/json");
+            if let Some(key) = key {
+                request = request.header("idempotency-key", key);
+            }
+            let request = request
+                .body(body.map_or_else(Body::empty, |b| Body::from(b.to_string())))
+                .unwrap();
+            let response = bindings.clone().oneshot(request).await.unwrap();
+            let status = response.status();
+            let code = response
+                .headers()
+                .get("x-opngw-error")
+                .map(|v| v.to_str().unwrap().to_owned());
+            let bytes = response.into_body().collect().await.unwrap().to_bytes();
+            (
+                status,
+                code,
+                serde_json::from_slice::<Value>(&bytes).unwrap_or(Value::Null),
+            )
+        };
     let mail = |from: &str, to: &str| json!({ "from": from, "to": to, "subject": "Alert", "text": "disk full" });
 
-    let (status, code, _) = rpc("POST", "mail/messages", "wrong", Some(mail("noreply@example.com", "ops@customer.example")), None).await;
-    assert_eq!((status, code.as_deref()), (StatusCode::UNAUTHORIZED, Some("denied")));
-    let (status, code, _) = rpc("POST", "nope/messages", "tok", Some(mail("noreply@example.com", "ops@customer.example")), None).await;
-    assert_eq!((status, code.as_deref()), (StatusCode::NOT_FOUND, Some("binding_not_found")));
-    let (status, code, _) = rpc("POST", "mail/messages", "tok", Some(mail("sales@example.com", "ops@customer.example")), None).await;
-    assert_eq!((status, code.as_deref()), (StatusCode::FORBIDDEN, Some("from_not_allowed")));
-    let (status, code, _) = rpc("POST", "mail/messages", "tok", Some(mail("noreply@example.com", "dev@customer.example")), None).await;
-    assert_eq!((status, code.as_deref()), (StatusCode::FORBIDDEN, Some("destination_not_allowed")));
-    let (status, code, _) = rpc("POST", "mail/messages", "tok", Some(json!({ "from": "noreply@example.com" })), None).await;
-    assert_eq!((status, code.as_deref()), (StatusCode::BAD_REQUEST, Some("invalid")));
-    let (status, _, sent) = rpc("POST", "mail/messages", "tok", Some(mail("noreply@example.com", "ops@customer.example")), Some("alert-1")).await;
+    let (status, code, _) = rpc(
+        "POST",
+        "mail/messages",
+        "wrong",
+        Some(mail("noreply@example.com", "ops@customer.example")),
+        None,
+    )
+    .await;
+    assert_eq!(
+        (status, code.as_deref()),
+        (StatusCode::UNAUTHORIZED, Some("denied"))
+    );
+    let (status, code, _) = rpc(
+        "POST",
+        "nope/messages",
+        "tok",
+        Some(mail("noreply@example.com", "ops@customer.example")),
+        None,
+    )
+    .await;
+    assert_eq!(
+        (status, code.as_deref()),
+        (StatusCode::NOT_FOUND, Some("binding_not_found"))
+    );
+    let (status, code, _) = rpc(
+        "POST",
+        "mail/messages",
+        "tok",
+        Some(mail("sales@example.com", "ops@customer.example")),
+        None,
+    )
+    .await;
+    assert_eq!(
+        (status, code.as_deref()),
+        (StatusCode::FORBIDDEN, Some("from_not_allowed"))
+    );
+    let (status, code, _) = rpc(
+        "POST",
+        "mail/messages",
+        "tok",
+        Some(mail("noreply@example.com", "dev@customer.example")),
+        None,
+    )
+    .await;
+    assert_eq!(
+        (status, code.as_deref()),
+        (StatusCode::FORBIDDEN, Some("destination_not_allowed"))
+    );
+    let (status, code, _) = rpc(
+        "POST",
+        "mail/messages",
+        "tok",
+        Some(json!({ "from": "noreply@example.com" })),
+        None,
+    )
+    .await;
+    assert_eq!(
+        (status, code.as_deref()),
+        (StatusCode::BAD_REQUEST, Some("invalid"))
+    );
+    let (status, _, sent) = rpc(
+        "POST",
+        "mail/messages",
+        "tok",
+        Some(mail("noreply@example.com", "ops@customer.example")),
+        Some("alert-1"),
+    )
+    .await;
     assert_eq!(status, StatusCode::ACCEPTED, "{sent}");
     assert_eq!(sent["source"], "binding");
     assert_eq!(sent["binding"], "mail");
     assert_eq!(sent["application_id"], application.to_string());
-    let (status, _, again) = rpc("POST", "mail/messages", "tok", Some(mail("noreply@example.com", "ops@customer.example")), Some("alert-1")).await;
+    let (status, _, again) = rpc(
+        "POST",
+        "mail/messages",
+        "tok",
+        Some(mail("noreply@example.com", "ops@customer.example")),
+        Some("alert-1"),
+    )
+    .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(again["id"], sent["id"]);
     // A raw message through the unrestricted binding (Cloudflare's EmailMessage).
     let raw = b"From: billing@example.com\r\nTo: anyone@else.example\r\nSubject: Invoice\r\n\r\nSee attached.\r\n";
-    let (status, _, raw_sent) = rpc("POST", "open/messages", "tok", Some(json!({ "from": "billing@example.com", "to": "anyone@else.example", "raw": b64(raw) })), None).await;
+    let (status, _, raw_sent) = rpc(
+        "POST",
+        "open/messages",
+        "tok",
+        Some(
+            json!({ "from": "billing@example.com", "to": "anyone@else.example", "raw": b64(raw) }),
+        ),
+        None,
+    )
+    .await;
     assert_eq!(status, StatusCode::ACCEPTED, "{raw_sent}");
     let email = h.email.clone().unwrap();
     assert_eq!(email.deliver_due().await, 2);
@@ -1658,11 +1934,19 @@ async fn email_bindings_send_with_the_environments_identity() {
     let (status, _, view) = rpc("GET", &format!("mail/messages/{id}"), "tok", None, None).await;
     assert_eq!(status, StatusCode::OK, "{view}");
     assert_eq!(view["status"], "sent");
-    let kinds: Vec<&str> = view["events"].as_array().unwrap().iter().map(|e| e["type"].as_str().unwrap()).collect();
+    let kinds: Vec<&str> = view["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["type"].as_str().unwrap())
+        .collect();
     assert_eq!(kinds, ["queued", "sent"]);
     // Another binding's message is not this one's.
     let (status, code, _) = rpc("GET", &format!("open/messages/{id}"), "tok", None, None).await;
-    assert_eq!((status, code.as_deref()), (StatusCode::NOT_FOUND, Some("message_not_found")));
+    assert_eq!(
+        (status, code.as_deref()),
+        (StatusCode::NOT_FOUND, Some("message_not_found"))
+    );
 }
 
 /// SMTP credentials belong to an application and send through the same core (ADR-0108 §10).
@@ -1676,13 +1960,27 @@ async fn smtp_credentials_submit_through_the_send_core() {
     let owner = Auth::Session(&h.owner);
     verified_domain(&h).await;
     let keys = format!("/api/v1/tenants/{t}/email/keys");
-    let (status, _) = call(&h, "POST", &keys, &owner, Some(json!({ "name": "smtp", "allowed_from": ["example.com"], "smtp": true }))).await;
+    let (status, _) = call(
+        &h,
+        "POST",
+        &keys,
+        &owner,
+        Some(json!({ "name": "smtp", "allowed_from": ["example.com"], "smtp": true })),
+    )
+    .await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "SMTP needs an application");
     let application = Uuid::now_v7();
     let now = clock::now();
     h.store
         .create_application(
-            &Application { id: application, tenant_id: t, name: "legacy".into(), manifest: String::new(), created_at: now, updated_at: now },
+            &Application {
+                id: application,
+                tenant_id: t,
+                name: "legacy".into(),
+                manifest: String::new(),
+                created_at: now,
+                updated_at: now,
+            },
             AuditEntry::new(None, "test", "test"),
         )
         .await
@@ -1690,12 +1988,20 @@ async fn smtp_credentials_submit_through_the_send_core() {
     let (status, key) = call(&h, "POST", &keys, &owner, Some(json!({ "name": "smtp", "allowed_from": ["example.com"], "smtp": true, "application_id": application }))).await;
     assert_eq!(status, StatusCode::CREATED, "{key}");
     let username = key["smtp_username"].as_str().unwrap().to_owned();
-    assert!(username.starts_with("opngw-smtp-") && username.len() == 21, "{username}");
+    assert!(
+        username.starts_with("opngw-smtp-") && username.len() == 21,
+        "{username}"
+    );
     let password = key["secret"].as_str().unwrap().to_owned();
 
     let backend = ControlBackend(h.state.clone());
     assert!(backend.authenticate(&username, "wrong").await.is_none());
-    assert!(backend.authenticate("opngw-smtp-0000000000", &password).await.is_none());
+    assert!(
+        backend
+            .authenticate("opngw-smtp-0000000000", &password)
+            .await
+            .is_none()
+    );
     let found = backend.authenticate(&username, &password).await.unwrap();
     assert!(backend.sender_allowed(&found, "noreply@example.com"));
     assert!(!backend.sender_allowed(&found, "noreply@other.example"));
@@ -1718,9 +2024,19 @@ async fn smtp_credentials_submit_through_the_send_core() {
         .await;
     assert_eq!(reply.code, 554, "{reply:?}");
     assert_eq!(h.email.clone().unwrap().deliver_due().await, 1);
-    let (_, list) = call(&h, "GET", &format!("/api/v1/tenants/{t}/email/messages?status=sent"), &owner, None).await;
+    let (_, list) = call(
+        &h,
+        "GET",
+        &format!("/api/v1/tenants/{t}/email/messages?status=sent"),
+        &owner,
+        None,
+    )
+    .await;
     assert_eq!(list["messages"][0]["source"], "smtp");
-    assert_eq!(list["messages"][0]["application_id"], application.to_string());
+    assert_eq!(
+        list["messages"][0]["application_id"],
+        application.to_string()
+    );
 }
 
 /// A provider for automatic DNS that keeps records in memory.
@@ -1731,25 +2047,62 @@ struct Zone {
 
 #[async_trait::async_trait]
 impl opngw_control::email::autodns::RecordApi for Zone {
-    async fn records_at(&self, name: &str) -> Result<Vec<opngw_control::dns::ExternalRecord>, String> {
-        Ok(self.records.lock().unwrap().iter().filter(|(n, _)| n == name).map(|(_, r)| r.clone()).collect())
+    async fn records_at(
+        &self,
+        name: &str,
+    ) -> Result<Vec<opngw_control::dns::ExternalRecord>, String> {
+        Ok(self
+            .records
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(n, _)| n == name)
+            .map(|(_, r)| r.clone())
+            .collect())
     }
-    async fn create(&self, record: &opngw_control::email::autodns::Desired, operation: Uuid) -> Result<(String, String), String> {
+    async fn create(
+        &self,
+        record: &opngw_control::email::autodns::Desired,
+        operation: Uuid,
+    ) -> Result<(String, String), String> {
         let mut records = self.records.lock().unwrap();
         let id = format!("r{}", records.len());
-        records.push((record.name.clone(), opngw_control::dns::ExternalRecord {
-            id: Some(id.clone()), kind: record.kind.clone(), content: record.content.clone(),
-            comment: Some(format!("opngw-managed:{operation}")),
-        }));
+        records.push((
+            record.name.clone(),
+            opngw_control::dns::ExternalRecord {
+                id: Some(id.clone()),
+                kind: record.kind.clone(),
+                content: record.content.clone(),
+                comment: Some(format!("opngw-managed:{operation}")),
+            },
+        ));
         Ok(("zone".into(), id))
     }
-    async fn update(&self, _: &opngw_control::email::autodns::Desired, _: &str, _: Uuid, _: &str, _: &str) -> Result<(), opngw_control::dns::ManagedMutationError> {
+    async fn update(
+        &self,
+        _: &opngw_control::email::autodns::Desired,
+        _: &str,
+        _: Uuid,
+        _: &str,
+        _: &str,
+    ) -> Result<(), opngw_control::dns::ManagedMutationError> {
         Ok(())
     }
-    async fn delete(&self, record: &opngw_control::email::autodns::Desired, operation: Uuid, _: &str, id: &str) -> Result<(), opngw_control::dns::ManagedMutationError> {
+    async fn delete(
+        &self,
+        record: &opngw_control::email::autodns::Desired,
+        operation: Uuid,
+        _: &str,
+        id: &str,
+    ) -> Result<(), opngw_control::dns::ManagedMutationError> {
         let mut records = self.records.lock().unwrap();
-        let at = records.iter().position(|(_, r)| r.id.as_deref() == Some(id)).unwrap();
-        if records[at].1.comment.as_deref() != Some(&format!("opngw-managed:{operation}")) || records[at].1.content != record.content {
+        let at = records
+            .iter()
+            .position(|(_, r)| r.id.as_deref() == Some(id))
+            .unwrap();
+        if records[at].1.comment.as_deref() != Some(&format!("opngw-managed:{operation}"))
+            || records[at].1.content != record.content
+        {
             return Err(opngw_control::dns::ManagedMutationError::Conflict);
         }
         records.remove(at);
@@ -1767,48 +2120,151 @@ async fn automatic_dns_creates_only_new_records_and_rolls_back_its_own() {
     let t = h.tenant;
     let owner = Auth::Session(&h.owner);
     let foreign = |name: &str, kind: &str, content: &str| {
-        zone.records.lock().unwrap().push((name.into(), opngw_control::dns::ExternalRecord {
-            id: Some(format!("foreign-{name}")), kind: kind.into(), content: content.into(), comment: None,
-        }));
+        zone.records.lock().unwrap().push((
+            name.into(),
+            opngw_control::dns::ExternalRecord {
+                id: Some(format!("foreign-{name}")),
+                kind: kind.into(),
+                content: content.into(),
+                comment: None,
+            },
+        ));
     };
-    foreign("example.com", "MX", "contoso-com.mail.protection.outlook.com");
-    foreign("opngw-bounce.example.com", "TXT", "v=spf1 include:other.example -all");
-    let (status, domain) = call(&h, "POST", &format!("/api/v1/tenants/{t}/email/domains"), &owner, Some(json!({ "domain": "example.com" }))).await;
+    foreign(
+        "example.com",
+        "MX",
+        "contoso-com.mail.protection.outlook.com",
+    );
+    foreign(
+        "opngw-bounce.example.com",
+        "TXT",
+        "v=spf1 include:other.example -all",
+    );
+    let (status, domain) = call(
+        &h,
+        "POST",
+        &format!("/api/v1/tenants/{t}/email/domains"),
+        &owner,
+        Some(json!({ "domain": "example.com" })),
+    )
+    .await;
     assert_eq!(status, StatusCode::CREATED, "{domain}");
     let base = format!("/api/v1/tenants/{t}/email/domains/example.com/dns");
     let provider = Uuid::now_v7();
-    let (status, preview) = call(&h, "POST", &format!("{base}/preview"), &owner, Some(json!({ "provider_id": provider }))).await;
+    let (status, preview) = call(
+        &h,
+        "POST",
+        &format!("{base}/preview"),
+        &owner,
+        Some(json!({ "provider_id": provider })),
+    )
+    .await;
     assert_eq!(status, StatusCode::OK, "{preview}");
-    let actions: Vec<(&str, &str)> = preview["changes"].as_array().unwrap().iter().map(|c| (c["purpose"].as_str().unwrap(), c["action"].as_str().unwrap())).collect();
-    assert_eq!(actions, [("dkim", "create"), ("return_path_spf", "conflict"), ("return_path_mx", "create"), ("dmarc", "create")]);
+    let actions: Vec<(&str, &str)> = preview["changes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| {
+            (
+                c["purpose"].as_str().unwrap(),
+                c["action"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        actions,
+        [
+            ("dkim", "create"),
+            ("return_path_spf", "conflict"),
+            ("return_path_mx", "create"),
+            ("dmarc", "create")
+        ]
+    );
     assert_eq!(preview["applicable"], false, "the required SPF conflicts");
-    assert_eq!(zone.records.lock().unwrap().len(), 2, "a preview writes nothing");
+    assert_eq!(
+        zone.records.lock().unwrap().len(),
+        2,
+        "a preview writes nothing"
+    );
 
-    let (status, applied) = call(&h, "POST", &format!("{base}/apply"), &owner, Some(json!({ "provider_id": provider }))).await;
+    let (status, applied) = call(
+        &h,
+        "POST",
+        &format!("{base}/apply"),
+        &owner,
+        Some(json!({ "provider_id": provider })),
+    )
+    .await;
     assert_eq!(status, StatusCode::OK, "{applied}");
     assert_eq!(applied["domain"]["dns_mode"], "automatic");
     assert_eq!(applied["domain"]["dns_provider_id"], provider.to_string());
     let records = applied["domain"]["records"].as_array().unwrap();
     assert!(records[0]["managed_id"].is_string(), "{applied}");
-    assert!(records[1].get("managed_id").is_none(), "the foreign SPF is never ours");
+    assert!(
+        records[1].get("managed_id").is_none(),
+        "the foreign SPF is never ours"
+    );
     assert_eq!(zone.records.lock().unwrap().len(), 5);
-    let spf = zone.records.lock().unwrap().iter().filter(|(n, r)| n == "opngw-bounce.example.com" && r.kind == "TXT").count();
+    let spf = zone
+        .records
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(n, r)| n == "opngw-bounce.example.com" && r.kind == "TXT")
+        .count();
     assert_eq!(spf, 1, "never a second SPF record");
     // Applying again creates nothing new.
-    let (status, _) = call(&h, "POST", &format!("{base}/apply"), &owner, Some(json!({ "provider_id": provider }))).await;
+    let (status, _) = call(
+        &h,
+        "POST",
+        &format!("{base}/apply"),
+        &owner,
+        Some(json!({ "provider_id": provider })),
+    )
+    .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(zone.records.lock().unwrap().len(), 5);
-    let (status, body) = call(&h, "POST", &format!("{base}/apply"), &owner, Some(json!({ "provider_id": Uuid::now_v7() }))).await;
+    let (status, body) = call(
+        &h,
+        "POST",
+        &format!("{base}/apply"),
+        &owner,
+        Some(json!({ "provider_id": Uuid::now_v7() })),
+    )
+    .await;
     assert_eq!(status, StatusCode::CONFLICT, "{body}");
-    let (status, body) = call(&h, "DELETE", &format!("/api/v1/tenants/{t}/email/domains/example.com"), &owner, None).await;
+    let (status, body) = call(
+        &h,
+        "DELETE",
+        &format!("/api/v1/tenants/{t}/email/domains/example.com"),
+        &owner,
+        None,
+    )
+    .await;
     assert_eq!(status, StatusCode::CONFLICT, "{body}");
     assert_eq!(body["error"], "dns_records_tracked");
 
     let (status, rolled) = call(&h, "POST", &format!("{base}/rollback"), &owner, None).await;
     assert_eq!(status, StatusCode::OK, "{rolled}");
     assert_eq!(rolled["domain"]["dns_mode"], "manual");
-    let left: Vec<String> = zone.records.lock().unwrap().iter().map(|(_, r)| r.id.clone().unwrap()).collect();
-    assert_eq!(left, ["foreign-example.com", "foreign-opngw-bounce.example.com"]);
-    let (status, _) = call(&h, "DELETE", &format!("/api/v1/tenants/{t}/email/domains/example.com"), &owner, None).await;
+    let left: Vec<String> = zone
+        .records
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(_, r)| r.id.clone().unwrap())
+        .collect();
+    assert_eq!(
+        left,
+        ["foreign-example.com", "foreign-opngw-bounce.example.com"]
+    );
+    let (status, _) = call(
+        &h,
+        "DELETE",
+        &format!("/api/v1/tenants/{t}/email/domains/example.com"),
+        &owner,
+        None,
+    )
+    .await;
     assert_eq!(status, StatusCode::NO_CONTENT);
 }

@@ -21,8 +21,8 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use lettre::message::header::{HeaderName, HeaderValue};
 use lettre::message::header::ContentType;
+use lettre::message::header::{HeaderName, HeaderValue};
 use lettre::message::{Attachment, Mailbox, MultiPart, SinglePart};
 use opngw_pki::vault::Vault;
 use serde::Deserialize;
@@ -287,7 +287,10 @@ impl Email {
                 address: address.to_ascii_lowercase(),
             },
         );
-        Ok(format!("{}/api/v1/email/unsubscribe?token={token}", self.origin))
+        Ok(format!(
+            "{}/api/v1/email/unsubscribe?token={token}",
+            self.origin
+        ))
     }
 
     /// What an unsubscribe token stands for, if it is valid.
@@ -463,7 +466,9 @@ impl Email {
                 set.spawn(async move { (claimed.message, attempt.await) });
             }
             while let Some(done) = set.join_next().await {
-                let Ok((message, attempt)) = done else { continue };
+                let Ok((message, attempt)) = done else {
+                    continue;
+                };
                 if let Err(error) = self
                     .store
                     .finish_email_attempt(&message, &attempt, clock::now())
@@ -551,8 +556,7 @@ impl Email {
                 message.id.simple(),
                 domain.domain
             );
-            match transport.send_raw(&bounce, &recipients, &signed).await
-            {
+            match transport.send_raw(&bounce, &recipients, &signed).await {
                 Ok(()) => {
                     tracing::info!(message = %message.id, "email sent to the relay");
                     EmailAttempt::Sent
@@ -723,7 +727,9 @@ pub fn compose(message: &Outgoing, id: Uuid) -> Result<Vec<u8>, String> {
             let content_type = ContentType::parse(&a.content_type)
                 .map_err(|_| format!("attachment {}: invalid content_type", a.filename))?;
             let attachment = match (&a.content_id, a.inline) {
-                (Some(id), true) => Attachment::new_inline_with_name(id.clone(), a.filename.clone()),
+                (Some(id), true) => {
+                    Attachment::new_inline_with_name(id.clone(), a.filename.clone())
+                }
                 _ => Attachment::new(a.filename.clone()),
             };
             mixed = mixed.singlepart(attachment.body(a.content.clone(), content_type));

@@ -52,7 +52,11 @@ pub fn open(key: &[u8], token: &str) -> Option<Unsubscribe> {
     let expected = tag(key, payload);
     // Constant time: every byte is compared.
     if expected.len() != given.len()
-        || expected.iter().zip(given).fold(0u8, |acc, (a, b)| acc | (a ^ b)) != 0
+        || expected
+            .iter()
+            .zip(given)
+            .fold(0u8, |acc, (a, b)| acc | (a ^ b))
+            != 0
     {
         return None;
     }

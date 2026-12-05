@@ -199,7 +199,8 @@ pub async fn apply(
         .await?;
     let mut failed = autodns::create_pending(api.as_ref(), &mut pending).await;
     failed.extend(autodns::update_changed(api.as_ref(), &plan, &mut pending).await);
-    let created: Vec<&autodns::Tracked> = pending.iter().filter(|t| t.record_id.is_some()).collect();
+    let created: Vec<&autodns::Tracked> =
+        pending.iter().filter(|t| t.record_id.is_some()).collect();
     let stored = serde_json::to_value(&pending).map_err(|e| ApiError::internal(&e))?;
     let entry = audit(
         &authed,
@@ -286,7 +287,13 @@ pub async fn rollback(
         let stored = serde_json::to_value(&kept).map_err(|e| ApiError::internal(&e))?;
         email
             .store
-            .set_email_dns(found.id, "automatic", Some(provider), Some(&stored), Some(entry))
+            .set_email_dns(
+                found.id,
+                "automatic",
+                Some(provider),
+                Some(&stored),
+                Some(entry),
+            )
             .await?;
     }
     let changes = autodns::preview(api.as_ref(), &plan, &kept)

@@ -414,7 +414,8 @@ impl EmailServiceStore for SqliteStore {
         if addresses.is_empty() {
             return Ok(Vec::new());
         }
-        let list = serde_json::to_string(addresses).map_err(|e| StoreError::Corrupt(e.to_string()))?;
+        let list =
+            serde_json::to_string(addresses).map_err(|e| StoreError::Corrupt(e.to_string()))?;
         let found: Vec<String> = sqlx::query_scalar(
             "SELECT address FROM email_suppressions WHERE tenant_id = ? \
              AND address IN (SELECT value FROM json_each(?)) ORDER BY address",
@@ -585,7 +586,9 @@ impl EmailServiceStore for SqliteStore {
                 .fetch_one(&mut *tx)
                 .await?;
         if count >= MAX_WEBHOOKS {
-            return Err(StoreError::Rejected("a tenant has at most 10 email webhooks"));
+            return Err(StoreError::Rejected(
+                "a tenant has at most 10 email webhooks",
+            ));
         }
         if let Some(application) = webhook.application_id {
             let found: i64 = sqlx::query_scalar(

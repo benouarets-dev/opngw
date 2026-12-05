@@ -1578,29 +1578,91 @@ async fn reports_at_the_return_path_become_events_and_suppressions() {
     let out = h.relay.take();
     let bounce = out.last().unwrap().from.clone();
     let id: Uuid = sent["id"].as_str().unwrap().parse().unwrap();
-    assert_eq!(bounce, format!("bounce-{}@opngw-bounce.example.com", id.simple()));
+    assert_eq!(
+        bounce,
+        format!("bounce-{}@opngw-bounce.example.com", id.simple())
+    );
     // Without a sent message there, the address does not exist.
     assert_eq!(
-        ask(&h, &format!("bounce-{}@opngw-bounce.example.com", Uuid::now_v7().simple())).await.0,
+        ask(
+            &h,
+            &format!(
+                "bounce-{}@opngw-bounce.example.com",
+                Uuid::now_v7().simple()
+            )
+        )
+        .await
+        .0,
         550
     );
     assert_eq!(ask(&h, &bounce).await.0, 250);
     let dsn = "From: MAILER-DAEMON@mx.customer.example\r\nContent-Type: multipart/report; report-type=delivery-status; boundary=b\r\n\r\n--b\r\nContent-Type: message/delivery-status\r\n\r\nReporting-MTA: dns; mx.customer.example\r\n\r\nFinal-Recipient: rfc822; gone@customer.example\r\nAction: failed\r\nStatus: 5.1.1\r\nDiagnostic-Code: smtp; 550 5.1.1 no such user\r\n\r\n--b--\r\n";
-    let outcome = routing::deliver(&h.state, inbound("", &[&bounce], dsn, AuthResults::default())).await;
+    let outcome = routing::deliver(
+        &h.state,
+        inbound("", &[&bounce], dsn, AuthResults::default()),
+    )
+    .await;
     assert_eq!(codes(&outcome), vec![250]);
     let arf = "Content-Type: multipart/report; report-type=feedback-report; boundary=x\r\n\r\n--x\r\nContent-Type: message/feedback-report\r\n\r\nFeedback-Type: abuse\r\nOriginal-Rcpt-To: angry@customer.example\r\n\r\n--x--\r\n";
-    let outcome = routing::deliver(&h.state, inbound("", &[&bounce], arf, AuthResults::default())).await;
+    let outcome = routing::deliver(
+        &h.state,
+        inbound("", &[&bounce], arf, AuthResults::default()),
+    )
+    .await;
     assert_eq!(codes(&outcome), vec![250]);
     assert!(h.relay.take().is_empty(), "reports are not forwarded");
 
-    let (_, events) = call(&h, "GET", &format!("/api/v1/tenants/{t}/email/messages/{id}/events"), None).await;
-    let kinds: Vec<&str> = events["events"].as_array().unwrap().iter().map(|e| e["type"].as_str().unwrap()).collect();
-    assert_eq!(kinds, ["complained", "bounced", "sent", "queued"], "{events}");
-    let (_, list) = call(&h, "GET", &format!("/api/v1/tenants/{t}/email/suppressions"), None).await;
-    let reasons: Vec<(&str, &str)> = list["suppressions"].as_array().unwrap().iter().map(|s| (s["address"].as_str().unwrap(), s["reason"].as_str().unwrap())).collect();
-    assert!(reasons.contains(&("gone@customer.example", "hard_bounce")), "{list}");
-    assert!(reasons.contains(&("angry@customer.example", "complaint")), "{list}");
-    let (_, metrics) = call(&h, "GET", &format!("/api/v1/tenants/{t}/email/metrics"), None).await;
+    let (_, events) = call(
+        &h,
+        "GET",
+        &format!("/api/v1/tenants/{t}/email/messages/{id}/events"),
+        None,
+    )
+    .await;
+    let kinds: Vec<&str> = events["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["type"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        kinds,
+        ["complained", "bounced", "sent", "queued"],
+        "{events}"
+    );
+    let (_, list) = call(
+        &h,
+        "GET",
+        &format!("/api/v1/tenants/{t}/email/suppressions"),
+        None,
+    )
+    .await;
+    let reasons: Vec<(&str, &str)> = list["suppressions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| {
+            (
+                s["address"].as_str().unwrap(),
+                s["reason"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    assert!(
+        reasons.contains(&("gone@customer.example", "hard_bounce")),
+        "{list}"
+    );
+    assert!(
+        reasons.contains(&("angry@customer.example", "complaint")),
+        "{list}"
+    );
+    let (_, metrics) = call(
+        &h,
+        "GET",
+        &format!("/api/v1/tenants/{t}/email/metrics"),
+        None,
+    )
+    .await;
     assert_eq!(metrics["totals"][0]["bounced"], 1, "{metrics}");
     assert_eq!(metrics["totals"][0]["bounce_rate"], 1.0);
 }

@@ -1372,7 +1372,7 @@ async fn send_reply(
             headers.push(("References".into(), original.clone()));
         }
         let outgoing = Outgoing {
-        attachments: Vec::new(),
+            attachments: Vec::new(),
             from: recipient.parse().map_err(|_| "bad recipient".to_owned())?,
             to: vec![
                 message

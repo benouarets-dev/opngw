@@ -129,10 +129,11 @@ async fn binding(
         .app_secret_value(application, environment, EMAIL_SECRET)
         .await?
         .ok_or_else(denied)?;
-    let expected = crate::hosting::open_secret(vault, application, environment, EMAIL_SECRET, &sealed)
-        .ok()
-        .and_then(|v| String::from_utf8(v).ok())
-        .ok_or_else(denied)?;
+    let expected =
+        crate::hosting::open_secret(vault, application, environment, EMAIL_SECRET, &sealed)
+            .ok()
+            .and_then(|v| String::from_utf8(v).ok())
+            .ok_or_else(denied)?;
     if digest_of(given).as_ref() != digest_of(&expected).as_ref() {
         return Err(denied());
     }

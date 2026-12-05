@@ -9,9 +9,7 @@ use uuid::Uuid;
 
 use super::Email;
 use crate::clock;
-use crate::store::{
-    EmailEvent, EmailMessage, Suppression, WebhookDelivery, new_email_event,
-};
+use crate::store::{EmailEvent, EmailMessage, Suppression, WebhookDelivery, new_email_event};
 
 /// Local part prefix of the envelope sender: `bounce-<message id>@<return path>.<domain>`.
 pub const BOUNCE_PREFIX: &str = "bounce-";
@@ -147,7 +145,10 @@ pub fn parse_report(raw: &[u8]) -> Report {
 /// suppress the address (ADR-0108 §12).
 #[must_use]
 pub fn hard_bounce(status: &str) -> bool {
-    status.starts_with("5.") && status != "5.2.2" && status != "5.3.4" && !status.starts_with("5.7.")
+    status.starts_with("5.")
+        && status != "5.2.2"
+        && status != "5.3.4"
+        && !status.starts_with("5.7.")
 }
 
 /// Events and suppressions of a report about `message`.
@@ -170,7 +171,12 @@ pub fn outcome(message: &EmailMessage, report: &Report) -> (Vec<EmailEvent>, Vec
                     "delivered" | "relayed" | "expanded" => "delivered",
                     _ => continue,
                 };
-                events.push(new_email_event(message, kind, Some(s.recipient.clone()), detail.clone()));
+                events.push(new_email_event(
+                    message,
+                    kind,
+                    Some(s.recipient.clone()),
+                    detail.clone(),
+                ));
                 if kind == "bounced" && hard_bounce(&s.status) {
                     suppressions.push(Suppression {
                         tenant_id: message.tenant_id,
@@ -189,7 +195,12 @@ pub fn outcome(message: &EmailMessage, report: &Report) -> (Vec<EmailEvent>, Vec
                 .filter(|r| known(r))
                 .or_else(|| (message.recipients.len() == 1).then(|| message.recipients[0].clone()));
             let detail = Some(format!("feedback-type {kind}"));
-            events.push(new_email_event(message, "complained", recipient.clone(), detail.clone()));
+            events.push(new_email_event(
+                message,
+                "complained",
+                recipient.clone(),
+                detail.clone(),
+            ));
             if let Some(address) = recipient {
                 suppressions.push(Suppression {
                     tenant_id: message.tenant_id,
@@ -211,7 +222,11 @@ pub fn outcome(message: &EmailMessage, report: &Report) -> (Vec<EmailEvent>, Vec
 /// # Errors
 ///
 /// Returns the store's error.
-pub async fn record_report(email: &Email, message: &EmailMessage, raw: &[u8]) -> Result<(), String> {
+pub async fn record_report(
+    email: &Email,
+    message: &EmailMessage,
+    raw: &[u8],
+) -> Result<(), String> {
     let report = parse_report(raw);
     let (events, suppressions) = outcome(message, &report);
     for suppression in &suppressions {
@@ -357,7 +372,9 @@ impl Email {
             });
         }
         while let Some(done) = set.join_next().await {
-            let Ok((delivery, result)) = done else { continue };
+            let Ok((delivery, result)) = done else {
+                continue;
+            };
             let retry_at = result.as_ref().err().and_then(|_| {
                 usize::try_from(delivery.attempts)
                     .ok()
@@ -427,7 +444,10 @@ mod tests {
         };
         assert_eq!(list.len(), 3);
         assert_eq!(list[0].recipient, "gone@example.org");
-        assert_eq!(list[0].diagnostic.as_deref(), Some("smtp; 550 5.1.1 user unknown"));
+        assert_eq!(
+            list[0].diagnostic.as_deref(),
+            Some("smtp; 550 5.1.1 user unknown")
+        );
         let m = message(&["gone@example.org", "full@example.org", "slow@example.org"]);
         let (events, suppressions) = outcome(&m, &report);
         let kinds: Vec<&str> = events.iter().map(|e| e.kind.as_str()).collect();
@@ -450,10 +470,14 @@ mod tests {
                 recipient: Some("a@example.org".into())
             }
         );
-        let (events, suppressions) = outcome(&message(&["a@example.org", "b@example.org"]), &report);
+        let (events, suppressions) =
+            outcome(&message(&["a@example.org", "b@example.org"]), &report);
         assert_eq!(events[0].kind, "complained");
         assert_eq!(suppressions[0].reason, "complaint");
-        assert_eq!(parse_report(b"Subject: out of office\r\n\r\nback monday"), Report::Other);
+        assert_eq!(
+            parse_report(b"Subject: out of office\r\n\r\nback monday"),
+            Report::Other
+        );
     }
 
     #[test]

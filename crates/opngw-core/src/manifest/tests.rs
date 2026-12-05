@@ -2138,14 +2138,20 @@ fn email_bindings() {
         alerts.allowed_sender_addresses,
         vec!["noreply@example.com", "shop.example"]
     );
-    assert_eq!(alerts.destination_address.as_deref(), Some("ops@example.com"));
+    assert_eq!(
+        alerts.destination_address.as_deref(),
+        Some("ops@example.com")
+    );
     assert!(alerts.sender_allowed("NOREPLY@example.com"));
     assert!(alerts.sender_allowed("any@shop.example"));
     assert!(!alerts.sender_allowed("sales@example.com"));
     assert!(alerts.destination_allowed("Ops@Example.com"));
     assert!(!alerts.destination_allowed("dev@example.com"));
     let team = manifest.resources["team"].email.clone().unwrap();
-    assert_eq!(team.allowed_destination_addresses, vec!["a@example.com", "b@example.com"]);
+    assert_eq!(
+        team.allowed_destination_addresses,
+        vec!["a@example.com", "b@example.com"]
+    );
     assert!(!team.destination_allowed("c@example.com"));
 
     for (resources, expected) in [
@@ -2177,7 +2183,10 @@ fn email_bindings() {
             "  mail: { kind: email, provider: external }\n",
             "always opngw's",
         ),
-        ("  mail: { kind: email, branch: copy }\n", "resources.mail.branch"),
+        (
+            "  mail: { kind: email, branch: copy }\n",
+            "resources.mail.branch",
+        ),
     ] {
         let found = problems(&with(resources));
         assert!(

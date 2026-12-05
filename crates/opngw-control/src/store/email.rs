@@ -191,7 +191,9 @@ pub enum Attempt {
 }
 
 #[async_trait]
-pub trait EmailStore: super::email_service::EmailServiceStore + Send + Sync + std::fmt::Debug {
+pub trait EmailStore:
+    super::email_service::EmailServiceStore + Send + Sync + std::fmt::Debug
+{
     /// A page of the tenant's sending domains by name, and how many there are.
     async fn email_domains(
         &self,

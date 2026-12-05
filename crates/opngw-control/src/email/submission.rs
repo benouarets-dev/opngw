@@ -357,7 +357,13 @@ async fn session<S: AsyncRead + AsyncWrite + Unpin>(
                 if verb == "HELO" {
                     format!("250 {}\r\n", shared.hostname)
                 } else {
-                    let mut lines = vec![shared.hostname.clone(), "PIPELINING".into(), format!("SIZE {max_size}"), "8BITMIME".into(), "ENHANCEDSTATUSCODES".into()];
+                    let mut lines = vec![
+                        shared.hostname.clone(),
+                        "PIPELINING".into(),
+                        format!("SIZE {max_size}"),
+                        "8BITMIME".into(),
+                        "ENHANCEDSTATUSCODES".into(),
+                    ];
                     if tls {
                         lines.push("AUTH PLAIN LOGIN".into());
                     } else {
@@ -377,7 +383,11 @@ async fn session<S: AsyncRead + AsyncWrite + Unpin>(
             "STARTTLS" if !tls => {
                 if !reader.buffer().is_empty() {
                     // Commands pipelined after STARTTLS would be injected into the TLS session.
-                    let _ = send(reader.get_mut(), "501 5.5.1 Nothing may follow STARTTLS\r\n").await;
+                    let _ = send(
+                        reader.get_mut(),
+                        "501 5.5.1 Nothing may follow STARTTLS\r\n",
+                    )
+                    .await;
                     return None;
                 }
                 if !send(reader.get_mut(), "220 2.0.0 Ready to start TLS\r\n").await {
@@ -396,13 +406,17 @@ async fn session<S: AsyncRead + AsyncWrite + Unpin>(
                 } else {
                     state.auth_failures += 1;
                     if state.auth_failures >= MAX_AUTH_FAILURES {
-                        let _ = send(reader.get_mut(), "421 4.7.0 Too many failed attempts\r\n").await;
+                        let _ =
+                            send(reader.get_mut(), "421 4.7.0 Too many failed attempts\r\n").await;
                         return None;
                     }
                     "535 5.7.8 Authentication credentials invalid\r\n".into()
                 }
             }
-            "MAIL" => match (&state.key, argument.to_ascii_uppercase().starts_with("FROM:")) {
+            "MAIL" => match (
+                &state.key,
+                argument.to_ascii_uppercase().starts_with("FROM:"),
+            ) {
                 (None, _) => "530 5.7.0 Authentication required\r\n".into(),
                 (Some(_), false) => "501 5.5.4 Syntax: MAIL FROM:<address>\r\n".into(),
                 (Some(key), true) => match path(&argument[5..]) {
@@ -417,7 +431,10 @@ async fn session<S: AsyncRead + AsyncWrite + Unpin>(
                     _ => "501 5.1.7 Bad sender address\r\n".into(),
                 },
             },
-            "RCPT" => match (&state.mail_from, argument.to_ascii_uppercase().starts_with("TO:")) {
+            "RCPT" => match (
+                &state.mail_from,
+                argument.to_ascii_uppercase().starts_with("TO:"),
+            ) {
                 (None, _) => "503 5.5.1 Need MAIL first\r\n".into(),
                 (Some(_), false) => "501 5.5.4 Syntax: RCPT TO:<address>\r\n".into(),
                 (Some(_), true) => match path(&argument[3..]) {
@@ -443,7 +460,11 @@ async fn session<S: AsyncRead + AsyncWrite + Unpin>(
                     }
                     let body = data(&mut reader, max_size).await?;
                     let reply = match body {
-                        None => Reply::new(552, "5.3.4", format!("Message larger than {max_size} bytes")),
+                        None => Reply::new(
+                            552,
+                            "5.3.4",
+                            format!("Message larger than {max_size} bytes"),
+                        ),
                         Some(raw) => {
                             shared
                                 .backend
@@ -494,7 +515,12 @@ async fn auth<S: AsyncRead + AsyncWrite + Unpin>(
     let (mechanism, initial) = argument
         .split_once(' ')
         .map_or((argument, None), |(m, i)| (m, Some(i.trim().to_owned())));
-    let decode = |text: &str| STANDARD.decode(text.trim()).ok().and_then(|b| String::from_utf8(b).ok());
+    let decode = |text: &str| {
+        STANDARD
+            .decode(text.trim())
+            .ok()
+            .and_then(|b| String::from_utf8(b).ok())
+    };
     match mechanism.to_ascii_uppercase().as_str() {
         "PLAIN" => {
             let response = if let Some(i) = initial {
@@ -514,10 +540,14 @@ async fn auth<S: AsyncRead + AsyncWrite + Unpin>(
             let user = if let Some(i) = initial {
                 decode(&i).unwrap_or_default()
             } else {
-                send(reader.get_mut(), "334 VXNlcm5hbWU6\r\n").await.then_some(())?;
+                send(reader.get_mut(), "334 VXNlcm5hbWU6\r\n")
+                    .await
+                    .then_some(())?;
                 decode(&read_line(reader).await?).unwrap_or_default()
             };
-            send(reader.get_mut(), "334 UGFzc3dvcmQ6\r\n").await.then_some(())?;
+            send(reader.get_mut(), "334 UGFzc3dvcmQ6\r\n")
+                .await
+                .then_some(())?;
             let pass = decode(&read_line(reader).await?).unwrap_or_default();
             Some((user, pass))
         }
@@ -527,7 +557,10 @@ async fn auth<S: AsyncRead + AsyncWrite + Unpin>(
 
 /// The message after `DATA` up to the lone dot, dot-unstuffed; `Some(None)` when larger than
 /// `max` (read to its end), `None` when the session broke.
-async fn data<S: AsyncRead + Unpin>(reader: &mut BufReader<S>, max: usize) -> Option<Option<Vec<u8>>> {
+async fn data<S: AsyncRead + Unpin>(
+    reader: &mut BufReader<S>,
+    max: usize,
+) -> Option<Option<Vec<u8>>> {
     let mut out = Vec::new();
     let mut too_large = false;
     loop {
@@ -633,7 +666,9 @@ mod tests {
         let _ = server.await;
         let mut out = String::new();
         let mut buf = vec![0u8; 64 * 1024];
-        let n = tokio::io::AsyncReadExt::read(&mut read, &mut buf).await.unwrap_or(0);
+        let n = tokio::io::AsyncReadExt::read(&mut read, &mut buf)
+            .await
+            .unwrap_or(0);
         out.push_str(&String::from_utf8_lossy(&buf[..n]));
         let sent = std::mem::take(&mut *fake.sent.lock().unwrap());
         (out, sent)
@@ -663,7 +698,10 @@ mod tests {
             true,
         )
         .await;
-        assert!(out.contains("250-AUTH PLAIN LOGIN") || out.contains("250 AUTH PLAIN LOGIN"), "{out}");
+        assert!(
+            out.contains("250-AUTH PLAIN LOGIN") || out.contains("250 AUTH PLAIN LOGIN"),
+            "{out}"
+        );
         assert!(out.contains("530 5.7.0 Authentication required"), "{out}");
         assert!(out.contains("235 2.7.0"), "{out}");
         assert!(out.contains("550 5.7.1"), "{out}");
@@ -678,7 +716,10 @@ mod tests {
     #[tokio::test]
     async fn no_auth_without_tls_and_failures_end_the_session() {
         let (out, _) = talk(&["EHLO app", "AUTH PLAIN AAAA", "QUIT"], false).await;
-        assert!(out.contains("STARTTLS") && !out.contains("AUTH PLAIN LOGIN"), "{out}");
+        assert!(
+            out.contains("STARTTLS") && !out.contains("AUTH PLAIN LOGIN"),
+            "{out}"
+        );
         assert!(out.contains("530 5.7.0 Must issue a STARTTLS"), "{out}");
         let bad = format!("AUTH PLAIN {}", STANDARD.encode("\0u\0wrong"));
         let (out, _) = talk(&["EHLO app", &bad, &bad, &bad, "NOOP"], true).await;
@@ -690,7 +731,10 @@ mod tests {
     #[test]
     fn paths() {
         assert_eq!(path("<A@Example.com>").as_deref(), Some("a@example.com"));
-        assert_eq!(path("<a@example.com> SIZE=10").as_deref(), Some("a@example.com"));
+        assert_eq!(
+            path("<a@example.com> SIZE=10").as_deref(),
+            Some("a@example.com")
+        );
         assert_eq!(path("<>").as_deref(), Some(""));
         assert_eq!(path("a@example.com"), None);
         assert_eq!(path("<not an address>"), None);

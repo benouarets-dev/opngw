@@ -66,14 +66,14 @@ pub use email::{
     Attempt as EmailAttempt, ClaimedMessage, EmailDomain, EmailKey, EmailMessage, EmailStore,
     Enqueued, MessageFilter, MessageStatus,
 };
+pub use email_routing::{
+    Destination, EmailRoutingStore, EventFilter, OutcomeCount, RoutingDomain, RoutingEvent,
+    RoutingRule, RuleAction, RuleMatch,
+};
 pub use email_service::{
     EVENT_TYPES as EMAIL_EVENT_TYPES, EmailEvent, EmailServiceStore, EmailWebhook, EventCount,
     EventQuery, MAX_WEBHOOKS as MAX_EMAIL_WEBHOOKS, SUPPRESSION_REASONS, Suppression,
     WebhookDelivery, new_event as new_email_event,
-};
-pub use email_routing::{
-    Destination, EmailRoutingStore, EventFilter, OutcomeCount, RoutingDomain, RoutingEvent,
-    RoutingRule, RuleAction, RuleMatch,
 };
 pub use github_oidc::{
     Exchange as GithubExchange, ExchangeRefusal as GithubExchangeRefusal, GithubDeployToken,

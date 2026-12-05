@@ -36,12 +36,18 @@ fn fields(raw: &[u8]) -> Result<(Vec<&[u8]>, &[u8]), String> {
     let mut at = 0;
     let mut start: Option<usize> = None;
     loop {
-        let Some(end) = raw[at..].windows(2).position(|w| w == b"\r\n").map(|p| at + p + 2) else {
+        let Some(end) = raw[at..]
+            .windows(2)
+            .position(|w| w == b"\r\n")
+            .map(|p| at + p + 2)
+        else {
             return Err("the message has no empty line after its header".into());
         };
         let line = &raw[at..end];
         if line.len() - 2 > MAX_LINE {
-            return Err(format!("a header line is longer than {MAX_LINE} characters"));
+            return Err(format!(
+                "a header line is longer than {MAX_LINE} characters"
+            ));
         }
         if line == b"\r\n" {
             if let Some(s) = start {
@@ -166,13 +172,22 @@ mod tests {
         assert!(out.contains(&format!("Message-ID: <{}@example.com>", id.simple())));
         assert!(out.contains("\r\nDate: "));
         assert!(out.ends_with("\r\n\r\nBody\r\n"));
-        assert_eq!(header(out.as_bytes(), "subject").as_deref(), Some("Hi  there"));
+        assert_eq!(
+            header(out.as_bytes(), "subject").as_deref(),
+            Some("Hi  there")
+        );
 
         for (bad, why) in [
             (&b"From: other@example.com\r\n\r\nx"[..], "differs"),
             (b"To: a@example.org\r\n\r\nx", "exactly one From"),
-            (b"From: a@example.com\r\nFrom: a@example.com\r\n\r\nx", "exactly one From"),
-            (b"From: a@example.com\r\nno colon\r\n\r\nx", "not an ASCII field"),
+            (
+                b"From: a@example.com\r\nFrom: a@example.com\r\n\r\nx",
+                "exactly one From",
+            ),
+            (
+                b"From: a@example.com\r\nno colon\r\n\r\nx",
+                "not an ASCII field",
+            ),
             (b"From: a@example.com\r\nSubject: x", "no empty line"),
             (b" folded\r\nFrom: a@example.com\r\n\r\nx", "continuation"),
         ] {

@@ -576,9 +576,13 @@ pub fn is_email_address(address: &str) -> bool {
     address.len() <= 254
         && !local.is_empty()
         && local.len() <= 64
-        && local
-            .bytes()
-            .all(|b| b.is_ascii_graphic() && !matches!(b, b'<' | b'>' | b'(' | b')' | b',' | b';' | b'@' | b'"' | b'[' | b']' | b'\\'))
+        && local.bytes().all(|b| {
+            b.is_ascii_graphic()
+                && !matches!(
+                    b,
+                    b'<' | b'>' | b'(' | b')' | b',' | b';' | b'@' | b'"' | b'[' | b']' | b'\\'
+                )
+        })
         && is_mail_domain(domain)
 }
 

@@ -20,6 +20,7 @@ use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 use uuid::Uuid;
 
+use super::AppState;
 use super::config::{audit, tenant_scope};
 use super::realms::PageQuery;
 use super::{ApiError, ApiResult, AppStateRef, Authed};
@@ -30,7 +31,6 @@ use crate::domain::{Permission, Surface};
 use crate::email::plan::{self, PlannedRecord};
 use crate::email::survey::{DmarcPolicy, ExistingRecord, Survey};
 use crate::email::{self, Email, MAX_MESSAGE_BYTES, Outgoing};
-use super::AppState;
 use crate::store::{
     EmailDomain, EmailKey, EmailMessage, Enqueued, MessageFilter, MessageStatus, StoreError,
 };
@@ -1112,7 +1112,12 @@ async fn prepare(email: &Email, tenant: Uuid, id: Uuid, content: Content) -> Api
 }
 
 #[allow(clippy::too_many_lines)] // the checks of every field
-async fn structured(email: &Email, tenant: Uuid, id: Uuid, input: SendInput) -> ApiResult<Prepared> {
+async fn structured(
+    email: &Email,
+    tenant: Uuid,
+    id: Uuid,
+    input: SendInput,
+) -> ApiResult<Prepared> {
     use base64::Engine;
     let b64 = base64::engine::general_purpose::STANDARD;
     let from = mailbox("from", &input.from)?;
@@ -1129,19 +1134,29 @@ async fn structured(email: &Email, tenant: Uuid, id: Uuid, input: SendInput) -> 
     let mut attachments = Vec::with_capacity(input.attachments.len());
     for a in input.attachments {
         let filename = a.filename.trim().to_owned();
-        if filename.is_empty() || filename.chars().count() > 255 || filename.contains(['\r', '\n']) {
+        if filename.is_empty() || filename.chars().count() > 255 || filename.contains(['\r', '\n'])
+        {
             return Err(invalid("an attachment's filename has 1–255 characters"));
         }
         let inline = match a.disposition.as_deref() {
             None | Some("attachment") => false,
             Some("inline") => true,
-            Some(other) => return Err(invalid(format!("disposition {other:?}: attachment or inline"))),
+            Some(other) => {
+                return Err(invalid(format!(
+                    "disposition {other:?}: attachment or inline"
+                )));
+            }
         };
         if inline && a.content_id.as_deref().is_none_or(str::is_empty) {
             return Err(invalid("an inline attachment needs content_id"));
         }
-        if a.content_id.as_deref().is_some_and(|c| c.len() > 255 || c.contains(['\r', '\n', '<', '>'])) {
-            return Err(invalid("content_id is at most 255 characters without <, > or line breaks"));
+        if a.content_id
+            .as_deref()
+            .is_some_and(|c| c.len() > 255 || c.contains(['\r', '\n', '<', '>']))
+        {
+            return Err(invalid(
+                "content_id is at most 255 characters without <, > or line breaks",
+            ));
         }
         attachments.push(crate::email::OutgoingAttachment {
             content: b64
@@ -1251,7 +1266,11 @@ pub(crate) async fn submit(
     };
     match origin {
         Origin::Key(key) | Origin::Smtp(key)
-            if !permitted(&key.allowed_from, &prepared.from_address, &prepared.from_domain) =>
+            if !permitted(
+                &key.allowed_from,
+                &prepared.from_address,
+                &prepared.from_domain,
+            ) =>
         {
             return Err(from_not_allowed().into());
         }
@@ -1260,7 +1279,11 @@ pub(crate) async fn submit(
         }
         _ => {}
     }
-    match email.store.email_domain(tenant, &prepared.from_domain).await? {
+    match email
+        .store
+        .email_domain(tenant, &prepared.from_domain)
+        .await?
+    {
         Some(domain) if domain.verified => {}
         _ => {
             return Err(ApiError::new(
@@ -1567,7 +1590,9 @@ pub async fn messages(
     if let Some(status) = &filter.status
         && !["queued", "deferred", "sent", "failed"].contains(&status.as_str())
     {
-        return Err(ApiError::bad_request("status is queued, deferred, sent or failed"));
+        return Err(ApiError::bad_request(
+            "status is queued, deferred, sent or failed",
+        ));
     }
     let filter = MessageFilter {
         key: caller.key().map(|k| k.id),

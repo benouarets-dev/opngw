@@ -214,7 +214,11 @@ pub const TABLES: &[TableSpec] = &[
     TableSpec {
         sealed: &[("sealed_secret", "email-webhook:{id}")],
         // A delivery error belongs to this installation.
-        reset: &[("last_error", ""), ("last_error_at", ""), ("last_success_at", "")],
+        reset: &[
+            ("last_error", ""),
+            ("last_error_at", ""),
+            ("last_success_at", ""),
+        ],
         ..t("email_webhooks", TENANT)
     },
     t("email_routing_domains", TENANT),

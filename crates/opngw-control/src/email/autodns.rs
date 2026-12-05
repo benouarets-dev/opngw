@@ -168,7 +168,10 @@ impl Tracked {
     }
 
     fn matches(&self, r: &PlannedRecord) -> bool {
-        self.purpose == r.purpose && self.kind == r.kind && self.name == r.name && self.value == r.value
+        self.purpose == r.purpose
+            && self.kind == r.kind
+            && self.name == r.name
+            && self.value == r.value
     }
 }
 
@@ -257,7 +260,10 @@ pub async fn preview(
             out.push(change(record, ChangeAction::Managed, None));
             continue;
         }
-        if tracked.iter().any(|t| t.same_place(record) && t.record_id.is_some()) {
+        if tracked
+            .iter()
+            .any(|t| t.same_place(record) && t.record_id.is_some())
+        {
             out.push(change(record, ChangeAction::Update, None));
             continue;
         }
@@ -287,7 +293,11 @@ pub async fn preview(
 /// The records to create now: pending tracked entries are kept with their operation ids, new
 /// ones get one. Store the result before calling [`create_pending`].
 #[must_use]
-pub fn plan_creates(changes: &[Change], plan: &[PlannedRecord], tracked: &[Tracked]) -> Vec<Tracked> {
+pub fn plan_creates(
+    changes: &[Change],
+    plan: &[PlannedRecord],
+    tracked: &[Tracked],
+) -> Vec<Tracked> {
     let mut out: Vec<Tracked> = tracked.to_vec();
     for (c, r) in changes.iter().zip(plan) {
         if c.action != ChangeAction::Create {
@@ -357,7 +367,10 @@ pub async fn update_changed(
 }
 
 /// Deletes every tracked record; what stays tracked (conflicts, unreachable provider) and why.
-pub async fn rollback(api: &dyn RecordApi, tracked: Vec<Tracked>) -> (Vec<Tracked>, Vec<(String, String)>) {
+pub async fn rollback(
+    api: &dyn RecordApi,
+    tracked: Vec<Tracked>,
+) -> (Vec<Tracked>, Vec<(String, String)>) {
     let mut kept = Vec::new();
     let mut errors = Vec::new();
     for t in tracked {
@@ -369,7 +382,10 @@ pub async fn rollback(api: &dyn RecordApi, tracked: Vec<Tracked>) -> (Vec<Tracke
                         r.comment.as_deref() == Some(&format!("opngw-managed:{}", t.operation_id))
                     }) => {}
                 _ => {
-                    errors.push((t.name.clone(), "a pending record may exist; apply again first".into()));
+                    errors.push((
+                        t.name.clone(),
+                        "a pending record may exist; apply again first".into(),
+                    ));
                     kept.push(t);
                 }
             }
@@ -441,10 +457,17 @@ pub mod fake {
                 .collect())
         }
 
-        async fn create(&self, record: &Desired, operation: Uuid) -> Result<(String, String), String> {
+        async fn create(
+            &self,
+            record: &Desired,
+            operation: Uuid,
+        ) -> Result<(String, String), String> {
             let marker = format!("opngw-managed:{operation}");
             let mut records = self.records.lock().unwrap();
-            if let Some((_, r)) = records.iter().find(|(_, r)| r.comment.as_deref() == Some(&marker)) {
+            if let Some((_, r)) = records
+                .iter()
+                .find(|(_, r)| r.comment.as_deref() == Some(&marker))
+            {
                 return Ok(("zone".into(), r.id.clone().unwrap()));
             }
             let id = format!("rec{}", records.len());
@@ -469,7 +492,9 @@ pub mod fake {
             record_id: &str,
         ) -> Result<(), ManagedMutationError> {
             let mut records = self.records.lock().unwrap();
-            let Some((_, r)) = records.iter_mut().find(|(_, r)| r.id.as_deref() == Some(record_id))
+            let Some((_, r)) = records
+                .iter_mut()
+                .find(|(_, r)| r.id.as_deref() == Some(record_id))
             else {
                 return Err(ManagedMutationError::Conflict);
             };
@@ -490,7 +515,10 @@ pub mod fake {
             record_id: &str,
         ) -> Result<(), ManagedMutationError> {
             let mut records = self.records.lock().unwrap();
-            let Some(at) = records.iter().position(|(_, r)| r.id.as_deref() == Some(record_id)) else {
+            let Some(at) = records
+                .iter()
+                .position(|(_, r)| r.id.as_deref() == Some(record_id))
+            else {
                 return Ok(());
             };
             let r = &records[at].1;
@@ -530,20 +558,53 @@ mod tests {
     async fn only_new_records_are_created_and_only_tracked_ones_removed() {
         let api = Fake::default();
         // A Microsoft 365 zone: its SPF at the apex, a foreign SPF at our return path name.
-        api.add("example.com", "TXT", "v=spf1 include:spf.protection.outlook.com -all");
-        api.add("opngw-bounce.example.com", "TXT", "v=spf1 include:other.example -all");
+        api.add(
+            "example.com",
+            "TXT",
+            "v=spf1 include:spf.protection.outlook.com -all",
+        );
+        api.add(
+            "opngw-bounce.example.com",
+            "TXT",
+            "v=spf1 include:other.example -all",
+        );
         api.add("_dmarc.example.com", "TXT", "v=DMARC1; p=none");
         let plan = vec![
-            planned(Purpose::Dkim, "TXT", "opngw1a2b._domainkey.example.com", "v=DKIM1; k=rsa; p=AAA"),
-            planned(Purpose::ReturnPathSpf, "TXT", "opngw-bounce.example.com", "v=spf1 include:relay.example -all"),
-            planned(Purpose::Dmarc, "TXT", "_dmarc.example.com", "v=DMARC1; p=none"),
-            planned(Purpose::ReturnPathMx, "MX", "opngw-bounce.example.com", "mx.relay.example"),
+            planned(
+                Purpose::Dkim,
+                "TXT",
+                "opngw1a2b._domainkey.example.com",
+                "v=DKIM1; k=rsa; p=AAA",
+            ),
+            planned(
+                Purpose::ReturnPathSpf,
+                "TXT",
+                "opngw-bounce.example.com",
+                "v=spf1 include:relay.example -all",
+            ),
+            planned(
+                Purpose::Dmarc,
+                "TXT",
+                "_dmarc.example.com",
+                "v=DMARC1; p=none",
+            ),
+            planned(
+                Purpose::ReturnPathMx,
+                "MX",
+                "opngw-bounce.example.com",
+                "mx.relay.example",
+            ),
         ];
         let changes = preview(&api, &plan, &[]).await.unwrap();
         let actions: Vec<ChangeAction> = changes.iter().map(|c| c.action).collect();
         assert_eq!(
             actions,
-            [ChangeAction::Create, ChangeAction::Conflict, ChangeAction::Exists, ChangeAction::Create]
+            [
+                ChangeAction::Create,
+                ChangeAction::Conflict,
+                ChangeAction::Exists,
+                ChangeAction::Create
+            ]
         );
         let mut tracked = plan_creates(&changes, &plan, &[]);
         assert_eq!(tracked.len(), 2);
@@ -562,7 +623,10 @@ mod tests {
         let mut marked = plan.clone();
         mark_managed(&mut marked, &tracked);
         assert!(super::super::plan::changeable(&marked[0]));
-        assert!(!super::super::plan::changeable(&marked[1]), "foreign SPF is never ours");
+        assert!(
+            !super::super::plan::changeable(&marked[1]),
+            "foreign SPF is never ours"
+        );
         let changes = preview(&api, &plan, &tracked).await.unwrap();
         assert_eq!(changes[0].action, ChangeAction::Managed);
         // The relay changed: the tracked MX follows the plan through its id.
@@ -571,7 +635,13 @@ mod tests {
         let changes = preview(&api, &moved, &tracked).await.unwrap();
         assert_eq!(changes[3].action, ChangeAction::Update);
         assert_eq!(update_changed(&api, &moved, &mut tracked).await, vec![]);
-        assert!(api.records.lock().unwrap().iter().any(|(_, r)| r.content == "mx2.relay.example"));
+        assert!(
+            api.records
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(_, r)| r.content == "mx2.relay.example")
+        );
 
         // Someone edits one of ours: rollback keeps it and reports it; the rest goes.
         {
@@ -586,7 +656,11 @@ mod tests {
         assert_eq!(kept.len(), 1);
         assert!(errors[0].1.contains("changed outside opngw"));
         let records = api.records.lock().unwrap();
-        assert_eq!(records.len(), 4, "the foreign records and the edited one stay");
+        assert_eq!(
+            records.len(),
+            4,
+            "the foreign records and the edited one stay"
+        );
         assert!(records.iter().all(|(_, r)| r.kind != "MX"));
     }
 }

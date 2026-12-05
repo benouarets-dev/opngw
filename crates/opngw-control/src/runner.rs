@@ -945,13 +945,17 @@ async fn credentials(
             binding.token = bindings
                 .secret(
                     hosting.as_ref(),
-                    (application, environment, crate::api::email_bindings::EMAIL_SECRET),
+                    (
+                        application,
+                        environment,
+                        crate::api::email_bindings::EMAIL_SECRET,
+                    ),
                 )
                 .await?
                 .unwrap_or_default();
         }
     }
-        if binding.kind == "workflow" {
+    if binding.kind == "workflow" {
         // The proxy names the environment in the path and proves it with the token (ADR-0091).
         binding.component.clone_from(&b.target);
         binding.caller = format!("{application}/{environment}");

@@ -54,7 +54,10 @@ pub(super) fn routes() -> Router<AppStateRef> {
 
 /// Without a credential: one-click unsubscribe (RFC 8058).
 pub(super) fn public_routes() -> Router<AppStateRef> {
-    Router::new().route("/email/unsubscribe", get(unsubscribe_state).post(unsubscribe))
+    Router::new().route(
+        "/email/unsubscribe",
+        get(unsubscribe_state).post(unsubscribe),
+    )
 }
 
 fn service(state: &AppStateRef) -> ApiResult<&Email> {
@@ -483,7 +486,10 @@ pub async fn metrics(
     let mut out: Vec<EmailMetricsDay> = Vec::new();
     let mut totals: Vec<EmailMetricsDay> = Vec::new();
     for c in counts {
-        let at = if let Some(at) = out.iter().position(|d| d.day == c.day && d.domain == c.domain) {
+        let at = if let Some(at) = out
+            .iter()
+            .position(|d| d.day == c.day && d.domain == c.domain)
+        {
             at
         } else {
             out.push(EmailMetricsDay {
@@ -641,8 +647,13 @@ pub async fn create_webhook(
         .description
         .map(|d| d.trim().to_owned())
         .filter(|d| !d.is_empty());
-    if description.as_ref().is_some_and(|d| d.chars().count() > 200) {
-        return Err(ApiError::bad_request("description has at most 200 characters"));
+    if description
+        .as_ref()
+        .is_some_and(|d| d.chars().count() > 200)
+    {
+        return Err(ApiError::bad_request(
+            "description has at most 200 characters",
+        ));
     }
     let secret = crate::export::new_webhook_secret().map_err(|e| ApiError::internal(&e))?;
     let id = Uuid::now_v7();
