@@ -61,7 +61,8 @@ pub use billing::{
     total as usage_total,
 };
 pub use bindings::{
-    BindingRoute, BindingStore, BoundEnvironment, EnvironmentBinding, RunnerEnvironment,
+    BINDING_KINDS, BindingRoute, BindingStore, BoundEnvironment, EnvironmentBinding,
+    RunnerEnvironment,
 };
 pub use branches::{BranchStore, DatabaseBranch, status as branch_status};
 pub use change_webhooks::{

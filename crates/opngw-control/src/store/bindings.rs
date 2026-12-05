@@ -8,6 +8,23 @@ use super::sqlite::uuid;
 use super::{SqliteStore, StoreResult};
 use crate::clock;
 
+/// Every kind of [`EnvironmentBinding`] that provisioning stores; the table has no CHECK of its
+/// own (migration 0154), a test makes sure provisioning uses no other.
+pub const BINDING_KINDS: &[&str] = &[
+    "bucket",
+    "sqlite",
+    "postgres",
+    "service",
+    "kv",
+    "queue",
+    "workflow",
+    crate::provision::OBJECT_BINDING,
+    "email",
+    "images",
+    "vectorize",
+    "browser",
+];
+
 /// One binding of an environment.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EnvironmentBinding {
@@ -259,4 +276,129 @@ pub(super) async fn routes(conn: &mut sqlx::SqliteConnection) -> StoreResult<Vec
         }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Each `kind: "…"` of an environment binding in provisioning, and the kinds of the KV and
+    /// queue bindings it builds from tuples.
+    fn provisioned_kinds() -> Vec<String> {
+        let source = include_str!("../provision.rs");
+        let source = source.split("#[cfg(test)]").next().unwrap_or(source);
+        let mut kinds: Vec<String> = source
+            .split("EnvironmentBinding {")
+            .skip(1)
+            .filter_map(|rest| {
+                let field = rest.split("kind:").nth(1)?.trim_start();
+                let literal = field.strip_prefix('"')?;
+                Some(literal.split('"').next()?.to_owned())
+            })
+            .collect();
+        for tuple in ["\"kv\")", "\"queue\")"] {
+            assert!(
+                source.contains(tuple),
+                "provisioning no longer builds {tuple}"
+            );
+            kinds.push(tuple.trim_end_matches(')').trim_matches('"').to_owned());
+        }
+        assert!(source.contains("kind: OBJECT_BINDING.into()"));
+        kinds.push(crate::provision::OBJECT_BINDING.to_owned());
+        kinds
+    }
+
+    #[test]
+    fn provisioning_stores_only_known_kinds() {
+        let kinds = provisioned_kinds();
+        assert!(kinds.len() >= 12, "{kinds:?}");
+        for kind in &kinds {
+            assert!(
+                BINDING_KINDS.contains(&kind.as_str()),
+                "provisioning stores the binding kind {kind}: add it to BINDING_KINDS"
+            );
+        }
+        for kind in BINDING_KINDS {
+            assert!(
+                kinds.iter().any(|k| k == kind),
+                "{kind} is not provisioned any more"
+            );
+        }
+    }
+
+    /// Migration 0133 had a CHECK of the kinds of its time: deployments with email, images,
+    /// vectorize or browser bindings failed with "CHECK constraint failed".
+    #[tokio::test]
+    async fn every_binding_kind_can_be_stored() {
+        let store = SqliteStore::open("sqlite::memory:").await.unwrap();
+        let (org, tenant, app) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
+        let now = clock::format(clock::now());
+        sqlx::query(
+            "INSERT INTO organizations (id, name, slug, created_at) VALUES (?, 'o', 'o', ?)",
+        )
+        .bind(org.to_string())
+        .bind(&now)
+        .execute(&store.pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO tenants (id, organization_id, name, slug, created_at) \
+             VALUES (?, ?, 't', 't', ?)",
+        )
+        .bind(tenant.to_string())
+        .bind(org.to_string())
+        .bind(&now)
+        .execute(&store.pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO applications (id, tenant_id, name, manifest, created_at, updated_at) \
+             VALUES (?, ?, 'shop', '', ?, ?)",
+        )
+        .bind(app.to_string())
+        .bind(tenant.to_string())
+        .bind(&now)
+        .bind(&now)
+        .execute(&store.pool)
+        .await
+        .unwrap();
+        let bindings: Vec<EnvironmentBinding> = BINDING_KINDS
+            .iter()
+            .map(|kind| EnvironmentBinding {
+                name: format!("b-{kind}"),
+                kind: (*kind).to_owned(),
+                target: "target".into(),
+                address: None,
+                workload: None,
+            })
+            .collect();
+        store
+            .set_environment_bindings((tenant, app, "production"), &bindings)
+            .await
+            .unwrap();
+        let mut stored: Vec<String> =
+            sqlx::query_scalar("SELECT kind FROM environment_bindings WHERE application_id = ?")
+                .bind(app.to_string())
+                .fetch_all(&store.pool)
+                .await
+                .unwrap();
+        stored.sort();
+        let mut expected: Vec<String> = BINDING_KINDS.iter().map(|k| (*k).to_owned()).collect();
+        expected.sort();
+        assert_eq!(stored, expected);
+        let indexes: Vec<String> = sqlx::query_scalar(
+            "SELECT name FROM sqlite_master WHERE type = 'index' \
+             AND tbl_name = 'environment_bindings' AND name NOT LIKE 'sqlite_%' ORDER BY name",
+        )
+        .fetch_all(&store.pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            indexes,
+            [
+                "environment_bindings_target",
+                "environment_bindings_workload"
+            ]
+        );
+    }
 }
