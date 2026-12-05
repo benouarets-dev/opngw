@@ -161,4 +161,22 @@ mod tests {
         assert!(!store.record_update_result("1", result()).await.unwrap());
         assert!(store.record_update_result("2", result()).await.unwrap());
     }
+
+    /// Two migrations with one number break every installation that has one of them applied
+    /// (sqlx keys them by number): numbers are unique.
+    #[test]
+    fn migration_numbers_are_unique() {
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/migrations/sqlite");
+        let mut seen = std::collections::HashMap::new();
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+            let Some((number, _)) = name.split_once('_') else {
+                continue;
+            };
+            if let Some(other) = seen.insert(number.to_owned(), name.clone()) {
+                panic!("migrations {other} and {name} share the number {number}");
+            }
+        }
+        assert!(seen.len() > 100);
+    }
 }

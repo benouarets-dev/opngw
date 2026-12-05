@@ -145,7 +145,7 @@
   installations. A dev build ranks like any prerelease: above `X.Y.Z-beta.N` (`dev` > `beta`),
   below `X.Y.Z`. Reusing `beta` was rejected for that reason: it would mix untested `main` builds
   into the channel operators use to try release candidates.
-- `install.sh --channel dev`, `PUT /platform/updates/channel {"channel": "dev"}`, migration 0124
+- `install.sh --channel dev`, `PUT /platform/updates/channel {"channel": "dev"}`, migration 0125
   (the channel's CHECK constraint). Releases of every channel can come from a private feed in the
   GitHub releases format (`--releases-api`, `[updates] releases_url`) and a Git mirror
   (`--repo-url`), see the self-hosting guide "Updates".
@@ -155,7 +155,7 @@
 - Off by default. `[updates] auto = true` (install.sh `--auto-updates on`, kept in `.env` as
   `AUTO_UPDATES`) is the default until a platform administrator switches it in the platform
   console: `PUT /api/v1/platform/updates/auto {"enabled": true|false}` → `204`, audit
-  `platform.update.auto`, stored in `platform_updates.auto_update` (migration 0124). Likewise
+  `platform.update.auto`, stored in `platform_updates.auto_update` (migration 0125). Likewise
   `[updates] channel` (install.sh writes `RELEASE_CHANNEL`) is the channel until one is chosen.
 - The control plane looks every `[updates] auto_interval_secs` (default 900, at least 30;
   install.sh `--auto-update-interval`) at the release list, fetched fresh, and requests the
