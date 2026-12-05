@@ -261,9 +261,29 @@ Viewer → server:
   1 MiB lowers the quality. The server pings every 20 s; a viewer silent for 60 s is closed.
 - In `view` mode every interactive message answers `error` `read_only`.
 
-**Failures before and after the upgrade** (the same on both URLs):
+**Details (2026-12-05, clients' questions):**
 
-| Case | HTTP (before the upgrade) | WebSocket close (after) | Client |
+- `deltaX`/`deltaY` count only for `mouseWheel`, `text` only for `char`; elsewhere ignored.
+- Keys: `keyDown` (no text) → CDP `rawKeyDown` without text; `char` (`text`, Enter `"\r"`) → CDP
+  `char`; `keyUp` → `keyUp`. Text is inserted once.
+- Touch: `points` are all fingers still down; `touchEnd`/`touchCancel` of the last finger carry
+  `[]`.
+- `ack` is cumulative: `seq: n` acknowledges every frame up to n.
+- `newTarget` switches the view to the new target (`targets`, then `page`); `selectTarget` of the
+  shown target is a no-op.
+- Right after `hello` the server sends `page` for the shown target.
+- `targets` lists `type: "page"` targets only.
+- Coordinates refer to `deviceWidth`/`deviceHeight` (the visual viewport in CSS px, what
+  `Input.dispatch*` takes); `pageScaleFactor` does not enter the mapping.
+- `resize` presets of the clients: desktop 1280×800 scale 1, tablet 820×1180 scale 1 mobile,
+  phone 390×844 scale 3 mobile.
+- **A WebSocket request is always upgraded;** a failure then sends `error` and closes with the code
+  below (browsers cannot read an HTTP status of a refused upgrade). HTTP statuses apply to
+  non-WebSocket requests only. A close 1000 without `closed` also means ended.
+
+**Failures** (the same on both URLs):
+
+| Case | HTTP (non-WebSocket requests) | WebSocket close | Client |
 |---|---|---|---|
 | Not signed in, bad or unknown token | 401 | 4401 | failed |
 | Permission denied (`interactive` without `apps:deploy`, `view` without `apps:read`) | 403 | 4403 | failed |
