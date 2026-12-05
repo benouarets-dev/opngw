@@ -24,6 +24,14 @@ require gitleaks gitleaks
 require cargo-fuzz cargo-fuzz
 rustup toolchain list | grep -q '^nightly' || { echo "missing: nightly toolchain (rustup toolchain install nightly)" >&2; exit 1; }
 
+step "Migrations: unique version numbers"
+# Two migrations with the same number are both applied under one version and break every
+# installation that already ran one of them ("previously applied but has been modified").
+for dir in crates/opngw-control/migrations/*/; do
+  dupes=$(ls "$dir" | grep -E '^[0-9]+_' | cut -d_ -f1 | sort | uniq -d)
+  [ -z "$dupes" ] || { echo "duplicate migration numbers in $dir: $dupes" >&2; exit 1; }
+done
+
 step "Rust: formatting"
 cargo fmt --all --check
 cargo fmt --manifest-path fuzz/Cargo.toml --check
