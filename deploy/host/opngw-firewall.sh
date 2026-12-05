@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Network isolation of hosted applications (ADR-0072): containers in tenant networks
 # (OPNGW_TENANT_SUBNETS, the runner's pool) reach their own network and the internet, and the
-# gateway through the host's public addresses; not other tenants' networks or published ports,
+# gateway (80/443) on any of the host's addresses; not other tenants' networks or published ports,
 # the platform's services, the host itself, private ranges or cloud metadata.
 #
 # Installed by install.sh as /usr/local/sbin/opngw-firewall and run by opngw-firewall.service after
@@ -34,6 +34,13 @@ iptables -N "$CHAIN" 2>/dev/null || iptables -F "$CHAIN"
 iptables -A "$CHAIN" -m conntrack --ctstate RELATED,ESTABLISHED -j RETURN
 # Within one network (the application's own components).
 iptables -A "$CHAIN" -m physdev --physdev-is-bridged -j RETURN
+# The installation's gateway on any address of this host (ADR-0072 addendum 2026-12-05): an
+# application calls its own hosts, its sign-in directory and the console through the gateway even
+# when they resolve to a private address (lab and LAN installations). Docker only translates
+# connections to the host's own addresses, and only the gateway publishes 80 and 443.
+for port in 80 443; do
+  iptables -A "$CHAIN" -m conntrack --ctstate DNAT --ctproto tcp --ctorigdstport "$port" -j RETURN
+done
 for net in "${PRIVATE[@]}"; do
   iptables -A "$CHAIN" -m conntrack --ctorigdst "$net" -j DROP
 done

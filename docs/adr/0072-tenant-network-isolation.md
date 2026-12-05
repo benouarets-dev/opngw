@@ -57,3 +57,19 @@ address open → open; internet open → open; gateway → workload open → ope
   environment is removed; new deployments of new environments use the pool.
 - Hosts without `iptables`/`br_netfilter` (rootless Docker, other runtimes) do not get the
   isolation; `install.sh` reports it.
+
+## Addendum 2026-12-05: the gateway on private addresses
+
+An installation on a private network (a lab, a LAN; ADR-0137) serves its route hosts, sign-in
+pages and console on a private address of the host. The rules above dropped every connection from
+a tenant network to a private destination, so an application could not reach its own hosts, its
+user directory's discovery document or the management API at all, even though it reaches the same
+gateway through a public address elsewhere.
+
+`opngw-firewall` now lets tenant networks open TCP connections that Docker translated (conntrack
+state `DNAT`) from port 80 or 443: Docker translates only connections to the host's own
+addresses, and on those ports only the gateway is published. Everything else stays as decided:
+other private destinations, other tenants' published ports, the platform's services and the host's
+own services (`INPUT`) remain closed. The host script is renewed by `./install.sh --update` on the
+host (the updater cannot change host files).
+
