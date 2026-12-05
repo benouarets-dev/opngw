@@ -730,7 +730,7 @@ pub async fn suppression(
 /// A suppression to add (Cloudflare's create body and bulk item).
 #[derive(Debug, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
-pub struct SuppressionInput {
+pub struct SuppressionCreate {
     pub email: String,
     /// RFC 3339; omitted or `null` = never.
     #[serde(default)]
@@ -743,7 +743,7 @@ pub struct SuppressionInput {
     pub scope: Option<ScopeView>,
 }
 
-fn manual(tenant: Uuid, input: SuppressionInput) -> Result<Suppression, CfError> {
+fn manual(tenant: Uuid, input: SuppressionCreate) -> Result<Suppression, CfError> {
     let now = clock::now();
     Ok(Suppression {
         id: Uuid::now_v7(),
@@ -763,7 +763,7 @@ fn manual(tenant: Uuid, input: SuppressionInput) -> Result<Suppression, CfError>
 /// Adds a manual suppression (Cloudflare's create call); an existing mutable entry of the same
 /// address and scope is replaced.
 #[utoipa::path(post, path = "/api/v1/tenants/{tenant}/email/sending/suppressions",
-    tag = "email", request_body = SuppressionInput, params(("tenant" = Uuid, Path)),
+    tag = "email", request_body = SuppressionCreate, params(("tenant" = Uuid, Path)),
     responses((status = 200, description = "`result`: {id, scope}"),
         (status = 400, description = "10001 (invalid_scope_value)"),
         (status = 403, description = "the existing entry is read-only")))]
@@ -775,7 +775,7 @@ pub async fn create_suppression(
 ) -> CfResult<Response> {
     let org = member(&state, &authed, tenant, Permission::ConfigWrite).await?;
     let email = service(&state)?;
-    let input: SuppressionInput = serde_json::from_slice(&body)
+    let input: SuppressionCreate = serde_json::from_slice(&body)
         .map_err(|e| bad_request(format!("invalid request body: {e}")))?;
     let suppression = manual(tenant, input)?;
     let Ok(authed) = &authed else {
@@ -927,7 +927,7 @@ fn take_import(tenant: Uuid) -> Result<(), u64> {
 /// Suppressions to import.
 #[derive(Debug, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
-pub struct ImportInput {
+pub struct SuppressionImport {
     /// At most 1,000 items like the create call's body (a plain address string also works).
     #[schema(value_type = Vec<Object>)]
     pub items: Vec<Value>,
@@ -937,7 +937,7 @@ pub struct ImportInput {
 /// deduplicated, read-only entries are skipped, existing mutable ones replaced; at most 1,000
 /// items and 10 imports per minute.
 #[utoipa::path(post, path = "/api/v1/tenants/{tenant}/email/sending/suppressions/bulk",
-    tag = "email", request_body = ImportInput, params(("tenant" = Uuid, Path)),
+    tag = "email", request_body = SuppressionImport, params(("tenant" = Uuid, Path)),
     responses((status = 200, description = "`result`: total, processed, deduplicated, invalid, skipped, errors, items"),
         (status = 429, description = "10004: more than 10 imports per minute")))]
 #[allow(clippy::too_many_lines)] // one pass over the items
@@ -949,7 +949,7 @@ pub async fn import_suppressions(
 ) -> CfResult<Response> {
     let org = member(&state, &authed, tenant, Permission::ConfigWrite).await?;
     let email = service(&state)?;
-    let input: ImportInput = serde_json::from_slice(&body)
+    let input: SuppressionImport = serde_json::from_slice(&body)
         .map_err(|e| bad_request(format!("invalid request body: {e}")))?;
     if input.items.is_empty() || input.items.len() > MAX_IMPORT {
         return Err(bad_request(format!("items has 1–{MAX_IMPORT} entries")));
@@ -975,7 +975,7 @@ pub async fn import_suppressions(
             other => other,
         };
         let given = item.get("email").and_then(Value::as_str).map(str::to_owned);
-        let parsed = serde_json::from_value::<SuppressionInput>(item)
+        let parsed = serde_json::from_value::<SuppressionCreate>(item)
             .map_err(|e| bad_request(e.to_string()))
             .and_then(|i| manual(tenant, i));
         let suppression = match parsed {
