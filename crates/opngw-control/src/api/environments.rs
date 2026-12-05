@@ -806,6 +806,8 @@ pub struct EnvironmentView {
     pub deployment: Option<EnvironmentDeployment>,
     /// The deployment that serves traffic.
     pub live: Option<Uuid>,
+    /// Warnings of the live deployment, e.g. routes the gateways withhold (`routes_withheld`).
+    pub warnings: Vec<crate::hosting::DeploymentWarning>,
     /// The runner that holds the environment's Durable Objects (ADR-0091); recorded at its first
     /// deployment with a `durable_object` resource, none before.
     pub object_storage: Option<ObjectStorageView>,
@@ -956,11 +958,15 @@ pub async fn environments(
     let default_branch = state.hosting.app_source(id).await?.map(|s| s.branch);
     let (deployments, _) = state.hosting.app_deployments(id, 0, 500).await?;
     let newest = |env: &str| deployments.iter().find(|d| d.environment == env);
-    let live = |env: &str| {
+    let serving = |env: &str| {
         deployments
             .iter()
             .find(|d| d.environment == env && d.status == crate::store::DeploymentStatus::Succeeded)
-            .map(|d| d.id)
+    };
+    let live = |env: &str| serving(env).map(|d| d.id);
+    let directories = super::hosting::known_directories(&state, tenant).await?;
+    let warnings = |env: &str| {
+        serving(env).map_or_else(Vec::new, |d| super::hosting::warnings(d, &directories))
     };
     let deployment = |env: &str| {
         newest(env).map(|d| EnvironmentDeployment {
@@ -993,6 +999,7 @@ pub async fn environments(
             },
             deployment: deployment(&e.name),
             live: live(&e.name),
+            warnings: warnings(&e.name),
             object_storage: None,
             databases: Vec::new(),
             resources: Vec::new(),
@@ -1013,6 +1020,7 @@ pub async fn environments(
             urls: urls(own.as_ref().unwrap_or(&manifest), &p.environment),
             deployment: deployment(&p.environment),
             live: live(&p.environment),
+            warnings: warnings(&p.environment),
             name: p.environment,
             kind: "preview",
             branch: Some(p.branch),
@@ -1116,7 +1124,10 @@ pub async fn open_preview(
             "no environment of the manifest takes pull requests (pull_requests: true)",
         )
     })?;
-    Ok((StatusCode::CREATED, Json(super::hosting::view(d))))
+    Ok((
+        StatusCode::CREATED,
+        Json(super::hosting::warned_view(&state, d).await?),
+    ))
 }
 
 /// Removes the preview of a pull request by hand (it also goes when the pull request closes).

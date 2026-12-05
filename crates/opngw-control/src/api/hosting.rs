@@ -143,7 +143,10 @@ pub async fn restore_postgres(
     };
     let app = synced(&state, &deployer, app).await?;
     let deployment = start(&state, &deployer, &app, &app.manifest, input).await?;
-    Ok((StatusCode::CREATED, Json(view(deployment))))
+    Ok((
+        StatusCode::CREATED,
+        Json(warned_view(&state, deployment).await?),
+    ))
 }
 
 /// Which backup of an environment's Durable Objects to restore, and where (ADR-0092).
@@ -315,7 +318,10 @@ pub async fn restore_objects(
     };
     let app = synced(&state, &deployer, app).await?;
     let deployment = start(&state, &deployer, &app, &app.manifest, input).await?;
-    Ok((StatusCode::CREATED, Json(view(deployment))))
+    Ok((
+        StatusCode::CREATED,
+        Json(warned_view(&state, deployment).await?),
+    ))
 }
 
 /// A secret without its value.
@@ -469,6 +475,9 @@ pub struct DeploymentView {
     /// Image builds (only on single reads).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub builds: Option<Vec<BuildView>>,
+    /// What the status does not tell, e.g. routes the gateways withhold (`routes_withheld`)
+    /// although the deployment `succeeded`; empty for failed and superseded deployments.
+    pub warnings: Vec<crate::hosting::DeploymentWarning>,
 }
 
 /// One image build of a deployment.
@@ -559,7 +568,64 @@ pub(super) fn view(d: AppDeployment) -> DeploymentView {
         updated_at: crate::clock::format(d.updated_at),
         containers: None,
         builds: None,
+        warnings: Vec::new(),
     }
+}
+
+/// The tenant's token issuers and user directories as the gateways know them: a user directory
+/// only once its domain is verified.
+pub(super) async fn known_directories(
+    state: &super::AppState,
+    tenant: Uuid,
+) -> ApiResult<Vec<crate::hosting::KnownDirectory>> {
+    let mut known: Vec<_> = state
+        .config
+        .directories(tenant)
+        .await?
+        .into_iter()
+        .map(|d| crate::hosting::KnownDirectory {
+            id: d.id,
+            name: d.name,
+            served: true,
+        })
+        .collect();
+    known.extend(state.realms.realms(tenant).await?.into_iter().map(|r| {
+        crate::hosting::KnownDirectory {
+            id: r.id,
+            name: r.name,
+            served: r.domain_verified_at.is_some(),
+        }
+    }));
+    Ok(known)
+}
+
+/// The view of a deployment with its warnings (a new one already tells what it will withhold).
+pub(super) async fn warned_view(
+    state: &super::AppState,
+    d: AppDeployment,
+) -> ApiResult<DeploymentView> {
+    let directories = known_directories(state, d.tenant_id).await?;
+    Ok(DeploymentView {
+        warnings: warnings(&d, &directories),
+        ..view(d)
+    })
+}
+
+/// The warnings of a deployment that is or may become live.
+pub(super) fn warnings(
+    d: &AppDeployment,
+    directories: &[crate::hosting::KnownDirectory],
+) -> Vec<crate::hosting::DeploymentWarning> {
+    if matches!(
+        d.status,
+        DeploymentStatus::Failed | DeploymentStatus::Superseded
+    ) {
+        return Vec::new();
+    }
+    opngw_core::manifest::parse(&d.manifest).map_or_else(
+        |_| Vec::new(),
+        |manifest| crate::hosting::withheld_routes(&manifest, &d.environment, directories),
+    )
 }
 
 /// Checks a repository URL, branch and path; no credentials in the URL.
@@ -821,8 +887,15 @@ pub async fn deployments(
     application(&state, tenant, id).await?;
     let (offset, limit) = query.range();
     let (list, total) = state.hosting.app_deployments(id, offset, limit).await?;
+    let directories = known_directories(&state, tenant).await?;
     Ok(Json(DeploymentPage {
-        deployments: list.into_iter().map(view).collect(),
+        deployments: list
+            .into_iter()
+            .map(|d| DeploymentView {
+                warnings: warnings(&d, &directories),
+                ..view(d)
+            })
+            .collect(),
         total,
     }))
 }
@@ -893,9 +966,11 @@ pub(super) async fn deployment_view(
             updated_at: crate::clock::format(b.updated_at),
         })
         .collect();
+    let directories = known_directories(state, d.tenant_id).await?;
     Ok(Some(DeploymentView {
         containers: Some(containers),
         builds: Some(builds),
+        warnings: warnings(&d, &directories),
         ..view(d)
     }))
 }
@@ -1602,7 +1677,10 @@ pub async fn deploy(
     };
     let app = synced(&state, &deployer, application(&state, tenant, id).await?).await?;
     let deployment = start(&state, &deployer, &app, &app.manifest, input).await?;
-    Ok((StatusCode::CREATED, Json(view(deployment))))
+    Ok((
+        StatusCode::CREATED,
+        Json(warned_view(&state, deployment).await?),
+    ))
 }
 
 /// Deploys the images of an earlier deployment again (redeploy, rollback) with the current
@@ -1634,7 +1712,10 @@ pub async fn redeploy(
     };
     let app = synced(&state, &deployer, application(&state, tenant, id).await?).await?;
     let deployment = start(&state, &deployer, &app, &app.manifest, input).await?;
-    Ok((StatusCode::CREATED, Json(view(deployment))))
+    Ok((
+        StatusCode::CREATED,
+        Json(warned_view(&state, deployment).await?),
+    ))
 }
 
 /// Secrets and variables an environment needs: generated, computed and those to provide.

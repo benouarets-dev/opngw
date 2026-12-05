@@ -1299,6 +1299,124 @@ fn directory_ids(
     Ok(())
 }
 
+/// Something about a deployment its status does not tell: it can be `succeeded` while the
+/// gateways do not serve some of its routes.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, utoipa::ToSchema)]
+pub struct DeploymentWarning {
+    /// `routes_withheld`: the gateways do not serve the routes in `routes`.
+    pub code: &'static str,
+    /// Why: `directory_unverified` (the routes admit people of a user directory whose domain is
+    /// not verified yet; the gateways answer them with 401 until it is) or `directory_missing`
+    /// (the tenant has no user directory of that name; the gateways leave the routes out).
+    pub reason: &'static str,
+    /// The user directory (its name, or the id the manifest gives).
+    pub directory: String,
+    /// Hosts of those routes.
+    pub hosts: Vec<String>,
+    /// The routes as host and path prefix (`shop.example.com/account`).
+    pub routes: Vec<String>,
+    /// What to do, for people.
+    pub message: String,
+}
+
+/// A user directory or token issuer of a tenant, as the gateways know it.
+#[derive(Debug, Clone)]
+pub struct KnownDirectory {
+    pub id: Uuid,
+    pub name: String,
+    /// `false` for a user directory whose domain is not verified yet: the gateways only receive
+    /// directories with a proven domain (ADR-0048) and serve routes naming it closed
+    /// (ADR-0115 §5).
+    pub served: bool,
+}
+
+/// The routes of a deployment the gateways withhold because of the user directories they name:
+/// [`routing`] leaves out a route naming a directory the tenant does not have, the snapshot
+/// serves one naming a directory with an unverified domain closed.
+#[must_use]
+pub fn withheld_routes(
+    manifest: &Manifest,
+    environment: &str,
+    directories: &[KnownDirectory],
+) -> Vec<DeploymentWarning> {
+    let preview = opngw_core::manifest::preview_of(environment).map(|(_, number)| number);
+    // Per (reason, directory): the routes, as (host, prefix).
+    let mut withheld: BTreeMap<(&'static str, String), BTreeSet<(String, String)>> =
+        BTreeMap::new();
+    for component in &manifest.components {
+        if component.protocol == Protocol::Tcp {
+            continue;
+        }
+        for route in &component.routes {
+            let host = match preview {
+                Some(number) => match opngw_core::manifest::preview_host(&route.host, number) {
+                    Some(host) => host,
+                    None => continue,
+                },
+                None => route.host.clone(),
+            };
+            let names = route
+                .access
+                .oauth
+                .as_ref()
+                .map(|o| &o.directory)
+                .into_iter()
+                .chain(route.access.zero_trust.as_ref().map(|z| &z.directory));
+            for name in names {
+                let found = directories
+                    .iter()
+                    .find(|d| d.id.to_string() == *name)
+                    .or_else(|| directories.iter().find(|d| d.name == *name));
+                let key = match found {
+                    None => ("directory_missing", name.clone()),
+                    Some(d) if !d.served => ("directory_unverified", d.name.clone()),
+                    Some(_) => continue,
+                };
+                withheld
+                    .entry(key)
+                    .or_default()
+                    .insert((host.clone(), route.prefix.clone()));
+            }
+        }
+    }
+    withheld
+        .into_iter()
+        .map(|((reason, directory), routes)| {
+            let mut hosts: Vec<String> = routes.iter().map(|(h, _)| h.clone()).collect();
+            hosts.dedup();
+            let message = if reason == "directory_missing" {
+                format!(
+                    "the tenant has no user directory {directory:?}: the gateways leave out the \
+                     routes that name it"
+                )
+            } else {
+                format!(
+                    "the domain of the user directory {directory:?} is not verified: the gateways \
+                     answer the routes that name it with 401 until it is (verify the directory's \
+                     domain)"
+                )
+            };
+            DeploymentWarning {
+                code: "routes_withheld",
+                reason,
+                directory,
+                hosts,
+                routes: routes
+                    .into_iter()
+                    .map(|(host, prefix)| {
+                        if prefix == "/" {
+                            host
+                        } else {
+                            format!("{host}{prefix}")
+                        }
+                    })
+                    .collect(),
+                message,
+            }
+        })
+        .collect()
+}
+
 /// Rebuilds the routing of all live deployments and publishes a new snapshot when it changed
 /// (also when an application was deleted with its routing).
 async fn sync_routing(state: &AppState, published: &mut Option<String>) -> Result<(), String> {
@@ -2486,6 +2604,55 @@ environments:
             routing.routes[0].host.as_deref(),
             Some("pr-7-manduo.example.com")
         );
+    }
+
+    #[test]
+    fn withheld_routes_name_unverified_and_missing_directories() {
+        let manifest = opngw_core::manifest::parse(concat!(
+            "version: 1\nname: shop\ncomponents:\n  web:\n    kind: application\n",
+            "    image: ghcr.io/acme/web:1\n    port: 3000\n    routes:\n",
+            "      - { host: shop.example.com, access: { public: true } }\n",
+            "      - { host: shop.example.com, prefix: /account, access: { oauth: { directory: auth } } }\n",
+            "      - { host: staff.example.com, access: { oauth: { directory: staff } } }\n",
+        ))
+        .unwrap();
+        let directory = |name: &str, served| KnownDirectory {
+            id: Uuid::now_v7(),
+            name: name.into(),
+            served,
+        };
+        // Everything known and verified: nothing withheld.
+        let all = [directory("auth", true), directory("staff", true)];
+        assert_eq!(
+            withheld_routes(&manifest, "production", &all),
+            Vec::<DeploymentWarning>::new()
+        );
+
+        // The sign-in directory's domain is not verified: its routes are served closed, the
+        // public one is not affected.
+        let unverified = [directory("auth", false), directory("staff", true)];
+        let warnings = withheld_routes(&manifest, "production", &unverified);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert_eq!(
+            (
+                warnings[0].code,
+                warnings[0].reason,
+                warnings[0].directory.as_str()
+            ),
+            ("routes_withheld", "directory_unverified", "auth")
+        );
+        assert_eq!(warnings[0].hosts, ["shop.example.com"]);
+        assert_eq!(warnings[0].routes, ["shop.example.com/account"]);
+
+        // An unknown directory: only its routes are left out.
+        let warnings = withheld_routes(&manifest, "production", &all[..1]);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert_eq!(
+            (warnings[0].reason, warnings[0].directory.as_str()),
+            ("directory_missing", "staff")
+        );
+        assert_eq!(warnings[0].hosts, ["staff.example.com"]);
+        assert_eq!(warnings[0].routes, ["staff.example.com"]);
     }
 
     #[test]
