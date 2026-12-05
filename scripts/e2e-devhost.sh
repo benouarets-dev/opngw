@@ -219,8 +219,9 @@ step_prepare() {
     docker images -aq --no-trunc | sort -u > '$dir/.e2e/images-before'
     [ -e /etc/systemd/system/opngw-firewall.service ] && touch '$dir/.e2e/firewall-was-installed' || true
     [ -e \$HOME/.docker ] && touch '$dir/.e2e/docker-config-existed' || true"
-  # install.sh needs the compose file and deploy/ (firewall, systemd unit, Dockerfile check).
-  COPYFILE_DISABLE=1 tar --no-xattrs --no-mac-metadata -C "$ROOT" -cf - install.sh docker-compose.yml deploy \
+  # install.sh needs the compose file, deploy/ (firewall, systemd unit, Dockerfile check) and
+  # Cargo.toml (the checkout's version names the images unless a release is given).
+  COPYFILE_DISABLE=1 tar --no-xattrs --no-mac-metadata -C "$ROOT" -cf - install.sh docker-compose.yml deploy Cargo.toml \
     | remote "tar --no-same-owner -xf - -C '$dir'"
 }
 
