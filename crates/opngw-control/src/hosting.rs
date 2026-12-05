@@ -1506,6 +1506,14 @@ pub fn certificate_covers(hosts: &[String], host: &str) -> bool {
     })
 }
 
+/// Whether an existing certificate takes care of `host`: one that names it (it is retried on its
+/// own after a failure), or a wildcard over it that has not failed. A failed wildcard (e.g. no
+/// usable DNS provider for DNS-01) must not keep the host on the self-signed fallback.
+fn counts_for(cert: &crate::store::PublicCert, host: &str) -> bool {
+    cert.hosts.iter().any(|h| h == host)
+        || (cert.status != "failed" && certificate_covers(&cert.hosts, host))
+}
+
 /// Requests a certificate for every host of a live application, and every proven sign-in domain
 /// of its tenant, that none covers: HTTP-01 for a host, DNS-01 with the tenant's DNS provider for
 /// a wildcard (only when the tenant has exactly one; otherwise the certificate has to be requested
@@ -1567,7 +1575,7 @@ async fn ensure_certificates(
     let certs = state.acme.public_certs().await.map_err(|e| e.to_string())?;
     let mut requested = false;
     for (tenant, host) in new {
-        if certs.iter().any(|c| certificate_covers(&c.hosts, &host)) {
+        if certs.iter().any(|c| counts_for(c, &host)) {
             asked.insert((tenant, host));
             continue;
         }
@@ -2870,6 +2878,42 @@ environments:
         assert!(!certificate_covers(&hosts, "manduo.app"));
         assert!(!certificate_covers(&hosts, "a.b.manduo.app"));
         assert!(certificate_covers(&["manduo.app".to_owned()], "manduo.app"));
+    }
+
+    #[test]
+    fn a_failed_wildcard_does_not_cover_a_host() {
+        let cert = |hosts: &[&str], status: &str| crate::store::PublicCert {
+            id: Uuid::now_v7(),
+            tenant_id: None,
+            hosts: hosts.iter().map(|h| (*h).to_owned()).collect(),
+            status: status.into(),
+            chain_pem: None,
+            sealed_key: None,
+            not_before: None,
+            not_after: None,
+            last_error: None,
+            attempted_at: None,
+            created_at: crate::clock::now(),
+            challenge: crate::store::Challenge::Dns01,
+            dns_provider_id: None,
+        };
+        assert!(counts_for(
+            &cert(&["*.manduo.app"], "pending"),
+            "id.manduo.app"
+        ));
+        assert!(counts_for(
+            &cert(&["*.manduo.app"], "valid"),
+            "id.manduo.app"
+        ));
+        assert!(!counts_for(
+            &cert(&["*.manduo.app"], "failed"),
+            "id.manduo.app"
+        ));
+        // A certificate that names the host retries by itself.
+        assert!(counts_for(
+            &cert(&["id.manduo.app"], "failed"),
+            "id.manduo.app"
+        ));
     }
 
     #[test]
