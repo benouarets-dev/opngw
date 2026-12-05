@@ -717,6 +717,9 @@ pub struct SnapshotInput {
     pub client_trust: Vec<opngw_core::snapshot::ClientTrust>,
     /// User directories with a proven domain (ADR-0048).
     pub realms: Vec<RealmRouting>,
+    /// User directories whose domain is not proven yet: gateways never learn them, so routes that
+    /// sign in with them are closed (and their domain has no certificate) until it is verified.
+    pub unverified_realms: Vec<UnverifiedRealm>,
     /// Authoritative DNS zones with optional sealed `DNSSEC` keys (M14).
     pub dns_zones: Vec<SnapshotDnsZone>,
     /// Pools and routes of live hosted application environments (M18, ADR-0054).
@@ -811,6 +814,17 @@ pub struct SnapshotDnsZone {
     pub sealed_dnssec_key: Option<Vec<u8>>,
     /// Public `DNSSEC` metadata if `DNSSEC` is enabled.
     pub dnssec_info: Option<DnssecInfo>,
+}
+
+/// A user directory whose domain is not verified yet (only reported, never routed).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnverifiedRealm {
+    /// Id (the name its directory would have).
+    pub id: Uuid,
+    /// Domain of its sign-in pages.
+    pub domain: String,
+    /// Name of the TXT record that proves the domain.
+    pub record_name: String,
 }
 
 /// A user directory as gateways need it.
@@ -1605,12 +1619,27 @@ fn add_applications(snapshot: &mut RoutingSnapshot, input: &SnapshotInput) {
                 // Usually a user directory whose domain is not verified yet. The route stays,
                 // closed: leaving it out would hand its paths to a shorter, maybe public, prefix
                 // of the same host. Only an API key with the closed scope passes.
-                tracing::warn!(
-                    host,
-                    prefix = route.prefix,
-                    error = %err,
-                    "application route closed until its access configuration is valid"
-                );
+                if let Some(realm) =
+                    unverified_directory(std::slice::from_ref(&route), &input.unverified_realms)
+                {
+                    tracing::warn!(
+                        host,
+                        prefix = route.prefix,
+                        directory = %realm.id,
+                        domain = realm.domain,
+                        record = realm.record_name,
+                        "application route closed: the domain of its user directory is not \
+                         verified (publish the TXT record and verify it; until then the domain \
+                         has no certificate)"
+                    );
+                } else {
+                    tracing::warn!(
+                        host,
+                        prefix = route.prefix,
+                        error = %err,
+                        "application route closed until its access configuration is valid"
+                    );
+                }
                 route.access = RouteAccess {
                     api_key: Some(opngw_core::auth::ScopeRule {
                         scopes: vec![CLOSED_SCOPE.into()],
@@ -1669,6 +1698,21 @@ fn add_applications(snapshot: &mut RoutingSnapshot, input: &SnapshotInput) {
             r
         }));
     }
+}
+
+/// The first unverified user directory a route signs in with, if any.
+fn unverified_directory<'a>(
+    routes: &[RouteConfig],
+    unverified: &'a [UnverifiedRealm],
+) -> Option<&'a UnverifiedRealm> {
+    routes
+        .iter()
+        .filter_map(|r| r.access.oauth.as_ref())
+        .find_map(|oauth| {
+            unverified
+                .iter()
+                .find(|realm| realm.id.to_string() == oauth.directory)
+        })
 }
 
 /// Merges the deployed configurations of all tenants into one snapshot. Fails if two tenants use
@@ -1896,6 +1940,35 @@ mod application_routing_tests {
                          "access": { "public": true } }],
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn routes_name_the_unverified_directory_they_sign_in_with() {
+        let id = Uuid::now_v7();
+        let mut app = routing("app-a", "api.example.com");
+        app.routes[0].access = serde_json::from_value(serde_json::json!({
+            "oauth": { "directory": id.to_string() }
+        }))
+        .unwrap();
+        let unverified = vec![UnverifiedRealm {
+            id,
+            domain: "id.example.com".into(),
+            record_name: crate::domains::record_name("id.example.com"),
+        }];
+        assert_eq!(
+            unverified_directory(&app.routes, &unverified).map(|r| r.domain.as_str()),
+            Some("id.example.com")
+        );
+        assert!(unverified_directory(&app.routes, &[]).is_none());
+        let public = routing("app-b", "free.example.com");
+        assert!(unverified_directory(&public.routes, &unverified).is_none());
+        let input = SnapshotInput {
+            applications: vec![app, public],
+            unverified_realms: unverified,
+            ..SnapshotInput::default()
+        };
+        let snapshot = merge(1, &input, &LoginUpstream::default()).unwrap();
+        assert_eq!(snapshot.routes.len(), 2, "the route stays, closed");
     }
 
     #[test]

@@ -580,6 +580,7 @@ async fn snapshot_input(tx: &mut Transaction<'_, Sqlite>) -> StoreResult<Snapsho
         )
         .collect();
     let realms = realm_routing(tx).await?;
+    let unverified_realms = unverified_realms(tx).await?;
     let dns_zones = load_snapshot_dns_zones(tx).await?;
     let applications: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "SELECT routing FROM application_routing WHERE tenant_id NOT IN ({}) \
@@ -602,6 +603,7 @@ async fn snapshot_input(tx: &mut Transaction<'_, Sqlite>) -> StoreResult<Snapsho
         bindings,
         public_buckets,
         realms,
+        unverified_realms,
         regional_retention,
         tenant_regions: tenant_regions.into_iter().collect(),
         tenants,
@@ -801,6 +803,26 @@ async fn client_trust(
             },
         )
         .collect())
+}
+
+/// User directories whose domain is not proven yet (reported when routes need them).
+async fn unverified_realms(
+    tx: &mut Transaction<'_, Sqlite>,
+) -> StoreResult<Vec<crate::gateway::UnverifiedRealm>> {
+    let rows: Vec<(String, String)> = sqlx::query_as(
+        "SELECT id, domain FROM realms WHERE domain_verified_at IS NULL ORDER BY id",
+    )
+    .fetch_all(&mut **tx)
+    .await?;
+    rows.into_iter()
+        .map(|(id, domain)| {
+            Ok(crate::gateway::UnverifiedRealm {
+                id: uuid(&id)?,
+                record_name: crate::domains::record_name(&domain),
+                domain,
+            })
+        })
+        .collect()
 }
 
 /// User directories with a proven domain, with the keys tokens may still be signed with.
