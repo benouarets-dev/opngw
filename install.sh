@@ -179,7 +179,8 @@ SETTINGS=(BASE_DOMAIN CONSOLE_DOMAIN PLATFORM_DOMAIN STORAGE_DOMAIN DATABASE_DOM
   ACME_EMAIL REGION CONSOLE_LETSENCRYPT PLATFORM_LETSENCRYPT CONSOLE_BIND PLATFORM_BIND SYNC_BIND
   EDGE_LISTENER_BIND BUILD_IMAGES OPNGW_SUBNET OPNGW_BRIDGE_ADDRESS
   OPNGW_TENANT_SUBNETS OPNGW_ALLOW_REGISTRIES ACME_STAGING RELEASE_CHANNEL OPNGW_REGISTRY
-  BUILDKIT_MODE OPNGW_RELEASES_API OPNGW_REPO_URL)
+  BUILDKIT_MODE OPNGW_RELEASES_API OPNGW_REPO_URL
+  ACME_DIRECTORY_URL INTERNAL_ACME INTERNAL_ACME_DOMAINS INTERNAL_ACME_RESOLVER INTERNAL_ACME_BIND)
 if [[ -f "$ENV_FILE" ]]; then
   while IFS='=' read -r key value; do
     for setting in "${SETTINGS[@]}"; do
@@ -241,6 +242,16 @@ BUILDKIT_MODE="${BUILDKIT_MODE:-rootless}"
 # Where releases come from: the releases API (GitHub's format) and the repository; empty: GitHub.
 OPNGW_RELEASES_API="${OPNGW_RELEASES_API:-}"
 OPNGW_REPO_URL="${OPNGW_REPO_URL:-}"
+# Another ACME directory than Let's Encrypt (a private CA), and the PEM file with the root of its
+# TLS certificate; the file is copied into the configuration (W1 of the lab plan, ADR-0114).
+ACME_DIRECTORY_URL="${ACME_DIRECTORY_URL:-}"
+ACME_CA_BUNDLE="${ACME_CA_BUNDLE:-}"
+# The installation's own platform ACME directory (ADR-0114): certificates from its own PKI after
+# HTTP-01/DNS-01 validation, for private and air-gapped installations without a public CA.
+INTERNAL_ACME="${INTERNAL_ACME:-false}"
+INTERNAL_ACME_DOMAINS="${INTERNAL_ACME_DOMAINS:-}"
+INTERNAL_ACME_RESOLVER="${INTERNAL_ACME_RESOLVER:-}"
+INTERNAL_ACME_BIND="${INTERNAL_ACME_BIND:-127.0.0.1:8446}"
 # Release channel of updates: final releases only, or prereleases (betas) as well (ADR-0079).
 RELEASE_CHANNEL="${CHANNEL_FLAG:-${RELEASE_CHANNEL:-final}}"
 # Set by the updater container: it recreates every service except itself (ADR-0079).
@@ -283,6 +294,19 @@ Options:
   --buildkit <rootless|privileged>
                                   How BuildKit runs (default: rootless). privileged only where
                                   rootless BuildKit cannot work (e.g. an LXC container); kept
+  --acme-directory <url>          ACME directory of another CA than Let's Encrypt (https; e.g. a
+                                  private CA); no contact email is required then
+  --acme-ca-bundle <file>         PEM file with the root CA of that directory's TLS certificate
+                                  (copied into the configuration and mounted into control)
+  --internal-acme                 Serve this installation's own ACME directory (ADR-0114) and use
+                                  it for the gateway's certificates: no public CA needed; clients
+                                  trust the installation's root CA
+  --internal-acme-domains <list>  Domains it issues for, comma separated (default: --domain)
+  --internal-acme-resolver <ip:port>
+                                  DNS server for HTTP-01/DNS-01 validation (default: the
+                                  container's resolver)
+  --internal-acme-bind <ip:port>  Host bind of the ACME directory (default: 127.0.0.1:8446; use
+                                  the LAN address for other clients such as Caddy)
   --install-docker                Install Docker Engine (Ubuntu/Debian) without asking
   --allow-registries <list>       Image repositories the runner may pull from, comma separated
                                   (default: localhost:5000,docker.io/library)
@@ -327,6 +351,12 @@ while [[ $# -gt 0 ]]; do
     --configure-only) CONFIGURE_ONLY="true"; shift ;;
     --acme-staging) ACME_STAGING="true"; shift ;;
     --buildkit) BUILDKIT_MODE="$2"; shift 2 ;;
+    --acme-directory) ACME_DIRECTORY_URL="$2"; shift 2 ;;
+    --acme-ca-bundle) ACME_CA_BUNDLE="$2"; shift 2 ;;
+    --internal-acme) INTERNAL_ACME="true"; shift ;;
+    --internal-acme-domains) INTERNAL_ACME_DOMAINS="$2"; shift 2 ;;
+    --internal-acme-resolver) INTERNAL_ACME_RESOLVER="$2"; shift 2 ;;
+    --internal-acme-bind) INTERNAL_ACME_BIND="$2"; shift 2 ;;
     --install-docker) INSTALL_DOCKER="true"; shift ;;
     --allow-registries) OPNGW_ALLOW_REGISTRIES="$2"; shift 2 ;;
     --non-interactive) NON_INTERACTIVE="true"; shift ;;
@@ -348,6 +378,39 @@ if [[ "$BUILDKIT_MODE" != "rootless" && "$BUILDKIT_MODE" != "privileged" ]]; the
   echo "Error: --buildkit must be rootless or privileged." >&2
   exit 1
 fi
+
+# ACME: Let's Encrypt (default), another directory, or the installation's own (ADR-0114).
+if [[ -n "$ACME_DIRECTORY_URL" ]]; then
+  if [[ "$ACME_DIRECTORY_URL" != https://* ]]; then
+    echo "Error: --acme-directory must be an https URL." >&2
+    exit 1
+  fi
+  if [[ "$INTERNAL_ACME" == "true" ]]; then
+    echo "Error: --acme-directory and --internal-acme exclude each other." >&2
+    exit 1
+  fi
+  if [[ "$ACME_STAGING" == "true" ]]; then
+    echo "Error: --acme-directory and --acme-staging exclude each other." >&2
+    exit 1
+  fi
+fi
+if [[ -n "$ACME_CA_BUNDLE" ]]; then
+  if [[ ! -r "$ACME_CA_BUNDLE" ]] || ! grep -q -- '-----BEGIN CERTIFICATE-----' "$ACME_CA_BUNDLE"; then
+    echo "Error: --acme-ca-bundle must be a readable PEM file with a certificate." >&2
+    exit 1
+  fi
+  if [[ "$INTERNAL_ACME" == "true" ]]; then
+    echo "Error: --internal-acme trusts the installation's own root; drop --acme-ca-bundle." >&2
+    exit 1
+  fi
+fi
+if [[ -n "$INTERNAL_ACME_RESOLVER" && ! "$INTERNAL_ACME_RESOLVER" =~ ^(\[[0-9a-fA-F:]+\]|[0-9.]+):[0-9]+$ ]]; then
+  echo "Error: --internal-acme-resolver takes ip:port (e.g. 10.0.0.10:53)." >&2
+  exit 1
+fi
+# A private CA needs no contact; Let's Encrypt gets one.
+LETSENCRYPT="true"
+[[ -n "$ACME_DIRECTORY_URL" || "$INTERNAL_ACME" == "true" ]] && LETSENCRYPT="false"
 
 # The version of this checkout names the published images (scripts/publish.sh).
 HEAD_COMMIT="$(git -C "$ROOT_DIR" rev-parse -q --verify HEAD 2>/dev/null || true)"
@@ -486,7 +549,9 @@ if [[ "$PLATFORM_LETSENCRYPT" == "false" && "$NON_INTERACTIVE" != "true" ]]; the
   PLATFORM_BIND="${reply:-$PLATFORM_BIND}"
 fi
 
-prompt_value ACME_EMAIL "Contact email for Let's Encrypt (used for gateway routes and enabled consoles)" "ops@${BASE_DOMAIN}"
+if [[ "$LETSENCRYPT" == "true" ]]; then
+  prompt_value ACME_EMAIL "Contact email for Let's Encrypt (used for gateway routes and enabled consoles)" "ops@${BASE_DOMAIN}"
+fi
 
 # Load existing secrets from .env if present so re-runs are idempotent.
 EXISTING_SETUP_KEY=""
@@ -543,13 +608,50 @@ fi
 # Organizations' registry: image layers up to 10 GiB per request, 5 minutes to the answer (ADR-0077).
 PLATFORM_ROUTES+=$'\n[[platform_route]]\n'"host = \"${REGISTRY_DOMAIN}\""$'\nupstream = ["control:5080"]\nmax_body_bytes = 10737418240\ntimeout_ms = 300000\n'
 
-if [[ "$ACME_STAGING" == "true" ]]; then
+# The ACME client's directory and the root it trusts for it (ca_bundle inside control).
+ACME_CA_BUNDLE_PATH=""
+ACME_DIRECTORY_SECTION=""
+if [[ "$INTERNAL_ACME" == "true" ]]; then
+  # The control plane serves the directory on :8446 with a certificate from its infrastructure CA
+  # for "control" and the sync host; its own client reaches it inside the installation and trusts
+  # the installation's root, which the sync API writes to /shared/sync-ca.pem.
+  ACME_DIRECTORY="https://control:8446/acme/platform/directory"
+  ACME_CA_BUNDLE_PATH="/shared/sync-ca.pem"
+  domains_toml=""
+  IFS=',' read -r -a acme_domains <<<"${INTERNAL_ACME_DOMAINS:-$BASE_DOMAIN}"
+  for domain in "${acme_domains[@]}"; do
+    domain="${domain// /}"
+    [[ -n "$domain" ]] && domains_toml+="\"${domain}\", "
+  done
+  ACME_DIRECTORY_SECTION=$'\n# Own ACME directory (ADR-0114): certificates from the installation\'s PKI after HTTP-01/DNS-01\n# validation; https://<names>:8446/acme/platform/directory, clients trust the root CA.\n[acme_directory]\naddress = "0.0.0.0:8446"\n'
+  ACME_DIRECTORY_SECTION+="names = [\"control\", \"${SYNC_HOST}\"]"$'\n'
+  ACME_DIRECTORY_SECTION+="domains = [${domains_toml%, }]"$'\n'
+  if [[ -n "$INTERNAL_ACME_RESOLVER" ]]; then
+    ACME_DIRECTORY_SECTION+="resolver = \"${INTERNAL_ACME_RESOLVER}\""$'\n'
+  fi
+elif [[ -n "$ACME_DIRECTORY_URL" ]]; then
+  ACME_DIRECTORY="$ACME_DIRECTORY_URL"
+elif [[ "$ACME_STAGING" == "true" ]]; then
   ACME_DIRECTORY="https://acme-staging-v02.api.letsencrypt.org/directory"
 else
   ACME_DIRECTORY="https://acme-v02.api.letsencrypt.org/directory"
 fi
+ACME_CONTACT="[]"
+[[ -n "$ACME_EMAIL" ]] && ACME_CONTACT="[\"mailto:${ACME_EMAIL}\"]"
 
 mkdir -p "$CONFIG_DIR"
+# Root of a private ACME directory's TLS certificate, mounted at /etc/opngw/acme-ca.pem (kept
+# from an earlier run unless --acme-ca-bundle is given again; empty when unused).
+if [[ -n "$ACME_CA_BUNDLE" ]]; then
+  install -m 0644 "$ACME_CA_BUNDLE" "${CONFIG_DIR}/acme-ca.pem"
+elif [[ ! -f "${CONFIG_DIR}/acme-ca.pem" ]]; then
+  install -m 0644 /dev/null "${CONFIG_DIR}/acme-ca.pem"
+fi
+if [[ "$INTERNAL_ACME" != "true" && -n "$ACME_DIRECTORY_URL" && -s "${CONFIG_DIR}/acme-ca.pem" ]]; then
+  ACME_CA_BUNDLE_PATH="/etc/opngw/acme-ca.pem"
+fi
+ACME_CA_BUNDLE_LINE=""
+[[ -n "$ACME_CA_BUNDLE_PATH" ]] && ACME_CA_BUNDLE_LINE="ca_bundle = \"${ACME_CA_BUNDLE_PATH}\""
 
 # The releases the platform console offers (default: GitHub's releases API).
 UPDATES_RELEASES_LINE=""
@@ -587,6 +689,11 @@ OPNGW_INSTALL_DIR=${ROOT_DIR}
 BASE_DOMAIN=${BASE_DOMAIN}
 ACME_EMAIL=${ACME_EMAIL}
 ACME_STAGING=${ACME_STAGING}
+ACME_DIRECTORY_URL=${ACME_DIRECTORY_URL}
+INTERNAL_ACME=${INTERNAL_ACME}
+INTERNAL_ACME_DOMAINS=${INTERNAL_ACME_DOMAINS}
+INTERNAL_ACME_RESOLVER=${INTERNAL_ACME_RESOLVER}
+INTERNAL_ACME_BIND=${INTERNAL_ACME_BIND}
 REGION=${REGION}
 SYNC_HOST=${SYNC_HOST}
 
@@ -665,8 +772,10 @@ auto_setup = true
 
 [acme]
 directory = "${ACME_DIRECTORY}"
-contact = ["mailto:${ACME_EMAIL}"]
+contact = ${ACME_CONTACT}
 accept_terms = true
+${ACME_CA_BUNDLE_LINE}
+${ACME_DIRECTORY_SECTION}
 
 [sync]
 address = "0.0.0.0:8444"
@@ -1016,6 +1125,13 @@ fi
 echo " Platform console: ${PLATFORM_ORIGIN} (served by the gateway: ${PLATFORM_LETSENCRYPT})"
 if [[ "$PLATFORM_LETSENCRYPT" == "false" ]]; then
   echo "   -> Opted out of Let's Encrypt. Point NetBird Reverse Proxy to http://${PLATFORM_BIND}"
+fi
+if [[ "$INTERNAL_ACME" == "true" ]]; then
+  echo " ACME directory:   https://${SYNC_HOST}:8446/acme/platform/directory (host ${INTERNAL_ACME_BIND})"
+  echo "   -> Certificates come from this installation's root CA: trust ${CONFIG_DIR}/sync-ca.pem"
+  echo "      on the devices and browsers that use it."
+elif [[ -n "$ACME_DIRECTORY_URL" ]]; then
+  echo " ACME directory:   ${ACME_DIRECTORY_URL} (private CA)"
 fi
 if [[ "$PUBLIC_STORAGE" == "true" ]]; then
   echo " Object storage:   https://${STORAGE_DOMAIN} (S3, path-style; buckets and keys in the console)"

@@ -81,12 +81,17 @@ services:
       - updates:/var/lib/opngw/updates
       # CA of the internal registry's certificate (the local PKI of install.sh).
       - ./.opngw/registry/ca.crt:/etc/opngw/registry-ca.crt:ro
+      # Root CA of a private ACME directory's TLS certificate (install.sh --acme-ca-bundle; empty
+      # when unused).
+      - ./.opngw/config/acme-ca.pem:/etc/opngw/acme-ca.pem:ro
     ports:
       # Keep bound to loopback or your NetBird interface IP when opting out of Let's Encrypt.
       - "${CONSOLE_BIND:-127.0.0.1:3000}:3000"
       - "${PLATFORM_BIND:-127.0.0.1:3001}:3001"
       # Sync API (gRPC over TLS 1.3): external gateways and edges connect here to join the cluster.
       - "${SYNC_BIND:-0.0.0.0:8444}:8444"
+      # Own ACME directory (install.sh --internal-acme, ADR-0114); nothing listens without it.
+      - "${INTERNAL_ACME_BIND:-127.0.0.1:8446}:8446"
 
   console:
     image: ${OPNGW_REGISTRY:-opngw}/console:${OPNGW_TAG:-local}
