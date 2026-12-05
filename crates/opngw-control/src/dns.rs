@@ -350,6 +350,32 @@ pub fn preview_action(kind: &str, content: &str, records: &[ExternalRecord]) -> 
     }
 }
 
+/// A TXT record's content as one string: Cloudflare may return it quoted and split into
+/// character-strings (`"v=DKIM1; …" "…"`).
+#[must_use]
+pub fn txt_content(content: &str) -> String {
+    let trimmed = content.trim();
+    if !trimmed.starts_with('"') {
+        return trimmed.to_owned();
+    }
+    let mut out = String::new();
+    let mut inside = false;
+    let mut escaped = false;
+    for c in trimmed.chars() {
+        match (inside, escaped, c) {
+            (true, true, _) => {
+                out.push(c);
+                escaped = false;
+            }
+            (true, false, '\\') => escaped = true,
+            (_, false, '"') => inside = !inside,
+            (true, false, _) => out.push(c),
+            _ => {}
+        }
+    }
+    out
+}
+
 /// Kinds a tenant can configure.
 pub const KINDS: [&str; 2] = ["cloudflare", "webhook"];
 /// Default wait between creating the records and asking the CA to validate.
@@ -517,7 +543,11 @@ impl Provider {
                 records.push(ExternalRecord {
                     id: item["id"].as_str().map(str::to_owned),
                     kind: kind.to_owned(),
-                    content: content.to_owned(),
+                    content: if kind == "TXT" {
+                        txt_content(content)
+                    } else {
+                        content.to_owned()
+                    },
                     comment: item["comment"].as_str().map(str::to_owned),
                 });
             }
@@ -540,6 +570,24 @@ impl Provider {
         name: &str,
         kind: &str,
         content: &str,
+        operation_id: uuid::Uuid,
+    ) -> Result<(String, String), String> {
+        self.ensure_managed_record_with_priority(client, name, kind, content, None, operation_id)
+            .await
+    }
+
+    /// [`Provider::ensure_managed_record`] with the priority of an MX record (ADR-0108 §13).
+    ///
+    /// # Errors
+    ///
+    /// Returns a message if the provider is unsupported, the name is taken or the request fails.
+    pub async fn ensure_managed_record_with_priority(
+        &self,
+        client: &Client,
+        name: &str,
+        kind: &str,
+        content: &str,
+        priority: Option<u16>,
         operation_id: uuid::Uuid,
     ) -> Result<(String, String), String> {
         let Self::Cloudflare { api, token } = self else {
@@ -574,10 +622,19 @@ impl Provider {
         if !valid_provider_id(&zone) {
             return Err("the DNS zone has an invalid ID".into());
         }
-        let body = json!({
+        let mut body = json!({
             "type": kind, "name": name, "content": content, "ttl": 60,
             "proxied": false, "comment": marker,
         });
+        if let Some(priority) = priority {
+            body["priority"] = json!(priority);
+        }
+        if kind == "MX" || kind == "TXT" {
+            // Only A/AAAA/CNAME can be proxied.
+            if let Some(map) = body.as_object_mut() {
+                map.remove("proxied");
+            }
+        }
         let response = client
             .call(
                 Method::POST,

@@ -29,6 +29,7 @@ pub(crate) async fn resources(
     variables.extend(databases(state, scope, manifest, present, audit, &mut bindings).await?);
     kv_and_queues(state, scope, manifest, present, audit, &mut bindings).await?;
     workflows(state, scope, manifest, present, audit, &mut bindings).await?;
+    email_bindings(state, scope, manifest, present, audit, &mut bindings).await?;
     object_namespaces(scope, manifest, &mut bindings);
     variables.extend(postgres(state, scope, manifest, present, audit).await?);
     variables.extend(standalone(state, scope, manifest, present, audit, &mut bindings).await?);
@@ -442,6 +443,62 @@ async fn kv_and_queues(
                 workload: None,
             });
         }
+    }
+    Ok(())
+}
+
+/// The email bindings of the manifest (ADR-0108 §8): routes to the control plane's bindings API,
+/// and the environment's email token, generated on first use.
+async fn email_bindings(
+    state: &AppState,
+    (_, application, environment): (Uuid, Uuid, &str),
+    manifest: &Manifest,
+    present: &BTreeSet<String>,
+    audit: &(dyn Fn(&'static str) -> crate::audit::AuditEntry + Sync),
+    bindings: &mut Vec<crate::store::EnvironmentBinding>,
+) -> Result<(), PrepareError> {
+    let wanted: Vec<&String> = manifest
+        .resources
+        .iter()
+        .filter(|(_, spec)| spec.kind == ResourceKind::Email)
+        .map(|(name, _)| name)
+        .collect();
+    if wanted.is_empty() {
+        return Ok(());
+    }
+    if state.email.is_none() {
+        return Err(PrepareError::Refused(
+            "email bindings send through opngw's email service; this installation has no [email]"
+                .into(),
+        ));
+    }
+    let control = bindings_config(state)
+        .and_then(|c| c.control.clone())
+        .ok_or_else(|| {
+            PrepareError::Refused(
+                "email bindings reach the control plane through the gateways; this installation has no bindings API ([hosting.bindings] control)".into(),
+            )
+        })?;
+    let secret = crate::api::email_bindings::EMAIL_SECRET;
+    if !present.contains(secret) {
+        let vault = state.vault.as_ref().ok_or(PrepareError::NoVault)?;
+        crate::hosting::store_secret(
+            state,
+            vault,
+            (application, environment, secret),
+            &crate::hosting::generate_value(Generate::Hex, 32),
+            audit("application.secret.generate"),
+        )
+        .await?;
+    }
+    for name in wanted {
+        bindings.push(crate::store::EnvironmentBinding {
+            name: name.clone(),
+            kind: "email".into(),
+            target: name.clone(),
+            address: Some(control.clone()),
+            workload: None,
+        });
     }
     Ok(())
 }

@@ -676,7 +676,7 @@ impl<'a> DeploymentDnsRuntime<'a> {
     }
 }
 
-async fn cloudflare_provider(
+pub(super) async fn cloudflare_provider(
     state: &AppStateRef,
     tenant: Uuid,
     id: Uuid,

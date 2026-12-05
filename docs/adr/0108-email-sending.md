@@ -259,3 +259,189 @@ adds its own names next to them and touches nothing else.
   are never inputs of a change, also not when they sit at a name opngw uses (a conflict there is
   reported, as for SPF).
 - SPF records are recognised by their first term (`v=spf1`, not `v=spf10…`).
+
+## Addendum 2026-12-05: binding, SMTP submission, suppression, delivery events, automatic DNS
+
+The rest of M22 except direct delivery (which needs dedicated egress IPs and reverse DNS). This
+replaces the sketch under "Binding" above where they differ.
+
+### 8. The `email` binding
+
+- **Manifest** (validated by opngw-core), shaped so Cloudflare's `send_email` binding maps 1:1
+  (the Wrangler translator of ADR-0122 maps `name`, `destination_address`,
+  `allowed_destination_addresses` and `allowed_sender_addresses` onto it):
+
+  ```yaml
+  resources:
+    mail:
+      kind: email
+      allowed_sender_addresses: [noreply@example.com]   # addresses, or a domain for any address there
+      allowed_destination_addresses: [ops@example.com]  # or destination_address: ops@example.com
+  ```
+
+  No field: any recipient, any From on a verified sending domain of the tenant.
+  `destination_address` (one fixed recipient: every recipient of every message must be exactly
+  it) and `allowed_destination_addresses` (every To/Cc/Bcc recipient must be in it) exclude each
+  other, as at Cloudflare. Each list holds 1–100 entries; addresses are `local@domain` (at most
+  254 characters), domains are DNS names; comparison ignores case. The fields belong to
+  `kind: email` only; the resource is always opngw's (no `provider`), not branched for previews,
+  and isolates see it under `binding` like every other binding.
+- **No key in the application.** A deployment generates the environment's **email token**
+  (secret `opngw-email-token`, like the workflows token of ADR-0091) and records a binding
+  `kind: email` routed to the control plane's bindings API. Only the bindings proxy holds the
+  token; components never receive it.
+- **Bindings RPC** (ADR-0083, the proxy's routes):
+  - `POST /v1/email/{name}/messages` with the send API's body (§4 and below) or a raw message
+    `{"from", "to", "raw"}` (`to`: one address or a list, `raw`: the whole MIME message,
+    base64), optional `Idempotency-Key` → `202` with the message (`{"id", "status", …}`, the view
+    of `GET …/email/messages/{id}`), `200` on an idempotent replay.
+  - `GET /v1/email/{name}/messages/{id}` → the message and its delivery events; only messages
+    sent through this binding of this environment.
+  - `GET /v1/bindings` lists it as `{"kind": "email"}`.
+
+  The proxy forwards both to `POST|GET /v1/environments/{application}/{environment}/email/{name}/messages[/{id}]`
+  on the control plane's bindings listener with the email token as bearer token; the control plane
+  checks the token, reads the binding's policy from the environment's **live** deployment
+  (`from_not_allowed` 403 outside `allowed_sender_addresses`, `destination_not_allowed` 403
+  outside the destination fields), and sends through the same core as the HTTPS API: verified
+  domain, suppression list, rate limit, bounded queue, idempotency, audit (`email.send` with
+  `binding` and the application in the details, no actor). The message records its source
+  (`binding`), application, environment and binding name.
+- **Errors** keep the send API's codes in the RPC shape (`{"error": {"code", "message"}}`,
+  `x-opngw-error`): `invalid` (400), `from_not_allowed`, `destination_not_allowed` (403),
+  `message_not_found` (404), `idempotency_conflict` (409), `too_large` (413),
+  `domain_not_verified`, `recipient_suppressed` (422), `rate_limited`, `queue_full` (429 with
+  `Retry-After`), `unavailable` (503).
+- **SDK** (every language, the same functions): `send(message)` takes the structured message
+  (`from`, `to`, `cc`, `bcc`, `reply_to`, `subject`, `text`, `html`, `headers`, `attachments`,
+  `unsubscribe`, an idempotency key) or a raw one (`from`, `to`, `raw`) — in TypeScript also
+  Cloudflare's `new EmailMessage(from, to, raw)` from `cloudflare:email`, so Workers code runs
+  unchanged; `sendRaw(from, to, raw)` sends a raw one explicitly; `status(id)` reads the
+  message. Both return `{id, status}` at least.
+
+### 9. Raw messages and attachments (send API)
+
+- `POST …/email/messages` also takes **`{"from", "to", "raw"}`** (base64 MIME, nothing else in
+  the body). `from` is the envelope sender and must equal the address of the message's `From`
+  header (one mailbox); `to` lists the envelope recipients. opngw removes `Bcc`, `Return-Path`
+  and `DKIM-Signature` header fields of the application's message, adds `Message-ID` and
+  `Date` when missing, normalizes line ends to CRLF, and signs the result. The same checks apply
+  (verified domain, key or binding policy, recipients, suppression, size).
+- **Attachments** in the structured form: `attachments: [{"filename", "content" (base64),
+  "content_type"?, "disposition"? ("attachment" | "inline"), "content_id"?}]`, at most 20, within
+  `max_message_bytes`; `content_type` defaults to `application/octet-stream`.
+
+### 10. SMTP submission
+
+- **Where:** a listener of the control plane (`[email.submission]`), next to the queue, the keys
+  and the vault, so submission is the same code path as the HTTPS API (rate limit, queue,
+  suppression, audit with `source: smtp`). Ports are configurable: `starttls_listen` (e.g.
+  `0.0.0.0:587`, STARTTLS required before `AUTH`) and `tls_listen` (e.g. `0.0.0.0:465`, implicit
+  TLS); `hostname` (default `smtp.opngw`) names the greeting and the certificate (`cert`, `key`
+  PEM files).
+- **Credentials per application, never a person's:** a sending key created with `"smtp": true`
+  (it then needs an `application_id`) gets an **SMTP username** `opngw-smtp-<10 hex>`; `AUTH
+  PLAIN` or `AUTH LOGIN` with that username and the key as password. Without TLS `AUTH` is not
+  offered. Three failed `AUTH` attempts end the session.
+- `MAIL FROM` must be permitted by the key (`allowed_from`) and equal the `From` header;
+  `RCPT TO` up to `max_recipients`; `DATA` up to `max_message_bytes` (announced in `SIZE`). The
+  message is queued as a raw message (§9) and answered `250 2.0.0 queued as <id>`; the API's
+  refusals map to SMTP codes (`rate_limited` → `451 4.7.0`, `queue_full` → `452 4.3.1`,
+  `from_not_allowed` → `550 5.7.1`, `domain_not_verified` → `550 5.7.1`,
+  `recipient_suppressed` → `550 5.1.1`, `too_large` → `552 5.3.4`).
+- **The private name `smtp.opngw`** is meant for opngw's internal DNS only, never a public MX.
+  The internal DNS zone is M15 work that does not exist yet: until it does, operators point
+  applications at the control plane's address (or a private name of their own); the console shows
+  the configured hostname and ports, separate from the public domain-authentication records.
+
+### 11. Suppression list
+
+- Per tenant (`email_suppressions`, migration 0122): an address with its **reason**
+  (`hard_bounce`, `complaint`, `unsubscribe`, `manual`), a detail and the message that caused it,
+  and the time. Hard bounces, complaints and one-click unsubscribes add entries automatically.
+- `GET /tenants/{tenant}/email/suppressions` (`offset`, `limit`, `q` substring, `reason`),
+  `POST {"address", "detail"?}` (reason `manual`), `DELETE …/suppressions/{address}`; members
+  with `config:read` / `config:write`; audited (`email.suppression.add|remove`).
+- **A send to a suppressed address fails fast:** `422 recipient_suppressed`, the message names
+  the addresses; nothing is queued. When an address is suppressed after its message was queued,
+  the worker drops that recipient at the next attempt (event `suppressed`; a message left
+  without recipients fails).
+- **One-click unsubscribe (RFC 8058):** a structured message with `"unsubscribe": true` and
+  exactly one recipient gets `List-Unsubscribe: <{public_origin}/api/v1/email/unsubscribe?token=…>`
+  and `List-Unsubscribe-Post: List-Unsubscribe=One-Click` (both DKIM-signed); together with an
+  own `List-Unsubscribe` header it is `400`. The token is the tenant, the message and the
+  address with an HMAC-SHA-256 tag under an installation key sealed with the vault
+  (`email_installation_keys`), so it stays valid after the message left the log.
+  `POST /api/v1/email/unsubscribe?token=…` (no credential, any body) suppresses the address
+  (event `unsubscribed`); `GET` answers what the link would do and changes nothing (link
+  scanners).
+
+### 12. Delivery events, webhooks and metrics
+
+- **Events per message** (`email_events`, kept 30 days like the log): `queued`, `sent` (the relay
+  took it), `deferred`, `failed` (rejected by the relay or out of attempts), `delivered` (a
+  positive DSN), `bounced`, `complained`, `suppressed`, `unsubscribed`; with the recipient where
+  one applies and a detail (status code and diagnostic, never content). `sent` is what the
+  status `sent` always meant; `delivered` needs a delivery report and is not guessed.
+- **Bounce processing at the return path:** mail to `bounce-<message id>@<return_path>.<domain>`
+  arrives through M26's inbound path (the edges, `[email.routing]`). Its DNS plan therefore adds
+  `return_path_mx` with the routing MX hosts when no `bounce_mx` is configured. The control plane
+  accepts such a recipient when the message exists for that domain and reads the report:
+  RFC 3464 delivery status (`Action: failed` with `5.x.x` → `bounced` and, unless the status is
+  message-specific — `5.2.2` mailbox full, `5.3.4` too large, `5.7.x` policy — a hard-bounce
+  suppression; `delayed` → `deferred`; `delivered`/`relayed` → `delivered`) and RFC 5965
+  feedback reports (`complained`, suppression `complaint`; the recipient is `Original-Rcpt-To`
+  or the message's only recipient). Other mail there (auto-replies) is accepted and ignored.
+  Without `[email.routing]` bounces cannot come back; the status stays `sent`.
+- `GET /tenants/{tenant}/email/events` (filters `type`, `message`, `recipient`, `domain`,
+  `since`, `until`; `offset`/`limit`, newest first) and `GET …/email/messages/{id}/events`.
+- `GET /tenants/{tenant}/email/metrics?days=1..90&domain=` → per day and sending domain the
+  counts of every event type and the bounce and complaint rates (bounced or complained per sent).
+- **Webhooks** (`email_webhooks`, at most 10 per tenant): `POST /tenants/{tenant}/email/webhooks
+  {"url", "events"? (default all types), "application_id"?, "description"?}` returns the signing
+  secret once (`opngw_whsec_…`, sealed `email-webhook:{id}`); `GET`, `DELETE …/{id}`,
+  `POST …/{id}/test`. One event per `POST` (`{"id", "type", "created_at", "tenant_id",
+  "message_id", "recipient"?, "detail"?, "from"?, "application_id"?}`) with
+  `x-opngw-signature: t=<unix>,v1=<hex HMAC-SHA-256 over "<t>.<body>">` (as log export,
+  ADR-0040) and `x-opngw-event-id`; the URL passes the outbound URL check of log export. A
+  delivery is retried after 1 min, 5 min, 30 min, 2 h, 6 h and 12 h, then dropped; the webhook
+  shows its last success and last error. Deliveries live in `email_webhook_deliveries` and are
+  claimed with a lease like the queue.
+
+### 13. Automatic DNS
+
+- **Provider-neutral record contract** (M15 has none yet; kept small, `email::autodns::RecordApi`):
+  `records_at(name)`, `create(record, operation id) → (zone id, record id)` and
+  `delete(record, operation id, zone id, record id)`, which re-checks the zone, the ownership
+  marker, the type and the content before deleting. Cloudflare implements it with the existing
+  code (`dns::Provider::records_at`, `ensure_managed_record` — now with an MX priority —,
+  `mutate_managed_record`); webhook providers stay ACME-only. The contract also has
+  `update(record, content, operation id, zone id, record id)` (same re-checks), used when the plan
+  of a tracked record changes (e.g. the relay's SPF mechanisms); the preview shows it as `update`.
+  Provider specifics — zone lookup, TXT quoting, the ownership marker (Cloudflare keeps
+  `opngw-managed:<operation id>` in the record's comment) — stay behind the trait. **Technitium
+  DNS Server** (HTTP API with a token: zones and records get/add/delete) is the second adapter,
+  M15's "second portable adapter", added right after this.
+- **Opt-in per domain, preview first:** `POST …/email/domains/{domain}/dns/preview
+  {"provider_id"}` compares every planned record with the provider's records at its exact name:
+  `create` (nothing of that type there), `exists` (the same record), `managed` (created and
+  tracked by opngw), `conflict` (other content of that type, a CNAME or NS there — e.g. a foreign
+  SPF record; never touched). `POST …/dns/apply {"provider_id"}` creates exactly the `create`
+  records, each with an operation id stored first (a retry after a crash finds the marked record
+  instead of making a second one), stores `dns_mode: automatic`, the provider and the tracked ids
+  (`managed_id` of the plan's records) and reports the rest; verification stays its own step
+  (records need time to propagate). Records of the survey are
+  never inputs.
+- **Rollback** (`POST …/dns/rollback`) deletes only tracked ids, each after re-checking its zone,
+  marker and content; a record changed outside opngw is a `conflict`, stays tracked and is
+  reported. A domain with tracked records is deleted only after its rollback (`409
+  dns_records_tracked`). Both are audited (`email.domain.dns.apply|rollback`).
+
+### 14. Storage and export
+
+Migration 0122: `email_messages` gains `source` (`api`, `key`, `binding`, `smtp`),
+`application_id`, `environment`, `binding`; `email_keys` gains `smtp_username`; `email_domains`
+gains `dns_mode`, `dns_provider_id`, `dns_records`; new tables `email_suppressions`,
+`email_events`, `email_webhooks`, `email_webhook_deliveries`, `email_installation_keys`.
+Suppressions and webhooks (secret re-sealed) belong to the tenant export; events and webhook
+deliveries do not (this installation's log), nor the installation keys.

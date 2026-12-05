@@ -415,6 +415,9 @@ pub enum ResourceKind {
     /// (ADR-0091).
     #[serde(rename = "durable_object")]
     DurableObject,
+    /// Sending mail through the tenant's verified domains (ADR-0108 §8), like Cloudflare's
+    /// `send_email` binding: unrestricted, or limited to senders and destinations.
+    Email,
 }
 
 /// Who provides a resource.
@@ -447,7 +450,7 @@ impl ResourceKind {
             Self::Mysql => &MYSQL_VARIABLES,
             Self::Oidc => &OIDC_VARIABLES,
             Self::Service => &SERVICE_VARIABLES,
-            Self::Kv | Self::Queue | Self::Workflow | Self::DurableObject => &[],
+            Self::Kv | Self::Queue | Self::Workflow | Self::DurableObject | Self::Email => &[],
         }
     }
 
@@ -460,7 +463,12 @@ impl ResourceKind {
             Self::Postgres => &POSTGRES_SECRETS,
             Self::Mysql => &MYSQL_SECRETS,
             Self::Oidc => &[OIDC_SECRET],
-            Self::Service | Self::Kv | Self::Queue | Self::Workflow | Self::DurableObject => &[],
+            Self::Service
+            | Self::Kv
+            | Self::Queue
+            | Self::Workflow
+            | Self::DurableObject
+            | Self::Email => &[],
         }
     }
 }
@@ -507,6 +515,84 @@ pub struct ResourceSpec {
     /// ADR-0122); none: the resource's name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub binding: Option<String>,
+    /// Who a `kind: email` resource may send as and to (ADR-0108 §8); none: unrestricted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub email: Option<EmailPolicy>,
+}
+
+/// The limits of an email binding (ADR-0108 §8), after Cloudflare's `send_email` binding.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EmailPolicy {
+    /// From addresses (or domains: any address there) the binding may send as; empty: any
+    /// address on a verified sending domain of the tenant.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_sender_addresses: Vec<String>,
+    /// The one recipient every message must go to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub destination_address: Option<String>,
+    /// The recipients messages may go to; empty: any.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_destination_addresses: Vec<String>,
+}
+
+impl EmailPolicy {
+    /// Whether the From address `from` may be used.
+    #[must_use]
+    pub fn sender_allowed(&self, from: &str) -> bool {
+        let domain = from.rsplit_once('@').map_or("", |(_, d)| d);
+        self.allowed_sender_addresses.is_empty()
+            || self.allowed_sender_addresses.iter().any(|entry| {
+                if entry.contains('@') {
+                    entry.eq_ignore_ascii_case(from)
+                } else {
+                    entry.eq_ignore_ascii_case(domain)
+                }
+            })
+    }
+
+    /// Whether a message may go to `recipient`.
+    #[must_use]
+    pub fn destination_allowed(&self, recipient: &str) -> bool {
+        if let Some(fixed) = &self.destination_address {
+            return fixed.eq_ignore_ascii_case(recipient);
+        }
+        self.allowed_destination_addresses.is_empty()
+            || self
+                .allowed_destination_addresses
+                .iter()
+                .any(|a| a.eq_ignore_ascii_case(recipient))
+    }
+}
+
+/// Entries of each list of an email binding.
+pub const EMAIL_MAX_ENTRIES: usize = 100;
+
+/// Whether `address` is a plain `local@domain` address (no display name, at most 254 bytes).
+#[must_use]
+pub fn is_email_address(address: &str) -> bool {
+    let Some((local, domain)) = address.rsplit_once('@') else {
+        return false;
+    };
+    address.len() <= 254
+        && !local.is_empty()
+        && local.len() <= 64
+        && local
+            .bytes()
+            .all(|b| b.is_ascii_graphic() && !matches!(b, b'<' | b'>' | b'(' | b')' | b',' | b';' | b'@' | b'"' | b'[' | b']' | b'\\'))
+        && is_mail_domain(domain)
+}
+
+/// Whether `domain` is a DNS name of at least two labels.
+fn is_mail_domain(domain: &str) -> bool {
+    domain.len() <= 253
+        && domain.split('.').count() >= 2
+        && domain.split('.').all(|l| {
+            !l.is_empty()
+                && l.len() <= 63
+                && !l.starts_with('-')
+                && !l.ends_with('-')
+                && l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
 }
 
 /// What a preview's branch of a resource gets from the base environment (ADR-0120 and its
@@ -803,7 +889,8 @@ impl ResourceSpec {
                 | ResourceKind::Service
                 | ResourceKind::Kv
                 | ResourceKind::Queue
-                | ResourceKind::Workflow => true,
+                | ResourceKind::Workflow
+                | ResourceKind::Email => true,
                 ResourceKind::Postgres => self.database.is_some(),
                 ResourceKind::Mysql | ResourceKind::Oidc | ResourceKind::DurableObject => false,
             }
@@ -1077,7 +1164,8 @@ fn external_secrets(
             | ResourceKind::Kv
             | ResourceKind::Queue
             | ResourceKind::Workflow
-            | ResourceKind::DurableObject => {}
+            | ResourceKind::DurableObject
+            | ResourceKind::Email => {}
         }
     }
 }
@@ -1771,6 +1859,9 @@ struct RawResource {
     class_name: Option<Spanned<String>>,
     branch: Option<Spanned<BranchMode>>,
     binding: Option<Spanned<String>>,
+    destination_address: Option<Spanned<String>>,
+    allowed_destination_addresses: Option<Spanned<Vec<String>>>,
+    allowed_sender_addresses: Option<Spanned<Vec<String>>>,
 }
 
 /// The sign-in fields of a resource, taken apart from the rest.
@@ -2156,10 +2247,12 @@ impl Check {
                                 ResourceKind::Kv
                                 | ResourceKind::Queue
                                 | ResourceKind::Workflow
-                                | ResourceKind::DurableObject,
+                                | ResourceKind::DurableObject
+                                | ResourceKind::Email,
                                 ResourceProvider::External,
                             ) => Some(
-                                "KV namespaces, queues, workflows and Durable Objects are always opngw's",
+                                "KV namespaces, queues, workflows, Durable Objects and email \
+                                 bindings are always opngw's",
                             ),
                             _ => None,
                         };
@@ -2253,6 +2346,18 @@ impl Check {
                     resource.value.workflow,
                     &resource.referenced,
                 );
+                let email = self.email_policy(
+                    &name,
+                    kind,
+                    [
+                        resource
+                            .value
+                            .destination_address
+                            .map(|d| Spanned::new(vec![d.value], d.referenced, d.defined)),
+                        resource.value.allowed_destination_addresses,
+                        resource.value.allowed_sender_addresses,
+                    ],
+                );
                 let branch = resource.value.branch.and_then(|b| {
                     let own = provider == ResourceProvider::Opngw
                         && !(kind == ResourceKind::Postgres && database.is_some());
@@ -2315,6 +2420,7 @@ impl Check {
                         durable_object,
                         branch,
                         binding: None,
+                        email,
                     },
                     binding,
                 )
@@ -2405,6 +2511,89 @@ impl Check {
         Some(DurableObjectClass {
             class_name: class_name?,
             component: component?,
+        })
+    }
+
+    /// The limits of a `kind: email` resource (ADR-0108 §8); the fields are refused on other
+    /// kinds. `[destination_address (as a list of one), allowed_destination_addresses,
+    /// allowed_sender_addresses]`.
+    fn email_policy(
+        &mut self,
+        name: &str,
+        kind: ResourceKind,
+        [fixed, destinations, senders]: [Option<Spanned<Vec<String>>>; 3],
+    ) -> Option<EmailPolicy> {
+        let fields = [
+            ("destination_address", fixed),
+            ("allowed_destination_addresses", destinations),
+            ("allowed_sender_addresses", senders),
+        ];
+        if kind != ResourceKind::Email {
+            for (field, value) in fields {
+                if let Some(value) = value {
+                    self.at(
+                        &value.referenced,
+                        format!("resources.{name}.{field}"),
+                        "only email bindings (kind: email) have it",
+                    );
+                }
+            }
+            return None;
+        }
+        let mut lists: Vec<(Option<Location>, Vec<String>)> = Vec::new();
+        for (field, value) in fields {
+            let Some(value) = value else {
+                lists.push((None, Vec::new()));
+                continue;
+            };
+            let path = format!("resources.{name}.{field}");
+            let senders = field == "allowed_sender_addresses";
+            if value.value.is_empty() || value.value.len() > EMAIL_MAX_ENTRIES {
+                self.at(
+                    &value.referenced,
+                    path,
+                    format!("list 1–{EMAIL_MAX_ENTRIES} entries"),
+                );
+                lists.push((Some(value.referenced), Vec::new()));
+                continue;
+            }
+            let mut out: Vec<String> = Vec::new();
+            for entry in &value.value {
+                let entry = entry.trim().to_ascii_lowercase();
+                let ok = is_email_address(&entry) || (senders && is_mail_domain(&entry));
+                if !ok {
+                    self.at(
+                        &value.referenced,
+                        path.clone(),
+                        if senders {
+                            format!("{entry:?} is neither an address (local@domain) nor a domain")
+                        } else {
+                            format!("{entry:?} is not an address (local@domain)")
+                        },
+                    );
+                } else if !out.contains(&entry) {
+                    out.push(entry);
+                }
+            }
+            lists.push((Some(value.referenced), out));
+        }
+        let mut lists = lists.into_iter();
+        let (fixed_at, fixed) = lists.next().unwrap_or_default();
+        let (_, destinations) = lists.next().unwrap_or_default();
+        let (_, senders) = lists.next().unwrap_or_default();
+        if let Some(at) = fixed_at
+            && !destinations.is_empty()
+        {
+            self.at(
+                &at,
+                format!("resources.{name}.destination_address"),
+                "use destination_address or allowed_destination_addresses, not both",
+            );
+        }
+        Some(EmailPolicy {
+            allowed_sender_addresses: senders,
+            destination_address: fixed.into_iter().next(),
+            allowed_destination_addresses: destinations,
         })
     }
 

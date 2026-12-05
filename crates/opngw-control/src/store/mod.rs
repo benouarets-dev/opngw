@@ -14,6 +14,7 @@ mod databases;
 mod domains;
 mod email;
 mod email_routing;
+mod email_service;
 mod export;
 mod firewall;
 mod github;
@@ -63,7 +64,12 @@ pub use databases::{AppDatabase, DatabaseState, DatabaseStore, DatabaseToken, Ho
 pub use domains::JitMember;
 pub use email::{
     Attempt as EmailAttempt, ClaimedMessage, EmailDomain, EmailKey, EmailMessage, EmailStore,
-    Enqueued, MessageStatus,
+    Enqueued, MessageFilter, MessageStatus,
+};
+pub use email_service::{
+    EVENT_TYPES as EMAIL_EVENT_TYPES, EmailEvent, EmailServiceStore, EmailWebhook, EventCount,
+    EventQuery, MAX_WEBHOOKS as MAX_EMAIL_WEBHOOKS, SUPPRESSION_REASONS, Suppression,
+    WebhookDelivery, new_event as new_email_event,
 };
 pub use email_routing::{
     Destination, EmailRoutingStore, EventFilter, OutcomeCount, RoutingDomain, RoutingEvent,

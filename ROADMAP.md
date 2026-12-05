@@ -30,7 +30,7 @@
 | [M19 – Data services](#m19--data-services) | 🟡 in progress (8/12) |
 | [M20 – Enterprise SSO for applications](#m20--enterprise-sso-for-applications) | 🟡 in progress (6/7) |
 | [M21 – Usage & billing](#m21--usage--billing) | 🟡 in progress (5/7) |
-| [M22 – Managed DNS & Email Sending](#m22--managed-dns--email-sending) | 🟡 in progress (3/13) |
+| [M22 – Managed DNS & Email Sending](#m22--managed-dns--email-sending) | 🟡 in progress (8/13) |
 | [M23 – Bindings & runtime](#m23--bindings--runtime) | 🟡 in progress (10/12) |
 | [M24 – KV & Queues](#m24--kv--queues) | 🟢 done (4/4) |
 | [M25 – Durable Objects & Workflows](#m25--durable-objects--workflows) | 🟢 done (6/6) |
@@ -783,15 +783,22 @@ This milestone adds a mail submission service; the existing SMTP client alone is
   (ADR-0108: `POST …/email/domains/{domain}/verify`, sending keys `opngw_mail_…` with
   `allowed_from` and an optional `application_id`, `email.send` audits From, recipient count and
   size only)
-- [ ] Provide a tenant-scoped HTTPS send API and official SDK methods for website/backend use, with
+- [x] Provide a tenant-scoped HTTPS send API and official SDK methods for website/backend use, with
   idempotency keys, bounded queues, delivery status, retries, rate limits and abuse controls.
   - [x] HTTPS send API `POST /tenants/{tenant}/email/messages` (ADR-0108): `Idempotency-Key`
     (24 h), bounded queue per tenant, delivery status, retries with backoff, rate limit per tenant,
     recipient, size and header limits
-  - [ ] SDK methods (`@opngw/sdk`, with the `email` binding below)
+  - [x] SDK methods (`@opngw/sdk`, with the `email` binding below): `send()` (structured, raw,
+    Cloudflare's `EmailMessage`), `sendRaw()`, `status()` in TypeScript, Go, Python and Rust with
+    a dev-runtime binding (opngw-sdk branch `email-binding`, ADR-0108 §8); raw messages and
+    attachments in the send API (§9)
 - [ ] Offer an authenticated SMTP submission endpoint for applications that need SMTP. Publish its
   private service name (for example `smtp.opngw`) only in opngw's internal DNS and require TLS and
   per-application credentials; the private name is never a public MX destination.
+  - [x] Submission listener on the control plane (`[email.submission]`: STARTTLS port, implicit TLS
+    port), `AUTH` only over TLS with a sending key created for SMTP (`smtp_username`, bound to an
+    application), the send API's checks, limits and audit (ADR-0108 §10)
+  - [ ] `smtp.opngw` in opngw's internal DNS (needs: M15's internal DNS zone)
 - [ ] Define the outbound delivery path: initially a configured upstream SMTP relay; add direct
   delivery only with dedicated egress IPs, reverse DNS, bounce processing and operational monitoring.
   Reuse the existing outbound SMTP client where appropriate, without implying it is an inbound MTA.
@@ -803,13 +810,15 @@ This milestone adds a mail submission service; the existing SMTP client alone is
   Validate alignment and DNS propagation before enabling sending. (ADR-0108: RSA 2048,
   `rsa-sha256` relaxed/relaxed signed with ring, plan with DKIM, return-path SPF and MX, DMARC
   only where none exists)
-- [ ] Let the tenant choose **manual DNS** (copyable records plus verification) or **automatic DNS**
+- [x] Let the tenant choose **manual DNS** (copyable records plus verification) or **automatic DNS**
   through a configured provider. Automatic apply is opt-in, previews the exact changes, and uses
   only new names or records already owned by opngw. Do not create a second SPF record at an
   existing name; report conflicts and require a separate manual decision.
   - [x] Manual DNS: copyable records and verification; a foreign SPF record at the return path
     is reported as a conflict, never replaced (ADR-0108)
-  - [ ] Automatic DNS through a configured provider (needs M15's provider-neutral record API)
+  - [x] Automatic DNS through a configured provider: opt-in per domain, preview, apply of new
+    records only, update and rollback by tracked ids after re-checking (`email::autodns::RecordApi`,
+    Cloudflare first, Technitium next; ADR-0108 §13)
 - [x] Never edit, replace or delete existing apex MX, Exchange/Autodiscover, SPF, DKIM, DMARC or
   other mail-provider records. Do not change inbound routing. Delete/rollback only record IDs
   created and tracked by opngw, after rechecking their contents and ownership. (ADR-0108 and
@@ -823,15 +832,19 @@ This milestone adds a mail submission service; the existing SMTP client alone is
   records from the internal `smtp.opngw` service record.
   - [x] Email area in the tenant console: sending domains with DNS plan and verification, sending
     keys, routing (opngw-console f5078de)
-- [ ] An `email` binding (`kind: email`, `env.mail.send()` in `@opngw/sdk`), like Cloudflare's
+- [x] An `email` binding (`kind: email`, `env.mail.send()` in `@opngw/sdk`), like Cloudflare's
   `send_email` binding: transactional mail to any recipient, or restricted per binding to allowed
   senders and allowed or fixed destination addresses; HTML, text, attachments and custom headers.
-- [ ] Suppression list per tenant: hard bounces, complaints and unsubscribes are suppressed
+  (ADR-0108 §8: `allowed_sender_addresses`, `destination_address`, `allowed_destination_addresses`;
+  the bindings proxy's `/v1/email/{name}/messages` with the environment's email token, opngw-agent)
+- [x] Suppression list per tenant: hard bounces, complaints and unsubscribes are suppressed
   automatically (with a reason and the time), visible and removable in the console; sends to a
   suppressed address fail fast with a clear status instead of hurting the domain's reputation.
-- [ ] Delivery events (queued, delivered, deferred, bounced, complained, suppressed) per message,
+  (ADR-0108 §11: `422 recipient_suppressed`, RFC 8058 one-click unsubscribe, API and audit)
+- [x] Delivery events (queued, delivered, deferred, bounced, complained, suppressed) per message,
   as an activity log with search, metrics per domain (sent, delivered, bounce and complaint rates)
-  and optional signed webhooks to the application.
+  and optional signed webhooks to the application. (ADR-0108 §12: DSN and ARF reports at the
+  return path through M26's edges, events API, metrics, signed webhooks with retries)
 - [ ] Domain onboarding as one flow, like Cloudflare's: add the domain, the DNS plan (DKIM, SPF,
   DMARC, return path) is applied automatically through a configured provider or shown for manual
   entry, then verified; a domain used for sending and routing shares one verification.

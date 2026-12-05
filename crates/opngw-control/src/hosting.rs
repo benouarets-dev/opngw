@@ -954,6 +954,9 @@ fn bindings_description(
                 opngw_core::manifest::ResourceKind::Workflow => {
                     serde_json::json!({ "kind": "workflow", "workflow": spec.workflow })
                 }
+                opngw_core::manifest::ResourceKind::Email => {
+                    serde_json::json!({ "kind": "email" })
+                }
                 _ => {
                     let value = |suffix: &str| variables.get(&format!("{name}-{suffix}")).cloned();
                     serde_json::json!({

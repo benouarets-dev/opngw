@@ -875,6 +875,7 @@ async fn object_namespace(
 
 /// One binding with the environment's credential for it (bucket key, SQLite token, PostgreSQL
 /// roles); without the stores of secrets only PostgreSQL's.
+#[allow(clippy::too_many_lines)] // one arm per binding kind
 async fn credentials(
     bindings: &Bindings,
     store: &dyn crate::store::DatabaseStore,
@@ -937,7 +938,20 @@ async fn credentials(
     if binding.kind == crate::provision::OBJECT_BINDING {
         object_namespace(bindings, (application, environment), b, &mut binding).await?;
     }
-    if binding.kind == "workflow" {
+    if binding.kind == "email" {
+        // The proxy names the environment in the path and proves it with the token (ADR-0108 §8).
+        binding.caller = format!("{application}/{environment}");
+        if let Some((hosting, _)) = &bindings.secrets {
+            binding.token = bindings
+                .secret(
+                    hosting.as_ref(),
+                    (application, environment, crate::api::email_bindings::EMAIL_SECRET),
+                )
+                .await?
+                .unwrap_or_default();
+        }
+    }
+        if binding.kind == "workflow" {
         // The proxy names the environment in the path and proves it with the token (ADR-0091).
         binding.component.clone_from(&b.target);
         binding.caller = format!("{application}/{environment}");

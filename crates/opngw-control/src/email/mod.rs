@@ -6,21 +6,27 @@
 //! restart, its content is sealed with the vault while it waits and removed once it is sent or has
 //! failed; what remains is the delivery log, purged after [`LOG_DAYS`].
 
+pub mod autodns;
 pub mod dkim;
+pub mod events;
 pub mod plan;
+pub mod raw;
 pub mod routing;
 pub mod service;
+pub mod submission;
 pub mod survey;
+pub mod unsubscribe;
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use lettre::message::header::{HeaderName, HeaderValue};
-use lettre::message::{Mailbox, MultiPart, SinglePart};
+use lettre::message::header::ContentType;
+use lettre::message::{Attachment, Mailbox, MultiPart, SinglePart};
 use opngw_pki::vault::Vault;
 use serde::Deserialize;
-use tokio::sync::{Notify, watch};
+use tokio::sync::{Notify, OnceCell, watch};
 use uuid::Uuid;
 
 use crate::clock;
@@ -98,6 +104,9 @@ pub struct EmailConfig {
     /// Inbound mail through the edges (ADR-0111).
     #[serde(default)]
     pub routing: Option<routing::RoutingConfig>,
+    /// SMTP submission for applications (ADR-0108 §10).
+    #[serde(default)]
+    pub submission: Option<submission::SubmissionConfig>,
 }
 
 impl EmailConfig {
@@ -137,6 +146,9 @@ impl EmailConfig {
         if let Some(routing) = &self.routing {
             routing.check()?;
         }
+        if let Some(submission) = &self.submission {
+            submission.check()?;
+        }
         Ok(())
     }
 }
@@ -162,6 +174,14 @@ pub struct Email {
     buckets: Mutex<HashMap<Uuid, Bucket>>,
     /// Email routing (ADR-0111), with `[email.routing]`.
     pub routing: Option<routing::Routing>,
+    /// Delivers events to webhooks (ADR-0108 §12).
+    webhooks: events::WebhookPost,
+    /// `public_origin` of the API (unsubscribe links).
+    origin: String,
+    /// The HMAC key of unsubscribe links, loaded once.
+    unsubscribe_key: OnceCell<Vec<u8>>,
+    /// Automatic DNS through this record API instead of the tenant's provider (tests).
+    record_api: Option<Arc<dyn autodns::RecordApi>>,
 }
 
 impl std::fmt::Debug for Email {
@@ -186,12 +206,101 @@ impl Email {
             config,
             store,
             dns,
+            webhooks: events::WebhookPost {
+                sender: crate::export::Sender::default(),
+                vault: Arc::clone(&vault),
+            },
             vault,
             transport,
             wake: Notify::new(),
             buckets: Mutex::new(HashMap::new()),
             routing: None,
+            origin: "http://localhost".into(),
+            unsubscribe_key: OnceCell::new(),
+            record_api: None,
         }
+    }
+
+    /// Automatic DNS through `api` instead of the tenants' DNS providers (tests).
+    #[must_use]
+    pub fn with_record_api(mut self, api: Arc<dyn autodns::RecordApi>) -> Self {
+        self.record_api = Some(api);
+        self
+    }
+
+    /// The record API override, if any.
+    #[must_use]
+    pub fn record_api(&self) -> Option<Arc<dyn autodns::RecordApi>> {
+        self.record_api.clone()
+    }
+
+    /// The API's public origin, for unsubscribe links.
+    #[must_use]
+    pub fn with_origin(mut self, origin: &str) -> Self {
+        origin.trim_end_matches('/').clone_into(&mut self.origin);
+        self
+    }
+
+    /// The installation's key of unsubscribe links: stored sealed, created on first use.
+    async fn unsubscribe_key(&self) -> Result<&[u8], String> {
+        self.unsubscribe_key
+            .get_or_try_init(|| async {
+                let id = Uuid::now_v7();
+                let mut fresh = [0u8; 32];
+                ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut fresh)
+                    .map_err(|_| "no randomness".to_owned())?;
+                let context = |id: Uuid| format!("email-key:unsubscribe:{id}");
+                let sealed = self
+                    .vault
+                    .seal(&context(id), &fresh)
+                    .map_err(|e| e.to_string())?;
+                let (id, sealed) = self
+                    .store
+                    .email_installation_key("unsubscribe", id, &sealed)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                self.vault
+                    .open(&context(id), &sealed)
+                    .map_err(|e| e.to_string())
+            })
+            .await
+            .map(Vec::as_slice)
+    }
+
+    /// The one-click unsubscribe URL of `address` for a message (RFC 8058).
+    ///
+    /// # Errors
+    ///
+    /// Returns the vault's or the store's error.
+    pub async fn unsubscribe_url(
+        &self,
+        tenant: Uuid,
+        message: Uuid,
+        address: &str,
+    ) -> Result<String, String> {
+        let key = self.unsubscribe_key().await?;
+        let token = unsubscribe::token(
+            key,
+            &unsubscribe::Unsubscribe {
+                tenant,
+                message,
+                address: address.to_ascii_lowercase(),
+            },
+        );
+        Ok(format!("{}/api/v1/email/unsubscribe?token={token}", self.origin))
+    }
+
+    /// What an unsubscribe token stands for, if it is valid.
+    ///
+    /// # Errors
+    ///
+    /// Returns the vault's or the store's error.
+    pub async fn open_unsubscribe(
+        &self,
+        token: &str,
+    ) -> Result<Option<unsubscribe::Unsubscribe>, String> {
+        let key = self.unsubscribe_key().await?;
+        Ok(unsubscribe::open(key, token))
     }
 
     /// Receives mail for routing domains (ADR-0111).
@@ -270,6 +379,17 @@ impl Email {
             .map_err(|e| e.to_string())
     }
 
+    /// Seals a webhook's signing secret.
+    ///
+    /// # Errors
+    ///
+    /// Returns the vault's error.
+    pub fn seal_webhook_secret(&self, webhook: Uuid, secret: &[u8]) -> Result<Vec<u8>, String> {
+        self.vault
+            .seal(&format!("email-webhook:{webhook}"), secret)
+            .map_err(|e| e.to_string())
+    }
+
     /// Takes one message from the tenant's rate; `Err` with the time until the next one.
     ///
     /// # Errors
@@ -340,16 +460,16 @@ impl Email {
             let mut set = tokio::task::JoinSet::new();
             for claimed in batch {
                 let attempt = self.attempt(&claimed);
-                set.spawn(async move { (claimed.message.id, attempt.await) });
+                set.spawn(async move { (claimed.message, attempt.await) });
             }
             while let Some(done) = set.join_next().await {
-                let Ok((id, attempt)) = done else { continue };
+                let Ok((message, attempt)) = done else { continue };
                 if let Err(error) = self
                     .store
-                    .finish_email_attempt(id, &attempt, clock::now())
+                    .finish_email_attempt(&message, &attempt, clock::now())
                     .await
                 {
-                    tracing::error!(%error, message = %id, "email attempt not recorded");
+                    tracing::error!(%error, message = %message.id, "email attempt not recorded");
                 }
             }
         }
@@ -379,6 +499,38 @@ impl Email {
                     return retry(&message, format!("store: {error}"));
                 }
             };
+            // Recipients suppressed since the message was queued are dropped (ADR-0108 §11).
+            let suppressed = match store
+                .suppressed_addresses(message.tenant_id, &message.recipients)
+                .await
+            {
+                Ok(found) => found,
+                Err(error) => return retry(&message, format!("store: {error}")),
+            };
+            let mut recipients = message.recipients.clone();
+            if !suppressed.is_empty() {
+                recipients.retain(|r| !suppressed.contains(r));
+                let events: Vec<_> = suppressed
+                    .iter()
+                    .map(|r| {
+                        crate::store::new_email_event(
+                            &message,
+                            "suppressed",
+                            Some(r.clone()),
+                            Some("on the suppression list".into()),
+                        )
+                    })
+                    .collect();
+                if let Err(error) = store.record_email_events(&events).await {
+                    return retry(&message, format!("store: {error}"));
+                }
+                if recipients.is_empty() {
+                    return failed("every recipient is on the suppression list".into());
+                }
+                if let Err(error) = store.set_email_recipients(message.id, &recipients).await {
+                    return retry(&message, format!("store: {error}"));
+                }
+            }
             let content = vault.open(&format!("email-message:{}", message.id), &sealed);
             let key = vault.open(&format!("email-dkim:{}", domain.id), &domain.sealed_key);
             let (Ok(content), Ok(key)) = (content, key) else {
@@ -394,13 +546,12 @@ impl Email {
                 Err(error) => return failed(format!("DKIM signing failed: {error}")),
             };
             let bounce = format!(
-                "bounce-{}@{return_path}.{}",
+                "{}{}@{return_path}.{}",
+                events::BOUNCE_PREFIX,
                 message.id.simple(),
                 domain.domain
             );
-            match transport
-                .send_raw(&bounce, &message.recipients, &signed)
-                .await
+            match transport.send_raw(&bounce, &recipients, &signed).await
             {
                 Ok(()) => {
                     tracing::info!(message = %message.id, "email sent to the relay");
@@ -437,6 +588,7 @@ pub async fn run(email: Arc<Email>, mut stop: watch::Receiver<bool>) {
     let mut purged = Instant::now().checked_sub(Duration::from_secs(3600));
     loop {
         while email.deliver_due().await > 0 {}
+        while email.deliver_webhooks().await > 0 {}
         if purged.is_none_or(|at| at.elapsed() >= Duration::from_secs(3600)) {
             match email
                 .store
@@ -479,7 +631,24 @@ pub struct Outgoing {
     /// Extra headers: `X-…`, `List-Unsubscribe`, `List-Unsubscribe-Post`, `In-Reply-To`,
     /// `References`.
     pub headers: Vec<(String, String)>,
+    /// Files, attached or inline (ADR-0108 §9).
+    pub attachments: Vec<OutgoingAttachment>,
 }
+
+/// A file of a message.
+#[derive(Debug, Clone)]
+pub struct OutgoingAttachment {
+    pub filename: String,
+    pub content: Vec<u8>,
+    /// `type/subtype` (default `application/octet-stream`).
+    pub content_type: String,
+    /// Shown in the body (`inline`, with `content_id`) instead of attached.
+    pub inline: bool,
+    pub content_id: Option<String>,
+}
+
+/// Attachments per message.
+pub const MAX_ATTACHMENTS: usize = 20;
 
 /// Whether an application may set a header of this name.
 #[must_use]
@@ -490,6 +659,11 @@ pub fn allowed_header(name: &str) -> bool {
             lower.as_str(),
             "list-unsubscribe" | "list-unsubscribe-post" | "in-reply-to" | "references"
         )
+}
+
+enum Body {
+    Multi(MultiPart),
+    Single(SinglePart),
 }
 
 /// The MIME message (CRLF line ends, without `Bcc`), as it will be signed.
@@ -526,14 +700,35 @@ pub fn compose(message: &Outgoing, id: Uuid) -> Result<Vec<u8>, String> {
             .map_err(|_| format!("header name {name} is invalid"))?;
         builder = builder.raw_header(HeaderValue::new(name, value.clone()));
     }
-    let built = match (&message.text, &message.html) {
-        (Some(text), Some(html)) => builder.multipart(MultiPart::alternative_plain_html(
+    let body = match (&message.text, &message.html) {
+        (Some(text), Some(html)) => Body::Multi(MultiPart::alternative_plain_html(
             text.clone(),
             html.clone(),
         )),
-        (Some(text), None) => builder.singlepart(SinglePart::plain(text.clone())),
-        (None, Some(html)) => builder.singlepart(SinglePart::html(html.clone())),
+        (Some(text), None) => Body::Single(SinglePart::plain(text.clone())),
+        (None, Some(html)) => Body::Single(SinglePart::html(html.clone())),
         (None, None) => return Err("a message needs text or html".into()),
+    };
+    let built = if message.attachments.is_empty() {
+        match body {
+            Body::Multi(part) => builder.multipart(part),
+            Body::Single(part) => builder.singlepart(part),
+        }
+    } else {
+        let mut mixed = match body {
+            Body::Multi(part) => MultiPart::mixed().multipart(part),
+            Body::Single(part) => MultiPart::mixed().singlepart(part),
+        };
+        for a in &message.attachments {
+            let content_type = ContentType::parse(&a.content_type)
+                .map_err(|_| format!("attachment {}: invalid content_type", a.filename))?;
+            let attachment = match (&a.content_id, a.inline) {
+                (Some(id), true) => Attachment::new_inline_with_name(id.clone(), a.filename.clone()),
+                _ => Attachment::new(a.filename.clone()),
+            };
+            mixed = mixed.singlepart(attachment.body(a.content.clone(), content_type));
+        }
+        builder.multipart(mixed)
     }
     .map_err(|e| e.to_string())?;
     Ok(built.formatted())
@@ -615,6 +810,7 @@ mod tests {
             text: Some("Thanks".into()),
             html: Some("<p>Thanks</p>".into()),
             headers: vec![("X-Order".into(), "42".into())],
+            attachments: Vec::new(),
         };
         let id = Uuid::now_v7();
         let text = String::from_utf8(compose(&message, id).unwrap()).unwrap();

@@ -2113,3 +2113,76 @@ fn binding_names_and_the_wrangler_preset() {
     let bad = text.replace("kind: isolate", "kind: api");
     assert!(parse(&bad).is_err());
 }
+
+/// ADR-0108 §8: email bindings, shaped like Cloudflare's `send_email`.
+#[test]
+fn email_bindings() {
+    let with = |resources: &str| {
+        format!(
+            "version: 1\nname: shop\ncomponents:\n  api:\n    kind: api\n    image: api\n    port: 8080\nresources:\n{resources}"
+        )
+    };
+    let manifest = parse(&with(
+        "  mail: { kind: email }\n  alerts:\n    kind: email\n    allowed_sender_addresses: [Noreply@Example.com, shop.example]\n    destination_address: ops@example.com\n  team:\n    kind: email\n    allowed_destination_addresses: [a@example.com, b@example.com, a@example.com]\n",
+    ))
+    .unwrap_or_else(|e| panic!("{e:?}"));
+    let mail = &manifest.resources["mail"];
+    assert_eq!(mail.kind, ResourceKind::Email);
+    assert!(mail.is_binding());
+    assert!(mail.variables().is_empty() && mail.secrets().is_empty());
+    let open = mail.email.clone().unwrap_or_default();
+    assert!(open.sender_allowed("x@any.example") && open.destination_allowed("y@other.example"));
+
+    let alerts = manifest.resources["alerts"].email.clone().unwrap();
+    assert_eq!(
+        alerts.allowed_sender_addresses,
+        vec!["noreply@example.com", "shop.example"]
+    );
+    assert_eq!(alerts.destination_address.as_deref(), Some("ops@example.com"));
+    assert!(alerts.sender_allowed("NOREPLY@example.com"));
+    assert!(alerts.sender_allowed("any@shop.example"));
+    assert!(!alerts.sender_allowed("sales@example.com"));
+    assert!(alerts.destination_allowed("Ops@Example.com"));
+    assert!(!alerts.destination_allowed("dev@example.com"));
+    let team = manifest.resources["team"].email.clone().unwrap();
+    assert_eq!(team.allowed_destination_addresses, vec!["a@example.com", "b@example.com"]);
+    assert!(!team.destination_allowed("c@example.com"));
+
+    for (resources, expected) in [
+        (
+            "  mail: { kind: email, destination_address: a@example.com, allowed_destination_addresses: [b@example.com] }\n",
+            "not both",
+        ),
+        (
+            "  mail: { kind: email, destination_address: not-an-address }\n",
+            "resources.mail.destination_address",
+        ),
+        (
+            "  mail: { kind: email, allowed_destination_addresses: [example.com] }\n",
+            "is not an address",
+        ),
+        (
+            "  mail: { kind: email, allowed_sender_addresses: [\"a b@example.com\"] }\n",
+            "neither an address",
+        ),
+        (
+            "  mail: { kind: email, allowed_sender_addresses: [] }\n",
+            "list 1–100 entries",
+        ),
+        (
+            "  mail: { kind: kv, allowed_sender_addresses: [a@example.com] }\n",
+            "only email bindings",
+        ),
+        (
+            "  mail: { kind: email, provider: external }\n",
+            "always opngw's",
+        ),
+        ("  mail: { kind: email, branch: copy }\n", "resources.mail.branch"),
+    ] {
+        let found = problems(&with(resources));
+        assert!(
+            found.iter().any(|p| p.contains(expected)),
+            "{resources}: {found:?}"
+        );
+    }
+}

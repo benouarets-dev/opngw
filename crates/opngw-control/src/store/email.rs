@@ -35,6 +35,12 @@ pub struct EmailDomain {
     pub checked_at: Option<OffsetDateTime>,
     pub verified_at: Option<OffsetDateTime>,
     pub created_at: OffsetDateTime,
+    /// `manual` or `automatic` (ADR-0108 §13).
+    pub dns_mode: String,
+    /// The DNS provider automatic DNS uses.
+    pub dns_provider_id: Option<Uuid>,
+    /// The records automatic DNS created and tracks (`email::autodns::Tracked`, JSON).
+    pub dns_records: Option<serde_json::Value>,
 }
 
 impl std::fmt::Debug for EmailDomain {
@@ -61,6 +67,8 @@ pub struct EmailKey {
     pub application_id: Option<Uuid>,
     pub created_at: OffsetDateTime,
     pub last_used_at: Option<OffsetDateTime>,
+    /// The username of SMTP submission (`opngw-smtp-…`), for keys created for it.
+    pub smtp_username: Option<String>,
 }
 
 /// Where a message is.
@@ -121,6 +129,28 @@ pub struct EmailMessage {
     pub created_at: OffsetDateTime,
     pub updated_at: OffsetDateTime,
     pub sent_at: Option<OffsetDateTime>,
+    /// `api`, `key`, `binding` or `smtp`.
+    pub source: String,
+    /// The application of a binding or SMTP send (or of the key).
+    pub application_id: Option<Uuid>,
+    /// The environment and binding name of a binding send.
+    pub environment: Option<String>,
+    pub binding: Option<String>,
+}
+
+/// Which messages a listing shows.
+#[derive(Debug, Clone, Default)]
+pub struct MessageFilter {
+    /// Only one sending key's.
+    pub key: Option<Uuid>,
+    /// Only one binding's: application, environment, binding name.
+    pub binding: Option<(Uuid, String, String)>,
+    /// `queued`, `deferred`, `sent` or `failed`.
+    pub status: Option<String>,
+    /// Sending domain.
+    pub domain: Option<String>,
+    /// A recipient (exact address).
+    pub recipient: Option<String>,
 }
 
 /// A message taken for an attempt, with its sealed content.
@@ -161,7 +191,7 @@ pub enum Attempt {
 }
 
 #[async_trait]
-pub trait EmailStore: Send + Sync + std::fmt::Debug {
+pub trait EmailStore: super::email_service::EmailServiceStore + Send + Sync + std::fmt::Debug {
     /// A page of the tenant's sending domains by name, and how many there are.
     async fn email_domains(
         &self,
@@ -214,14 +244,18 @@ pub trait EmailStore: Send + Sync + std::fmt::Debug {
         window_start: OffsetDateTime,
         audit: AuditEntry,
     ) -> StoreResult<Enqueued>;
-    /// A page of the tenant's messages, newest first; `key` limits it to one sending key's.
+    /// A page of the tenant's messages, newest first, as `filter` selects.
     async fn email_messages(
         &self,
         tenant: Uuid,
-        key: Option<Uuid>,
+        filter: &MessageFilter,
         offset: i64,
         limit: i64,
     ) -> StoreResult<(Vec<EmailMessage>, i64)>;
+    /// A message by id alone (bounce processing).
+    async fn email_message_by_id(&self, id: Uuid) -> StoreResult<Option<EmailMessage>>;
+    /// Drops recipients from a waiting message (suppressed since it was queued).
+    async fn set_email_recipients(&self, id: Uuid, recipients: &[String]) -> StoreResult<()>;
     async fn email_message(&self, tenant: Uuid, id: Uuid) -> StoreResult<Option<EmailMessage>>;
     /// Takes up to `limit` due messages for an attempt until `lease_until`.
     async fn claim_email_messages(
@@ -230,10 +264,10 @@ pub trait EmailStore: Send + Sync + std::fmt::Debug {
         lease_until: OffsetDateTime,
         limit: i64,
     ) -> StoreResult<Vec<ClaimedMessage>>;
-    /// Records an attempt; a final one removes the content.
+    /// Records an attempt and its delivery event; a final one removes the content.
     async fn finish_email_attempt(
         &self,
-        id: Uuid,
+        message: &EmailMessage,
         attempt: &Attempt,
         at: OffsetDateTime,
     ) -> StoreResult<()>;
@@ -256,6 +290,9 @@ struct DomainRow {
     checked_at: Option<String>,
     verified_at: Option<String>,
     created_at: String,
+    dns_mode: String,
+    dns_provider_id: Option<String>,
+    dns_records: Option<String>,
 }
 
 impl DomainRow {
@@ -286,6 +323,13 @@ impl DomainRow {
             checked_at: opt_ts(self.checked_at.as_deref())?,
             verified_at: opt_ts(self.verified_at.as_deref())?,
             created_at: ts(&self.created_at)?,
+            dns_mode: self.dns_mode,
+            dns_provider_id: opt_uuid(self.dns_provider_id.as_deref())?,
+            dns_records: self
+                .dns_records
+                .map(|text| serde_json::from_str(&text))
+                .transpose()
+                .map_err(|e| StoreError::Corrupt(e.to_string()))?,
         })
     }
 }
@@ -293,7 +337,8 @@ impl DomainRow {
 macro_rules! domain_columns {
     () => {
         "id, tenant_id, domain, zone, selector, public_key, sealed_key, status, \
-    last_check, survey, checked_at, verified_at, created_at"
+    last_check, survey, checked_at, verified_at, created_at, dns_mode, dns_provider_id, \
+    dns_records"
     };
 }
 
@@ -307,6 +352,7 @@ struct KeyRow {
     application_id: Option<String>,
     created_at: String,
     last_used_at: Option<String>,
+    smtp_username: Option<String>,
 }
 
 impl KeyRow {
@@ -321,13 +367,15 @@ impl KeyRow {
             application_id: opt_uuid(self.application_id.as_deref())?,
             created_at: ts(&self.created_at)?,
             last_used_at: opt_ts(self.last_used_at.as_deref())?,
+            smtp_username: self.smtp_username,
         })
     }
 }
 
 macro_rules! key_columns {
     () => {
-        "id, tenant_id, name, token_hash, allowed_from, application_id, created_at, last_used_at"
+        "id, tenant_id, name, token_hash, allowed_from, application_id, created_at, \
+    last_used_at, smtp_username"
     };
 }
 
@@ -349,6 +397,10 @@ struct MessageRow {
     created_at: String,
     updated_at: String,
     sent_at: Option<String>,
+    source: String,
+    application_id: Option<String>,
+    environment: Option<String>,
+    binding: Option<String>,
 }
 
 impl MessageRow {
@@ -371,6 +423,10 @@ impl MessageRow {
             created_at: ts(&self.created_at)?,
             updated_at: ts(&self.updated_at)?,
             sent_at: opt_ts(self.sent_at.as_deref())?,
+            source: self.source,
+            application_id: opt_uuid(self.application_id.as_deref())?,
+            environment: self.environment,
+            binding: self.binding,
         })
     }
 }
@@ -379,7 +435,7 @@ macro_rules! message_columns {
     () => {
         "id, tenant_id, key_id, idempotency_key, request_hash, \
     from_address, from_domain, recipients, size, status, attempts, last_error, next_attempt_at, \
-    created_at, updated_at, sent_at"
+    created_at, updated_at, sent_at, source, application_id, environment, binding"
     };
 }
 
@@ -577,7 +633,7 @@ impl EmailStore for SqliteStore {
         }
         sqlx::query(
             "INSERT INTO email_keys (id, tenant_id, name, token_hash, allowed_from, \
-             application_id, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+             application_id, created_at, smtp_username) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(key.id.to_string())
         .bind(key.tenant_id.to_string())
@@ -586,6 +642,7 @@ impl EmailStore for SqliteStore {
         .bind(json(&key.allowed_from)?)
         .bind(key.application_id.map(|a| a.to_string()))
         .bind(clock::format(key.created_at))
+        .bind(&key.smtp_username)
         .execute(&mut *tx)
         .await
         .map_err(map_conflict)?;
@@ -658,7 +715,7 @@ impl EmailStore for SqliteStore {
             "INSERT INTO email_messages (",
             message_columns!(),
             ", sealed_content) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
         ))
         .bind(message.id.to_string())
         .bind(&tenant)
@@ -676,10 +733,19 @@ impl EmailStore for SqliteStore {
         .bind(clock::format(message.created_at))
         .bind(clock::format(message.updated_at))
         .bind(message.sent_at.map(clock::format))
+        .bind(&message.source)
+        .bind(message.application_id.map(|a| a.to_string()))
+        .bind(&message.environment)
+        .bind(&message.binding)
         .bind(sealed_content)
         .execute(&mut *tx)
         .await
         .map_err(map_conflict)?;
+        super::email_service::insert_event(
+            &mut tx,
+            &super::email_service::new_event(message, "queued", None, None),
+        )
+        .await?;
         append_audit(&mut tx, audit).await?;
         tx.commit().await?;
         Ok(Enqueued::New)
@@ -688,38 +754,78 @@ impl EmailStore for SqliteStore {
     async fn email_messages(
         &self,
         tenant: Uuid,
-        key: Option<Uuid>,
+        filter: &MessageFilter,
         offset: i64,
         limit: i64,
     ) -> StoreResult<(Vec<EmailMessage>, i64)> {
-        let key = key.map(|k| k.to_string());
-        let rows: Vec<MessageRow> = sqlx::query_as(concat!(
-            "SELECT ",
-            message_columns!(),
-            " FROM email_messages \
-             WHERE tenant_id = ? AND (? IS NULL OR key_id = ?) \
-             ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?"
-        ))
-        .bind(tenant.to_string())
-        .bind(&key)
-        .bind(&key)
-        .bind(limit)
-        .bind(offset)
-        .fetch_all(&self.pool)
-        .await?;
-        let total: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM email_messages WHERE tenant_id = ? AND (? IS NULL OR key_id = ?)",
-        )
-        .bind(tenant.to_string())
-        .bind(&key)
-        .bind(&key)
-        .fetch_one(&self.pool)
-        .await?;
+        const WHERE: &str = " FROM email_messages WHERE tenant_id = ?1 \
+             AND (?2 IS NULL OR key_id = ?2) \
+             AND (?3 IS NULL OR (application_id = ?3 AND environment = ?4 AND binding = ?5)) \
+             AND (?6 IS NULL OR status = ?6) AND (?7 IS NULL OR from_domain = ?7) \
+             AND (?8 IS NULL OR EXISTS (SELECT 1 FROM json_each(email_messages.recipients) \
+                  WHERE json_each.value = ?8))";
+        let key = filter.key.map(|k| k.to_string());
+        let (application, environment, binding) = filter
+            .binding
+            .clone()
+            .map_or((None, None, None), |(a, e, b)| {
+                (Some(a.to_string()), Some(e), Some(b))
+            });
+        let list_sql = format!(
+            "SELECT {}{WHERE} ORDER BY created_at DESC, id DESC LIMIT ?9 OFFSET ?10",
+            message_columns!()
+        );
+        let rows: Vec<MessageRow> = sqlx::query_as(sqlx::AssertSqlSafe(list_sql))
+            .bind(tenant.to_string())
+            .bind(&key)
+            .bind(&application)
+            .bind(&environment)
+            .bind(&binding)
+            .bind(&filter.status)
+            .bind(&filter.domain)
+            .bind(&filter.recipient)
+            .bind(limit)
+            .bind(offset)
+            .fetch_all(&self.pool)
+            .await?;
+        let count_sql = format!("SELECT COUNT(*){WHERE}");
+        let total: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(count_sql))
+            .bind(tenant.to_string())
+            .bind(&key)
+            .bind(&application)
+            .bind(&environment)
+            .bind(&binding)
+            .bind(&filter.status)
+            .bind(&filter.domain)
+            .bind(&filter.recipient)
+            .fetch_one(&self.pool)
+            .await?;
         let list = rows
             .into_iter()
             .map(MessageRow::into_message)
             .collect::<StoreResult<_>>()?;
         Ok((list, total))
+    }
+
+    async fn email_message_by_id(&self, id: Uuid) -> StoreResult<Option<EmailMessage>> {
+        let row: Option<MessageRow> = sqlx::query_as(concat!(
+            "SELECT ",
+            message_columns!(),
+            " FROM email_messages WHERE id = ?"
+        ))
+        .bind(id.to_string())
+        .fetch_optional(&self.pool)
+        .await?;
+        row.map(MessageRow::into_message).transpose()
+    }
+
+    async fn set_email_recipients(&self, id: Uuid, recipients: &[String]) -> StoreResult<()> {
+        sqlx::query("UPDATE email_messages SET recipients = ? WHERE id = ?")
+            .bind(json(&recipients)?)
+            .bind(id.to_string())
+            .execute(&self.pool)
+            .await?;
+        Ok(())
     }
 
     async fn email_message(&self, tenant: Uuid, id: Uuid) -> StoreResult<Option<EmailMessage>> {
@@ -784,10 +890,18 @@ impl EmailStore for SqliteStore {
 
     async fn finish_email_attempt(
         &self,
-        id: Uuid,
+        message: &EmailMessage,
         attempt: &Attempt,
         at: OffsetDateTime,
     ) -> StoreResult<()> {
+        let id = message.id;
+        let (kind, detail) = match attempt {
+            Attempt::Sent => ("sent", None),
+            Attempt::Deferred { error, .. } => ("deferred", Some(error.clone())),
+            Attempt::Failed { error } => ("failed", Some(error.clone())),
+        };
+        let mut event = super::email_service::new_event(message, kind, None, detail);
+        event.created_at = at;
         let at = clock::format(at);
         let query = match attempt {
             Attempt::Sent => sqlx::query(
@@ -815,18 +929,32 @@ impl EmailStore for SqliteStore {
             .bind(&at)
             .bind(id.to_string()),
         };
-        let result = query.execute(&self.pool).await?;
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let result = query.execute(&mut *tx).await?;
         if result.rows_affected() == 0 {
             return Err(StoreError::NotFound);
         }
+        super::email_service::insert_event(&mut tx, &event).await?;
+        tx.commit().await?;
         Ok(())
     }
 
     async fn purge_email_messages(&self, before: OffsetDateTime) -> StoreResult<u64> {
+        let before = clock::format(before);
         let result = sqlx::query(
             "DELETE FROM email_messages WHERE status IN ('sent', 'failed') AND updated_at < ?",
         )
-        .bind(clock::format(before))
+        .bind(&before)
+        .execute(&self.pool)
+        .await?;
+        sqlx::query("DELETE FROM email_events WHERE created_at < ?")
+            .bind(&before)
+            .execute(&self.pool)
+            .await?;
+        sqlx::query(
+            "DELETE FROM email_webhook_deliveries \
+             WHERE event_id NOT IN (SELECT id FROM email_events)",
+        )
         .execute(&self.pool)
         .await?;
         Ok(result.rows_affected())

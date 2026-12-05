@@ -300,7 +300,8 @@ fn email(
         Arc::clone(vault),
         Arc::new(crate::domains::SystemDns),
         Arc::new(relay),
-    );
+    )
+    .with_origin(config.public_origin.as_str());
     // Inbound mail through the edges (ADR-0111).
     if let Some(routing) = &settings.routing {
         email = email.with_routing(crate::email::routing::Routing::new(
@@ -378,6 +379,21 @@ fn spawn_jobs(
             Arc::clone(email),
             stop_rx.clone(),
         )));
+        // SMTP submission (ADR-0108 §10).
+        if let Some(submission) = email.config.submission.clone() {
+            let backend = Arc::new(crate::email::submission::ControlBackend(Arc::clone(state)));
+            let stop = stop_rx.clone();
+            jobs.push(tokio::spawn(async move {
+                match crate::email::submission::serve(submission, backend, stop).await {
+                    Ok(listeners) => {
+                        for listener in listeners {
+                            let _ = listener.await;
+                        }
+                    }
+                    Err(error) => tracing::error!(%error, "SMTP submission did not start"),
+                }
+            }));
+        }
     }
     if let Some(acme) = config.acme.clone() {
         jobs.push(tokio::spawn(crate::acme::run(
@@ -633,7 +649,8 @@ async fn spawn_bindings_api(
     Ok(Some(tokio::spawn(serve_http(
         listener,
         None,
-        api::workflow_bindings::router(Arc::clone(state)),
+        api::workflow_bindings::router(Arc::clone(state))
+            .merge(api::email_bindings::router(Arc::clone(state))),
         stop_rx.clone(),
     ))))
 }

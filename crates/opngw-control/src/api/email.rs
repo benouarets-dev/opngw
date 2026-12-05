@@ -29,8 +29,11 @@ use crate::clock;
 use crate::domain::{Permission, Surface};
 use crate::email::plan::{self, PlannedRecord};
 use crate::email::survey::{DmarcPolicy, ExistingRecord, Survey};
-use crate::email::{self, Email, Outgoing};
-use crate::store::{EmailDomain, EmailKey, EmailMessage, Enqueued, MessageStatus, StoreError};
+use crate::email::{self, Email, MAX_MESSAGE_BYTES, Outgoing};
+use super::AppState;
+use crate::store::{
+    EmailDomain, EmailKey, EmailMessage, Enqueued, MessageFilter, MessageStatus, StoreError,
+};
 
 /// Prefix of every sending key (lets secret scanners recognize them).
 pub(crate) const KEY_PREFIX: &str = "opngw_mail_";
@@ -90,9 +93,11 @@ pub struct EmailDomainView {
     pub selector: String,
     /// The return-path (envelope sender) subdomain.
     pub return_path: String,
-    /// How the records get into DNS. Only `manual` for now: copy them into the domain's DNS
-    /// provider, then verify.
-    pub dns_mode: &'static str,
+    /// How the records get into DNS: `manual` (copy them into the domain's DNS provider, then
+    /// verify) or `automatic` (opngw created them through `dns_provider_id`, ADR-0108 §13).
+    pub dns_mode: String,
+    /// The DNS provider automatic DNS uses.
+    pub dns_provider_id: Option<Uuid>,
     /// The records to create, with the result of the last check: only names opngw owns.
     pub records: Vec<PlannedRecord>,
     /// Mail records the zone already has (another provider's MX, SPF, DKIM, DMARC, Autodiscover,
@@ -172,7 +177,7 @@ fn survey_of(d: &EmailDomain) -> Option<Survey> {
         .and_then(|value| serde_json::from_value(value).ok())
 }
 
-fn domain_view(email: &Email, d: EmailDomain) -> EmailDomainView {
+pub(super) fn domain_view(email: &Email, d: EmailDomain) -> EmailDomainView {
     let settings = email.settings();
     let survey = survey_of(&d).unwrap_or_default();
     let mut records = plan::plan(
@@ -195,6 +200,8 @@ fn domain_view(email: &Email, d: EmailDomain) -> EmailDomainView {
             record.detail.clone_from(&found.detail);
         }
     }
+    let tracked = crate::email::autodns::tracked(d.dns_records.as_ref());
+    crate::email::autodns::mark_managed(&mut records, &tracked);
     EmailDomainView {
         subdomain: d
             .domain
@@ -205,7 +212,8 @@ fn domain_view(email: &Email, d: EmailDomain) -> EmailDomainView {
         dmarc: survey.dmarc,
         status: if d.verified { "verified" } else { "pending" },
         return_path: plan::return_path(&settings, &d.domain),
-        dns_mode: "manual",
+        dns_mode: d.dns_mode,
+        dns_provider_id: d.dns_provider_id,
         selector: d.selector,
         records,
         checked_at: d.checked_at.map(clock::format),
@@ -215,27 +223,38 @@ fn domain_view(email: &Email, d: EmailDomain) -> EmailDomainView {
     }
 }
 
-/// Adds the MX records of email routing (ADR-0111) to the plan of a domain that receives mail.
-async fn with_routing(
+/// Adds the MX records of email routing (ADR-0111) to the plan of a domain that receives mail;
+/// without routing for the domain, the return path's MX at the edges when the operator runs no
+/// bounce host, so bounces and complaints come back (ADR-0108 §12).
+pub(super) async fn with_routing(
     email: &Email,
-    id: Uuid,
+    domain: &EmailDomain,
     mut view: EmailDomainView,
 ) -> ApiResult<EmailDomainView> {
-    if let Some(routing) = &email.routing
-        && let Some(found) = routing
+    if let Some(routing) = &email.routing {
+        if let Some(found) = routing
             .store
-            .routing_domain_of(id)
+            .routing_domain_of(domain.id)
             .await?
             .filter(|r| r.enabled)
-    {
-        view.records.extend(super::email_routing::routing_records(
-            email,
-            routing,
-            &found.domain,
-            &view.domain,
-            Some(&found),
-        ));
+        {
+            view.records.extend(super::email_routing::routing_records(
+                email,
+                routing,
+                &found.domain,
+                &view.domain,
+                Some(&found),
+            ));
+        } else if email.config.bounce_mx.is_none() {
+            view.records.extend(
+                crate::email::routing::plan(&routing.config, email, &view.domain, &view.domain)
+                    .into_iter()
+                    .filter(|r| r.purpose == plan::Purpose::RoutingBounceMx),
+            );
+        }
     }
+    let tracked = crate::email::autodns::tracked(domain.dns_records.as_ref());
+    crate::email::autodns::mark_managed(&mut view.records, &tracked);
     Ok(view)
 }
 
@@ -262,8 +281,7 @@ pub async fn domains(
         domains: {
             let mut views = Vec::with_capacity(list.len());
             for d in list {
-                let id = d.id;
-                views.push(with_routing(email, id, domain_view(email, d)).await?);
+                views.push(with_routing(email, &d, domain_view(email, d.clone())).await?);
             }
             views
         },
@@ -327,6 +345,9 @@ pub async fn add_domain(
         checked_at: None,
         verified_at: None,
         created_at: clock::now(),
+        dns_mode: "manual".into(),
+        dns_provider_id: None,
+        dns_records: None,
     };
     let entry = audit(
         &authed,
@@ -362,7 +383,7 @@ pub async fn domain(
     let email = service(&state)?;
     let found = find_domain(email, tenant, &domain).await?;
     Ok(Json(
-        with_routing(email, found.id, domain_view(email, found)).await?,
+        with_routing(email, &found, domain_view(email, found.clone())).await?,
     ))
 }
 
@@ -416,7 +437,7 @@ pub async fn verify_domain(
     found.survey = Some(survey);
     found.checked_at = Some(now);
     Ok(Json(
-        with_routing(email, found.id, domain_view(email, found)).await?,
+        with_routing(email, &found, domain_view(email, found.clone())).await?,
     ))
 }
 
@@ -434,6 +455,16 @@ pub async fn remove_domain(
     authed.require(Permission::ConfigWrite, scope)?;
     let email = service(&state)?;
     let name = domain_name(&domain)?;
+    if let Some(found) = email.store.email_domain(tenant, &name).await?
+        && !crate::email::autodns::tracked(found.dns_records.as_ref()).is_empty()
+    {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "dns_records_tracked",
+            "automatic DNS created records for this domain; roll them back first \
+             (POST …/dns/rollback)",
+        ));
+    }
     let entry = audit(
         &authed,
         org,
@@ -460,6 +491,8 @@ pub struct EmailKeyView {
     pub allowed_from: Vec<String>,
     /// The application it belongs to, if any.
     pub application_id: Option<Uuid>,
+    /// The SMTP submission username of a key created with `smtp` (the key is the password).
+    pub smtp_username: Option<String>,
     pub created_at: String,
     pub last_used_at: Option<String>,
 }
@@ -482,6 +515,10 @@ pub struct EmailKeyInput {
     /// Ties the key to an application of the tenant (shown in the console and the audit log).
     #[serde(default)]
     pub application_id: Option<Uuid>,
+    /// Also an SMTP submission credential (needs `application_id`): the key gets a username
+    /// (ADR-0108 §10).
+    #[serde(default)]
+    pub smtp: bool,
 }
 
 /// A created sending key with its secret (shown only now).
@@ -507,6 +544,7 @@ fn key_view(k: EmailKey) -> EmailKeyView {
         name: k.name,
         allowed_from: k.allowed_from,
         application_id: k.application_id,
+        smtp_username: k.smtp_username,
         created_at: clock::format(k.created_at),
         last_used_at: k.last_used_at.map(clock::format),
     }
@@ -578,6 +616,15 @@ pub async fn create_key(
             allowed.push(entry);
         }
     }
+    if input.smtp && input.application_id.is_none() {
+        return Err(ApiError::bad_request(
+            "an SMTP credential belongs to an application: set application_id",
+        ));
+    }
+    let smtp_username = input.smtp.then(|| {
+        let id = Uuid::new_v4().simple().to_string();
+        format!("opngw-smtp-{}", &id[..10])
+    });
     let token = Token::generate();
     let secret = format!("{KEY_PREFIX}{}", token.secret);
     let key = EmailKey {
@@ -589,6 +636,7 @@ pub async fn create_key(
         application_id: input.application_id,
         created_at: clock::now(),
         last_used_at: None,
+        smtp_username,
     };
     let entry = audit(
         &authed,
@@ -601,6 +649,7 @@ pub async fn create_key(
         "name": key.name,
         "allowed_from": key.allowed_from,
         "application_id": key.application_id,
+        "smtp_username": key.smtp_username,
     }));
     email.store.create_email_key(&key, entry).await?;
     Ok((
@@ -682,7 +731,7 @@ impl FromRequestParts<AppStateRef> for Caller {
 
 impl Caller {
     /// The organization of the tenant, if the caller reaches it with `permission`.
-    async fn reach(
+    pub(super) async fn reach(
         &self,
         state: &AppStateRef,
         tenant: Uuid,
@@ -712,7 +761,7 @@ impl Caller {
         }
     }
 
-    fn key(&self) -> Option<&EmailKey> {
+    pub(super) fn key(&self) -> Option<&EmailKey> {
         match self {
             Self::Key(key) => Some(key),
             Self::Member(_) => None,
@@ -720,15 +769,58 @@ impl Caller {
     }
 }
 
-/// A message to send.
+/// One address or a list.
+#[derive(Debug, Clone, Deserialize, ToSchema)]
+#[serde(untagged)]
+pub enum Recipients {
+    One(String),
+    Many(Vec<String>),
+}
+
+impl Default for Recipients {
+    fn default() -> Self {
+        Self::Many(Vec::new())
+    }
+}
+
+impl Recipients {
+    fn list(&self) -> Vec<String> {
+        match self {
+            Self::One(one) => vec![one.clone()],
+            Self::Many(many) => many.clone(),
+        }
+    }
+}
+
+/// A file of a message (ADR-0108 §9).
+#[derive(Debug, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AttachmentInput {
+    /// 1–255 characters.
+    pub filename: String,
+    /// Base64.
+    pub content: String,
+    /// `type/subtype`; default `application/octet-stream`.
+    #[serde(default)]
+    pub content_type: Option<String>,
+    /// `attachment` (default) or `inline` (with `content_id`, referenced as `cid:` in HTML).
+    #[serde(default)]
+    pub disposition: Option<String>,
+    #[serde(default)]
+    pub content_id: Option<String>,
+}
+
+/// A message to send: structured, or raw (`from`, `to`, `raw` only).
 #[derive(Debug, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SendInput {
     /// `noreply@example.com` or `Shop <noreply@example.com>`, on a verified sending domain of the
-    /// tenant (and allowed for the sending key).
+    /// tenant (and allowed for the sending key or binding). For a raw message: the envelope
+    /// sender, equal to the address of its `From` header.
     pub from: String,
-    /// Recipients; To, Cc and Bcc together at most `max_recipients` (default 50).
-    pub to: Vec<String>,
+    /// Recipients (one address or a list); To, Cc and Bcc together at most `max_recipients`.
+    #[schema(value_type = Vec<String>)]
+    pub to: Recipients,
     /// Copies, in the headers.
     #[serde(default)]
     pub cc: Vec<String>,
@@ -738,8 +830,9 @@ pub struct SendInput {
     /// Where replies go.
     #[serde(default)]
     pub reply_to: Option<String>,
-    /// 1–998 characters.
-    pub subject: String,
+    /// 1–998 characters (structured messages).
+    #[serde(default)]
+    pub subject: Option<String>,
     /// Plain text; `text`, `html` or both.
     #[serde(default)]
     pub text: Option<String>,
@@ -750,6 +843,15 @@ pub struct SendInput {
     /// `In-Reply-To`, `References`.
     #[serde(default)]
     pub headers: BTreeMap<String, String>,
+    /// Files, at most 20.
+    #[serde(default)]
+    pub attachments: Vec<AttachmentInput>,
+    /// Adds a one-click unsubscribe link (RFC 8058) for the message's only recipient.
+    #[serde(default)]
+    pub unsubscribe: bool,
+    /// A whole MIME message, base64; with it only `from` and `to`.
+    #[serde(default)]
+    pub raw: Option<String>,
 }
 
 /// A message and its delivery status (never its content).
@@ -767,8 +869,15 @@ pub struct EmailMessageView {
     pub attempts: i64,
     pub last_error: Option<String>,
     pub idempotency_key: Option<String>,
-    /// The sending key it came with; `null` for members.
+    /// The sending key it came with; `null` for members and bindings.
     pub key_id: Option<Uuid>,
+    /// `api` (a member), `key`, `binding` or `smtp`.
+    pub source: String,
+    /// The application of a binding or SMTP send.
+    pub application_id: Option<Uuid>,
+    /// The environment and binding of a binding send.
+    pub environment: Option<String>,
+    pub binding: Option<String>,
     pub created_at: String,
     pub updated_at: String,
     /// When the next attempt is due (`queued` and `deferred` only).
@@ -783,7 +892,7 @@ pub struct EmailMessagePage {
     pub total: i64,
 }
 
-fn message_view(m: EmailMessage) -> EmailMessageView {
+pub(crate) fn message_view(m: EmailMessage) -> EmailMessageView {
     let waiting = matches!(m.status, MessageStatus::Queued | MessageStatus::Deferred);
     EmailMessageView {
         id: m.id,
@@ -795,6 +904,10 @@ fn message_view(m: EmailMessage) -> EmailMessageView {
         last_error: m.last_error,
         idempotency_key: m.idempotency_key,
         key_id: m.key_id,
+        source: m.source,
+        application_id: m.application_id,
+        environment: m.environment,
+        binding: m.binding,
         created_at: clock::format(m.created_at),
         updated_at: clock::format(m.updated_at),
         next_attempt_at: waiting.then(|| clock::format(m.next_attempt_at)),
@@ -813,7 +926,7 @@ fn mailboxes(field: &str, list: &[String]) -> ApiResult<Vec<Mailbox>> {
 }
 
 /// Whether `allowed` (domains or addresses) covers the address `from` at `domain`.
-fn permitted(allowed: &[String], from: &str, domain: &str) -> bool {
+pub(crate) fn permitted(allowed: &[String], from: &str, domain: &str) -> bool {
     allowed.iter().any(|entry| {
         if entry.contains('@') {
             entry.eq_ignore_ascii_case(from)
@@ -823,7 +936,7 @@ fn permitted(allowed: &[String], from: &str, domain: &str) -> bool {
     })
 }
 
-fn idempotency_key(headers: &HeaderMap) -> ApiResult<Option<String>> {
+pub(crate) fn idempotency_key(headers: &HeaderMap) -> ApiResult<Option<String>> {
     let Some(value) = headers.get("idempotency-key") else {
         return Ok(None);
     };
@@ -838,46 +951,212 @@ fn idempotency_key(headers: &HeaderMap) -> ApiResult<Option<String>> {
     Ok(Some(key.to_owned()))
 }
 
-/// A message that passed the checks of the send endpoint.
-struct Checked {
-    outgoing: Outgoing,
+/// Who sends a message (ADR-0108 §3, §8, §10).
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Origin<'a> {
+    /// A member (session or management token).
+    Member(&'a Authed),
+    /// A sending key through the HTTPS API.
+    Key(&'a EmailKey),
+    /// A sending key through SMTP submission.
+    Smtp(&'a EmailKey),
+    /// An application's email binding through the bindings proxy.
+    Binding {
+        application: Uuid,
+        environment: &'a str,
+        binding: &'a str,
+        policy: &'a opngw_core::manifest::EmailPolicy,
+    },
+}
+
+impl Origin<'_> {
+    fn key(&self) -> Option<&EmailKey> {
+        match self {
+            Self::Key(key) | Self::Smtp(key) => Some(key),
+            _ => None,
+        }
+    }
+
+    fn source(&self) -> &'static str {
+        match self {
+            Self::Member(_) => "api",
+            Self::Key(_) => "key",
+            Self::Smtp(_) => "smtp",
+            Self::Binding { .. } => "binding",
+        }
+    }
+}
+
+/// Why a message was not taken: the API error, and for 429 when to try again.
+#[derive(Debug)]
+pub(crate) struct Refused {
+    pub error: ApiError,
+    pub retry_after: Option<u64>,
+}
+
+impl From<ApiError> for Refused {
+    fn from(error: ApiError) -> Self {
+        Self {
+            error,
+            retry_after: None,
+        }
+    }
+}
+
+impl From<StoreError> for Refused {
+    fn from(error: StoreError) -> Self {
+        Self::from(ApiError::from(error))
+    }
+}
+
+impl IntoResponse for Refused {
+    fn into_response(self) -> Response {
+        let mut response = self.error.into_response();
+        if let Some(after) = self.retry_after
+            && let Ok(value) = HeaderValue::from_str(&after.to_string())
+        {
+            response.headers_mut().insert(header::RETRY_AFTER, value);
+        }
+        response
+    }
+}
+
+fn too_many(code: &'static str, message: &str, retry_after: u64) -> Refused {
+    Refused {
+        error: ApiError::new(StatusCode::TOO_MANY_REQUESTS, code, message.to_owned()),
+        retry_after: Some(retry_after),
+    }
+}
+
+/// What to send: the send API's body, or a raw message from SMTP.
+pub(crate) enum Content {
+    Input(Box<SendInput>),
+    Raw {
+        from: String,
+        to: Vec<String>,
+        raw: Vec<u8>,
+    },
+}
+
+/// A message ready to queue.
+struct Prepared {
     from_address: String,
     from_domain: String,
     /// Envelope recipients, lowercase, without duplicates.
     recipients: Vec<String>,
+    content: Vec<u8>,
 }
 
-/// Checks From (verified domain, permitted for the key), the recipients and the subject.
-async fn check_message(
-    email: &Email,
-    caller: &Caller,
-    tenant: Uuid,
-    input: SendInput,
-) -> ApiResult<Checked> {
-    let from = mailbox("from", &input.from)?;
-    let from_address = from.email.to_string().to_ascii_lowercase();
-    let from_domain = from.email.domain().to_ascii_lowercase();
-    if let Some(key) = caller.key()
-        && !permitted(&key.allowed_from, &from_address, &from_domain)
-    {
-        return Err(ApiError::new(
-            StatusCode::FORBIDDEN,
-            "from_not_allowed",
-            format!("this sending key may not send from {from_address}"),
-        ));
-    }
-    match email.store.email_domain(tenant, &from_domain).await? {
-        Some(domain) if domain.verified => {}
-        _ => {
-            return Err(ApiError::new(
-                StatusCode::UNPROCESSABLE_ENTITY,
-                "domain_not_verified",
-                format!("{from_domain} is not a verified sending domain of this tenant"),
-            ));
+fn invalid(message: impl Into<String>) -> ApiError {
+    ApiError::bad_request(message)
+}
+
+/// The envelope recipients of `lists`, lowercase, without duplicates.
+fn envelope(lists: &[&[Mailbox]]) -> Vec<String> {
+    let mut recipients: Vec<String> = Vec::new();
+    for mailbox in lists.iter().flat_map(|l| l.iter()) {
+        let address = mailbox.email.to_string().to_ascii_lowercase();
+        if !recipients.contains(&address) {
+            recipients.push(address);
         }
     }
-    let outgoing = Outgoing {
-        to: mailboxes("to", &input.to)?,
+    recipients
+}
+
+/// The structured message composed, or the raw one checked (ADR-0108 §4, §9).
+async fn prepare(email: &Email, tenant: Uuid, id: Uuid, content: Content) -> ApiResult<Prepared> {
+    use base64::Engine;
+    let b64 = base64::engine::general_purpose::STANDARD;
+    let (from, to, raw) = match content {
+        Content::Raw { from, to, raw } => (from, to, Some(raw)),
+        Content::Input(input) if input.raw.is_some() => {
+            if !input.cc.is_empty()
+                || !input.bcc.is_empty()
+                || input.reply_to.is_some()
+                || input.subject.is_some()
+                || input.text.is_some()
+                || input.html.is_some()
+                || !input.headers.is_empty()
+                || !input.attachments.is_empty()
+                || input.unsubscribe
+            {
+                return Err(invalid(
+                    "a raw message has only from, to and raw; everything else is in it",
+                ));
+            }
+            let raw = b64
+                .decode(input.raw.as_deref().unwrap_or_default().trim())
+                .map_err(|_| invalid("raw is not base64"))?;
+            let input = *input;
+            (input.from, input.to.list(), Some(raw))
+        }
+        Content::Input(input) => return structured(email, tenant, id, *input).await,
+    };
+    let raw = raw.unwrap_or_default();
+    if raw.len() > MAX_MESSAGE_BYTES {
+        return Err(too_large(raw.len(), email.config.max_message_bytes));
+    }
+    let from = mailbox("from", &from)?;
+    let from_address = from.email.to_string().to_ascii_lowercase();
+    let to = mailboxes("to", &to)?;
+    if to.is_empty() {
+        return Err(invalid("to needs at least one recipient"));
+    }
+    let content = crate::email::raw::prepare(&raw, &from_address, id).map_err(invalid)?;
+    Ok(Prepared {
+        from_domain: from.email.domain().to_ascii_lowercase(),
+        from_address,
+        recipients: envelope(&[&to]),
+        content,
+    })
+}
+
+#[allow(clippy::too_many_lines)] // the checks of every field
+async fn structured(email: &Email, tenant: Uuid, id: Uuid, input: SendInput) -> ApiResult<Prepared> {
+    use base64::Engine;
+    let b64 = base64::engine::general_purpose::STANDARD;
+    let from = mailbox("from", &input.from)?;
+    let subject = input.subject.unwrap_or_default();
+    if subject.trim().is_empty() || subject.chars().count() > 998 {
+        return Err(invalid("subject must have 1–998 characters"));
+    }
+    if input.attachments.len() > crate::email::MAX_ATTACHMENTS {
+        return Err(invalid(format!(
+            "at most {} attachments",
+            crate::email::MAX_ATTACHMENTS
+        )));
+    }
+    let mut attachments = Vec::with_capacity(input.attachments.len());
+    for a in input.attachments {
+        let filename = a.filename.trim().to_owned();
+        if filename.is_empty() || filename.chars().count() > 255 || filename.contains(['\r', '\n']) {
+            return Err(invalid("an attachment's filename has 1–255 characters"));
+        }
+        let inline = match a.disposition.as_deref() {
+            None | Some("attachment") => false,
+            Some("inline") => true,
+            Some(other) => return Err(invalid(format!("disposition {other:?}: attachment or inline"))),
+        };
+        if inline && a.content_id.as_deref().is_none_or(str::is_empty) {
+            return Err(invalid("an inline attachment needs content_id"));
+        }
+        if a.content_id.as_deref().is_some_and(|c| c.len() > 255 || c.contains(['\r', '\n', '<', '>'])) {
+            return Err(invalid("content_id is at most 255 characters without <, > or line breaks"));
+        }
+        attachments.push(crate::email::OutgoingAttachment {
+            content: b64
+                .decode(a.content.trim())
+                .map_err(|_| invalid(format!("attachment {filename}: content is not base64")))?,
+            filename,
+            content_type: a
+                .content_type
+                .unwrap_or_else(|| "application/octet-stream".into()),
+            inline,
+            content_id: a.content_id,
+        });
+    }
+    let mut outgoing = Outgoing {
+        to: mailboxes("to", &input.to.list())?,
         cc: mailboxes("cc", &input.cc)?,
         bcc: mailboxes("bcc", &input.bcc)?,
         reply_to: input
@@ -885,102 +1164,196 @@ async fn check_message(
             .as_deref()
             .map(|r| mailbox("reply_to", r))
             .transpose()?,
-        subject: input.subject.clone(),
+        subject,
         text: input.text,
         html: input.html,
         headers: input.headers.into_iter().collect(),
+        attachments,
         from,
     };
     if outgoing.to.is_empty() {
-        return Err(ApiError::bad_request("to needs at least one recipient"));
+        return Err(invalid("to needs at least one recipient"));
     }
-    if input.subject.trim().is_empty() || input.subject.chars().count() > 998 {
-        return Err(ApiError::bad_request("subject must have 1–998 characters"));
-    }
-    let mut recipients: Vec<String> = Vec::new();
-    for mailbox in outgoing.to.iter().chain(&outgoing.cc).chain(&outgoing.bcc) {
-        let address = mailbox.email.to_string().to_ascii_lowercase();
-        if !recipients.contains(&address) {
-            recipients.push(address);
+    let recipients = envelope(&[&outgoing.to, &outgoing.cc, &outgoing.bcc]);
+    if input.unsubscribe {
+        if recipients.len() != 1 {
+            return Err(invalid("unsubscribe needs exactly one recipient"));
         }
+        if outgoing
+            .headers
+            .iter()
+            .any(|(n, _)| n.to_ascii_lowercase().starts_with("list-unsubscribe"))
+        {
+            return Err(invalid(
+                "unsubscribe adds List-Unsubscribe itself; leave out your own",
+            ));
+        }
+        let url = email
+            .unsubscribe_url(tenant, id, &recipients[0])
+            .await
+            .map_err(|e| ApiError::internal(&e))?;
+        outgoing
+            .headers
+            .push(("List-Unsubscribe".into(), format!("<{url}>")));
+        outgoing.headers.push((
+            "List-Unsubscribe-Post".into(),
+            "List-Unsubscribe=One-Click".into(),
+        ));
     }
-    if recipients.len() > email.config.max_recipients {
-        return Err(ApiError::bad_request(format!(
-            "at most {} recipients (to, cc and bcc together)",
-            email.config.max_recipients
-        )));
-    }
-    Ok(Checked {
-        outgoing,
-        from_address,
-        from_domain,
+    let content = email::compose(&outgoing, id).map_err(invalid)?;
+    Ok(Prepared {
+        from_address: outgoing.from.email.to_string().to_ascii_lowercase(),
+        from_domain: outgoing.from.email.domain().to_ascii_lowercase(),
         recipients,
+        content,
     })
 }
 
-/// Sends a message: checks From, recipients and limits, queues it and answers at once (202);
-/// the worker signs it with the domain's DKIM key and hands it to the relay. The delivery status
-/// is at `GET …/email/messages/{id}`. With an `Idempotency-Key` header, the same request within
-/// 24 hours returns the first message (200, `Idempotent-Replayed: true`) instead of sending again.
-#[utoipa::path(post, path = "/api/v1/tenants/{tenant}/email/messages", tag = "email",
-    request_body = SendInput,
-    params(("tenant" = Uuid, Path),
-        ("Idempotency-Key" = Option<String>, Header, description = "1–255 characters; replays return the first message")),
-    responses((status = 202, body = EmailMessageView, description = "queued"),
-        (status = 200, body = EmailMessageView, description = "replay of an idempotency key"),
-        (status = 403, description = "From is not allowed for the key, or the key's tenant differs"),
-        (status = 409, description = "the idempotency key was used for a different request"),
-        (status = 413, description = "the message is larger than max_message_bytes"),
-        (status = 422, description = "From is not on a verified sending domain"),
-        (status = 429, description = "rate limit or queue limit reached (Retry-After)")))]
-pub async fn send(
-    State(state): State<AppStateRef>,
-    caller: Caller,
-    Path(tenant): Path<Uuid>,
-    headers: HeaderMap,
-    body: Bytes,
-) -> ApiResult<Response> {
-    let org = caller
-        .reach(&state, tenant, Permission::ConfigWrite)
-        .await?;
-    let email = service(&state)?;
-    let input: SendInput = serde_json::from_slice(&body)
-        .map_err(|e| ApiError::bad_request(format!("invalid request body: {e}")))?;
-    let idempotency = idempotency_key(&headers)?;
-    let request_hash = digest(&SHA256, &body).as_ref().to_vec();
+fn too_large(size: usize, max: usize) -> ApiError {
+    ApiError::new(
+        StatusCode::PAYLOAD_TOO_LARGE,
+        "too_large",
+        format!("the message has {size} bytes; at most {max} are allowed"),
+    )
+}
 
-    let checked = check_message(email, &caller, tenant, input).await?;
+/// What the send core answers.
+pub(crate) struct Accepted {
+    /// `202` for a new message, `200` for a replay of an idempotency key.
+    pub replayed: bool,
+    pub message: EmailMessage,
+}
+
+/// The send core of the HTTPS API, the email binding and SMTP submission: checks From
+/// (verified domain, the key's or binding's senders), the recipients (limit, the binding's
+/// destinations, the suppression list) and the size, then queues the message within the rate
+/// limit, the queue limit and the idempotency window, audited without its content.
+#[allow(clippy::too_many_lines)] // one pass of checks in the order of the ADR
+pub(crate) async fn submit(
+    state: &AppState,
+    (tenant, org): (Uuid, Uuid),
+    origin: Origin<'_>,
+    content: Content,
+    (idempotency, request_hash): (Option<String>, Vec<u8>),
+) -> Result<Accepted, Refused> {
+    let email = state
+        .email
+        .as_deref()
+        .ok_or_else(|| ApiError::unavailable("email sending is not configured ([email])"))?;
     let id = Uuid::now_v7();
-    let content = email::compose(&checked.outgoing, id).map_err(ApiError::bad_request)?;
-    if content.len() > email.config.max_message_bytes {
+    let prepared = prepare(email, tenant, id, content).await?;
+    let from_not_allowed = || {
+        ApiError::new(
+            StatusCode::FORBIDDEN,
+            "from_not_allowed",
+            format!("this sender may not send from {}", prepared.from_address),
+        )
+    };
+    match origin {
+        Origin::Key(key) | Origin::Smtp(key)
+            if !permitted(&key.allowed_from, &prepared.from_address, &prepared.from_domain) =>
+        {
+            return Err(from_not_allowed().into());
+        }
+        Origin::Binding { policy, .. } if !policy.sender_allowed(&prepared.from_address) => {
+            return Err(from_not_allowed().into());
+        }
+        _ => {}
+    }
+    match email.store.email_domain(tenant, &prepared.from_domain).await? {
+        Some(domain) if domain.verified => {}
+        _ => {
+            return Err(ApiError::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "domain_not_verified",
+                format!(
+                    "{} is not a verified sending domain of this tenant",
+                    prepared.from_domain
+                ),
+            )
+            .into());
+        }
+    }
+    if prepared.recipients.len() > email.config.max_recipients {
+        return Err(invalid(format!(
+            "at most {} recipients (to, cc and bcc together)",
+            email.config.max_recipients
+        ))
+        .into());
+    }
+    if let Origin::Binding { policy, .. } = origin
+        && let Some(outside) = prepared
+            .recipients
+            .iter()
+            .find(|r| !policy.destination_allowed(r))
+    {
         return Err(ApiError::new(
-            StatusCode::PAYLOAD_TOO_LARGE,
-            "too_large",
+            StatusCode::FORBIDDEN,
+            "destination_not_allowed",
+            format!("this binding may not send to {outside}"),
+        )
+        .into());
+    }
+    let suppressed = email
+        .store
+        .suppressed_addresses(tenant, &prepared.recipients)
+        .await?;
+    if !suppressed.is_empty() {
+        return Err(ApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "recipient_suppressed",
             format!(
-                "the message has {} bytes; at most {} are allowed",
-                content.len(),
-                email.config.max_message_bytes
+                "on the tenant's suppression list: {}; remove an address there to send to it again",
+                suppressed.join(", ")
             ),
-        ));
+        )
+        .into());
+    }
+    if prepared.content.len() > email.config.max_message_bytes {
+        return Err(too_large(prepared.content.len(), email.config.max_message_bytes).into());
     }
     if let Err(wait) = email.take(tenant) {
-        return Ok(too_many(
+        return Err(too_many(
             "rate_limited",
             "the tenant sends faster than its rate limit",
             wait.as_secs().max(1),
         ));
     }
     let now = clock::now();
-    let size = i64::try_from(content.len()).unwrap_or(i64::MAX);
+    let size = i64::try_from(prepared.content.len()).unwrap_or(i64::MAX);
+    let (application_id, environment, binding) = match origin {
+        Origin::Binding {
+            application,
+            environment,
+            binding,
+            ..
+        } => (
+            Some(application),
+            Some(environment.to_owned()),
+            Some(binding.to_owned()),
+        ),
+        Origin::Key(key) | Origin::Smtp(key) => (key.application_id, None, None),
+        Origin::Member(_) => (None, None, None),
+    };
+    // Idempotency keys of bindings are their own: another binding's key never replays.
+    let idempotency = match (&origin, idempotency) {
+        (Origin::Binding { .. }, Some(k)) => Some(format!(
+            "binding:{}/{}/{}:{k}",
+            application_id.unwrap_or_default(),
+            environment.as_deref().unwrap_or_default(),
+            binding.as_deref().unwrap_or_default()
+        )),
+        (_, k) => k,
+    };
     let message = EmailMessage {
         id,
         tenant_id: tenant,
-        key_id: caller.key().map(|k| k.id),
+        key_id: origin.key().map(|k| k.id),
         idempotency_key: idempotency,
         request_hash,
-        from_address: checked.from_address,
-        from_domain: checked.from_domain,
-        recipients: checked.recipients,
+        from_address: prepared.from_address,
+        from_domain: prepared.from_domain,
+        recipients: prepared.recipients,
         size,
         status: MessageStatus::Queued,
         attempts: 0,
@@ -989,9 +1362,13 @@ pub async fn send(
         created_at: now,
         updated_at: now,
         sent_at: None,
+        source: origin.source().to_owned(),
+        application_id,
+        environment,
+        binding,
     };
     let sealed = email
-        .seal_content(id, &content)
+        .seal_content(id, &prepared.content)
         .map_err(|e| ApiError::internal(&e))?;
     // Who sent what to how many, never the content (subject and bodies stay out of the log).
     let details = serde_json::json!({
@@ -1000,16 +1377,20 @@ pub async fn send(
         "size": size,
         "key": message.key_id,
         "idempotency_key": message.idempotency_key,
+        "source": message.source,
+        "application_id": message.application_id,
+        "environment": message.environment,
+        "binding": message.binding,
     });
-    let entry = match &caller {
-        Caller::Member(authed) => audit(
+    let entry = match origin {
+        Origin::Member(authed) => audit(
             authed,
             org,
             tenant,
             "email.send",
             format!("email-message:{id}"),
         ),
-        Caller::Key(_) => AuditEntry::new(None, "email.send", format!("email-message:{id}"))
+        _ => AuditEntry::new(None, "email.send", format!("email-message:{id}"))
             .org(org)
             .tenant(tenant),
     }
@@ -1020,20 +1401,13 @@ pub async fn send(
         .store
         .enqueue_email(&message, &sealed, limit, window, entry)
         .await;
-    answer(email, message, result)
-}
-
-/// The response to a send: queued, a replay of an idempotency key, or why not.
-fn answer(
-    email: &Email,
-    message: EmailMessage,
-    result: Result<Enqueued, StoreError>,
-) -> ApiResult<Response> {
-    let tenant = message.tenant_id;
     match result {
         Ok(Enqueued::New) => {
             email.wake();
-            Ok((StatusCode::ACCEPTED, Json(message_view(message))).into_response())
+            Ok(Accepted {
+                replayed: false,
+                message,
+            })
         }
         Ok(Enqueued::Existing(earlier)) => {
             email.give_back(tenant);
@@ -1042,17 +1416,17 @@ fn answer(
                     StatusCode::CONFLICT,
                     "idempotency_conflict",
                     "this Idempotency-Key was used for a different request",
-                ));
+                )
+                .into());
             }
-            let mut response = (StatusCode::OK, Json(message_view(*earlier))).into_response();
-            response
-                .headers_mut()
-                .insert("idempotent-replayed", HeaderValue::from_static("true"));
-            Ok(response)
+            Ok(Accepted {
+                replayed: true,
+                message: *earlier,
+            })
         }
         Err(StoreError::Rejected(reason)) => {
             email.give_back(tenant);
-            Ok(too_many("queue_full", reason, 60))
+            Err(too_many("queue_full", reason, 60))
         }
         Err(error) => {
             email.give_back(tenant);
@@ -1061,31 +1435,150 @@ fn answer(
     }
 }
 
-fn too_many(code: &'static str, message: &str, retry_after: u64) -> Response {
-    let mut response =
-        ApiError::new(StatusCode::TOO_MANY_REQUESTS, code, message.to_owned()).into_response();
-    if let Ok(value) = HeaderValue::from_str(&retry_after.to_string()) {
-        response.headers_mut().insert(header::RETRY_AFTER, value);
+/// `202` with the message, or `200` and `Idempotent-Replayed: true` for a replay.
+pub(crate) fn accepted_response(accepted: Accepted) -> Response {
+    if accepted.replayed {
+        let mut response = (StatusCode::OK, Json(message_view(accepted.message))).into_response();
+        response
+            .headers_mut()
+            .insert("idempotent-replayed", HeaderValue::from_static("true"));
+        response
+    } else {
+        (StatusCode::ACCEPTED, Json(message_view(accepted.message))).into_response()
     }
-    response
+}
+
+/// Sends a message: checks From, recipients and limits, queues it and answers at once (202);
+/// the worker signs it with the domain's DKIM key and hands it to the relay. The delivery status
+/// is at `GET …/email/messages/{id}`. With an `Idempotency-Key` header, the same request within
+/// 24 hours returns the first message (200, `Idempotent-Replayed: true`) instead of sending again.
+/// A raw message (`from`, `to`, `raw`) is sent as it is, completed and signed (ADR-0108 §9).
+#[utoipa::path(post, path = "/api/v1/tenants/{tenant}/email/messages", tag = "email",
+    request_body = SendInput,
+    params(("tenant" = Uuid, Path),
+        ("Idempotency-Key" = Option<String>, Header, description = "1–255 characters; replays return the first message")),
+    responses((status = 202, body = EmailMessageView, description = "queued"),
+        (status = 200, body = EmailMessageView, description = "replay of an idempotency key"),
+        (status = 403, description = "From is not allowed for the key, or the key's tenant differs"),
+        (status = 409, description = "the idempotency key was used for a different request"),
+        (status = 413, description = "the message is larger than max_message_bytes"),
+        (status = 422, description = "From is not on a verified sending domain, or a recipient is suppressed (recipient_suppressed)"),
+        (status = 429, description = "rate limit or queue limit reached (Retry-After)")))]
+pub async fn send(
+    State(state): State<AppStateRef>,
+    caller: Caller,
+    Path(tenant): Path<Uuid>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Response, Refused> {
+    let org = caller
+        .reach(&state, tenant, Permission::ConfigWrite)
+        .await?;
+    service(&state)?;
+    let input: SendInput = serde_json::from_slice(&body)
+        .map_err(|e| ApiError::bad_request(format!("invalid request body: {e}")))?;
+    let idempotency = idempotency_key(&headers)?;
+    let request_hash = digest(&SHA256, &body).as_ref().to_vec();
+    let origin = match &caller {
+        Caller::Key(key) => Origin::Key(key),
+        Caller::Member(authed) => Origin::Member(authed),
+    };
+    let accepted = submit(
+        &state,
+        (tenant, org),
+        origin,
+        Content::Input(Box::new(input)),
+        (idempotency, request_hash),
+    )
+    .await?;
+    Ok(accepted_response(accepted))
+}
+
+/// The answer to SMTP `DATA` (ADR-0108 §10).
+pub(crate) async fn submit_smtp(
+    state: &AppState,
+    message: crate::email::submission::Submitted,
+) -> crate::email::submission::Reply {
+    use crate::email::submission::Reply;
+    let tenant = message.key.tenant_id;
+    let org = match state.store.tenant(tenant).await {
+        Ok(Some(t)) => t.organization_id,
+        _ => return Reply::new(451, "4.3.0", "Temporary failure, try again later"),
+    };
+    let hash = digest(&SHA256, &message.raw).as_ref().to_vec();
+    let result = submit(
+        state,
+        (tenant, org),
+        Origin::Smtp(&message.key),
+        Content::Raw {
+            from: message.mail_from,
+            to: message.recipients,
+            raw: message.raw,
+        },
+        (None, hash),
+    )
+    .await;
+    match result {
+        Ok(accepted) => Reply::new(250, "2.0.0", format!("queued as {}", accepted.message.id)),
+        Err(refused) => {
+            let text = refused.error.message.clone();
+            match refused.error.code {
+                "rate_limited" => Reply::new(451, "4.7.0", text),
+                "queue_full" => Reply::new(452, "4.3.1", text),
+                "from_not_allowed" | "domain_not_verified" => Reply::new(550, "5.7.1", text),
+                "recipient_suppressed" => Reply::new(550, "5.1.1", text),
+                "too_large" => Reply::new(552, "5.3.4", text),
+                "bad_request" => Reply::new(554, "5.6.0", text),
+                "unavailable" => Reply::new(451, "4.3.0", text),
+                _ => Reply::new(451, "4.3.0", "Temporary failure, try again later"),
+            }
+        }
+    }
+}
+
+/// Filters of the message list.
+#[derive(Debug, Deserialize, utoipa::IntoParams)]
+pub struct MessageQuery {
+    /// `queued`, `deferred`, `sent` or `failed`.
+    #[serde(default)]
+    pub status: Option<String>,
+    /// Sending domain.
+    #[serde(default)]
+    pub domain: Option<String>,
+    /// One recipient address.
+    #[serde(default)]
+    pub recipient: Option<String>,
 }
 
 /// The tenant's messages, newest first (a sending key sees its own only).
 #[utoipa::path(get, path = "/api/v1/tenants/{tenant}/email/messages", tag = "email",
-    params(("tenant" = Uuid, Path), PageQuery),
+    params(("tenant" = Uuid, Path), PageQuery, MessageQuery),
     responses((status = 200, body = EmailMessagePage)))]
 pub async fn messages(
     State(state): State<AppStateRef>,
     caller: Caller,
     Path(tenant): Path<Uuid>,
     Query(query): Query<PageQuery>,
+    Query(filter): Query<MessageQuery>,
 ) -> ApiResult<Json<EmailMessagePage>> {
     caller.reach(&state, tenant, Permission::ConfigRead).await?;
     let email = service(&state)?;
     let (offset, limit) = query.range();
+    if let Some(status) = &filter.status
+        && !["queued", "deferred", "sent", "failed"].contains(&status.as_str())
+    {
+        return Err(ApiError::bad_request("status is queued, deferred, sent or failed"));
+    }
+    let filter = MessageFilter {
+        key: caller.key().map(|k| k.id),
+        binding: None,
+        status: filter.status,
+        domain: filter.domain.map(|d| d.trim().to_ascii_lowercase()),
+        recipient: filter.recipient.map(|r| r.trim().to_ascii_lowercase()),
+    };
     let (list, total) = email
         .store
-        .email_messages(tenant, caller.key().map(|k| k.id), offset, limit)
+        .email_messages(tenant, &filter, offset, limit)
         .await?;
     Ok(Json(EmailMessagePage {
         messages: list.into_iter().map(message_view).collect(),

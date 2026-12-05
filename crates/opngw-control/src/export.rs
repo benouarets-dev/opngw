@@ -344,7 +344,8 @@ impl Sender {
         }
     }
 
-    async fn post(
+    /// POSTs a JSON body after the outbound URL check; non-2xx is an error.
+    pub(crate) async fn post(
         &self,
         url: &str,
         body: Vec<u8>,

@@ -502,6 +502,8 @@ enum Resolution {
     Bounce(RoutingDomain, String),
     /// Anything else at the return-path subdomain.
     BadBounce(RoutingDomain),
+    /// A report (bounce, complaint) about a sent message at its return path (ADR-0108 §12).
+    SendingBounce(Box<crate::store::EmailMessage>),
 }
 
 fn verdict(code: u32, enhanced: &str, message: impl Into<String>) -> Verdict {
@@ -523,6 +525,20 @@ async fn resolve(email: &Email, routing: &Routing, recipient: &str) -> Result<Re
     let domain = domain.trim_end_matches('.').to_ascii_lowercase();
     let local = local.to_ascii_lowercase();
     let store = &routing.store;
+    // `bounce-<message id>@<return path>.<domain>`: the envelope sender of a sent message.
+    if let Some(base) = domain.strip_prefix(&format!("{}.", email.config.return_path))
+        && let Some(id) = super::events::bounce_message(&local)
+    {
+        let found = email
+            .store
+            .email_message_by_id(id)
+            .await
+            .map_err(|e| e.to_string())?
+            .filter(|m| m.from_domain == base);
+        return Ok(found.map_or(Resolution::Unknown, |m| {
+            Resolution::SendingBounce(Box::new(m))
+        }));
+    }
     if let Some(routed) = store
         .routing_domain_by_name(&domain)
         .await
@@ -617,7 +633,7 @@ pub async fn recipient(state: &AppState, request: RecipientRequest) -> Verdict {
             e.detail = Some("no rule for the address".to_owned());
             (verdict(550, "5.1.1", "No such user here"), Some(e))
         }
-        Resolution::Bounce(..) => (accepted(), None),
+        Resolution::Bounce(..) | Resolution::SendingBounce(_) => (accepted(), None),
         Resolution::Rule(domain, rule) => match &rule.action {
             RuleAction::Forward(list) => {
                 match verified_destinations(routing, rule.tenant_id, list).await {
@@ -759,6 +775,20 @@ pub async fn deliver(state: &AppState, message: InboundMessage) -> DeliverRespon
             }
         };
         let (domain, rule, handled) = match resolution {
+            Resolution::SendingBounce(sent) => {
+                let verdict = match super::events::record_report(email, &sent, &message.raw).await {
+                    Ok(()) => verdict(250, "2.0.0", "OK"),
+                    Err(error) => {
+                        tracing::error!(%error, "email report not recorded");
+                        verdict(451, "4.3.0", "Temporary failure, try again later")
+                    }
+                };
+                outcomes.push(RecipientOutcome {
+                    recipient,
+                    verdict: Some(verdict),
+                });
+                continue;
+            }
             Resolution::Unknown => {
                 outcomes.push(RecipientOutcome {
                     recipient,
@@ -1342,6 +1372,7 @@ async fn send_reply(
             headers.push(("References".into(), original.clone()));
         }
         let outgoing = Outgoing {
+        attachments: Vec::new(),
             from: recipient.parse().map_err(|_| "bad recipient".to_owned())?,
             to: vec![
                 message
@@ -1456,6 +1487,10 @@ async fn queue(
         created_at: now,
         updated_at: now,
         sent_at: None,
+        source: "routing".into(),
+        application_id: None,
+        environment: None,
+        binding: None,
     };
     let sealed = email.seal_content(id, content)?;
     let entry = AuditEntry::new(None, "email.send", format!("email-message:{id}"))
@@ -1555,6 +1590,7 @@ pub async fn send_verification(
         address = destination.address,
     );
     let outgoing = Outgoing {
+        attachments: Vec::new(),
         from: format!("opngw <{from}>")
             .parse()
             .map_err(|_| "bad sender".to_owned())?,

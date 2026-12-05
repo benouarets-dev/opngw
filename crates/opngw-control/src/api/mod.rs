@@ -27,7 +27,10 @@ mod discovery;
 mod dns;
 mod domains;
 mod editor;
-mod email;
+pub(crate) mod email;
+pub mod email_bindings;
+mod email_delivery;
+mod email_dns;
 mod email_routing;
 mod exports;
 mod firewall;
@@ -581,6 +584,12 @@ async fn require_api_version(request: Request, next: Next) -> Response {
         email::domains, email::add_domain, email::domain, email::verify_domain,
         email::remove_domain, email::keys, email::create_key, email::delete_key, email::send,
         email::messages, email::message,
+        email_delivery::suppressions, email_delivery::add_suppression,
+        email_delivery::remove_suppression, email_delivery::events,
+        email_delivery::message_events, email_delivery::metrics, email_delivery::webhooks,
+        email_delivery::create_webhook, email_delivery::delete_webhook,
+        email_delivery::test_webhook, email_delivery::unsubscribe_state,
+        email_delivery::unsubscribe, email_dns::preview, email_dns::apply, email_dns::rollback,
         billing::settings, billing::set_settings, billing::set_provider, billing::remove_provider,
         billing::plans, billing::create_plan, billing::update_plan, billing::delete_plan,
         billing::accounts, billing::set_account, billing::account_invoices, billing::set_invoice,
@@ -1234,6 +1243,8 @@ pub fn router(state: AppStateRef) -> Router {
         .merge(postgres_upgrades::routes())
         .merge(databases::routes())
         .merge(email::routes())
+        .merge(email_delivery::routes())
+        .merge(email_dns::routes())
         .merge(billing::routes())
         .merge(email_routing::routes())
         .merge(editor::routes())
@@ -1295,7 +1306,10 @@ pub fn router(state: AppStateRef) -> Router {
         // The confirmation of an email routing destination (the console posts its token).
         router = router
             .merge(Router::new().nest("/api", email_routing::public_routes()))
-            .merge(Router::new().nest("/api/v1", email_routing::public_routes()));
+            .merge(Router::new().nest("/api/v1", email_routing::public_routes()))
+            // One-click unsubscribe of sent mail (RFC 8058): mail clients post without a
+            // credential (ADR-0108 §11).
+            .merge(Router::new().nest("/api/v1", email_delivery::public_routes()));
     }
     // The app redeems its sign-in code without a credential and without an `Origin`, on the surface
     // whose console approved it (ADR-0078).
