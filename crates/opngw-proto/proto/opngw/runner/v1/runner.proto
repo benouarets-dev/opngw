@@ -252,6 +252,10 @@ message Binding {
   string class_name = 15;
   string runtime = 16;
   string unique_key = 17;
+  // Kind-specific settings as JSON. Vector index (kind "vectorize", ADR-0126): {"dimensions",
+  // "metric", "metadata_indexes"}; `component` is the PostgreSQL resource that stores it,
+  // `database`, `owner_user` and `owner_password` its database and owner role.
+  string settings = 19;
 }
 
 message PostgresJobsRequest {}

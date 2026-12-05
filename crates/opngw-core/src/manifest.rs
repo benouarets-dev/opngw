@@ -425,6 +425,9 @@ pub enum ResourceKind {
     /// Sending mail through the tenant's verified domains (ADR-0108 §8), like Cloudflare's
     /// `send_email` binding: unrestricted, or limited to senders and destinations.
     Email,
+    /// A vector index like Cloudflare Vectorize, stored with pgvector in a PostgreSQL resource of
+    /// the application and reached through the bindings RPC (ADR-0126).
+    Vectorize,
 }
 
 /// Who provides a resource.
@@ -457,7 +460,12 @@ impl ResourceKind {
             Self::Mysql => &MYSQL_VARIABLES,
             Self::Oidc => &OIDC_VARIABLES,
             Self::Service => &SERVICE_VARIABLES,
-            Self::Kv | Self::Queue | Self::Workflow | Self::DurableObject | Self::Email => &[],
+            Self::Kv
+            | Self::Queue
+            | Self::Workflow
+            | Self::DurableObject
+            | Self::Email
+            | Self::Vectorize => &[],
         }
     }
 
@@ -475,7 +483,8 @@ impl ResourceKind {
             | Self::Queue
             | Self::Workflow
             | Self::DurableObject
-            | Self::Email => &[],
+            | Self::Email
+            | Self::Vectorize => &[],
         }
     }
 }
@@ -525,7 +534,98 @@ pub struct ResourceSpec {
     /// Who a `kind: email` resource may send as and to (ADR-0108 §8); none: unrestricted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub email: Option<EmailPolicy>,
+    /// Extensions of a PostgreSQL resource opngw runs, from [`POSTGRES_EXTENSIONS`] (ADR-0126 §2).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extensions: Vec<String>,
+    /// The index of a `kind: vectorize` resource (ADR-0126 §4).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vectorize: Option<VectorizeIndex>,
 }
+
+/// A Vectorize-like index (ADR-0126 §4): a pgvector table in a PostgreSQL resource of the
+/// application.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VectorizeIndex {
+    /// The PostgreSQL resource (run by opngw) that stores the index.
+    pub store: String,
+    /// Dimensions of its vectors; none: fixed by the first write.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dimensions: Option<u32>,
+    #[serde(default)]
+    pub metric: VectorMetric,
+    /// Properties with a metadata index and their types (at most
+    /// [`VECTORIZE_MAX_METADATA_INDEXES`]).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub metadata_indexes: BTreeMap<String, MetadataIndexType>,
+}
+
+/// The distance metric of a Vectorize index (Cloudflare's names).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum VectorMetric {
+    #[default]
+    Cosine,
+    Euclidean,
+    DotProduct,
+}
+
+impl VectorMetric {
+    /// The name in manifests and in the bindings RPC.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Cosine => "cosine",
+            Self::Euclidean => "euclidean",
+            Self::DotProduct => "dot-product",
+        }
+    }
+}
+
+/// The type of a Vectorize metadata index.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MetadataIndexType {
+    String,
+    Number,
+    Boolean,
+}
+
+/// Extensions a PostgreSQL resource opngw runs may list (ADR-0126 §2): `pgvector` and `PostGIS` from
+/// opngw's PostgreSQL image, the rest from PostgreSQL's contrib modules. Not listed on purpose:
+/// untrusted languages, file and network access, superuser tools and modules that need
+/// `shared_preload_libraries`.
+pub const POSTGRES_EXTENSIONS: [&str; 24] = [
+    "vector",
+    "postgis",
+    "pg_trgm",
+    "btree_gin",
+    "btree_gist",
+    "citext",
+    "cube",
+    "earthdistance",
+    "fuzzystrmatch",
+    "hstore",
+    "intarray",
+    "isn",
+    "lo",
+    "ltree",
+    "pgcrypto",
+    "seg",
+    "tablefunc",
+    "tcn",
+    "tsm_system_rows",
+    "tsm_system_time",
+    "unaccent",
+    "uuid-ossp",
+    "bloom",
+    "dict_int",
+];
+/// The extensions only opngw's PostgreSQL image has (the official image lacks them).
+pub const IMAGE_EXTENSIONS: [&str; 2] = ["vector", "postgis"];
+/// Most dimensions of a Vectorize index (Cloudflare's limit).
+pub const VECTORIZE_MAX_DIMENSIONS: u32 = 1536;
+/// Most metadata indexes of a Vectorize index.
+pub const VECTORIZE_MAX_METADATA_INDEXES: usize = 10;
 
 /// The limits of an email binding (ADR-0108 §8), after Cloudflare's `send_email` binding.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -901,7 +1001,8 @@ impl ResourceSpec {
                 | ResourceKind::Kv
                 | ResourceKind::Queue
                 | ResourceKind::Workflow
-                | ResourceKind::Email => true,
+                | ResourceKind::Email
+                | ResourceKind::Vectorize => true,
                 ResourceKind::Postgres => self.database.is_some(),
                 ResourceKind::Mysql | ResourceKind::Oidc | ResourceKind::DurableObject => false,
             }
@@ -947,6 +1048,23 @@ pub const POSTGRES_SECRETS: [&str; 5] = [
     "superuser-password",
 ];
 
+/// The extensions of the PostgreSQL resource `name` (ADR-0126 §2): its own list plus `vector` when a
+/// vector index is stored in it.
+#[must_use]
+pub fn instance_extensions(resources: &BTreeMap<String, ResourceSpec>, name: &str) -> Vec<String> {
+    let mut out = resources
+        .get(name)
+        .map_or_default(|spec| spec.extensions.clone());
+    let stores_vectors = resources
+        .values()
+        .filter_map(|spec| spec.vectorize.as_ref())
+        .any(|index| index.store == name);
+    if stores_vectors && !out.iter().any(|e| e == "vector") {
+        out.insert(0, "vector".to_owned());
+    }
+    out
+}
+
 /// Role and database names of a PostgreSQL resource: `(database, owner role, application role)`,
 /// from the application name (`-` becomes `_`).
 #[must_use]
@@ -984,19 +1102,48 @@ pub fn postgres_setup(database: &str, application: &str, grants: Grants) -> Stri
     )
 }
 
+/// The start script's part that creates `extensions` in `database` as the superuser (ADR-0126 §2):
+/// in the background, retried until the server answers on its socket, `CREATE EXTENSION IF NOT
+/// EXISTS … CASCADE` and `ALTER EXTENSION … UPDATE` (a newer image's version after an upgrade).
+/// Only names of [`POSTGRES_EXTENSIONS`] reach it, quoted as identifiers.
+#[must_use]
+pub fn postgres_extension_script(database: &str, extensions: &[String]) -> String {
+    let mut statements = String::new();
+    for e in extensions
+        .iter()
+        .filter(|e| POSTGRES_EXTENSIONS.contains(&e.as_str()))
+    {
+        use std::fmt::Write as _;
+        let _ = write!(
+            statements,
+            "CREATE EXTENSION IF NOT EXISTS \"{e}\" CASCADE; ALTER EXTENSION \"{e}\" UPDATE; "
+        );
+    }
+    if statements.is_empty() {
+        return String::new();
+    }
+    format!(
+        "(until psql -q -v ON_ERROR_STOP=1 -U postgres -d {database} -c '{statements}' \
+         >/dev/null 2>&1; do sleep 2; done) &\n"
+    )
+}
+
 /// The worker component that runs a PostgreSQL resource: the official image of the version
 /// (pinned by the control plane at deployment), data in a volume, and an init script that creates
 /// the owner and application roles on the first start. Standalone databases (ADR-0081) use it with
-/// their own name as `application`.
+/// their own name as `application`. `extensions` (from [`POSTGRES_EXTENSIONS`], ADR-0126 §2) are
+/// created and updated by the superuser at every start.
 #[must_use]
 pub fn postgres_component(
     application: &str,
     name: &str,
     version: &str,
     (grants, owner_role): (Grants, Owner),
+    extensions: &[String],
 ) -> Component {
     let (database, owner, app) = postgres_names(application);
     let setup = postgres_setup(&database, application, grants);
+    let extensions = postgres_extension_script(&database, extensions);
     // Also for a database created before: retried until the owner role exists (the init script
     // creates it on the first start) and the server answers on its socket.
     let bypass = if owner_role == Owner::BypassRls {
@@ -1018,6 +1165,7 @@ pub fn postgres_component(
          SQL\n\
          INIT\n\
          {bypass}\
+         {extensions}\
          mkdir -p {archive}\n\
          chown postgres:postgres {archive}\n\
          exec docker-entrypoint.sh postgres -c wal_level=replica -c archive_mode=on \
@@ -1141,6 +1289,16 @@ impl Manifest {
                         serde_json::json!({ "kind": "workflow", "workflow": spec.workflow })
                     }
                     ResourceKind::Email => serde_json::json!({ "kind": "email" }),
+                    // The proxy keeps the index in its store (ADR-0126); the SDKs' dev runtimes
+                    // apply dimensions and metric.
+                    ResourceKind::Vectorize => {
+                        let index = spec.vectorize.as_ref();
+                        serde_json::json!({
+                            "kind": "vectorize",
+                            "dimensions": index.and_then(|i| i.dimensions),
+                            "metric": index.map_or("cosine", |i| i.metric.as_str()),
+                        })
+                    }
                     _ => {
                         let value =
                             |suffix: &str| variables.get(&format!("{name}-{suffix}")).cloned();
@@ -1244,7 +1402,8 @@ fn external_secrets(
             | ResourceKind::Queue
             | ResourceKind::Workflow
             | ResourceKind::DurableObject
-            | ResourceKind::Email => {}
+            | ResourceKind::Email
+            | ResourceKind::Vectorize => {}
         }
     }
 }
@@ -1945,6 +2104,11 @@ struct RawResource {
     destination_address: Option<Spanned<String>>,
     allowed_destination_addresses: Option<Spanned<Vec<String>>>,
     allowed_sender_addresses: Option<Spanned<Vec<String>>>,
+    extensions: Option<Spanned<Vec<String>>>,
+    dimensions: Option<Spanned<u64>>,
+    metric: Option<Spanned<VectorMetric>>,
+    store: Option<Spanned<String>>,
+    metadata_indexes: Option<Spanned<BTreeMap<String, MetadataIndexType>>>,
 }
 
 /// The sign-in fields of a resource, taken apart from the rest.
@@ -2201,6 +2365,7 @@ impl Check {
         });
     }
 
+    #[allow(clippy::too_many_lines)] // one step per part of the manifest
     fn manifest(&mut self, raw: RawManifest) -> Manifest {
         if raw.version.value != u64::from(FORMAT) {
             self.at(
@@ -2277,6 +2442,7 @@ impl Check {
                 name,
                 spec.version.as_deref().unwrap_or(POSTGRES_DEFAULT),
                 (spec.grants, spec.owner),
+                &instance_extensions(&resources, name),
             ));
         }
         let provided = (provided_variables(&resources), provided_secrets(&resources));
@@ -2320,6 +2486,8 @@ impl Check {
                 format!("at most {MAX_RESOURCES} resources"),
             );
         }
+        // Vector indexes and their stores, resolved once every resource is known.
+        let mut stores: Vec<(String, String, Location)> = Vec::new();
         let resources = raw
             .into_iter()
             .map(|(name, resource)| {
@@ -2352,11 +2520,12 @@ impl Check {
                                 | ResourceKind::Queue
                                 | ResourceKind::Workflow
                                 | ResourceKind::DurableObject
-                                | ResourceKind::Email,
+                                | ResourceKind::Email
+                                | ResourceKind::Vectorize,
                                 ResourceProvider::External,
                             ) => Some(
-                                "KV namespaces, queues, workflows, Durable Objects and email \
-                                 bindings are always opngw's",
+                                "KV namespaces, queues, workflows, Durable Objects, email \
+                                 bindings and vector indexes are always opngw's",
                             ),
                             _ => None,
                         };
@@ -2508,6 +2677,23 @@ impl Check {
                     }
                     Some(b)
                 });
+                let extensions = self.postgres_extensions(
+                    &name,
+                    kind == ResourceKind::Postgres
+                        && provider == ResourceProvider::Opngw
+                        && database.is_none(),
+                    resource.value.extensions,
+                );
+                let vectorize = self.vectorize_index(
+                    &name,
+                    kind,
+                    (resource.value.dimensions, resource.value.metric),
+                    resource.value.store,
+                    resource.value.metadata_indexes,
+                );
+                if let Some(index) = &vectorize {
+                    stores.push((name.clone(), index.store.clone(), resource.referenced));
+                }
                 (
                     name,
                     ResourceSpec {
@@ -2525,6 +2711,8 @@ impl Check {
                         branch,
                         binding: None,
                         email,
+                        extensions,
+                        vectorize,
                     },
                     binding,
                 )
@@ -2554,6 +2742,189 @@ impl Check {
             .values()
             .filter_map(|spec| spec.workflow.clone())
             .collect();
+        self.vector_stores(resources, stores)
+    }
+
+    /// The `extensions` of a resource (ADR-0126 §2): only on PostgreSQL resources opngw runs,
+    /// each from [`POSTGRES_EXTENSIONS`] and at most once.
+    fn postgres_extensions(
+        &mut self,
+        name: &str,
+        runs_postgres: bool,
+        extensions: Option<Spanned<Vec<String>>>,
+    ) -> Vec<String> {
+        let Some(extensions) = extensions else {
+            return Vec::new();
+        };
+        let path = format!("resources.{name}.extensions");
+        if !runs_postgres {
+            self.at(
+                &extensions.referenced,
+                path,
+                "only PostgreSQL resources that opngw runs for the environment have extensions",
+            );
+            return Vec::new();
+        }
+        let mut out: Vec<String> = Vec::new();
+        for extension in extensions.value {
+            if out.contains(&extension) {
+                self.at(
+                    &extensions.referenced,
+                    &path,
+                    format!("{extension} is listed twice"),
+                );
+            } else if POSTGRES_EXTENSIONS.contains(&extension.as_str()) {
+                out.push(extension);
+            } else {
+                let hint = if extension == "pgvector" {
+                    " (pgvector's extension is called vector)"
+                } else {
+                    ""
+                };
+                self.at(
+                    &extensions.referenced,
+                    &path,
+                    format!(
+                        "{extension} is not an extension opngw installs{hint}; allowed: {}",
+                        POSTGRES_EXTENSIONS.join(", ")
+                    ),
+                );
+            }
+        }
+        out
+    }
+
+    /// The index of a `kind: vectorize` resource (ADR-0126 §4); its fields are refused on other
+    /// kinds. The store is resolved once every resource is known ([`Check::vector_stores`]).
+    fn vectorize_index(
+        &mut self,
+        name: &str,
+        kind: ResourceKind,
+        (dimensions, metric): (Option<Spanned<u64>>, Option<Spanned<VectorMetric>>),
+        store: Option<Spanned<String>>,
+        metadata_indexes: Option<Spanned<BTreeMap<String, MetadataIndexType>>>,
+    ) -> Option<VectorizeIndex> {
+        let path = |field: &str| format!("resources.{name}.{field}");
+        if kind != ResourceKind::Vectorize {
+            let fields = [
+                ("dimensions", dimensions.map(|d| d.referenced)),
+                ("metric", metric.map(|m| m.referenced)),
+                ("store", store.map(|s| s.referenced)),
+                ("metadata_indexes", metadata_indexes.map(|m| m.referenced)),
+            ];
+            for (field, at) in fields {
+                if let Some(at) = at {
+                    self.at(
+                        &at,
+                        path(field),
+                        "only vector indexes (kind: vectorize) have it",
+                    );
+                }
+            }
+            return None;
+        }
+        let dimensions = dimensions.and_then(|d| match u32::try_from(d.value) {
+            Ok(n) if (1..=VECTORIZE_MAX_DIMENSIONS).contains(&n) => Some(n),
+            _ => {
+                self.at(
+                    &d.referenced,
+                    path("dimensions"),
+                    format!("1–{VECTORIZE_MAX_DIMENSIONS} dimensions"),
+                );
+                None
+            }
+        });
+        let mut indexes = BTreeMap::new();
+        if let Some(m) = metadata_indexes {
+            if m.value.len() > VECTORIZE_MAX_METADATA_INDEXES {
+                self.at(
+                    &m.referenced,
+                    path("metadata_indexes"),
+                    format!("at most {VECTORIZE_MAX_METADATA_INDEXES} metadata indexes"),
+                );
+            }
+            for (property, kind) in m.value {
+                if property.is_empty()
+                    || property.len() > 512
+                    || property.starts_with('$')
+                    || property.contains(['"', '|'])
+                {
+                    self.at(
+                        &m.referenced,
+                        path("metadata_indexes"),
+                        format!(
+                            "{property:?}: a property path is 1–512 characters, without \" or | \
+                             and not starting with $"
+                        ),
+                    );
+                } else {
+                    indexes.insert(property, kind);
+                }
+            }
+        }
+        Some(VectorizeIndex {
+            store: store.map_or_default(|s| s.value),
+            dimensions,
+            metric: metric.map_or_default(|m| m.value),
+            metadata_indexes: indexes,
+        })
+    }
+
+    /// Resolves the store of every vector index: the named PostgreSQL resource, or the only one
+    /// opngw runs for the application (ADR-0126 §4).
+    fn vector_stores(
+        &mut self,
+        mut resources: BTreeMap<String, ResourceSpec>,
+        stores: Vec<(String, String, Location)>,
+    ) -> BTreeMap<String, ResourceSpec> {
+        let instances: Vec<String> = resources
+            .iter()
+            .filter(|(_, spec)| spec.runs_postgres())
+            .map(|(name, _)| name.clone())
+            .collect();
+        for (name, store, at) in stores {
+            let path = format!("resources.{name}.store");
+            let resolved = if store.is_empty() {
+                match instances.as_slice() {
+                    [only] => Some(only.clone()),
+                    [] => {
+                        self.at(
+                            &at,
+                            path,
+                            "a vector index is stored in a PostgreSQL resource of the application \
+                             (kind: postgres, run by opngw); add one",
+                        );
+                        None
+                    }
+                    _ => {
+                        self.at(
+                            &at,
+                            path,
+                            format!(
+                                "name the PostgreSQL resource that stores the index ({})",
+                                instances.join(", ")
+                            ),
+                        );
+                        None
+                    }
+                }
+            } else if instances.contains(&store) {
+                Some(store)
+            } else {
+                self.at(
+                    &at,
+                    path,
+                    format!("{store} is no PostgreSQL resource opngw runs for the application"),
+                );
+                None
+            };
+            if let (Some(store), Some(index)) = (
+                resolved,
+                resources.get_mut(&name).and_then(|s| s.vectorize.as_mut()),
+            ) {
+                index.store = store;
+            }
+        }
         resources
     }
 

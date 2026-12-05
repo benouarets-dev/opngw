@@ -955,6 +955,9 @@ async fn credentials(
                 .unwrap_or_default();
         }
     }
+    if binding.kind == "vectorize" {
+        vector_index(bindings, (application, environment), b, &mut binding).await?;
+    }
     if binding.kind == "workflow" {
         // The proxy names the environment in the path and proves it with the token (ADR-0091).
         binding.component.clone_from(&b.target);
@@ -991,6 +994,49 @@ async fn credentials(
             .unwrap_or_default();
     }
     Ok(binding)
+}
+
+/// A vector index (ADR-0126 §4): its store's database and owner role, from the binding's target
+/// ([`crate::provision::vector_target`]), the owner's password from the environment's secrets, and
+/// the index's settings.
+async fn vector_index(
+    bindings: &Bindings,
+    (application, environment): (Uuid, &str),
+    b: &crate::store::EnvironmentBinding,
+    binding: &mut Binding,
+) -> Result<(), String> {
+    let target: serde_json::Value =
+        serde_json::from_str(&b.target).map_err(|e| format!("vector index {}: {e}", b.name))?;
+    let text = |key: &str| {
+        target
+            .get(key)
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+            .to_owned()
+    };
+    binding.component = text("store");
+    binding.database = text("database");
+    binding.owner_user = text("owner");
+    binding.settings = serde_json::json!({
+        "dimensions": target.get("dimensions"),
+        "metric": target.get("metric"),
+        "metadata_indexes": target.get("metadata_indexes"),
+    })
+    .to_string();
+    if let Some((hosting, _)) = &bindings.secrets {
+        binding.owner_password = bindings
+            .secret(
+                hosting.as_ref(),
+                (
+                    application,
+                    environment,
+                    &format!("{}-owner-password", binding.component),
+                ),
+            )
+            .await?
+            .unwrap_or_default();
+    }
+    Ok(())
 }
 
 /// The bindings of a runner's environments; the digest leaves out the identities, which are

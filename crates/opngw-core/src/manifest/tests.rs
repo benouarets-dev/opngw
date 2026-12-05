@@ -2267,3 +2267,197 @@ fn dev_commands_and_local_steps() {
     assert!(wrangler_pack().contains("OPNGW_PACK_OUT"));
     assert!(Preset::Python.local(None, None).is_none());
 }
+
+/// ADR-0126 §2: extensions of PostgreSQL resources opngw runs, from the allow-list, created by the
+/// superuser at every start.
+#[test]
+fn postgres_extensions() {
+    let with = |resources: &str| {
+        format!(
+            "version: 1\nname: shop\ncomponents:\n  api:\n    kind: api\n    image: api\n    port: 8080\nresources:\n{resources}"
+        )
+    };
+    let manifest = parse(&with(
+        "  db:\n    kind: postgres\n    extensions: [vector, postgis, pg_trgm, uuid-ossp]\n",
+    ))
+    .unwrap_or_else(|e| panic!("{e:?}"));
+    assert_eq!(
+        manifest.resources["db"].extensions,
+        vec!["vector", "postgis", "pg_trgm", "uuid-ossp"]
+    );
+    let db = manifest
+        .components
+        .iter()
+        .find(|c| c.name == "db")
+        .unwrap_or_else(|| panic!("no db component"));
+    let script = db.command.last().cloned().unwrap_or_default();
+    assert!(
+        script.contains(
+            "CREATE EXTENSION IF NOT EXISTS \"vector\" CASCADE; ALTER EXTENSION \"vector\" UPDATE;"
+        ),
+        "{script}"
+    );
+    assert!(script.contains("\"uuid-ossp\""), "{script}");
+    assert!(script.contains("-d shop -c"), "{script}");
+    // Without extensions the start script stays as before (no restart of existing instances).
+    let plain = parse(&with("  db: { kind: postgres }\n")).unwrap_or_else(|e| panic!("{e:?}"));
+    let script = plain
+        .components
+        .iter()
+        .find(|c| c.name == "db")
+        .map(|c| c.command.join(" "));
+    assert!(!script.unwrap_or_default().contains("CREATE EXTENSION"));
+    assert_eq!(
+        postgres_extension_script("shop", &["plperlu".to_owned()]),
+        ""
+    );
+
+    for (resources, expected) in [
+        (
+            "  db: { kind: postgres, extensions: [pgvector] }\n",
+            "called vector",
+        ),
+        (
+            "  db: { kind: postgres, extensions: [plpython3u] }\n",
+            "not an extension opngw installs",
+        ),
+        (
+            "  db: { kind: postgres, extensions: [dblink] }\n",
+            "allowed: vector, postgis",
+        ),
+        (
+            "  db: { kind: postgres, extensions: [citext, citext] }\n",
+            "listed twice",
+        ),
+        (
+            "  db: { kind: postgres, provider: external, extensions: [citext] }\n",
+            "resources.db.extensions",
+        ),
+        (
+            "  db: { kind: postgres, database: main, extensions: [citext] }\n",
+            "resources.db.extensions",
+        ),
+        (
+            "  db: { kind: sqlite, extensions: [citext] }\n",
+            "only PostgreSQL resources",
+        ),
+    ] {
+        let found = problems(&with(resources));
+        assert!(
+            found.iter().any(|p| p.contains(expected)),
+            "{resources}: {found:?}"
+        );
+    }
+}
+
+/// ADR-0126 §4: vector indexes stored in a PostgreSQL resource of the application.
+#[test]
+#[allow(clippy::too_many_lines)] // one case per rule
+fn vector_indexes() {
+    let with = |resources: &str| {
+        format!(
+            "version: 1\nname: shop\ncomponents:\n  api:\n    kind: api\n    image: api\n    port: 8080\nresources:\n{resources}"
+        )
+    };
+    let manifest = parse(&with(
+        "  db: { kind: postgres, extensions: [pg_trgm] }\n  embeddings:\n    kind: vectorize\n    binding: VECTORIZE\n    dimensions: 768\n    metric: dot-product\n    metadata_indexes: { genre: string, year: number, \"a.b\": boolean }\n  plain: { kind: vectorize }\n",
+    ))
+    .unwrap_or_else(|e| panic!("{e:?}"));
+    let embeddings = &manifest.resources["embeddings"];
+    assert_eq!(embeddings.kind, ResourceKind::Vectorize);
+    assert!(embeddings.is_binding());
+    assert!(embeddings.variables().is_empty() && embeddings.secrets().is_empty());
+    let index = embeddings
+        .vectorize
+        .clone()
+        .unwrap_or_else(|| panic!("no index"));
+    assert_eq!(index.store, "db");
+    assert_eq!(index.dimensions, Some(768));
+    assert_eq!(index.metric, VectorMetric::DotProduct);
+    assert_eq!(index.metadata_indexes.len(), 3);
+    let plain = manifest.resources["plain"]
+        .vectorize
+        .clone()
+        .unwrap_or_else(|| panic!("no index"));
+    assert_eq!(
+        (plain.store.as_str(), plain.dimensions, plain.metric),
+        ("db", None, VectorMetric::Cosine)
+    );
+    // The store gets pgvector without listing it.
+    assert_eq!(
+        instance_extensions(&manifest.resources, "db"),
+        vec!["vector", "pg_trgm"]
+    );
+    let db = manifest
+        .components
+        .iter()
+        .find(|c| c.name == "db")
+        .map(|c| c.command.join(" "));
+    assert!(db.unwrap_or_default().contains("\"vector\""));
+    let described = manifest
+        .bindings_description(&BTreeMap::new(), None)
+        .unwrap_or_default();
+    let described: serde_json::Value = serde_json::from_str(&described).unwrap_or_default();
+    assert_eq!(
+        described["embeddings"],
+        serde_json::json!({"kind": "vectorize", "dimensions": 768, "metric": "dot-product", "binding": "VECTORIZE"})
+    );
+    assert_eq!(
+        described["plain"],
+        serde_json::json!({"kind": "vectorize", "dimensions": null, "metric": "cosine"})
+    );
+
+    for (resources, expected) in [
+        ("  v: { kind: vectorize }\n", "add one"),
+        (
+            "  a: { kind: postgres }\n  b: { kind: postgres }\n  v: { kind: vectorize }\n",
+            "name the PostgreSQL resource that stores the index (a, b)",
+        ),
+        (
+            "  a: { kind: postgres }\n  v: { kind: vectorize, store: b }\n",
+            "b is no PostgreSQL resource",
+        ),
+        (
+            "  a: { kind: postgres, database: main }\n  v: { kind: vectorize, store: a }\n",
+            "a is no PostgreSQL resource",
+        ),
+        (
+            "  a: { kind: postgres }\n  v: { kind: vectorize, dimensions: 1537 }\n",
+            "1–1536 dimensions",
+        ),
+        (
+            "  a: { kind: postgres }\n  v: { kind: vectorize, dimensions: 0 }\n",
+            "1–1536 dimensions",
+        ),
+        (
+            "  a: { kind: postgres }\n  v: { kind: vectorize, metric: manhattan }\n",
+            "expected one of cosine, euclidean, dot-product",
+        ),
+        (
+            "  a: { kind: postgres }\n  v: { kind: vectorize, metadata_indexes: { \"$x\": string } }\n",
+            "not starting with $",
+        ),
+        (
+            "  a: { kind: postgres }\n  v: { kind: vectorize, metadata_indexes: { a: string, b: string, c: string, d: string, e: string, f: string, g: string, h: string, i: string, j: string, k: string } }\n",
+            "at most 10 metadata indexes",
+        ),
+        (
+            "  a: { kind: postgres, dimensions: 3 }\n",
+            "only vector indexes",
+        ),
+        (
+            "  a: { kind: postgres }\n  v: { kind: vectorize, provider: external }\n",
+            "always opngw's",
+        ),
+        (
+            "  a: { kind: postgres }\n  v: { kind: vectorize, branch: copy }\n",
+            "resources.v.branch",
+        ),
+    ] {
+        let found = problems(&with(resources));
+        assert!(
+            found.iter().any(|p| p.contains(expected)),
+            "{resources}: {found:?}"
+        );
+    }
+}

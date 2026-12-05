@@ -181,6 +181,11 @@ jobs:
           - { name: updater, kind: updater, source: opngw }
           # workerd for isolate hosts (ADR-0086): the agent's Dockerfile, target workerd.
           - { name: workerd, kind: workerd, source: opngw-agent }
+          # opngw's PostgreSQL image per major version (ADR-0126 §1): postgres:<major>-alpine
+          # plus pgvector and PostGIS, tagged <major>-<version> and <major>.
+          - { name: postgres, kind: postgres, source: opngw, major: '16' }
+          - { name: postgres, kind: postgres, source: opngw, major: '17' }
+          - { name: postgres, kind: postgres, source: opngw, major: '18' }
     steps:
       - uses: actions/checkout@v4
         with:
@@ -213,9 +218,10 @@ jobs:
       - name: Unpack the web app
         if: matrix.kind == 'web'
         run: mkdir -p stage && tar -C stage -xf web-${{ matrix.name }}.tar
-      # The updater installs packages (RUN): the other platform builds under emulation.
+      # The updater and PostgreSQL install packages and compile (RUN): the other platform builds
+      # under emulation.
       - uses: docker/setup-qemu-action@v3
-        if: matrix.kind == 'updater'
+        if: matrix.kind == 'updater' || matrix.kind == 'postgres'
       - uses: docker/setup-buildx-action@v3
       # ghcr.io answers EOF now and then; a few attempts instead of a failed release.
       - name: Log in to ghcr.io
@@ -255,7 +261,27 @@ jobs:
             index,manifest:org.opencontainers.image.source=https://github.com/benouarets-dev/opngw-agent
             index,manifest:org.opencontainers.image.licenses=Apache-2.0
       - uses: docker/build-push-action@v6
-        if: matrix.kind != 'workerd'
+        if: matrix.kind == 'postgres'
+        with:
+          context: deploy/postgres
+          file: deploy/postgres/Dockerfile
+          build-args: PG_MAJOR=${{ matrix.major }}
+          platforms: linux/amd64,linux/arm64
+          push: true
+          provenance: mode=max
+          sbom: true
+          tags: |
+            ${{ env.REGISTRY }}/postgres:${{ matrix.major }}-${{ needs.plan.outputs.version }}
+            ${{ env.REGISTRY }}/postgres:${{ matrix.major }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/benouarets-dev/opngw
+            org.opencontainers.image.licenses=PostgreSQL
+            org.opencontainers.image.version=${{ matrix.major }}-${{ needs.plan.outputs.version }}
+          annotations: |
+            index,manifest:org.opencontainers.image.source=https://github.com/benouarets-dev/opngw
+            index,manifest:org.opencontainers.image.licenses=PostgreSQL
+      - uses: docker/build-push-action@v6
+        if: matrix.kind != 'workerd' && matrix.kind != 'postgres'
         with:
           context: ${{ matrix.kind == 'updater' && 'deploy/updater' || 'stage' }}
           file: ${{ matrix.kind == 'updater' && 'deploy/updater/Dockerfile' || (matrix.kind == 'rust' && 'deploy/docker/release.Dockerfile' || 'deploy/docker/web-release.Dockerfile') }}

@@ -774,20 +774,42 @@ OPNGW_WORKERD_IMAGE=${OPNGW_WORKERD_IMAGE}
 EOF
 chmod 600 "$ENV_FILE"
 
-# PostgreSQL images for `kind: postgres` resources, pinned by the digest pulled now (ADR-0068).
-# The pins of an earlier run stay, so an update does not move running databases to other images.
+# PostgreSQL images for `kind: postgres` resources, pinned by the digest pulled now (ADR-0068):
+# opngw's image of this release (postgres:<major>-alpine plus pgvector and PostGIS, ADR-0126 §1),
+# or the official image when it cannot be pulled. Entries an operator set stay; entries of the
+# official image are replaced by opngw's, which running instances reach only through an upgrade
+# (ADR-0106), since each instance keeps the image it is pinned to.
 POSTGRES_IMAGES="$(sed -n 's/^postgres_images = { \(.*\) }$/\1/p' "${CONFIG_DIR}/control.toml" 2>/dev/null || true)"
-[[ -z "$POSTGRES_IMAGES" ]] || POSTGRES_IMAGES+=", "
+pinned_postgres() { # version → "<repository>@<digest>" of the image pulled, empty when none
+  local version=$1 ref
+  for ref in "${OPNGW_REGISTRY}/postgres:${version}-${OPNGW_TAG}" "docker.io/library/postgres:${version}-alpine"; do
+    if docker pull -q "$ref" >/dev/null 2>&1; then
+      digest="$(docker image inspect --format '{{index .RepoDigests 0}}' "$ref")"
+      echo "${ref}@${digest#*@}"
+      return
+    fi
+  done
+}
+kept=""
 for version in 16 17 18; do
-  [[ "$POSTGRES_IMAGES" == *"\"${version}\" = "* ]] && continue
-  if docker pull -q "postgres:${version}-alpine" >/dev/null 2>&1; then
-    digest="$(docker image inspect --format '{{index .RepoDigests 0}}' "postgres:${version}-alpine")"
-    POSTGRES_IMAGES+="\"${version}\" = \"docker.io/library/postgres:${version}-alpine@${digest#*@}\", "
-  else
-    echo "Warning: cannot pull postgres:${version}-alpine; PostgreSQL ${version} will not be offered." >&2
+  entry="$(printf '%s' "$POSTGRES_IMAGES" | grep -o "\"${version}\" = \"[^\"]*\"" || true)"
+  if [[ -n "$entry" && "$entry" != *"docker.io/library/postgres:"* ]]; then
+    kept+="${entry}, "
+    continue
   fi
+  image="$(pinned_postgres "$version")"
+  if [[ -z "$image" ]]; then
+    [[ -n "$entry" ]] && kept+="${entry}, "
+    echo "Warning: cannot pull a PostgreSQL ${version} image; it will not be offered." >&2
+    continue
+  fi
+  if [[ "$image" == docker.io/library/* ]]; then
+    echo "Warning: ${OPNGW_REGISTRY}/postgres:${version}-${OPNGW_TAG} cannot be pulled; PostgreSQL ${version} uses the official image (no vector, no postgis)." >&2
+    [[ -n "$entry" ]] && { kept+="${entry}, "; continue; }
+  fi
+  kept+="\"${version}\" = \"${image}\", "
 done
-POSTGRES_IMAGES="${POSTGRES_IMAGES%, }"
+POSTGRES_IMAGES="${kept%, }"
 
 # 2. Write control.toml
 cat >"${CONFIG_DIR}/control.toml" <<EOF

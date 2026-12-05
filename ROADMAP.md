@@ -39,7 +39,7 @@
 | [M28 – Browser Run](#m28--browser-run) | ⚪ not started (0/3) |
 | [M29 – Global network](#m29--global-network) | ⚪ not started (0/8) |
 | [M30 – More platform products](#m30--more-platform-products) | ⚪ not started (0/3) |
-| [M31 – Database platform (Supabase-style)](#m31--database-platform-supabase-style) | 🟡 in progress (2/13) |
+| [M31 – Database platform (Supabase-style)](#m31--database-platform-supabase-style) | 🟡 in progress (4/13) |
 | [M32 – Vulnerability scanning & SBOM monitoring (v0.2.1)](#m32--vulnerability-scanning--sbom-monitoring-v021) | ⚪ not started (0/9) |
 | [M33 – Consoles, design system & developer sites](#m33--consoles-design-system--developer-sites) | 🟡 in progress (8/11) |
 | [Later](#later) | ⚪ not started (0/2) |
@@ -1063,8 +1063,12 @@ pg_graphql are not adopted.
   copy (1 GiB, 10,000 objects), own empty user directory by default; runner volumes of removed
   previews removed (ADR-0120 addendum)
 - [ ] Manual database branches in the console (a branch without a preview)
-- [ ] pgvector: vector columns and HNSW/IVFFlat indexes, typed in Strata (opngw's vector search)
-- [ ] Extensions allow-list (PostGIS, pg_trgm, …) through the manifest
+- [x] pgvector: vector columns and HNSW/IVFFlat indexes, typed in Strata (opngw's vector search):
+  pgvector 0.8.7 in opngw's PostgreSQL image, Strata's `vectorIndex` (HNSW default, IVFFlat) and
+  distance functions in TypeScript and Go (ADR-0126)
+- [x] Extensions allow-list (PostGIS, pg_trgm, …) through the manifest: `extensions: [...]` on
+  PostgreSQL resources run by opngw, 24 extensions created by the superuser at every start;
+  opngw's own `postgres:<major>-alpine` image with pgvector and PostGIS per release (ADR-0126)
 - [ ] Table editor, schema and relation view, RLS policy editor on top of the database editor
 - [ ] Database change streams (PostgreSQL logical replication, SQLite update hooks) over
   WebSockets with RLS checks

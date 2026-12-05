@@ -1148,7 +1148,35 @@ async fn pin_postgres_images(
             &configured,
         )
         .await?;
+        refuse_missing_extensions(manifest, name, &image)?;
         images.insert(name.clone(), image);
+    }
+    Ok(())
+}
+
+/// `pgvector` and `PostGIS` exist only in opngw's PostgreSQL image (ADR-0126 §1): an instance pinned
+/// to the official image is upgraded first.
+fn refuse_missing_extensions(
+    manifest: &opngw_core::manifest::Manifest,
+    name: &str,
+    image: &str,
+) -> ApiResult<()> {
+    let official =
+        image.starts_with("docker.io/library/postgres:") || image.starts_with("postgres:");
+    let missing: Vec<String> = opngw_core::manifest::instance_extensions(&manifest.resources, name)
+        .into_iter()
+        .filter(|e| opngw_core::manifest::IMAGE_EXTENSIONS.contains(&e.as_str()))
+        .collect();
+    if official && !missing.is_empty() {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "extension_unavailable",
+            format!(
+                "resources.{name}: {} needs opngw's PostgreSQL image, but the instance runs \
+                 {image}; upgrade the database to the configured image first (ADR-0106)",
+                missing.join(" and ")
+            ),
+        ));
     }
     Ok(())
 }

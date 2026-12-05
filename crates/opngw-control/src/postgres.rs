@@ -243,7 +243,7 @@ pub fn standalone_workload(
     image: &str,
 ) -> opngw_core::workload::Workload {
     let component =
-        opngw_core::manifest::postgres_component(name, "postgres", version, (grants, owner));
+        opngw_core::manifest::postgres_component(name, "postgres", version, (grants, owner), &[]);
     let workload_id = standalone_workload_id(id);
     opngw_core::workload::Workload {
         tenant: tenant.to_string(),

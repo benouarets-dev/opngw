@@ -30,6 +30,7 @@ pub(crate) async fn resources(
     kv_and_queues(state, scope, manifest, present, audit, &mut bindings).await?;
     workflows(state, scope, manifest, present, audit, &mut bindings).await?;
     email_bindings(state, scope, manifest, present, audit, &mut bindings).await?;
+    vector_indexes(manifest, &mut bindings);
     object_namespaces(scope, manifest, &mut bindings);
     variables.extend(postgres(state, scope, manifest, present, audit).await?);
     variables.extend(standalone(state, scope, manifest, present, audit, &mut bindings).await?);
@@ -501,6 +502,44 @@ async fn email_bindings(
         });
     }
     Ok(())
+}
+
+/// The vector indexes of the manifest (ADR-0126 §4): the bindings proxy keeps each in its store,
+/// the environment's own PostgreSQL instance. The target carries what the proxy needs besides the
+/// owner's password ([`vector_target`]).
+fn vector_indexes(manifest: &Manifest, bindings: &mut Vec<crate::store::EnvironmentBinding>) {
+    for (name, spec) in &manifest.resources {
+        let Some(index) = spec
+            .vectorize
+            .as_ref()
+            .filter(|_| spec.kind == ResourceKind::Vectorize)
+        else {
+            continue;
+        };
+        bindings.push(crate::store::EnvironmentBinding {
+            name: name.clone(),
+            kind: "vectorize".into(),
+            target: vector_target(&manifest.name, index),
+            address: None,
+            workload: None,
+        });
+    }
+}
+
+/// A vector index's binding target: `{"store", "database", "owner", "dimensions", "metric",
+/// "metadata_indexes"}` as JSON.
+#[must_use]
+pub fn vector_target(application: &str, index: &opngw_core::manifest::VectorizeIndex) -> String {
+    let (database, owner, _) = opngw_core::manifest::postgres_names(application);
+    serde_json::json!({
+        "store": index.store,
+        "database": database,
+        "owner": owner,
+        "dimensions": index.dimensions,
+        "metric": index.metric.as_str(),
+        "metadata_indexes": index.metadata_indexes,
+    })
+    .to_string()
 }
 
 /// The secret of an environment's workflows token (ADR-0091): the bindings proxy sends it to the
@@ -1631,5 +1670,32 @@ mod tests {
         let suffixed = resource_name([&"a".repeat(63), "production", "files"], Some("1f2e3d"));
         assert_eq!(suffixed, format!("{}-1f2e3d", "a".repeat(48)));
         assert!(crate::storage::valid_bucket_name(&suffixed));
+    }
+
+    /// ADR-0126: a vector index's binding carries its store and settings to the runner.
+    #[test]
+    fn vector_index_bindings() {
+        let manifest = opngw_core::manifest::parse(
+            "version: 1\nname: my-shop\ncomponents:\n  api: { kind: api, image: api, port: 8080 }\nresources:\n  db: { kind: postgres }\n  embeddings: { kind: vectorize, dimensions: 4, metric: euclidean, metadata_indexes: { genre: string } }\n",
+        )
+        .unwrap_or_else(|e| panic!("{e:?}"));
+        let mut bindings = Vec::new();
+        vector_indexes(&manifest, &mut bindings);
+        assert_eq!(bindings.len(), 1);
+        assert_eq!(bindings[0].kind, "vectorize");
+        assert!(bindings[0].address.is_none() && bindings[0].workload.is_none());
+        let target: serde_json::Value =
+            serde_json::from_str(&bindings[0].target).unwrap_or_default();
+        assert_eq!(
+            target,
+            serde_json::json!({
+                "store": "db",
+                "database": "my_shop",
+                "owner": "my_shop_owner",
+                "dimensions": 4,
+                "metric": "euclidean",
+                "metadata_indexes": { "genre": "string" },
+            })
+        );
     }
 }

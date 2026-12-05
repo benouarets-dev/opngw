@@ -166,6 +166,18 @@ for app in console platform login; do
 done
 # The updater installs packages: the other platform builds under emulation.
 image updater deploy/updater/Dockerfile deploy/updater opngw
+# opngw's PostgreSQL image per major version (ADR-0126 §1), compiled under emulation for the other
+# platform as well.
+for major in 16 17 18; do
+  docker buildx build --builder opngw-release --platform linux/amd64,linux/arm64 \
+    -f deploy/postgres/Dockerfile --build-arg "PG_MAJOR=$major" \
+    --annotation "index,manifest:org.opencontainers.image.source=$GITHUB/opngw" \
+    --annotation "index,manifest:org.opencontainers.image.licenses=PostgreSQL" \
+    --label "org.opencontainers.image.source=$GITHUB/opngw" \
+    --label "org.opencontainers.image.version=$major-$version" \
+    -t "$REGISTRY/postgres:$major-$version" -t "$REGISTRY/postgres:$major" \
+    ${push[@]+"${push[@]}"} deploy/postgres
+done
 
 if [[ "$IMAGES_ONLY" == 1 ]]; then
   step "Pushed the images of opngw $version"

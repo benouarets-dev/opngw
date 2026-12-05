@@ -81,7 +81,7 @@ Vectorize-compatible binding has to sit on PostgreSQL.
   grants (`GRANT USAGE` is not needed for functions and types in `public`).
 - **Removing** an extension from the list does not drop it: its objects may hold data (a
   `vector` column, a `geometry` column). Dropping it is an explicit `DROP EXTENSION` by an
-  operator. The deployment says so in a warning.
+  operator; the documentation says so.
 - **Refusals at deployment:** `vector` or `postgis` on an instance pinned to an image that lacks
   them (the official image's repository) is refused with "upgrade the database to opngw's
   PostgreSQL image first"; a vectorize index stored in an instance (§4) adds `vector` to the
@@ -105,9 +105,14 @@ Vectorize-compatible binding has to sit on PostgreSQL.
   (`lists` required, `rows / 1000` is the documented starting point) for large, mostly static
   tables where build time and memory matter.
 - **Queries:** `cosineDistance`, `l2Distance`, `innerProduct` (pgvector's `<=>`, `<->`, `<#>`,
-  the last being the negative inner product) as typed `number` expressions for `select` fields
-  and `orderBy` (ascending is nearest first), in TypeScript and in Go (`strata.CosineDistance`,
-  `strata.L2Distance`, `strata.InnerProduct`); `strata generate go` emits vector indexes.
+  the last being the negative inner product) and `l1Distance` (`<+>`, so an `l1` index has a
+  query that uses it) as typed `number` expressions for `select` fields and `orderBy` (ascending
+  is nearest first), in TypeScript and in Go (`strata.CosineDistance`, `strata.L2Distance`,
+  `strata.InnerProduct`, `strata.L1Distance`); `strata generate go` emits vector indexes, and a
+  Go `VectorIndex` also gives the distance of its own metric (`Distance`).
+- **The metric is required** in `vectorIndex(...)`: HNSW is the recommended method, but an index
+  built for another metric than the queries use is silently not used, so there is no default
+  metric.
 
 ### 4. Vectorize: where the indexes live
 
@@ -119,11 +124,10 @@ Vectorize-compatible binding has to sit on PostgreSQL.
     embeddings:
       kind: vectorize
       binding: VECTORIZE          # optional, as for every resource (ADR-0122)
-      vectorize:
-        dimensions: 768           # optional: fixed by the first write when left out
-        metric: cosine            # cosine (default) | euclidean | dot-product
-        database: db              # optional when the application has one PostgreSQL resource
-        metadata_indexes: { genre: string, year: number }
+      dimensions: 768             # optional: fixed by the first write when left out
+      metric: cosine              # cosine (default) | euclidean | dot-product
+      store: db                   # optional when the application has one PostgreSQL resource
+      metadata_indexes: { genre: string, year: number }
   ```
 
 - **It is stored in a PostgreSQL resource of the same application, which opngw runs**: the
@@ -210,7 +214,10 @@ The filter's keys are paths (`a.b` is `metadata #> '{a,b}'`); keys combine with 
   of `$eq`, `$ne`, `$in`, `$nin`, or a lower (`$gt`/`$gte`) and/or an upper (`$lt`/`$lte`)
   bound; keys are non-empty, at most 512 characters, contain no `"` or `|`, do not start with
   `$`; the compact JSON of the filter is under 2048 bytes. Anything else is `400 invalid`. All
-  values are bound parameters; paths are passed as `text[]` parameters, never spliced into SQL.
+  values are bound parameters. Paths are `text[]` literals (`'{"a","b"}'::text[]`: every element
+  double-quoted with `\` and `"` escaped, `'` doubled) built from validated keys, the same text in
+  the metadata indexes' expressions and in the filters, so the planner can use those indexes; no
+  other part of a filter reaches the SQL text.
 - **Unlike Vectorize, every property can be filtered**, not only those with a metadata index;
   metadata indexes make filters on them fast and decide what `returnMetadata: "indexed"` returns
   (the indexed properties, strings cut to their first 64 bytes on a character boundary, as
