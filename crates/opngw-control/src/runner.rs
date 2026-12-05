@@ -400,6 +400,16 @@ pub struct RunnerService {
     objects_backup: Option<time::Duration>,
     postgres: Option<Arc<dyn crate::store::DatabaseStore>>,
     bindings: Option<Arc<Bindings>>,
+    /// The internal DNS zone runners answer (ADR-0118); `None`: off.
+    internal_dns: Option<Arc<ZoneSettings>>,
+}
+
+/// What the internal DNS zone of a runner is built from besides the store (ADR-0118).
+#[derive(Debug)]
+pub struct ZoneSettings {
+    pub config: crate::internal_dns::InternalDnsConfig,
+    /// Whether the SMTP submission listener runs (`smtp.opngw`).
+    pub smtp: bool,
 }
 
 /// What the runners' bindings proxies need (ADR-0083): where the gateways' bindings listener is,
@@ -594,7 +604,21 @@ impl RunnerService {
             ))),
             postgres: None,
             bindings: None,
+            internal_dns: None,
         }
+    }
+
+    /// Hands runners their part of the internal DNS zone (ADR-0118) when it is enabled.
+    #[must_use]
+    pub fn with_internal_dns(
+        mut self,
+        config: Option<crate::internal_dns::InternalDnsConfig>,
+        smtp: bool,
+    ) -> Self {
+        self.internal_dns = config
+            .filter(|c| c.enabled)
+            .map(|config| Arc::new(ZoneSettings { config, smtp }));
+        self
     }
 
     /// The schedule of Durable Object backups (ADR-0092); `None`: on request only.
@@ -786,6 +810,7 @@ async fn signed(
     signer: &Signer,
     node: Uuid,
     software_version: &str,
+    internal_dns: Option<&ZoneSettings>,
 ) -> Result<SignedAssignment, Status> {
     let internal = |err: StoreError| {
         tracing::error!(error = %err, "cannot read the assignment");
@@ -801,11 +826,34 @@ async fn signed(
         } else {
             (Vec::new(), Vec::new())
         };
+    let zone = match internal_dns {
+        Some(settings)
+            if crate::hosting::version_at_least(
+                Some(software_version),
+                crate::internal_dns::INTERNAL_DNS_AGENT,
+            ) =>
+        {
+            let mut ids: Vec<String> = workloads.iter().map(|w| w.application.clone()).collect();
+            ids.sort();
+            ids.dedup();
+            let applications = runners.application_names(&ids).await.map_err(internal)?;
+            let nodes = runners.zone_nodes().await.map_err(internal)?;
+            Some(crate::internal_dns::runner_zone(
+                &settings.config,
+                settings.smtp,
+                &workloads,
+                &applications,
+                &nodes,
+            ))
+        }
+        _ => None,
+    };
     let bytes = serde_json::to_vec(&Assignment {
         version,
         workloads,
         retired_volumes,
         retired_objects,
+        internal_dns: zone,
     })
     .map_err(|_| Status::internal("internal error"))?;
     Ok(SignedAssignment {
@@ -1820,20 +1868,33 @@ impl Runner for RunnerService {
         request: Request<WatchRequest>,
     ) -> Result<Response<Self::WatchStream>, Status> {
         let node = self.authenticate(&request).await?;
+        let peer = request.remote_addr();
         let request = request.into_inner();
         let _ = self
             .nodes
             .node_seen(node.id, &request.software_version)
             .await;
+        // The node's internal address for `<node>.node.opngw` (ADR-0118).
+        if let Some(peer) = peer {
+            let _ = self
+                .runners
+                .record_node_address(node.id, peer.ip().to_canonical())
+                .await;
+        }
         tracing::info!(node = %node.name, known_version = request.known_version, "runner watching");
         let runners = Arc::clone(&self.runners);
         let nodes = Arc::clone(&self.nodes);
         let signer = Arc::clone(&self.signer);
+        let internal_dns = self.internal_dns.clone();
         let mut changed = self.hub.changed.subscribe();
         let (tx, rx) = mpsc::channel(2);
         tokio::spawn(async move {
             let mut heartbeat = Heartbeat::new(node.id);
             let mut sent = request.known_version;
+            // A zone change keeps the version: the runner gets the same version again with the
+            // new zone (ADR-0118). After a reconnect the first assignment is sent once, as the
+            // zone may have changed meanwhile.
+            let mut sent_bytes: Option<Vec<u8>> = None;
             loop {
                 heartbeat.beat(nodes.as_ref()).await;
                 match signed(
@@ -1841,11 +1902,19 @@ impl Runner for RunnerService {
                     &signer,
                     node.id,
                     &request.software_version,
+                    internal_dns.as_deref(),
                 )
                 .await
                 {
-                    Ok(assignment) if assignment.version > sent => {
+                    Ok(assignment)
+                        if assignment.version > sent
+                            || (assignment.version == sent
+                                && assignment.version > 0
+                                && internal_dns.is_some()
+                                && sent_bytes.as_ref() != Some(&assignment.assignment)) =>
+                    {
                         sent = assignment.version;
+                        sent_bytes = Some(assignment.assignment.clone());
                         if tx.send(Ok(assignment)).await.is_err() {
                             return;
                         }

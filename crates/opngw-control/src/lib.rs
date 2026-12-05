@@ -27,6 +27,7 @@ pub mod export;
 pub mod gateway;
 pub mod github;
 pub mod hosting;
+pub mod internal_dns;
 pub mod invoke;
 pub mod live;
 pub mod mail;

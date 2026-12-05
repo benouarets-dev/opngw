@@ -883,6 +883,13 @@ database = "database:9100"
 control = "control:8447"
 control_listen = "0.0.0.0:8447"
 
+# Internal DNS (ADR-0118): the runner's resolver answers <component>.<environment>.<app>.internal
+# and smtp.opngw and forwards every other name, by default to the host's resolvers.
+[hosting.internal_dns]
+# upstreams = ["9.9.9.9", "149.112.112.112"]
+# Where applications reach the control plane's own services (smtp.opngw), if they can:
+# service_addresses = ["10.0.0.2"]
+
 # Public buckets (ADR-0127): a bucket's managed URL and custom domains serve GET and HEAD of its
 # objects through the gateways, which sign them for the storage node; never listings or writes.
 [hosting.public_buckets]

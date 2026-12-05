@@ -280,6 +280,7 @@ async fn harness_inner(
                     github_api: url.into(),
                     github_web: url.into(),
                     github_oidc: url.into(),
+                    internal_dns: opngw_control::internal_dns::InternalDnsConfig::default(),
                 }
             }),
             runners: store.clone(),

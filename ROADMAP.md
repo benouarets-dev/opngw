@@ -23,14 +23,14 @@
 | [M12 – Bot management & DDoS](#m12--bot-management--ddos) | 🟢 done (5/5) |
 | [M13 – Edge delivery & programmability](#m13--edge-delivery--programmability) | 🟢 done (8/8) |
 | [M14 – Zero Trust access & DNS (optional)](#m14--zero-trust-access--dns-optional) | 🟢 done (3/3) |
-| [M15 – Infrastructure providers & internal DNS](#m15--infrastructure-providers--internal-dns) | 🟡 in progress (4/14) |
+| [M15 – Infrastructure providers & internal DNS](#m15--infrastructure-providers--internal-dns) | 🟡 in progress (6/14) |
 | [M16 – Kubernetes](#m16--kubernetes) | ⚪ not started (0/5) |
 | [M17 – User directory](#m17--user-directory) | 🟢 done (20/20) |
 | [M18 – Application hosting](#m18--application-hosting) | 🟡 in progress (12/25) |
 | [M19 – Data services](#m19--data-services) | 🟡 in progress (10/12) |
 | [M20 – Enterprise SSO for applications](#m20--enterprise-sso-for-applications) | 🟡 in progress (6/7) |
 | [M21 – Usage & billing](#m21--usage--billing) | 🟡 in progress (5/7) |
-| [M22 – Managed DNS & Email Sending](#m22--managed-dns--email-sending) | 🟡 in progress (11/14) |
+| [M22 – Managed DNS & Email Sending](#m22--managed-dns--email-sending) | 🟡 in progress (12/14) |
 | [M23 – Bindings & runtime](#m23--bindings--runtime) | 🟡 in progress (13/19) |
 | [M24 – KV & Queues](#m24--kv--queues) | 🟢 done (4/4) |
 | [M25 – Durable Objects & Workflows](#m25--durable-objects--workflows) | 🟢 done (6/6) |
@@ -384,8 +384,17 @@ Builds on M6 (setup keys, images, edge); can follow right after it.
 - [ ] Console: deploy gateways/edges per click (provider, location, size, region, count), progress
   - [x] Keep node administration and gateway bootstrap instructions platform-only; tenant console shows summarized configuration activation without node details.
 - [ ] Reconciliation desired vs. actual, scale down with drain, audit of provider calls
-- [ ] Internal DNS zone in the control plane (hickory), records from nodes and services
-- [ ] Nodes answer the internal zone from the snapshot (static stability), upstream forwarding
+- [x] Internal DNS zone in the control plane (hickory), records from nodes and services
+  (ADR-0118: `<component>.<environment>.<application>.internal` and `<component>.<application>.internal`
+  per tenant, `smtp.opngw` for every tenant, `<node>.node.opngw` for the platform view;
+  `[hosting.internal_dns]` with upstreams, service addresses and TTL; node addresses from the
+  runners' connections, migration 0127; each runner's part in its signed assignment from agent 0.1.6 on)
+- [x] Nodes answer the internal zone from the snapshot (static stability), upstream forwarding
+  (ADR-0118: the resolver container `opngw-dns` (`opngw-agent dns`) on each runner host, attached
+  by the runner to every environment network at its `.254` and set as the containers' DNS server;
+  answers from the file the runner writes from the persisted signed assignment, a tenant view per
+  network with the peer checked against its subnet, forwarding byte for byte (DNSSEC passthrough),
+  `.internal`/`.opngw` and single-label names never forwarded, nothing published on the host)
 - [ ] Reuse tenant DNS-provider credentials beyond ACME DNS-01 through a provider-neutral record
   API; start with Cloudflare, then add Hetzner DNS and a portable RFC 2136 or operator-approved
   webhook adapter. List, create and update by stable provider record ID; keep secrets write-only.
@@ -821,13 +830,14 @@ This milestone adds a mail submission service; the existing SMTP client alone is
     Cloudflare's `EmailMessage`), `sendRaw()`, `status()` in TypeScript, Go, Python and Rust with
     a dev-runtime binding (opngw-sdk branch `email-binding`, ADR-0108 §8); raw messages and
     attachments in the send API (§9)
-- [ ] Offer an authenticated SMTP submission endpoint for applications that need SMTP. Publish its
+- [x] Offer an authenticated SMTP submission endpoint for applications that need SMTP. Publish its
   private service name (for example `smtp.opngw`) only in opngw's internal DNS and require TLS and
   per-application credentials; the private name is never a public MX destination.
   - [x] Submission listener on the control plane (`[email.submission]`: STARTTLS port, implicit TLS
     port), `AUTH` only over TLS with a sending key created for SMTP (`smtp_username`, bound to an
     application), the send API's checks, limits and audit (ADR-0108 §10)
-  - [ ] `smtp.opngw` in opngw's internal DNS (needs: M15's internal DNS zone)
+  - [x] `smtp.opngw` in opngw's internal DNS (ADR-0118: answered for every tenant when
+    `[email.submission]` runs, at `[hosting.internal_dns] service_addresses`)
 - [ ] Define the outbound delivery path: initially a configured upstream SMTP relay; add direct
   delivery only with dedicated egress IPs, reverse DNS, bounce processing and operational monitoring.
   Reuse the existing outbound SMTP client where appropriate, without implying it is an inbound MTA.

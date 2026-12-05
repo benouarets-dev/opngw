@@ -220,6 +220,7 @@ async fn control_full(
             github_api: github_api.into(),
             github_web: github_api.into(),
             github_oidc: github_api.into(),
+            internal_dns: opngw_control::internal_dns::InternalDnsConfig::default(),
         }),
         runners: store.clone(),
         runner_hub: Arc::default(),
@@ -330,7 +331,15 @@ async fn control_full(
         endpoint: "http://storage:9000".into(),
         storage: store.clone(),
         vault: Arc::clone(&vault),
-    }));
+    }))
+    .with_internal_dns(
+        Some(opngw_control::internal_dns::InternalDnsConfig {
+            upstreams: vec!["9.9.9.9".into()],
+            service_addresses: vec!["10.0.0.2".parse().unwrap()],
+            ..opngw_control::internal_dns::InternalDnsConfig::default()
+        }),
+        true,
+    );
     let storage = opngw_control::storage::StorageService::new(
         store.clone(),
         store.clone(),
@@ -4613,6 +4622,98 @@ async fn deployment_status(control: &Control, path: &str, want: &str) -> Value {
         assert!(Instant::now() < deadline, "deployment stuck: {body}");
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
+}
+
+/// ADR-0118: runners from agent 0.1.6 on get their part of the internal DNS zone in the signed
+/// assignment (their environments with application and environment names, `smtp.opngw`, the node
+/// records and the upstreams); older runners get assignments without it.
+#[tokio::test]
+async fn runners_receive_the_internal_dns_zone() {
+    let dir = temp_dir("internal-dns");
+    let control = control(&dir).await;
+    let (app, session) = (&control.app, control.session.as_str());
+    let (_stop, stop_rx) = watch::channel(false);
+    tokio::spawn(opngw_control::hosting::run(
+        Arc::clone(&control.state),
+        stop_rx,
+    ));
+    let mut runner = FakeRunner::join_as(&dir, &control, "0.1.6").await;
+    let base = format!("/api/tenants/{}/applications", control.tenant);
+    let manifest = format!(
+        "version: 1\nname: shop\ncomponents:\n  web:\n    kind: worker\n    image: ghcr.io/acme/shop@sha256:{}\n",
+        "a".repeat(64)
+    );
+    let (status, created) = call(
+        app,
+        session,
+        "POST",
+        &format!("{base}?api-version=1"),
+        Some(json!({ "manifest": manifest })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let id = created["id"].as_str().unwrap().to_owned();
+    let (status, body) = call(
+        app,
+        session,
+        "POST",
+        &format!("{base}/{id}/deployments?api-version=1"),
+        Some(json!({ "environment": "production" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let assignment = loop {
+        let message = tokio::time::timeout(Duration::from_secs(15), runner.stream.message())
+            .await
+            .expect("no assignment in time")
+            .unwrap()
+            .unwrap();
+        let assignment = opngw_core::workload::Assignment::from_json(&message.assignment).unwrap();
+        if !assignment.workloads.is_empty() {
+            break assignment;
+        }
+    };
+    let zone = assignment
+        .internal_dns
+        .expect("internal_dns in the assignment");
+    assert_eq!((zone.ttl, zone.component_ttl), (60, 5));
+    assert_eq!(zone.upstreams, ["9.9.9.9:53".parse().unwrap()]);
+    assert_eq!(zone.environments.len(), 1);
+    let env = &zone.environments[0];
+    assert_eq!(env.application, "shop");
+    assert_eq!(env.environment, "production");
+    assert_eq!(env.tenant, control.tenant.to_string());
+    assert_eq!(env.network, assignment.workloads[0].network);
+    assert_eq!(zone.services.len(), 1);
+    assert_eq!(zone.services[0].name, "smtp.opngw");
+    assert!(
+        zone.nodes
+            .iter()
+            .any(|n| n.name.ends_with(".node.opngw") && n.addresses[0].is_loopback()),
+        "{:?}",
+        zone.nodes
+    );
+
+    // A runner before 0.1.6 refuses unknown fields and gets none.
+    let mut old = runner
+        .client
+        .watch(bearer(
+            opngw_proto::runner::WatchRequest {
+                known_version: 0,
+                software_version: "0.1.5".into(),
+            },
+            &runner.token,
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    let message = tokio::time::timeout(Duration::from_secs(15), old.message())
+        .await
+        .expect("no assignment in time")
+        .unwrap()
+        .unwrap();
+    let text = String::from_utf8(message.assignment).unwrap();
+    assert!(!text.contains("internal_dns"), "{text}");
 }
 
 /// M19: a bucket in `resources` is created with an access key that reaches only it; the

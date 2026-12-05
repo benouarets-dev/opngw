@@ -490,6 +490,16 @@ fn sync_service(state: &Arc<AppState>) -> SyncService {
             crate::config::HostingConfig::objects_backup_interval,
         ))
         .with_postgres_jobs(Arc::clone(&state.databases))
+        .with_internal_dns(
+            state
+                .hosting_config
+                .as_ref()
+                .map(|h| h.internal_dns.clone()),
+            state
+                .email
+                .as_ref()
+                .is_some_and(|e| e.config.submission.is_some()),
+        )
         .with_bindings(
             state
                 .hosting_config

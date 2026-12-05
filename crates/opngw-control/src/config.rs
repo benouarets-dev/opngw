@@ -290,6 +290,9 @@ pub struct HostingConfig {
     /// references to standalone PostgreSQL databases are refused.
     #[serde(default)]
     pub bindings: Option<BindingsConfig>,
+    /// The internal DNS zone runners answer (ADR-0118).
+    #[serde(default)]
+    pub internal_dns: crate::internal_dns::InternalDnsConfig,
     /// GitHub REST API (only changed for tests).
     #[serde(default = "default_github_api")]
     pub github_api: String,
@@ -797,6 +800,12 @@ impl ControlConfig {
     #[allow(clippy::too_many_lines)]
     fn validate(&self) -> Result<(), ConfigError> {
         let invalid = |m: &str| Err(ConfigError::Invalid(m.to_owned()));
+        if let Some(hosting) = &self.hosting {
+            hosting
+                .internal_dns
+                .validate()
+                .map_err(|m| ConfigError::Invalid(format!("hosting.internal_dns: {m}")))?;
+        }
         if self.listener.tls.is_none() && !self.listener.address.ip().is_loopback() {
             return invalid(
                 "listener.tls is required unless the listener is bound to a loopback address",

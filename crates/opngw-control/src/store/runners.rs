@@ -38,6 +38,7 @@ pub trait RunnerStore:
     + super::WebhookStore
     + super::ObjectBackupStore
     + super::ObjectHostStore
+    + super::InternalDnsStore
     + Send
     + Sync
     + std::fmt::Debug

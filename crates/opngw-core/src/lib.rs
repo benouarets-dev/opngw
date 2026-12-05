@@ -7,6 +7,7 @@ pub mod cron;
 pub mod delta;
 pub mod dns;
 pub mod firewall;
+pub mod internal_dns;
 pub mod manifest;
 pub mod net;
 pub mod ratelimit;

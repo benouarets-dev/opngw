@@ -351,9 +351,10 @@ replaces the sketch under "Binding" above where they differ.
   `from_not_allowed` → `550 5.7.1`, `domain_not_verified` → `550 5.7.1`,
   `recipient_suppressed` → `550 5.1.1`, `too_large` → `552 5.3.4`).
 - **The private name `smtp.opngw`** is meant for opngw's internal DNS only, never a public MX.
-  The internal DNS zone is M15 work that does not exist yet: until it does, operators point
-  applications at the control plane's address (or a private name of their own); the console shows
-  the configured hostname and ports, separate from the public domain-authentication records.
+  Since ADR-0118 the runners' internal resolver answers it for every tenant with
+  `[hosting.internal_dns] service_addresses`; without those, operators point applications at the
+  control plane's address (or a private name of their own); the console shows the configured
+  hostname and ports, separate from the public domain-authentication records.
 
 ### 11. Suppression list
 

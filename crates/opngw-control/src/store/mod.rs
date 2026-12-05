@@ -24,6 +24,7 @@ mod github;
 mod github_oidc;
 mod hosting;
 mod infrastructure;
+mod internal_dns;
 mod nodes;
 mod object_backups;
 mod object_hosts;
@@ -92,6 +93,7 @@ pub use github_oidc::{
     Exchange as GithubExchange, ExchangeRefusal as GithubExchangeRefusal, GithubDeployToken,
     GithubTrust, GithubTrustStore, MAX_TRUSTS as MAX_GITHUB_TRUSTS,
 };
+pub use internal_dns::{InternalDnsStore, ZoneNode};
 pub use object_backups::{
     ObjectBackup, ObjectBackupDue, ObjectBackupOutcome, ObjectBackupStore, ObjectRestore,
     ObjectRestoreState, ObjectStorage, ObjectTransfer,

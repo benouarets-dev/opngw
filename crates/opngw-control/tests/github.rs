@@ -158,6 +158,7 @@ async fn harness(github: &str) -> Harness {
                 github_api: github.into(),
                 github_web: github.into(),
                 github_oidc: github.into(),
+                internal_dns: opngw_control::internal_dns::InternalDnsConfig::default(),
             }),
             runners: store.clone(),
             runner_hub: Arc::default(),

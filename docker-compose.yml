@@ -206,6 +206,10 @@ services:
       # object host mounts its <tenant>/<application>/<environment> directory.
       OPNGW_OBJECTS_VOLUME: opngw_objects
       OPNGW_OBJECTS_DIR: /var/lib/opngw-objects
+      # Internal DNS (ADR-0118): the resolver below by its container name, and the directory the
+      # runner writes its file to (agent 0.1.6 on; older agents ignore both).
+      OPNGW_DNS_CONTAINER: opngw-dns
+      OPNGW_DNS_DIR: /var/lib/opngw-dns
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
       - shared:/shared:ro
@@ -213,6 +217,28 @@ services:
       - bindings:/var/lib/opngw-bindings
       - objects:/var/lib/opngw-objects
       - ./.opngw/runner:/etc/opngw:ro
+      - dns:/var/lib/opngw-dns
+
+  # Internal DNS (ADR-0118): `<component>.<environment>.<application>.internal` and `smtp.opngw`
+  # for the containers the runner creates; every other name is forwarded. The runner attaches it
+  # to the application networks at their .254 and writes its file; nothing is published on the
+  # host.
+  dns:
+    image: ${OPNGW_REGISTRY:-opngw}/agent:${OPNGW_TAG:-local}
+    build:
+      context: https://github.com/benouarets-dev/opngw-agent.git#${OPNGW_AGENT_REF:-v0.1.5}
+    command: ["dns"]
+    container_name: opngw-dns
+    read_only: true
+    restart: unless-stopped
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    # Listens on 53 without any capability.
+    sysctls:
+      net.ipv4.ip_unprivileged_port_start: "0"
+    networks: [opngw]
+    volumes:
+      - dns:/var/lib/opngw-dns:ro
 
   bindings:
     image: ${OPNGW_REGISTRY:-opngw}/agent:${OPNGW_TAG:-local}
@@ -356,6 +382,7 @@ volumes:
   shared:
   runner-data:
   bindings:
+  dns:
   objects:
   registry-data:
   buildkit-data:

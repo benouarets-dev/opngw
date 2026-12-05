@@ -33,6 +33,10 @@ pub struct Assignment {
     /// environment.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub retired_objects: Vec<String>,
+    /// The runner's part of the internal DNS zone (ADR-0118). Sent only to runners from agent
+    /// 0.1.6 on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub internal_dns: Option<crate::internal_dns::RunnerZone>,
 }
 
 /// What a workload is for.
@@ -377,6 +381,9 @@ impl Assignment {
                 "retired objects directory {bad:?} is not tenant/application/environment"
             ));
         }
+        if let Some(zone) = &assignment.internal_dns {
+            zone.check()?;
+        }
         let mut ids = std::collections::BTreeSet::new();
         for workload in &assignment.workloads {
             workload
@@ -508,6 +515,7 @@ mod tests {
             workloads: vec![web()],
             retired_volumes: vec!["w-0123456789ab-preview-pr-7-db-data".into()],
             retired_objects: vec!["t/a/preview-pr-7".into()],
+            internal_dns: None,
         };
         let parsed = Assignment::from_json(&serde_json::to_vec(&retired).unwrap()).unwrap();
         assert_eq!(parsed, retired);
@@ -523,6 +531,7 @@ mod tests {
                 workloads: Vec::new(),
                 retired_volumes: volumes,
                 retired_objects: objects,
+                internal_dns: None,
             };
             assert!(
                 Assignment::from_json(&serde_json::to_vec(&bad).unwrap())
