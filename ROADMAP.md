@@ -26,7 +26,7 @@
 | [M15 – Infrastructure providers & internal DNS](#m15--infrastructure-providers--internal-dns) | 🟡 in progress (6/14) |
 | ~~[M16 – Kubernetes](#m16--kubernetes)~~ | struck (user decision 2026-12-05) |
 | [M17 – User directory](#m17--user-directory) | 🟢 done (20/20) |
-| [M18 – Application hosting](#m18--application-hosting) | 🟡 in progress (12/25) |
+| [M18 – Application hosting](#m18--application-hosting) | 🟡 in progress (12/24) |
 | [M19 – Data services](#m19--data-services) | 🟡 in progress (10/12) |
 | [M20 – Enterprise SSO for applications](#m20--enterprise-sso-for-applications) | 🟡 in progress (6/7) |
 | [M21 – Usage & billing](#m21--usage--billing) | 🟡 in progress (5/7) |
@@ -42,7 +42,7 @@
 | [M31 – Database platform (Supabase-style)](#m31--database-platform-supabase-style) | 🟡 in progress (7/13) |
 | [M32 – Vulnerability scanning & SBOM monitoring (v0.2.1)](#m32--vulnerability-scanning--sbom-monitoring-v021) | ⚪ not started (0/9) |
 | [M33 – Consoles, design system & developer sites](#m33--consoles-design-system--developer-sites) | 🟡 in progress (8/11) |
-| [Later](#later) | ⚪ not started (0/2) |
+| [Later](#later) | ⚪ not started (0/1) |
 
 Legend: ⚪ not started · 🟡 in progress · 🟢 done. Counts are top-level items (outcome included);
 struck items (`~~…~~`, superseded or redundant) are left out.
@@ -609,8 +609,8 @@ DNS).
 - [x] Wildcard hosts in `opngw.yaml` routes (e.g. customer portals on `<slug>.example.com`) with
   DNS-01 certificates; certificates for every host of a live application are requested
   automatically
-- [ ] Kubernetes runtime: namespace per tenant and environment, NetworkPolicies, quotas, rolling updates
-  (needs: Kubernetes cluster)
+- [ ] ~~Kubernetes runtime: namespace per tenant and environment, NetworkPolicies, quotas, rolling updates
+  (needs: Kubernetes cluster)~~ (struck: no Kubernetes, user decision 2026-12-05)
 - [ ] Private network per application and environment; APIs, application servers and workflows
   reach each other via internal DNS over HTTP/HTTP2 or gRPC (Worker-style service bindings),
   without the public gateway. Issue scoped service identities, optional mTLS from the internal
@@ -1245,4 +1245,4 @@ UI, the documentation sites, the CLI and the demos (decided 2026-12-03/04).
 ## Later
 
 - [ ] Canary/weighted routing (if not in M7)
-- [ ] Kubernetes operator
+- [ ] ~~Kubernetes operator~~ (struck: no Kubernetes, user decision 2026-12-05)
