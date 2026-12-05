@@ -475,6 +475,10 @@ pub enum ResourceKind {
     /// Media Transformations like Cloudflare's `media` binding (ADR-0131 §7): resize, clip,
     /// frames, spritesheets and audio from video, run by the transcoder.
     Media,
+    /// A management API token of the application itself, limited to scopes and to the user
+    /// directory of a `kind: oidc` resource, issued after a person approved it (ADR-0138).
+    #[serde(rename = "management_access")]
+    ManagementAccess,
 }
 
 /// Who provides a resource.
@@ -507,6 +511,7 @@ impl ResourceKind {
             Self::Mysql => &MYSQL_VARIABLES,
             Self::Oidc => &OIDC_VARIABLES,
             Self::Service => &SERVICE_VARIABLES,
+            Self::ManagementAccess => &MANAGEMENT_VARIABLES,
             Self::Kv
             | Self::Queue
             | Self::Workflow
@@ -529,6 +534,7 @@ impl ResourceKind {
             Self::Postgres => &POSTGRES_SECRETS,
             Self::Mysql => &MYSQL_SECRETS,
             Self::Oidc => &[OIDC_SECRET],
+            Self::ManagementAccess => &[MANAGEMENT_SECRET],
             Self::Service
             | Self::Kv
             | Self::Queue
@@ -603,7 +609,27 @@ pub struct ResourceSpec {
     /// paths.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub origins: Vec<String>,
+    /// The scopes and directory of a `kind: management_access` resource (ADR-0138).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub management: Option<ManagementAccess>,
 }
+
+/// What a `kind: management_access` resource asks for (ADR-0138).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ManagementAccess {
+    /// Scopes of the management API, from [`MANAGEMENT_SCOPES`], sorted and without duplicates.
+    pub scopes: Vec<String>,
+    /// The `kind: oidc` resource whose user directory the token is limited to.
+    pub directory: String,
+}
+
+/// Scopes a `kind: management_access` resource may ask for (ADR-0138 §1).
+pub const MANAGEMENT_SCOPES: [&str; 2] = ["people:read", "people:manage"];
+/// Values a management access resource provides as variables: the management API's origin and
+/// the tenant's id.
+pub const MANAGEMENT_VARIABLES: [&str; 2] = ["url", "tenant-id"];
+/// The secret a management access resource provides, `<resource>-token`.
+pub const MANAGEMENT_SECRET: &str = "token";
 
 /// The change stream of a database resource (ADR-0128 §1).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1203,7 +1229,10 @@ impl ResourceSpec {
                 | ResourceKind::Stream
                 | ResourceKind::Media => true,
                 ResourceKind::Postgres => self.database.is_some(),
-                ResourceKind::Mysql | ResourceKind::Oidc | ResourceKind::DurableObject => false,
+                ResourceKind::Mysql
+                | ResourceKind::Oidc
+                | ResourceKind::DurableObject
+                | ResourceKind::ManagementAccess => false,
             }
     }
 
@@ -1692,7 +1721,8 @@ fn external_secrets(
             | ResourceKind::Browser
             | ResourceKind::Images
             | ResourceKind::Stream
-            | ResourceKind::Media => {}
+            | ResourceKind::Media
+            | ResourceKind::ManagementAccess => {}
         }
     }
 }
@@ -2924,6 +2954,8 @@ impl Check {
         }
         // Vector indexes and their stores, resolved once every resource is known.
         let mut stores: Vec<(String, String, Location)> = Vec::new();
+        // Management access resources and the sign-in resources they name (ADR-0138).
+        let mut directories: Vec<(String, String, Location)> = Vec::new();
         let resources = raw
             .into_iter()
             .map(|(name, resource)| {
@@ -2961,12 +2993,13 @@ impl Check {
                                 | ResourceKind::Browser
                                 | ResourceKind::Images
                                 | ResourceKind::Stream
-                                | ResourceKind::Media,
+                                | ResourceKind::Media
+                                | ResourceKind::ManagementAccess,
                                 ResourceProvider::External,
                             ) => Some(
                                 "KV namespaces, queues, workflows, Durable Objects, email \
-                                 bindings, vector indexes, browsers, images, Stream and media \
-                                 are always opngw's",
+                                 bindings, vector indexes, browsers, images, Stream, media \
+                                 and management access are always opngw's",
                             ),
                             _ => None,
                         };
@@ -3068,12 +3101,25 @@ impl Check {
                         service.entrypoint = Some(entrypoint.value);
                     }
                 }
+                // A management access resource names its directory and scopes with the fields of
+                // a sign-in resource (ADR-0138).
+                let (directory, scopes, management) = if kind == ResourceKind::ManagementAccess {
+                    let management = self.management_access(
+                        &name,
+                        resource.value.directory,
+                        resource.value.scopes,
+                        &resource.referenced,
+                    );
+                    (None, None, management)
+                } else {
+                    (resource.value.directory, resource.value.scopes, None)
+                };
                 let raw = RawSignIn {
-                    directory: resource.value.directory,
+                    directory,
                     domain: resource.value.domain,
                     component: sign_in_component,
                     redirect: resource.value.redirect,
-                    scopes: resource.value.scopes,
+                    scopes,
                     organizations: resource.value.organizations,
                 };
                 let sign_in = self.sign_in(&name, kind, (provider, provider_at), raw, application);
@@ -3174,6 +3220,9 @@ impl Check {
                     stores.push((name.clone(), index.store.clone(), resource.referenced));
                 }
                 let origins = self.image_origins(&name, kind, resource.value.origins);
+                if let Some(m) = &management {
+                    directories.push((name.clone(), m.directory.clone(), resource.referenced));
+                }
                 (
                     name,
                     ResourceSpec {
@@ -3195,6 +3244,7 @@ impl Check {
                         vectorize,
                         changes,
                         origins,
+                        management,
                     },
                     binding,
                 )
@@ -3235,6 +3285,21 @@ impl Check {
                     }),
             )
             .collect();
+        for (name, directory, at) in directories {
+            if !resources
+                .get(&directory)
+                .is_some_and(|r| r.kind == ResourceKind::Oidc)
+            {
+                self.at(
+                    &at,
+                    format!("resources.{name}.directory"),
+                    format!(
+                        "{directory} is not a sign-in resource (kind: oidc) of this manifest; \
+                         management access is limited to the user directory of one"
+                    ),
+                );
+            }
+        }
         self.vector_stores(resources, stores)
     }
 
@@ -3459,6 +3524,64 @@ impl Check {
     /// each from [`POSTGRES_EXTENSIONS`] and at most once.
     /// The remote origins of a `kind: images` resource (ADR-0131 §3): host names, optionally
     /// with a leading `*.`, lower case, without scheme or path.
+    /// The scopes and directory of a `kind: management_access` resource (ADR-0138 §1); whether
+    /// the directory is a sign-in resource is checked once every resource is known.
+    fn management_access(
+        &mut self,
+        name: &str,
+        directory: Option<Spanned<String>>,
+        scopes: Option<Spanned<Vec<String>>>,
+        at: &Location,
+    ) -> Option<ManagementAccess> {
+        let path = |field: &str| format!("resources.{name}.{field}");
+        let Some(directory) = directory else {
+            self.at(
+                at,
+                path("directory"),
+                "management access names the sign-in resource (kind: oidc) whose user directory \
+                 it reaches",
+            );
+            return None;
+        };
+        let Some(scopes) = scopes else {
+            self.at(
+                at,
+                path("scopes"),
+                format!(
+                    "management access needs scopes: {}",
+                    MANAGEMENT_SCOPES.join(", ")
+                ),
+            );
+            return None;
+        };
+        let mut out: Vec<String> = Vec::new();
+        for scope in &scopes.value {
+            if !MANAGEMENT_SCOPES.contains(&scope.as_str()) {
+                self.at(
+                    &scopes.referenced,
+                    path("scopes"),
+                    format!(
+                        "{scope} is not a scope of management access ({})",
+                        MANAGEMENT_SCOPES.join(", ")
+                    ),
+                );
+            } else if !out.contains(scope) {
+                out.push(scope.clone());
+            }
+        }
+        if out.is_empty() {
+            if scopes.value.is_empty() {
+                self.at(&scopes.referenced, path("scopes"), "at least one scope");
+            }
+            return None;
+        }
+        out.sort();
+        Some(ManagementAccess {
+            scopes: out,
+            directory: directory.value.trim().to_owned(),
+        })
+    }
+
     fn image_origins(
         &mut self,
         name: &str,

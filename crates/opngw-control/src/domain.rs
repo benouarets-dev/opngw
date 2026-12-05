@@ -280,6 +280,8 @@ pub struct TokenGrant {
     pub scopes: Vec<TokenScope>,
     /// Limits of a deploy token exchanged for a GitHub Actions ID token (ADR-0113).
     pub github: Option<GithubGrant>,
+    /// The only user directory an application's management token reaches (ADR-0138).
+    pub directory: Option<Uuid>,
 }
 
 /// What a deploy token from GitHub Actions may deploy (ADR-0113).
@@ -587,6 +589,7 @@ mod tests {
             tenant,
             scopes,
             github: None,
+            directory: None,
         };
         owner.grant = Some(grant(vec![TokenScope::RegistryPull], org));
         assert_eq!(owner.registry_rights(org), rights(true, false, false));

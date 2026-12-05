@@ -828,6 +828,7 @@ pub(super) async fn authenticate(
                     preview: token.preview,
                     environments: trust.environments,
                 }),
+                directory: None,
             }),
         },
         token_hash,

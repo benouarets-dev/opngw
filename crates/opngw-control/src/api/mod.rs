@@ -9,6 +9,7 @@ mod billing;
 mod environments;
 mod github;
 mod github_oidc;
+mod grants;
 mod hosting;
 mod objects;
 mod queues;
@@ -245,7 +246,8 @@ struct ErrorBody {
     /// Human-readable message.
     message: String,
     /// Findings behind the error (`wrangler_unsupported`: the translation's diagnostics,
-    /// ADR-0122 §2).
+    /// ADR-0122 §2; `approval_required`: `approvals` with `grant`, `code`, `url` and `summary`
+    /// of each management access request the deployment waits on, ADR-0138).
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schema(value_type = Option<Object>)]
     diagnostics: Option<serde_json::Value>,
@@ -393,6 +395,10 @@ impl FromRequestParts<AppStateRef> for Authed {
             let bearer = bearer.trim();
             if bearer.starts_with(apps::PREFIX) {
                 return apps::authenticate(state, &parts.method, parts.uri.path(), bearer).await;
+            }
+            if bearer.starts_with(crate::management_access::PREFIX) {
+                let path = parts.uri.path();
+                return grants::authenticate(state, &parts.method, path, bearer).await;
             }
             if bearer.starts_with(github_oidc::PREFIX) {
                 let path = parts.uri.path();
@@ -561,6 +567,8 @@ async fn require_api_version(request: Request, next: Next) -> Response {
         reserved::get, reserved::set, reserved::set_platform,
         github_oidc::trusts, github_oidc::add_trust, github_oidc::delete_trust,
         github_oidc::exchange,
+        grants::list, grants::read, grants::by_code, grants::approve, grants::deny,
+        grants::rotate, grants::revoke,
         privacy::export_me, privacy::erase_me, privacy::export_user, privacy::erase_user,
         privacy::erase_credential,
         sso::platform_idp, sso::save_platform_idp, sso::delete_platform_idp, sso::bind_platform,
@@ -1342,7 +1350,8 @@ pub fn router(state: AppStateRef) -> Router {
         .merge(transfer::routes())
         .merge(github::tenant_routes())
         .merge(github_oidc::routes())
-        .merge(stream::routes("/tenants/{tenant}/stream"));
+        .merge(stream::routes("/tenants/{tenant}/stream"))
+        .merge(grants::routes());
     let platform = state.surface == Surface::Platform;
     if platform {
         api = api

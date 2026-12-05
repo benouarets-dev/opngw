@@ -25,6 +25,7 @@ mod github_oidc;
 mod hosting;
 mod infrastructure;
 mod internal_dns;
+mod management_grants;
 mod nodes;
 mod object_backups;
 mod object_hosts;
@@ -96,6 +97,7 @@ pub use github_oidc::{
     GithubTrust, GithubTrustStore, MAX_TRUSTS as MAX_GITHUB_TRUSTS,
 };
 pub use internal_dns::{InternalDnsStore, ZoneNode};
+pub use management_grants::{GrantFilter, GrantRequest, ManagementGrant, ManagementGrantStore};
 pub use object_backups::{
     ObjectBackup, ObjectBackupDue, ObjectBackupOutcome, ObjectBackupStore, ObjectRestore,
     ObjectRestoreState, ObjectStorage, ObjectTransfer,
@@ -309,7 +311,9 @@ pub enum AuditScope {
 
 /// Persistence of the control plane.
 #[async_trait]
-pub trait Store: ReservedDomainStore + GithubTrustStore + Send + Sync + std::fmt::Debug {
+pub trait Store:
+    ReservedDomainStore + GithubTrustStore + ManagementGrantStore + Send + Sync + std::fmt::Debug
+{
     /// Number of users; zero means the installation still needs setup.
     async fn user_count(&self) -> StoreResult<i64>;
     /// Creates first user, organization, tenant and passkey atomically, and deletes the setup

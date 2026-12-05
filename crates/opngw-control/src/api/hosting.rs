@@ -990,6 +990,15 @@ fn prepare_error(error: crate::hosting::PrepareError) -> ApiError {
                 .collect::<Vec<_>>()
                 .join("\n"),
         ),
+        PrepareError::Approval(pending) => ApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "approval_required",
+            pending
+                .iter()
+                .map(|p| p.summary.as_str())
+                .collect::<Vec<_>>()
+                .join("\n"),
+        ),
         PrepareError::NoVault => ApiError::unavailable("the vault is not configured"),
         PrepareError::Refused(message) => {
             ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, "cannot_prepare", message)
@@ -1356,6 +1365,7 @@ pub(super) async fn start_at(
             problems.join("\n"),
         )
     };
+    let original_manifest = manifest_text;
     // The deployment keeps the manifest with the environment's own hosts (ADR-0137): routing,
     // certificates and sign-in read them from it.
     let rendered = opngw_core::manifest::render_environment(manifest_text, &input.environment)
@@ -1393,7 +1403,7 @@ pub(super) async fn start_at(
     )
     .await
     .map_err(|e| invalid(vec![e]))?;
-    let variables = crate::hosting::prepare(
+    let variables = match crate::hosting::prepare(
         state,
         (app.tenant_id, app.id),
         &manifest,
@@ -1401,7 +1411,21 @@ pub(super) async fn start_at(
         &entry,
     )
     .await
-    .map_err(prepare_error)?;
+    {
+        Ok(variables) => variables,
+        // Management access waits for a person (ADR-0138): the deployment starts once approved.
+        Err(crate::hosting::PrepareError::Approval(pending)) => {
+            return Err(super::grants::await_approval(
+                state,
+                (deployer.user(), original_manifest),
+                &input,
+                reference,
+                pending,
+            )
+            .await);
+        }
+        Err(e) => return Err(prepare_error(e)),
+    };
     let secrets: BTreeMap<String, time::OffsetDateTime> = state
         .hosting
         .app_secrets(app.id)

@@ -125,14 +125,14 @@ pub struct Devices {
 }
 
 /// Removes the separators of a user code a person typed and capitalizes it.
-fn normalize_user_code(code: &str) -> String {
+pub(crate) fn normalize_user_code(code: &str) -> String {
     code.chars()
         .filter(char::is_ascii_alphanumeric)
         .map(|c| c.to_ascii_uppercase())
         .collect()
 }
 
-fn user_code() -> String {
+pub(crate) fn user_code() -> String {
     let bytes = Token::generate().hash;
     let chars: String = bytes[..8]
         .iter()

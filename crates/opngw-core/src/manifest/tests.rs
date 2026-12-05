@@ -2880,6 +2880,70 @@ fn images_resources() {
     }
 }
 
+/// ADR-0138 §1: management access names its scopes and a sign-in resource of the manifest;
+/// it provides the API's address, the tenant and the token.
+#[test]
+fn management_access_resources() {
+    let with = |resources: &str| {
+        format!(
+            "version: 1\nname: crm\ncomponents:\n  api:\n    kind: api\n    image: api\n    port: 8080\n    env:\n      CONTROL: \"${{mgmt-url}}\"\n      TENANT: \"${{mgmt-tenant-id}}\"\n      REALM: \"${{auth-directory-id}}\"\n    secrets:\n      TOKEN: mgmt-token\n    routes:\n      - {{ host: crm.example, access: {{ public: true }} }}\nresources:\n  auth: {{ kind: oidc, directory: Crm }}\n{resources}"
+        )
+    };
+    let manifest = parse(&with(
+        "  mgmt: { kind: management_access, scopes: [people:manage, people:read, people:read], directory: auth }\n",
+    ))
+    .unwrap_or_else(|e| panic!("{e:?}"));
+    let mgmt = &manifest.resources["mgmt"];
+    assert_eq!(mgmt.kind, ResourceKind::ManagementAccess);
+    assert!(!mgmt.is_binding());
+    assert!(mgmt.sign_in.is_none());
+    assert_eq!(
+        mgmt.management,
+        Some(ManagementAccess {
+            scopes: vec!["people:manage".into(), "people:read".into()],
+            directory: "auth".into(),
+        })
+    );
+    assert_eq!(mgmt.variables(), &["url", "tenant-id"]);
+    assert_eq!(mgmt.kind.secrets(), &["token"]);
+    for (resources, expected) in [
+        (
+            "  mgmt: { kind: management_access, scopes: [config:write], directory: auth }\n",
+            "is not a scope of management access",
+        ),
+        (
+            "  mgmt: { kind: management_access, scopes: [], directory: auth }\n",
+            "at least one scope",
+        ),
+        (
+            "  mgmt: { kind: management_access, directory: auth }\n",
+            "management access needs scopes",
+        ),
+        (
+            "  mgmt: { kind: management_access, scopes: [people:read] }\n",
+            "names the sign-in resource",
+        ),
+        (
+            "  mgmt: { kind: management_access, scopes: [people:read], directory: files }\n  files: { kind: bucket }\n",
+            "files is not a sign-in resource",
+        ),
+        (
+            "  mgmt: { kind: management_access, scopes: [people:read], directory: auth, provider: external }\n",
+            "always opngw's",
+        ),
+        (
+            "  mgmt: { kind: management_access, scopes: [people:read], directory: auth, domain: id.example.com }\n",
+            "only sign-in resources (kind: oidc) have it",
+        ),
+    ] {
+        let found = problems(&with(resources));
+        assert!(
+            found.iter().any(|p| p.contains(expected)),
+            "{resources}: {found:?}"
+        );
+    }
+}
+
 /// ADR-0134 §2: a namespace that took over another application's class names the application;
 /// its unique key is the one the control plane resolves.
 #[test]

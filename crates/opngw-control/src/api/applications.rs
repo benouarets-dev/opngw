@@ -242,6 +242,7 @@ const fn kind_name(kind: ResourceKind) -> &'static str {
         ResourceKind::Images => "images",
         ResourceKind::Stream => "stream",
         ResourceKind::Media => "media",
+        ResourceKind::ManagementAccess => "management_access",
     }
 }
 

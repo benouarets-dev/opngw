@@ -4,7 +4,7 @@
 > Tick an item (`[x]`) in the same commit that completes it. A milestone is done when all items and its
 > outcome are ticked and `scripts/check.sh` passes.
 >
-> Last updated: 2026-12-04
+> Last updated: 2026-12-05
 
 | Milestone | Status |
 |---|---|
@@ -26,7 +26,7 @@
 | [M15 – Infrastructure providers & internal DNS](#m15--infrastructure-providers--internal-dns) | 🟡 in progress (10/14) |
 | ~~[M16 – Kubernetes](#m16--kubernetes)~~ | struck (user decision 2026-12-05) |
 | [M17 – User directory](#m17--user-directory) | 🟢 done (20/20) |
-| [M18 – Application hosting](#m18--application-hosting) | 🟡 in progress (12/24) |
+| [M18 – Application hosting](#m18--application-hosting) | 🟡 in progress (13/25) |
 | [M19 – Data services](#m19--data-services) | 🟡 in progress (10/12) |
 | [M20 – Enterprise SSO for applications](#m20--enterprise-sso-for-applications) | 🟢 done (7/7) |
 | [M21 – Usage & billing](#m21--usage--billing) | 🟡 in progress (5/7) |
@@ -672,6 +672,12 @@ DNS).
     - [x] `openapi:` validated at the gateway and served per environment, route options in the
       manifest, replica overrides without a commit in the API and the console (ADR-0082 addendum)
     - [ ] API versions and developer-portal entries from `openapi:`; replicas in the mobile app
+- [x] Management access of an application (ADR-0138): `kind: management_access` with people
+  scopes, limited to the user directory of a sign-in resource; the deployment waits for a
+  one-time approval (console `/grants`, `opngw deploy` link and code, `opngw grants`) and resumes;
+  the token `opngw_mgmt_…` belongs to the environment (issued, rotated at 90 days or on request
+  with a redeploy, revoked with resource, environment or application), every write is audited
+  under the application
 - [ ] **Outcome:** a push to a connected monorepo with a UI, API and workflow deploys them as one
   application; server-side components call each other by internal name over HTTP or gRPC
 

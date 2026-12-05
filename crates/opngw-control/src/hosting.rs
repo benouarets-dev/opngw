@@ -109,10 +109,23 @@ pub struct MissingInput {
     pub description: Option<String>,
 }
 
+/// A management access request a deployment waits on (ADR-0138).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingApproval {
+    /// The grant.
+    pub grant: Uuid,
+    /// `ABCD-EFGH`.
+    pub code: String,
+    /// What is asked, for the deployment's answer.
+    pub summary: String,
+}
+
 /// Why an environment cannot be prepared.
 #[derive(Debug)]
 pub enum PrepareError {
     Missing(Vec<MissingInput>),
+    /// Management access waits for a person's approval (ADR-0138).
+    Approval(Vec<PendingApproval>),
     NoVault,
     /// The tenant's settings stand in the way (a name is taken, sign-in pages are not set up).
     Refused(String),
@@ -2063,6 +2076,13 @@ async fn built(
         Err(PrepareError::Missing(missing)) => {
             let names: Vec<&str> = missing.iter().map(|m| m.name.as_str()).collect();
             return Err(format!("missing inputs: {}", names.join(", ")));
+        }
+        Err(PrepareError::Approval(pending)) => {
+            let asked: Vec<&str> = pending.iter().map(|p| p.summary.as_str()).collect();
+            return Err(format!(
+                "management access needs approval: {}",
+                asked.join("; ")
+            ));
         }
         Err(PrepareError::NoVault) => return Err("the vault is not configured".into()),
         Err(PrepareError::Internal(e) | PrepareError::Refused(e)) => return Err(e),

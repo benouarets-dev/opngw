@@ -39,6 +39,10 @@ pub(crate) async fn resources(
     variables.extend(standalone(state, scope, manifest, present, audit, &mut bindings).await?);
     variables.extend(external(state, scope, manifest, present, audit).await?);
     variables.extend(sign_in(state, scope, manifest, present, audit).await?);
+    // After sign-in: management access is limited to a sign-in resource's directory (ADR-0138).
+    let management =
+        crate::management_access::provision(state, scope, manifest, present, &variables).await?;
+    variables.extend(management);
     variables.extend(services(state, scope, manifest, &mut bindings).await?);
     if bindings_config(state).is_some() {
         state

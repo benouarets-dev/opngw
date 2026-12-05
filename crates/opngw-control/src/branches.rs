@@ -1120,6 +1120,8 @@ pub async fn retire(
     };
     // Before the environment's variables go: they name the preview's directory and client.
     remove_sign_in(state, (tenant, application), environment).await?;
+    // The environment's management tokens stop working (ADR-0138).
+    crate::management_access::revoke_environment(state, application, environment).await?;
     let buckets = state
         .storage
         .remove_environment_buckets(tenant, application, environment, unbranch())

@@ -171,6 +171,16 @@ pub(super) async fn find(
     if let Some(permission) = permission {
         authed.require(permission, scope)?;
     }
+    // An application's management token reaches its own directory only (ADR-0138).
+    if authed
+        .actor
+        .grant
+        .as_ref()
+        .and_then(|g| g.directory)
+        .is_some_and(|d| d != realm)
+    {
+        return Err(ApiError::not_found());
+    }
     let realm = state
         .realms
         .realm(realm)

@@ -31,6 +31,7 @@ pub mod internal_dns;
 pub mod invoke;
 pub mod live;
 pub mod mail;
+pub mod management_access;
 pub mod node_status;
 pub mod postgres;
 pub mod postgres_upgrade;

@@ -9649,3 +9649,360 @@ async fn stream_videos_are_uploaded_transcoded_and_played() {
     assert_eq!(status, StatusCode::NOT_FOUND);
     assert_eq!(gone["errors"][0]["code"], 10005);
 }
+
+/// ADR-0138: a management access resource waits for a person's approval, then gets a token of
+/// the application that reaches only the people of its directory; it is rotated and revoked.
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn management_access_waits_for_approval_and_reaches_its_directory_only() {
+    let h = harness(true).await;
+    let base = format!("/api/v1/tenants/{}/applications", h.tenant);
+    let grants = format!("/api/v1/tenants/{}/grants", h.tenant);
+    let domains = format!("/api/v1/organizations/{}/domains", h.org);
+    let (status, domain) = call(
+        &h.app,
+        "POST",
+        &domains,
+        Some(&h.admin),
+        Some(json!({ "domain": "crm.example" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{domain}");
+    h.dns.set(
+        domain["record_name"].as_str().unwrap(),
+        &[domain["record_value"].as_str().unwrap()],
+    );
+    let (status, _) = call(
+        &h.app,
+        "POST",
+        &format!("{domains}/crm.example/verify"),
+        Some(&h.admin),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let digest = format!("@sha256:{}", "a".repeat(64));
+    let manifest = |scopes: &str| {
+        format!(
+            "version: 1\nname: crm\nresources:\n  auth: {{ kind: oidc, directory: Crm, domain: id.crm.example }}\n  mgmt: {{ kind: management_access, scopes: [{scopes}], directory: auth }}\ncomponents:\n  api:\n    kind: api\n    image: ghcr.io/acme/api{digest}\n    port: 8080\n    env:\n      CONTROL_URL: \"${{mgmt-url}}\"\n      TENANT_ID: \"${{mgmt-tenant-id}}\"\n      REALM_ID: \"${{auth-directory-id}}\"\n    secrets:\n      MANAGEMENT_TOKEN: mgmt-token\n    routes:\n      - {{ host: crm.example, access: {{ public: true }} }}\n"
+        )
+    };
+    let (status, app) = call(
+        &h.app,
+        "POST",
+        &base,
+        Some(&h.admin),
+        Some(json!({ "manifest": manifest("people:read, people:manage") })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{app}");
+    let id = app["id"].as_str().unwrap().to_owned();
+    let deploy = || async {
+        call(
+            &h.app,
+            "POST",
+            &format!("{base}/{id}/deployments"),
+            Some(&h.admin),
+            Some(json!({ "environment": "production" })),
+        )
+        .await
+    };
+
+    // The first deployment waits: a pending request with a code and the approval link.
+    let (status, error) = deploy().await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{error}");
+    assert_eq!(error["error"], "approval_required");
+    let approval = &error["diagnostics"]["approvals"][0];
+    let code = approval["code"].as_str().unwrap().to_owned();
+    assert!(
+        approval["url"]
+            .as_str()
+            .unwrap()
+            .ends_with(&format!("/grants?code={code}")),
+        "{approval}"
+    );
+    assert!(
+        error["message"]
+            .as_str()
+            .unwrap()
+            .contains("people:manage, people:read in user directory Crm"),
+        "{error}"
+    );
+    // Asking again keeps the request and its code.
+    let (_, again) = deploy().await;
+    assert_eq!(again["diagnostics"]["approvals"][0]["code"], code.as_str());
+    let (status, page) = call(
+        &h.app,
+        "GET",
+        &format!("{grants}?status=pending"),
+        Some(&h.admin),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    assert_eq!(page["total"], 1);
+    let grant = &page["grants"][0];
+    assert_eq!(grant["status"], "pending");
+    assert_eq!(grant["application"], "crm");
+    assert_eq!(grant["request"]["realm_name"], "Crm");
+    assert_eq!(grant["request"]["waiting_deployment"], true);
+    let grant_id = grant["id"].as_str().unwrap().to_owned();
+    let (status, by_code) = call(
+        &h.app,
+        "GET",
+        &format!(
+            "/api/v1/grant-codes/{}",
+            code.to_lowercase().replace('-', "")
+        ),
+        Some(&h.admin),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{by_code}");
+    assert_eq!(by_code["id"], grant_id.as_str());
+
+    // A personal token cannot approve; a person can, and the deployment resumes (it stops at
+    // the missing runner here, after the token was issued).
+    let (status, created) = call(
+        &h.app,
+        "POST",
+        "/api/v1/me/tokens",
+        Some(&h.admin),
+        Some(
+            json!({ "name": "ci", "tenant_id": h.tenant, "scopes": ["config:read", "people:manage"],
+            "expires_in_days": 1 }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let pat = created["secret"].as_str().unwrap().to_owned();
+    let (status, error) = bearer(
+        &h.tenant_app,
+        "POST",
+        &format!("{grants}/{grant_id}/approve"),
+        &pat,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{error}");
+    assert_eq!(error["error"], "person_required");
+    let (status, approved) = call(
+        &h.app,
+        "POST",
+        &format!("{grants}/{grant_id}/approve"),
+        Some(&h.admin),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{approved}");
+    assert_eq!(approved["status"], "approved");
+    assert_eq!(approved["scopes"], json!(["people:manage", "people:read"]));
+    assert!(approved["token_created_at"].is_string(), "{approved}");
+    assert!(
+        approved["resume_error"]
+            .as_str()
+            .is_some_and(|e| e.contains("runner")),
+        "{approved}"
+    );
+    let realm = approved["realm_id"].as_str().unwrap().to_owned();
+
+    let app_id = Uuid::parse_str(&id).unwrap();
+    let vault = opngw_pki::vault::Vault::from_key(&[9; 32]).unwrap();
+    let token = || {
+        let store = Arc::clone(&h.store);
+        let vault = &vault;
+        async move {
+            let (sealed, _) = opngw_control::store::HostingStore::app_secret_value(
+                store.as_ref(),
+                app_id,
+                "production",
+                "mgmt-token",
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            String::from_utf8(
+                opngw_control::hosting::open_secret(
+                    vault,
+                    app_id,
+                    "production",
+                    "mgmt-token",
+                    &sealed,
+                )
+                .unwrap(),
+            )
+            .unwrap()
+        }
+    };
+    let first = token().await;
+    assert!(first.starts_with("opngw_mgmt_"));
+
+    // The token reaches the people of its directory, and nothing else.
+    let people = format!("/api/v1/tenants/{}/realms/{realm}", h.tenant);
+    let (status, org) = bearer(
+        &h.tenant_app,
+        "POST",
+        &format!("{people}/organizations"),
+        &first,
+        Some(json!({ "name": "Acme" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{org}");
+    let (status, list) = bearer(
+        &h.tenant_app,
+        "GET",
+        &format!("{people}/organizations"),
+        &first,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{list}");
+    assert_eq!(list["total"], 1);
+    for path in [
+        people.clone(),
+        format!("{people}/clients"),
+        format!("/api/v1/tenants/{}/realms", h.tenant),
+        format!("/api/v1/tenants/{}/config", h.tenant),
+        grants.clone(),
+        "/api/v1/me/tokens".to_owned(),
+    ] {
+        let (status, _) = bearer(&h.tenant_app, "GET", &path, &first, None).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{path}");
+    }
+    let (status, _) = bearer(
+        &h.tenant_app,
+        "POST",
+        "/api/v1/me/tokens",
+        &first,
+        Some(
+            json!({ "name": "x", "tenant_id": h.tenant, "scopes": ["config:write"],
+            "expires_in_days": 1 }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (_, audit) = call(
+        &h.app,
+        "GET",
+        &format!("/api/v1/tenants/{}/audit", h.tenant),
+        Some(&h.admin),
+        None,
+    )
+    .await;
+    let audit = audit.to_string();
+    for action in [
+        "application.management_access.request",
+        "application.management_access.approve",
+        "application.management_access.issue",
+        "application.management_access.use",
+    ] {
+        assert!(audit.contains(action), "{action}");
+    }
+
+    // Narrower scopes apply without asking; the token keeps working.
+    let (status, _) = call(
+        &h.app,
+        "PUT",
+        &format!("{base}/{id}"),
+        Some(&h.admin),
+        Some(json!({ "manifest": manifest("people:read") })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, error) = deploy().await;
+    assert_eq!(error["error"], "no_runner", "{status} {error}");
+    let (_, narrowed) = call(
+        &h.app,
+        "GET",
+        &format!("{grants}/{grant_id}"),
+        Some(&h.admin),
+        None,
+    )
+    .await;
+    assert_eq!(narrowed["scopes"], json!(["people:read"]));
+    let (status, _) = bearer(
+        &h.tenant_app,
+        "POST",
+        &format!("{people}/organizations"),
+        &first,
+        Some(json!({ "name": "Other" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    // Wider again: asks, and a denial keeps the narrower grant.
+    let (status, _) = call(
+        &h.app,
+        "PUT",
+        &format!("{base}/{id}"),
+        Some(&h.admin),
+        Some(json!({ "manifest": manifest("people:read, people:manage") })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (_, error) = deploy().await;
+    assert_eq!(error["error"], "approval_required", "{error}");
+    let (status, denied) = call(
+        &h.app,
+        "POST",
+        &format!("{grants}/{grant_id}/deny"),
+        Some(&h.admin),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{denied}");
+    assert_eq!(denied["status"], "approved");
+    assert!(denied["denied_at"].is_string());
+    let (status, list) = bearer(
+        &h.tenant_app,
+        "GET",
+        &format!("{people}/organizations"),
+        &first,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{list}");
+
+    // Rotation: a new secret; the old one works during the overlap.
+    let (status, rotated) = call(
+        &h.app,
+        "POST",
+        &format!("{grants}/{grant_id}/rotate"),
+        Some(&h.admin),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{rotated}");
+    let second = token().await;
+    assert_ne!(first, second);
+    for secret in [&first, &second] {
+        let (status, _) = bearer(
+            &h.tenant_app,
+            "GET",
+            &format!("{people}/organizations"),
+            secret,
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+    }
+
+    // Revocation ends the token.
+    let (status, _) = call(
+        &h.app,
+        "DELETE",
+        &format!("{grants}/{grant_id}"),
+        Some(&h.admin),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, _) = bearer(
+        &h.tenant_app,
+        "GET",
+        &format!("{people}/organizations"),
+        &second,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+}
