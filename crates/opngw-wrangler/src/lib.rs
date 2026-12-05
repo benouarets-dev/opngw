@@ -188,7 +188,7 @@ const ROADMAP: &str = "https://github.com/benouarets-dev/opngw/blob/main/ROADMAP
 
 /// Bindings without an opngw equivalent yet: what is planned (the ROADMAP item, all v0.2.0) and
 /// what to use until then.
-const UNSUPPORTED: [(&str, &str); 8] = [
+const UNSUPPORTED: [(&str, &str); 7] = [
     (
         "ai",
         "Workers AI comes as an ai binding with an AI gateway to the tenant's own provider keys (Mistral, OpenAI, Anthropic, …; no own GPU inference): ROADMAP M30, v0.2.0 (#m30--more-platform-products). Until then call the provider's HTTP API with a secret",
@@ -206,10 +206,6 @@ const UNSUPPORTED: [(&str, &str); 8] = [
         "Cloudflare Containers (container instances behind Durable Objects, on ADR-0121's class hosts) are planned: ROADMAP M23, v0.2.0 (#m23--bindings--runtime). Until then describe the container as a component in opngw.yaml",
     ),
     (
-        "worker_loaders",
-        "Worker Loaders (Workers loaded at run time) are planned: ROADMAP M23, v0.2.0 (#m23--bindings--runtime)",
-    ),
-    (
         "vpc_services",
         "VPC services come with opngw's tunnels and backbone: ROADMAP M29, v0.2.0 (#m29--global-network). Until then use a service binding to an opngw application",
     ),
@@ -221,7 +217,8 @@ const UNSUPPORTED: [(&str, &str); 8] = [
 ];
 
 /// Every other top-level key Wrangler knows (handled below).
-const HANDLED: [&str; 34] = [
+const HANDLED: [&str; 35] = [
+    "worker_loaders",
     "tail_consumers",
     "images",
     "vectorize",

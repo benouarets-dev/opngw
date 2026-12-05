@@ -410,7 +410,8 @@ stored in the project's PostgreSQL resource or in `vectorize` added for it (ADR-
 resource, headless Chromium on the runners (ADR-0130).
 `tail_consumers` is no longer refused (2026-12-05): each consumer becomes a `kind: service`
 resource `tail-<service>` kept out of `env`, and the runner sends the Worker's trace events to the
-consumer's `tail()` (ADR-0134 §1).
+consumer's `tail()` (ADR-0134 §1). `worker_loaders` is no longer refused (2026-12-05): workerd's
+own Worker Loader binding (ADR-0135 §1).
 
 | Wrangler key | Diagnostic points to | Owner |
 |---|---|---|
@@ -419,7 +420,6 @@ consumer's `tail()` (ADR-0134 §1).
 | `vpc_services` | M29 tunnels and backbone | opngw-fd |
 | `containers` | M23: Cloudflare Containers (container instances behind Durable Objects on ADR-0121's class hosts) | this repository |
 | `dispatch_namespaces` | M23: Workers for Platforms | this repository |
-| `worker_loaders` | M23: Worker Loaders | this repository |
 | `pipelines` | M23: Pipelines into R2/Iceberg | this repository |
 | `transferred_classes` from another Worker | M23: moving a class's objects between applications | this repository |
 | `unsafe` | — (Cloudflare internals) | — |

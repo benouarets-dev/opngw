@@ -31,7 +31,7 @@
 | [M20 – Enterprise SSO for applications](#m20--enterprise-sso-for-applications) | 🟡 in progress (6/7) |
 | [M21 – Usage & billing](#m21--usage--billing) | 🟡 in progress (5/7) |
 | [M22 – Managed DNS & Email Sending](#m22--managed-dns--email-sending) | 🟡 in progress (11/14) |
-| [M23 – Bindings & runtime](#m23--bindings--runtime) | 🟡 in progress (11/19) |
+| [M23 – Bindings & runtime](#m23--bindings--runtime) | 🟡 in progress (12/19) |
 | [M24 – KV & Queues](#m24--kv--queues) | 🟢 done (4/4) |
 | [M25 – Durable Objects & Workflows](#m25--durable-objects--workflows) | 🟢 done (6/6) |
 | [M26 – Email Routing](#m26--email-routing) | 🟡 in progress (4/6) |
@@ -964,8 +964,9 @@ through bindings, a common SDK and more load per node.
   idle, instance types) on ADR-0121's class hosts
 - [ ] Workers for Platforms (Wrangler `dispatch_namespaces`; v0.2.0): dispatch namespaces of
   tenant-uploaded Workers, a dispatch Worker that routes to them, outbound Workers and limits
-- [ ] Worker Loaders (Wrangler `worker_loaders`; v0.2.0): Workers loaded at run time from code
-  given to `env.LOADER.get(id, …)`, isolated like other isolates
+- [x] Worker Loaders (Wrangler `worker_loaders`; v0.2.0): Workers loaded at run time from code
+  given to `env.LOADER.get(id, …)`, isolated like other isolates (workerd's own binding,
+  ADR-0135 §1)
 - [ ] Pipelines (Wrangler `pipelines`, Basin-like; v0.2.0): streams written from Workers and
   HTTP, batched into buckets as Iceberg tables, queried with SQL
 - [x] Tail Workers (Wrangler `tail_consumers`; v0.2.0): a Worker's `tail()` handler fed with the

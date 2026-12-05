@@ -1,8 +1,9 @@
 //! Bindings the runner provides itself (ADR-0122 §9, addendum 2026-12-05): version metadata,
 //! rate limiting, Secrets Store secrets, Workers Analytics Engine datasets and mTLS
-//! certificates. They become variables of the component (`OPNGW_VERSION_METADATA`,
-//! `OPNGW_RATELIMITS`, `OPNGW_SECRETS_STORE`, `OPNGW_ANALYTICS`, `OPNGW_MTLS`), application
-//! secrets and, for datasets, SQLite resources.
+//! certificates, and Worker Loaders (ADR-0135). They become variables of the component
+//! (`OPNGW_VERSION_METADATA`, `OPNGW_RATELIMITS`, `OPNGW_SECRETS_STORE`, `OPNGW_ANALYTICS`,
+//! `OPNGW_MTLS`, `OPNGW_WORKER_LOADERS`), application secrets and, for datasets, SQLite
+//! resources.
 
 use std::collections::BTreeMap;
 
@@ -23,6 +24,8 @@ pub(crate) struct RuntimeBindings {
     pub analytics: BTreeMap<String, (String, String)>,
     /// `mtls_certificates[]`: binding → certificate id.
     pub mtls: BTreeMap<String, (String, String)>,
+    /// `worker_loaders[]`: binding → its path (ADR-0135 §1).
+    pub loaders: BTreeMap<String, String>,
 }
 
 /// A binding name these bindings can have: an identifier of letters, digits and `_` (it is
@@ -57,6 +60,7 @@ impl RuntimeBindings {
                 .iter()
                 .map(|(n, (_, p))| (n.clone(), p.clone())),
         );
+        out.extend(self.loaders.iter().map(|(n, p)| (n.clone(), p.clone())));
         out
     }
 
@@ -77,6 +81,9 @@ impl RuntimeBindings {
         }
         for (n, v) in other.mtls {
             self.mtls.entry(n).or_insert(v);
+        }
+        for (n, v) in other.loaders {
+            self.loaders.entry(n).or_insert(v);
         }
     }
 
@@ -139,6 +146,12 @@ impl RuntimeBindings {
                 secrets.insert(format!("OPNGW_MTLS_{binding}_CERT"), cert);
                 secrets.insert(format!("OPNGW_MTLS_{binding}_KEY"), key);
             }
+        }
+        if !self.loaders.is_empty() {
+            env.insert(
+                "OPNGW_WORKER_LOADERS".to_owned(),
+                self.loaders.keys().cloned().collect::<Vec<_>>().join(","),
+            );
         }
         (env, secrets)
     }
@@ -308,6 +321,13 @@ pub(crate) fn runtime_bindings(
         }
         let certificate = text(&m, "certificate_id").unwrap_or_default();
         found.mtls.insert(binding, (certificate, path));
+    }
+    // Worker Loaders (ADR-0135 §1): workerd's own binding, one cache of loaded Workers each.
+    for (i, l) in list("worker_loaders") {
+        let path = format!("{at}worker_loaders[{i}]");
+        if let Some(binding) = name_of(&l, "binding", &path, out) {
+            found.loaders.insert(binding, path);
+        }
     }
     found
 }

@@ -594,3 +594,26 @@ fn tail_consumers_become_service_resources_kept_out_of_env() {
         vec!["invalid_config", "invalid_config"]
     );
 }
+
+#[test]
+fn worker_loaders_are_runtime_bindings() {
+    let config = r#"{
+      "name": "sandbox", "main": "src/index.ts", "compatibility_date": "2026-01-01",
+      "worker_loaders": [{ "binding": "LOADER" }],
+      "env": { "staging": { "worker_loaders": [{ "binding": "LOADER" }, { "binding": "OTHER" }] } }
+    }"#;
+    let t = translate(&files(&[("wrangler.jsonc", config)]));
+    let m = manifest(&t);
+    let worker = m.components.iter().find(|c| c.name == COMPONENT).unwrap();
+    assert_eq!(worker.env["OPNGW_WORKER_LOADERS"], "LOADER,OTHER");
+    assert!(m.resources.is_empty());
+
+    let clash = r#"{ "name": "x", "main": "i.js", "compatibility_date": "2026-01-01",
+      "worker_loaders": [{ "binding": "KV" }, {}], "kv_namespaces": [{ "binding": "KV", "id": "a" }] }"#;
+    let t = translate(&files(&[("wrangler.json", clash)]));
+    assert!(!t.ok);
+    assert_eq!(
+        codes(&t, Level::Error),
+        vec!["invalid_config", "binding_conflict"]
+    );
+}

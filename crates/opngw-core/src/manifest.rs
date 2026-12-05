@@ -256,8 +256,8 @@ impl Preset {
 /// Variables the Wrangler translator sets for the runner (ADR-0122 §5): the `WorkflowEntrypoint`
 /// class of a workflow component, the variables that are JSON values, the Images, version
 /// metadata, rate limiting, Secrets Store, Analytics Engine and mTLS certificate bindings, and
-/// the tail consumers with the Worker's name (ADR-0134).
-pub const TRANSLATED_VARIABLES: [&str; 10] = [
+/// the tail consumers with the Worker's name (ADR-0134) and Worker Loaders (ADR-0135).
+pub const TRANSLATED_VARIABLES: [&str; 11] = [
     "OPNGW_WORKFLOW_CLASS",
     "OPNGW_JSON_VARS",
     "OPNGW_IMAGES_BINDING",
@@ -268,6 +268,7 @@ pub const TRANSLATED_VARIABLES: [&str; 10] = [
     "OPNGW_MTLS",
     "OPNGW_TAIL_CONSUMERS",
     "OPNGW_SCRIPT_NAME",
+    "OPNGW_WORKER_LOADERS",
 ];
 
 /// Whether `key` is a variable the Wrangler translation sets: one of [`TRANSLATED_VARIABLES`],
