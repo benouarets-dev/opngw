@@ -1,0 +1,219 @@
+//! Database change streams (ADR-0128): the state of each stream and the lease of the control
+//! plane that reads it. The events stay in the database; the control plane keeps only this.
+
+use async_trait::async_trait;
+use time::OffsetDateTime;
+use uuid::Uuid;
+
+use super::sqlite::ts;
+use super::{SqliteStore, StoreResult};
+use crate::clock;
+
+/// A stream: an environment's database resource.
+pub type StreamKey<'a> = (Uuid, &'a str, &'a str);
+
+/// What the last pass of a stream saw.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChangeStreamState {
+    pub resource: String,
+    /// `sqlite` or `postgres`.
+    pub engine: String,
+    /// `starting`, `active`, `reset` or `error`.
+    pub status: String,
+    pub error: Option<String>,
+    /// When the source lost events (a PostgreSQL slot that fell too far behind).
+    pub reset_at: Option<OffsetDateTime>,
+    /// The newest cursor read from the source.
+    pub head: Option<String>,
+    /// Events in the source.
+    pub pending: u64,
+    pub oldest_pending_at: Option<OffsetDateTime>,
+    pub updated_at: OffsetDateTime,
+}
+
+#[async_trait]
+pub trait ChangeStore: Send + Sync + std::fmt::Debug {
+    /// Takes or renews the lease of a stream for `owner` until `until` (the row is created
+    /// `starting` when missing); false while another control plane holds it.
+    async fn claim_change_stream(
+        &self,
+        key: StreamKey<'_>,
+        engine: &str,
+        owner: &str,
+        until: OffsetDateTime,
+    ) -> StoreResult<bool>;
+    /// Gives the lease back.
+    async fn release_change_stream(&self, key: StreamKey<'_>, owner: &str) -> StoreResult<()>;
+    /// Records what a pass saw.
+    async fn save_change_stream(
+        &self,
+        (application, environment): (Uuid, &str),
+        state: &ChangeStreamState,
+    ) -> StoreResult<()>;
+    /// The streams of an environment, by resource.
+    async fn change_streams(
+        &self,
+        application: Uuid,
+        environment: &str,
+    ) -> StoreResult<Vec<ChangeStreamState>>;
+    /// Forgets the streams of an environment whose resource is not in `keep`.
+    async fn forget_change_streams(
+        &self,
+        application: Uuid,
+        environment: &str,
+        keep: &[String],
+    ) -> StoreResult<()>;
+}
+
+type StreamRow = (
+    String,
+    String,
+    String,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    i64,
+    Option<String>,
+    String,
+);
+
+fn optional_ts(value: Option<&str>) -> StoreResult<Option<OffsetDateTime>> {
+    value.map(ts).transpose()
+}
+
+#[async_trait]
+impl ChangeStore for SqliteStore {
+    async fn claim_change_stream(
+        &self,
+        (application, environment, resource): StreamKey<'_>,
+        engine: &str,
+        owner: &str,
+        until: OffsetDateTime,
+    ) -> StoreResult<bool> {
+        let now = clock::format(clock::now());
+        sqlx::query(
+            "INSERT INTO database_change_streams (application_id, environment, resource, engine, \
+             updated_at) VALUES (?, ?, ?, ?, ?) ON CONFLICT DO NOTHING",
+        )
+        .bind(application.to_string())
+        .bind(environment)
+        .bind(resource)
+        .bind(engine)
+        .bind(&now)
+        .execute(&self.pool)
+        .await?;
+        let taken = sqlx::query(
+            "UPDATE database_change_streams SET lease_owner = ?, lease_until = ?, engine = ? \
+             WHERE application_id = ? AND environment = ? AND resource = ? \
+             AND (lease_owner IS NULL OR lease_owner = ? OR lease_until IS NULL OR lease_until < ?)",
+        )
+        .bind(owner)
+        .bind(clock::format(until))
+        .bind(engine)
+        .bind(application.to_string())
+        .bind(environment)
+        .bind(resource)
+        .bind(owner)
+        .bind(&now)
+        .execute(&self.pool)
+        .await?
+        .rows_affected();
+        Ok(taken == 1)
+    }
+
+    async fn release_change_stream(
+        &self,
+        (application, environment, resource): StreamKey<'_>,
+        owner: &str,
+    ) -> StoreResult<()> {
+        sqlx::query(
+            "UPDATE database_change_streams SET lease_owner = NULL, lease_until = NULL \
+             WHERE application_id = ? AND environment = ? AND resource = ? AND lease_owner = ?",
+        )
+        .bind(application.to_string())
+        .bind(environment)
+        .bind(resource)
+        .bind(owner)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    async fn save_change_stream(
+        &self,
+        (application, environment): (Uuid, &str),
+        s: &ChangeStreamState,
+    ) -> StoreResult<()> {
+        sqlx::query(
+            "UPDATE database_change_streams SET engine = ?, status = ?, error = ?, reset_at = ?, \
+             head = ?, pending = ?, oldest_pending_at = ?, updated_at = ? \
+             WHERE application_id = ? AND environment = ? AND resource = ?",
+        )
+        .bind(&s.engine)
+        .bind(&s.status)
+        .bind(&s.error)
+        .bind(s.reset_at.map(clock::format))
+        .bind(&s.head)
+        .bind(i64::try_from(s.pending).unwrap_or(i64::MAX))
+        .bind(s.oldest_pending_at.map(clock::format))
+        .bind(clock::format(s.updated_at))
+        .bind(application.to_string())
+        .bind(environment)
+        .bind(&s.resource)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    async fn change_streams(
+        &self,
+        application: Uuid,
+        environment: &str,
+    ) -> StoreResult<Vec<ChangeStreamState>> {
+        let rows: Vec<StreamRow> = sqlx::query_as(
+            "SELECT resource, engine, status, error, reset_at, head, pending, oldest_pending_at, \
+             updated_at FROM database_change_streams \
+             WHERE application_id = ? AND environment = ? ORDER BY resource",
+        )
+        .bind(application.to_string())
+        .bind(environment)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.into_iter()
+            .map(
+                |(resource, engine, status, error, reset_at, head, pending, oldest, updated)| {
+                    Ok(ChangeStreamState {
+                        resource,
+                        engine,
+                        status,
+                        error,
+                        reset_at: optional_ts(reset_at.as_deref())?,
+                        head,
+                        pending: u64::try_from(pending).unwrap_or(0),
+                        oldest_pending_at: optional_ts(oldest.as_deref())?,
+                        updated_at: ts(&updated)?,
+                    })
+                },
+            )
+            .collect()
+    }
+
+    async fn forget_change_streams(
+        &self,
+        application: Uuid,
+        environment: &str,
+        keep: &[String],
+    ) -> StoreResult<()> {
+        let keep = serde_json::to_string(keep).unwrap_or_else(|_| "[]".into());
+        sqlx::query(
+            "DELETE FROM database_change_streams WHERE application_id = ? AND environment = ? \
+             AND resource NOT IN (SELECT value FROM json_each(?))",
+        )
+        .bind(application.to_string())
+        .bind(environment)
+        .bind(keep)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+}

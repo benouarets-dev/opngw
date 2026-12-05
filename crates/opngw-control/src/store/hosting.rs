@@ -1343,6 +1343,7 @@ impl HostingStore for SqliteStore {
             // Its object hosts as the runner last reported them (ADR-0121).
             "DELETE FROM object_hosts WHERE application_id = ? AND environment = ?",
             "DELETE FROM queue_deliveries WHERE application_id = ? AND environment = ?",
+            "DELETE FROM database_change_streams WHERE application_id = ? AND environment = ?",
             "DELETE FROM application_postgres_restores WHERE application_id = ? \
              AND environment = ?",
         ] {

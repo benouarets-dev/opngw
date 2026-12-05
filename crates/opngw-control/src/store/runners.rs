@@ -34,6 +34,7 @@ pub trait RunnerStore:
     + super::TriggerStore
     + super::WorkflowStore
     + super::QueueStore
+    + super::ChangeStore
     + super::ObjectBackupStore
     + super::ObjectHostStore
     + Send

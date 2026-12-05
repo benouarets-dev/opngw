@@ -576,7 +576,46 @@ pub struct ResourceSpec {
     /// The index of a `kind: vectorize` resource (ADR-0126 §4).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vectorize: Option<VectorizeIndex>,
+    /// The change stream of a SQLite resource or a PostgreSQL resource opngw runs (ADR-0128).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub changes: Option<ChangeStream>,
 }
+
+/// The change stream of a database resource (ADR-0128 §1).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChangeStream {
+    /// Captured tables (SQLite names; PostgreSQL `schema.table`); empty: every table.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tables: Vec<String>,
+    /// How long an event stays in the source at most, in seconds.
+    pub retention_seconds: u64,
+}
+
+impl Default for ChangeStream {
+    fn default() -> Self {
+        Self {
+            tables: Vec::new(),
+            retention_seconds: CHANGES_RETENTION,
+        }
+    }
+}
+
+impl ChangeStream {
+    /// Whether the stream captures `table` (`schema.table` on PostgreSQL, the name on SQLite).
+    #[must_use]
+    pub fn captures(&self, table: &str) -> bool {
+        self.tables.is_empty() || self.tables.iter().any(|t| t == table)
+    }
+}
+
+/// Default retention of a change stream's events: 1 day (ADR-0128 §1).
+pub const CHANGES_RETENTION: u64 = 86_400;
+/// Shortest retention: 1 hour.
+pub const CHANGES_MIN_RETENTION: u64 = 3600;
+/// Longest retention: 7 days.
+pub const CHANGES_MAX_RETENTION: u64 = 7 * 86_400;
+/// Most tables a change stream names.
+pub const CHANGES_MAX_TABLES: usize = 100;
 
 /// A Vectorize-like index (ADR-0126 §4): a pgvector table in a PostgreSQL resource of the
 /// application.
@@ -1183,6 +1222,27 @@ pub fn postgres_extension_script(database: &str, extensions: &[String]) -> Strin
     )
 }
 
+/// The role the control plane reads a PostgreSQL resource's change stream as (ADR-0128 §4):
+/// `LOGIN REPLICATION` without a password, reached only over the container's loopback.
+#[must_use]
+pub fn postgres_changes_role(application: &str) -> String {
+    format!("{}_changes", postgres_names(application).0)
+}
+
+/// What the superuser sets up in `database` at every start, in the background like the
+/// extensions (ADR-0128 §4): the change stream's role with `CONNECT` on the database.
+#[must_use]
+pub fn postgres_start_sql(database: &str, changes_role: &str) -> String {
+    format!(
+        "DO $$ BEGIN\n\
+           IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = '{changes_role}') THEN\n\
+             CREATE ROLE {changes_role} LOGIN REPLICATION;\n\
+           END IF;\n\
+         END $$;\n\
+         GRANT CONNECT ON DATABASE {database} TO {changes_role};\n"
+    )
+}
+
 /// The worker component that runs a PostgreSQL resource: the official image of the version
 /// (pinned by the control plane at deployment), data in a volume, and an init script that creates
 /// the owner and application roles on the first start. Standalone databases (ADR-0081) use it with
@@ -1199,6 +1259,7 @@ pub fn postgres_component(
     let (database, owner, app) = postgres_names(application);
     let setup = postgres_setup(&database, application, grants);
     let extensions = postgres_extension_script(&database, extensions);
+    let start_sql = postgres_start_sql(&database, &postgres_changes_role(application));
     // Also for a database created before: retried until the owner role exists (the init script
     // creates it on the first start) and the server answers on its socket.
     let bypass = if owner_role == Owner::BypassRls {
@@ -1221,10 +1282,15 @@ pub fn postgres_component(
          INIT\n\
          {bypass}\
          {extensions}\
+         cat > /tmp/opngw-start.sql <<'SQL'\n\
+         {start_sql}\
+         SQL\n\
+         (until psql -q -v ON_ERROR_STOP=1 -U postgres -d {database} -f /tmp/opngw-start.sql \
+         >/dev/null 2>&1; do sleep 2; done) &\n\
          mkdir -p {archive}\n\
          chown postgres:postgres {archive}\n\
-         exec docker-entrypoint.sh postgres -c wal_level=replica -c archive_mode=on \
-         -c archive_timeout=300 -c 'archive_command=test ! -f {archive}/%f && \
+         exec docker-entrypoint.sh postgres -c wal_level=logical -c max_slot_wal_keep_size=1GB \
+         -c archive_mode=on -c archive_timeout=300 -c 'archive_command=test ! -f {archive}/%f && \
          cp %p {archive}/%f.tmp && mv {archive}/%f.tmp {archive}/%f'\n",
         archive = crate::workload::POSTGRES_ARCHIVE,
     );
@@ -2169,6 +2235,22 @@ struct RawResource {
     metric: Option<Spanned<VectorMetric>>,
     store: Option<Spanned<String>>,
     metadata_indexes: Option<Spanned<BTreeMap<String, MetadataIndexType>>>,
+    changes: Option<Spanned<RawChanges>>,
+}
+
+/// `changes: true` or `changes: { tables, retention }` (ADR-0128 §1).
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum RawChanges {
+    On(bool),
+    Settings(RawChangeSettings),
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawChangeSettings {
+    tables: Option<Vec<Spanned<String>>>,
+    retention: Option<Spanned<String>>,
 }
 
 /// The sign-in fields of a resource, taken apart from the rest.
@@ -2773,6 +2855,15 @@ impl Check {
                     resource.value.store,
                     resource.value.metadata_indexes,
                 );
+                let changes = self.change_stream(
+                    &name,
+                    kind == ResourceKind::Sqlite
+                        || (kind == ResourceKind::Postgres
+                            && provider == ResourceProvider::Opngw
+                            && database.is_none()),
+                    kind,
+                    resource.value.changes,
+                );
                 if let Some(index) = &vectorize {
                     stores.push((name.clone(), index.store.clone(), resource.referenced));
                 }
@@ -2795,6 +2886,7 @@ impl Check {
                         email,
                         extensions,
                         vectorize,
+                        changes,
                     },
                     binding,
                 )
@@ -2825,6 +2917,75 @@ impl Check {
             .filter_map(|spec| spec.workflow.clone())
             .collect();
         self.vector_stores(resources, stores)
+    }
+
+    /// The `changes` of a resource (ADR-0128 §1): only on SQLite resources and PostgreSQL
+    /// resources opngw runs; `true` takes the defaults, `false` is none.
+    fn change_stream(
+        &mut self,
+        name: &str,
+        allowed: bool,
+        kind: ResourceKind,
+        raw: Option<Spanned<RawChanges>>,
+    ) -> Option<ChangeStream> {
+        let raw = raw?;
+        let path = format!("resources.{name}.changes");
+        if !allowed {
+            self.at(
+                &raw.referenced,
+                path,
+                "only SQLite resources and PostgreSQL resources that opngw runs for the \
+                 environment have change streams",
+            );
+            return None;
+        }
+        let settings = match raw.value {
+            RawChanges::On(false) => return None,
+            RawChanges::On(true) => return Some(ChangeStream::default()),
+            RawChanges::Settings(settings) => settings,
+        };
+        let retention_seconds = self.duration(
+            settings.retention.as_ref(),
+            &format!("{path}.retention"),
+            CHANGES_RETENTION,
+            CHANGES_MIN_RETENTION..=CHANGES_MAX_RETENTION,
+        );
+        let mut tables: Vec<String> = Vec::new();
+        let raw_tables = settings.tables.unwrap_or_default();
+        if raw_tables.len() > CHANGES_MAX_TABLES {
+            self.at(
+                &raw.referenced,
+                format!("{path}.tables"),
+                format!("at most {CHANGES_MAX_TABLES} tables"),
+            );
+        }
+        for (i, table) in raw_tables.into_iter().enumerate() {
+            let Some(qualified) = change_table(kind, &table.value) else {
+                self.at(
+                    &table.referenced,
+                    format!("{path}.tables[{i}]"),
+                    if kind == ResourceKind::Postgres {
+                        "a table is `table` or `schema.table` (1–63 characters each, no quotes)"
+                    } else {
+                        "a table name has 1–128 characters and no quotes"
+                    },
+                );
+                continue;
+            };
+            if tables.contains(&qualified) {
+                self.at(
+                    &table.referenced,
+                    format!("{path}.tables[{i}]"),
+                    "the table is listed twice",
+                );
+                continue;
+            }
+            tables.push(qualified);
+        }
+        Some(ChangeStream {
+            tables,
+            retention_seconds,
+        })
     }
 
     /// The `extensions` of a resource (ADR-0126 §2): only on PostgreSQL resources opngw runs,
@@ -5426,6 +5587,24 @@ fn parse_size(value: &str) -> Option<u64> {
         _ => return None,
     };
     digits.parse::<u64>().ok()?.checked_mul(1 << shift)
+}
+
+/// A table of a change stream as the stream names it (ADR-0128 §1): PostgreSQL's
+/// `schema.table` (`public` when left out), SQLite's name; none when it cannot be a table name.
+#[must_use]
+pub fn change_table(kind: ResourceKind, table: &str) -> Option<String> {
+    let plain = |part: &str, max: usize| {
+        !part.is_empty()
+            && part.len() <= max
+            && !part.chars().any(|c| c.is_control() || c == '"' || c == '`')
+    };
+    if kind == ResourceKind::Postgres {
+        let (schema, name) = table.split_once('.').unwrap_or(("public", table));
+        (plain(schema, 63) && plain(name, 63) && !name.contains('.'))
+            .then(|| format!("{schema}.{name}"))
+    } else {
+        plain(table, 128).then(|| table.to_owned())
+    }
 }
 
 /// A duration as `<n>s`, `<n>m` or `<n>h`, in seconds.

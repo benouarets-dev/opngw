@@ -10,6 +10,7 @@ mod billing;
 mod bindings;
 mod branches;
 mod browser;
+mod changes;
 mod config;
 mod databases;
 mod domains;
@@ -62,6 +63,7 @@ pub use bindings::{
     BindingRoute, BindingStore, BoundEnvironment, EnvironmentBinding, RunnerEnvironment,
 };
 pub use branches::{BranchStore, DatabaseBranch, status as branch_status};
+pub use changes::{ChangeStore, ChangeStreamState, StreamKey as ChangeStreamKey};
 pub use databases::{
     AppDatabase, DatabaseNode, DatabaseState, DatabaseStore, DatabaseToken, HostedDatabase,
 };

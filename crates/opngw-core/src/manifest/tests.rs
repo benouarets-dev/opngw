@@ -800,7 +800,12 @@ fn postgres_resources_run_as_workers_with_two_roles() {
     let script = &db.command[2];
     assert!(script.contains("CREATE ROLE shop_app_owner LOGIN"));
     assert!(script.contains("CREATE ROLE shop_app_app LOGIN NOBYPASSRLS"));
-    assert!(script.contains("exec docker-entrypoint.sh postgres -c wal_level=replica"));
+    assert!(script.contains("exec docker-entrypoint.sh postgres -c wal_level=logical"));
+    assert!(script.contains("-c max_slot_wal_keep_size=1GB"));
+    // The change stream's role (ADR-0128 §4), created by the superuser at every start.
+    assert!(script.contains("CREATE ROLE shop_app_changes LOGIN REPLICATION;"));
+    assert!(script.contains("GRANT CONNECT ON DATABASE shop_app TO shop_app_changes;"));
+    assert!(script.contains("-f /tmp/opngw-start.sql"));
     assert!(db.postgres);
     assert_eq!(db.secrets["POSTGRES_PASSWORD"], "db-superuser-password");
     assert!(manifest.resource_secrets().contains("db-owner-url"));
@@ -2325,6 +2330,95 @@ fn renamed_classes_and_entrypoints() {
 
 /// ADR-0126 §2: extensions of PostgreSQL resources opngw runs, from the allow-list, created by the
 /// superuser at every start.
+#[test]
+fn change_streams() {
+    let with = |resources: &str| {
+        format!(
+            "version: 1\nname: shop\ncomponents:\n  api:\n    kind: api\n    image: api\n    port: 8080\nresources:\n{resources}"
+        )
+    };
+    let manifest = parse(&with(
+        "  db:\n    kind: postgres\n    changes: { tables: [orders, billing.invoices], retention: 2h }\n  local:\n    kind: sqlite\n    changes: true\n  quiet:\n    kind: sqlite\n    changes: false\n",
+    ))
+    .unwrap_or_else(|e| panic!("{e:?}"));
+    assert_eq!(
+        manifest.resources["db"].changes,
+        Some(ChangeStream {
+            tables: vec!["public.orders".into(), "billing.invoices".into()],
+            retention_seconds: 7200,
+        })
+    );
+    assert_eq!(
+        manifest.resources["local"].changes,
+        Some(ChangeStream::default())
+    );
+    assert_eq!(manifest.resources["quiet"].changes, None);
+    assert!(
+        manifest.resources["db"]
+            .changes
+            .as_ref()
+            .unwrap()
+            .captures("public.orders")
+    );
+    assert!(
+        !manifest.resources["db"]
+            .changes
+            .as_ref()
+            .unwrap()
+            .captures("public.users")
+    );
+    assert!(ChangeStream::default().captures("anything"));
+    for (resources, expected) in [
+        (
+            "  db:\n    kind: postgres\n    provider: external\n    changes: true\n",
+            "only SQLite resources and PostgreSQL resources that opngw runs",
+        ),
+        (
+            "  files:\n    kind: bucket\n    changes: true\n",
+            "only SQLite resources and PostgreSQL resources that opngw runs",
+        ),
+        (
+            "  db:\n    kind: sqlite\n    changes: { retention: 30m }\n",
+            "duration",
+        ),
+        (
+            "  db:\n    kind: sqlite\n    changes: { retention: 8d }\n",
+            "duration",
+        ),
+        (
+            "  db:\n    kind: sqlite\n    changes: { tables: [a, a] }\n",
+            "listed twice",
+        ),
+        (
+            "  db:\n    kind: postgres\n    changes: { tables: [a.b.c] }\n",
+            "schema.table",
+        ),
+        (
+            "  db:\n    kind: sqlite\n    changes: { tables: ['a\"b'] }\n",
+            "no quotes",
+        ),
+        (
+            "  db:\n    kind: sqlite\n    changes: { tables: [a], since: 1 }\n",
+            "",
+        ),
+    ] {
+        let found = problems(&with(resources));
+        assert!(
+            found.iter().any(|p| p.contains(expected)),
+            "{resources}: {found:?}"
+        );
+    }
+    assert_eq!(
+        change_table(ResourceKind::Postgres, "orders").as_deref(),
+        Some("public.orders")
+    );
+    assert_eq!(
+        change_table(ResourceKind::Sqlite, "a.b").as_deref(),
+        Some("a.b")
+    );
+    assert_eq!(change_table(ResourceKind::Postgres, ".x"), None);
+}
+
 #[test]
 fn postgres_extensions() {
     let with = |resources: &str| {

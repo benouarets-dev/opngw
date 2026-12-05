@@ -22,6 +22,7 @@ mod browser_live;
 mod bucket_domains;
 mod bucket_objects;
 mod cache;
+mod changes;
 mod cli_login;
 pub(crate) mod config;
 mod databases;
@@ -594,6 +595,7 @@ async fn require_api_version(request: Request, next: Next) -> Response {
         queues::namespaces, queues::keys, queues::value, queues::put_value, queues::delete_value,
         queues::queues, queues::queue, queues::deliveries, queues::messages, queues::send,
         queues::purge, queues::redrive,
+        changes::streams, changes::events,
         objects::storage, objects::hosts, objects::backups, objects::request_backup, hosting::restore_objects,
         email::domains, email::add_domain, email::domain, email::verify_domain,
         email::remove_domain, email::update_domain, email::keys, email::create_key,
@@ -1285,6 +1287,7 @@ pub fn router(state: AppStateRef) -> Router {
         .merge(hosting::routes())
         .merge(workflows::routes())
         .merge(queues::routes())
+        .merge(changes::routes())
         .merge(objects::routes())
         .merge(environments::routes())
         .merge(postgres::routes())

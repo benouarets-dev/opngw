@@ -325,6 +325,10 @@ pub const EXCLUDED: &[(&str, &str)] = &[
         "history of queue deliveries in this installation (ADR-0090)",
     ),
     (
+        "database_change_streams",
+        "runtime state of change streams, recreated from the live deployments (ADR-0128)",
+    ),
+    (
         "application_deployments",
         "images live in this installation's registry",
     ),

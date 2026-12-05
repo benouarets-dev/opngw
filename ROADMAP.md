@@ -39,7 +39,7 @@
 | [M28 – Browser Run](#m28--browser-run) | 🟡 in progress (3/4) |
 | [M29 – Global network](#m29--global-network) | ⚪ not started (0/8) |
 | [M30 – More platform products](#m30--more-platform-products) | ⚪ not started (0/3) |
-| [M31 – Database platform (Supabase-style)](#m31--database-platform-supabase-style) | 🟡 in progress (4/13) |
+| [M31 – Database platform (Supabase-style)](#m31--database-platform-supabase-style) | 🟡 in progress (5/13) |
 | [M32 – Vulnerability scanning & SBOM monitoring (v0.2.1)](#m32--vulnerability-scanning--sbom-monitoring-v021) | ⚪ not started (0/9) |
 | [M33 – Consoles, design system & developer sites](#m33--consoles-design-system--developer-sites) | 🟡 in progress (8/11) |
 | [Later](#later) | ⚪ not started (0/2) |
@@ -1113,8 +1113,16 @@ pg_graphql are not adopted.
   PostgreSQL resources run by opngw, 24 extensions created by the superuser at every start;
   opngw's own `postgres:<major>-alpine` image with pgvector and PostGIS per release (ADR-0126)
 - [ ] Table editor, schema and relation view, RLS policy editor on top of the database editor
-- [ ] Database change streams (PostgreSQL logical replication, SQLite update hooks) over
-  WebSockets with RLS checks
+- [x] Database change streams (PostgreSQL logical replication, SQLite triggers instead of update
+  hooks): `changes: true | { tables, retention }` on SQLite and opngw-run PostgreSQL resources;
+  events with Supabase's names (`type`, `record`, `old_record` with the primary key,
+  `primary_key`, a string-ordered `cursor`); SQLite through key-only triggers into
+  `opngw_changes` (the row read with the event), PostgreSQL through a `test_decoding` slot read
+  over the runner as `<database>_changes` (`wal_level=logical` for every instance); the pump in
+  the hosting loop under a lease, retention 1 h–7 d; `GET …/environments/{env}/changes[/{db}/events]`
+  (ADR-0128)
+  - [ ] Change events pushed to browsers over WebSockets with RLS checks per subscriber (needs
+    the claims of ADR-0129 and Realtime's connections, M27)
 - [ ] Database webhooks into workflows or Queues
 - [ ] Bucket policies by user and path, signed URLs
 - [ ] Claims for RLS policies from opngw's user directories (`auth.uid()`-like helpers)
