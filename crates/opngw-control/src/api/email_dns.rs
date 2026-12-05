@@ -155,7 +155,8 @@ pub async fn preview(
 
 /// Opts the domain into automatic DNS: creates exactly the records the preview shows as
 /// `create` (each marked with an operation id stored first, so a retry never makes a second one),
-/// tracks their ids, leaves conflicts alone and reports them, then verifies the domain.
+/// tracks their ids, updates tracked records whose planned value changed, and reports conflicts,
+/// which it leaves alone. Verifying the domain stays its own step (records need to propagate).
 #[utoipa::path(post, path = "/api/v1/tenants/{tenant}/email/domains/{domain}/dns/apply",
     tag = "email", request_body = DnsProviderChoice,
     params(("tenant" = Uuid, Path), ("domain" = String, Path)),
