@@ -30,7 +30,7 @@
 | [M19 – Data services](#m19--data-services) | 🟡 in progress (8/12) |
 | [M20 – Enterprise SSO for applications](#m20--enterprise-sso-for-applications) | 🟡 in progress (6/7) |
 | [M21 – Usage & billing](#m21--usage--billing) | 🟡 in progress (5/7) |
-| [M22 – Managed DNS & Email Sending](#m22--managed-dns--email-sending) | 🟡 in progress (8/13) |
+| [M22 – Managed DNS & Email Sending](#m22--managed-dns--email-sending) | 🟡 in progress (9/13) |
 | [M23 – Bindings & runtime](#m23--bindings--runtime) | 🟡 in progress (10/12) |
 | [M24 – KV & Queues](#m24--kv--queues) | 🟢 done (4/4) |
 | [M25 – Durable Objects & Workflows](#m25--durable-objects--workflows) | 🟢 done (6/6) |
@@ -827,11 +827,14 @@ This milestone adds a mail submission service; the existing SMTP client alone is
   holds only opngw's own names, DMARC only where none applies; routing next to foreign MX runs on
   a subdomain, the apex only with `takeover_apex`; automatic DNS may change only records with a
   tracked `managed_id`; tested against a Microsoft 365 + Cloudflare zone)
-- [ ] Console: sending domains, DNS plan and verification, manual/automatic mode, SMTP/API
+- [x] Console: sending domains, DNS plan and verification, manual/automatic mode, SMTP/API
   credentials, delivery events and a test-send flow. Distinguish public domain-authentication
   records from the internal `smtp.opngw` service record.
   - [x] Email area in the tenant console: sending domains with DNS plan and verification, sending
     keys, routing (opngw-console f5078de)
+  - [x] Messages with filters and delivery events, events, metrics, suppression list, webhooks,
+    SMTP credentials with the `smtp.opngw` submission card apart from the DNS records, automatic
+    DNS (preview, apply, rollback) and a test send (opngw-console 6d1ee66)
 - [x] An `email` binding (`kind: email`, `env.mail.send()` in `@opngw/sdk`), like Cloudflare's
   `send_email` binding: transactional mail to any recipient, or restricted per binding to allowed
   senders and allowed or fixed destination addresses; HTML, text, attachments and custom headers.
