@@ -1290,7 +1290,9 @@ pub async fn detect(
     }
     // A Workers project: the isolate is the target, the Wrangler file the source (ADR-0122).
     let project = super::wrangler::read_project(|file| read(&file)).await?;
-    if opngw_wrangler::config_file(|f| project.contains_key(f)).is_some() {
+    if opngw_wrangler::config_file(|f| project.contains_key(f)).is_some()
+        || project.contains_key("cloudflare.config.ts")
+    {
         let t = opngw_wrangler::translate(&opngw_wrangler::Input {
             files: project,
             host: None,

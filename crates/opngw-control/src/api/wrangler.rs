@@ -265,7 +265,10 @@ where
     Fut: std::future::Future<Output = ApiResult<Option<String>>>,
 {
     let files = read_project(read).await?;
-    if opngw_wrangler::config_file(|f| files.contains_key(f)).is_none() {
+    // A cf CLI project (cloudflare.config.ts only) is refused with its diagnostic.
+    if opngw_wrangler::config_file(|f| files.contains_key(f)).is_none()
+        && !files.contains_key("cloudflare.config.ts")
+    {
         return Ok(None);
     }
     let previous_host = previous

@@ -227,3 +227,82 @@ fn labels() {
     assert_eq!(label("123abc"), "w-123abc");
     assert_eq!(label("--a__b--"), "a-b");
 }
+
+#[test]
+fn send_email_maps_to_email_resources() {
+    let config: Value = serde_json::json!({
+        "send_email": [
+            { "name": "MAIL", "allowed_sender_addresses": ["noreply@example.com", "example.com"] },
+            { "name": "OPS", "destination_address": "ops@example.com" },
+            { "name": "BAD", "destination_address": "ops@example.com",
+              "allowed_destination_addresses": ["a@example.com"] },
+            { "name": "WORSE", "allowed_destination_addresses": ["example.com"] },
+        ]
+    });
+    let mut out = Out {
+        diagnostics: Vec::new(),
+    };
+    let found = send_email(config.as_object().unwrap(), "", &mut out);
+    assert_eq!(found.len(), 2);
+    assert_eq!(found[0].name, "MAIL");
+    assert_eq!(found[0].resource_name, "mail");
+    assert_eq!(found[0].resource["kind"], "email");
+    assert_eq!(
+        found[0].resource["allowed_sender_addresses"][1],
+        "example.com"
+    );
+    assert_eq!(found[1].resource["destination_address"], "ops@example.com");
+    let codes: Vec<(&str, &str)> = out
+        .diagnostics
+        .iter()
+        .map(|d| (d.path.as_str(), d.code))
+        .collect();
+    assert_eq!(
+        codes,
+        vec![
+            ("send_email[2]", "binding_conflict"),
+            (
+                "send_email[3].allowed_destination_addresses",
+                "invalid_config"
+            ),
+        ]
+    );
+    // In a whole translation: a `kind: email` resource named after the binding.
+    let t = translate(&files(&[(
+        "wrangler.json",
+        r#"{"name": "m", "main": "a.js", "compatibility_date": "2026-01-01",
+            "send_email": [{"name": "MAIL", "allowed_sender_addresses": ["noreply@example.com"]}]}"#,
+    )]));
+    let m = manifest(&t);
+    let mail = &m.resources["mail"];
+    assert_eq!(mail.kind, opngw_core::manifest::ResourceKind::Email);
+    assert_eq!(mail.binding.as_deref(), Some("MAIL"));
+    assert_eq!(
+        mail.email.as_ref().unwrap().allowed_sender_addresses,
+        vec!["noreply@example.com"]
+    );
+    let many: Vec<String> = (0..101).map(|i| format!("a{i}@example.com")).collect();
+    let config = serde_json::json!({ "name": "m", "main": "a.js", "compatibility_date": "2026-01-01",
+        "send_email": [{ "name": "MAIL", "allowed_destination_addresses": many }] });
+    let text = config.to_string();
+    let t = translate(&files(&[("wrangler.json", text.as_str())]));
+    assert!(!t.ok);
+    assert_eq!(
+        t.diagnostics[0].path,
+        "send_email[0].allowed_destination_addresses"
+    );
+}
+
+#[test]
+fn images_pass_through_and_cf_config_is_refused() {
+    let t = translate(&files(&[(
+        "wrangler.json",
+        r#"{"name": "n", "main": ".open-next/worker.js", "compatibility_date": "2026-01-01",
+            "images": {"binding": "IMAGES"}}"#,
+    )]));
+    let m = manifest(&t);
+    assert_eq!(m.components[0].env["OPNGW_IMAGES_BINDING"], "IMAGES");
+    assert_eq!(codes(&t, Level::Warning), vec!["images_passthrough"]);
+    let t = translate(&files(&[("cloudflare.config.ts", "export default {}")]));
+    assert_eq!(codes(&t, Level::Error), vec!["cloudflare_config_ts"]);
+}

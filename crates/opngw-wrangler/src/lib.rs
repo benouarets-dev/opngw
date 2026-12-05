@@ -15,12 +15,13 @@ pub use frameworks::{Framework, detect as detect_framework};
 /// Wrangler's configuration files in the order Wrangler looks for them.
 pub const CONFIG_FILES: [&str; 3] = ["wrangler.json", "wrangler.jsonc", "wrangler.toml"];
 /// Every file the translator reads, relative to the project directory.
-pub const READ_FILES: [&str; 5] = [
+pub const READ_FILES: [&str; 6] = [
     "wrangler.json",
     "wrangler.jsonc",
     "wrangler.toml",
     "package.json",
     ".dev.vars.example",
+    "cloudflare.config.ts",
 ];
 /// The compatibility date of the workerd release opngw's runners ship (`opngw-workerd`).
 pub const WORKERD_DATE: &str = "2026-11-13";
@@ -177,7 +178,7 @@ const BUILD_KEYS: [&str; 14] = [
 ];
 
 /// Bindings without an opngw equivalent, with what to use instead.
-const UNSUPPORTED: [(&str, &str); 18] = [
+const UNSUPPORTED: [(&str, &str); 16] = [
     (
         "ai",
         "opngw has no Workers AI; call a model provider's HTTP API with a secret",
@@ -187,7 +188,6 @@ const UNSUPPORTED: [(&str, &str); 18] = [
         "opngw has no vector index; use PostgreSQL with pgvector (hyperdrive binding)",
     ),
     ("browser", "opngw has no Browser Rendering"),
-    ("images", "opngw has no Images binding"),
     (
         "analytics_engine_datasets",
         "opngw has no Analytics Engine; write to SQLite or a queue",
@@ -214,10 +214,6 @@ const UNSUPPORTED: [(&str, &str); 18] = [
         "Cloudflare Containers are not translated; describe the container in opngw.yaml",
     ),
     (
-        "send_email",
-        "the email sending binding (ADR-0108) is not built yet; use opngw's send API with a secret",
-    ),
-    (
         "version_metadata",
         "opngw has no version metadata binding yet",
     ),
@@ -235,7 +231,9 @@ const UNSUPPORTED: [(&str, &str); 18] = [
 ];
 
 /// Every other top-level key Wrangler knows (handled below).
-const HANDLED: [&str; 24] = [
+const HANDLED: [&str; 26] = [
+    "images",
+    "send_email",
     "name",
     "compatibility_date",
     "compatibility_flags",
@@ -533,6 +531,108 @@ fn bindings(
             out,
         );
     }
+    if EMAIL_BINDING {
+        found.extend(send_email(level, at, out));
+    }
+    found
+}
+
+/// Whether `send_email` becomes ADR-0108's `kind: email` resource (else `unsupported_binding`).
+const EMAIL_BINDING: bool = true;
+/// Most addresses in one list of a `send_email` binding.
+const MAX_ADDRESSES: usize = opngw_core::manifest::EMAIL_MAX_ENTRIES;
+
+/// An addr-spec (`local@domain`), or with `domain_ok` also a bare domain (any address there).
+fn address(value: &str, domain_ok: bool) -> bool {
+    opngw_core::manifest::is_email_address(value)
+        || (domain_ok
+            && !value.contains('@')
+            && opngw_core::manifest::is_email_address(&format!("x@{value}")))
+}
+
+/// `send_email` bindings as `kind: email` resources (ADR-0108 addendum): Cloudflare's `name` is
+/// the binding, the address fields carry over one to one.
+fn send_email(level: &Map<String, Value>, at: &str, out: &mut Out) -> Vec<Binding> {
+    let mut found = Vec::new();
+    for (i, e) in level
+        .get("send_email")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .enumerate()
+    {
+        let path = format!("{at}send_email[{i}]");
+        let Some(name) = e
+            .get("name")
+            .and_then(Value::as_str)
+            .filter(|n| is_identifier(n))
+        else {
+            out.error(
+                path,
+                "invalid_config",
+                "a send_email binding needs a name that is a JavaScript identifier",
+            );
+            continue;
+        };
+        let mut resource = Map::new();
+        resource.insert("kind".into(), Value::from("email"));
+        let mut ok = true;
+        if let Some(d) = e.get("destination_address") {
+            if let Some(d) = d.as_str().filter(|d| address(d, false)) {
+                resource.insert("destination_address".into(), Value::from(d));
+            } else {
+                out.error(
+                    format!("{path}.destination_address"),
+                    "invalid_config",
+                    "an email address (local@domain)",
+                );
+                ok = false;
+            }
+        }
+        for (key, domain_ok) in [
+            ("allowed_destination_addresses", false),
+            ("allowed_sender_addresses", true),
+        ] {
+            let Some(list) = e.get(key) else { continue };
+            let values: Option<Vec<&str>> = list
+                .as_array()
+                .and_then(|a| a.iter().map(Value::as_str).collect());
+            match values {
+                Some(v) if v.len() <= MAX_ADDRESSES && v.iter().all(|a| address(a, domain_ok)) => {
+                    resource.insert(key.into(), Value::from(v));
+                }
+                _ => {
+                    out.error(
+                        format!("{path}.{key}"),
+                        "invalid_config",
+                        format!(
+                            "at most {MAX_ADDRESSES} email addresses{}",
+                            if domain_ok { " or domains" } else { "" }
+                        ),
+                    );
+                    ok = false;
+                }
+            }
+        }
+        if resource.contains_key("destination_address")
+            && resource.contains_key("allowed_destination_addresses")
+        {
+            out.error(
+                path.clone(),
+                "binding_conflict",
+                "destination_address and allowed_destination_addresses exclude each other",
+            );
+            ok = false;
+        }
+        if ok {
+            found.push(Binding {
+                name: name.to_owned(),
+                resource,
+                resource_name: label(name),
+                path,
+            });
+        }
+    }
     found
 }
 
@@ -624,6 +724,14 @@ pub fn translate(input: &Input) -> Translation {
     };
     let framework = frameworks::detect(input.files.get("package.json").map(String::as_str));
     let Some(source) = config_file(|f| input.files.contains_key(f)) else {
+        if input.files.contains_key("cloudflare.config.ts") {
+            out.error(
+                "",
+                "cloudflare_config_ts",
+                "cloudflare.config.ts (the cf CLI's TypeScript configuration) is not translated yet; add a wrangler.jsonc next to it",
+            );
+            return finish(None, framework, out, None);
+        }
         out.error(
             "",
             "no_wrangler_config",
@@ -679,7 +787,13 @@ fn translate_config(
     // Keys: classify every top-level key.
     for key in config.keys() {
         let key = key.as_str();
-        if let Some((_, instead)) = UNSUPPORTED.iter().find(|(k, _)| *k == key) {
+        if key == "send_email" && !EMAIL_BINDING {
+            out.error(
+                key,
+                "unsupported_binding",
+                "the email sending binding is not available",
+            );
+        } else if let Some((_, instead)) = UNSUPPORTED.iter().find(|(k, _)| *k == key) {
             out.error(key, "unsupported_binding", *instead);
         } else if NO_EFFECT.contains(&key) {
             out.info(key, "no_effect", "has no effect on opngw");
@@ -732,6 +846,29 @@ fn translate_config(
     }
     let compat = compatibility(config, out);
     let main = config.get("main").and_then(Value::as_str);
+    // Images: the runner's pass-through binding (no transformations, ADR-0122 §9).
+    let images_binding = match config
+        .get("images")
+        .map(|i| i.get("binding").and_then(Value::as_str))
+    {
+        None => None,
+        Some(Some(b)) if is_identifier(b) => {
+            out.warn(
+                "images",
+                "images_passthrough",
+                "opngw has no image transformations: env.IMAGES answers info() and passes images through output() unchanged (Next.js image optimization serves the originals)",
+            );
+            Some(b.to_owned())
+        }
+        Some(_) => {
+            out.error(
+                "images.binding",
+                "invalid_config",
+                "a binding name is a JavaScript identifier",
+            );
+            None
+        }
+    };
     if main.is_some_and(|m| {
         std::path::Path::new(m)
             .extension()
@@ -1123,6 +1260,9 @@ fn translate_config(
     let mut worker_env = env.clone();
     if !json_vars.is_empty() {
         worker_env.insert("OPNGW_JSON_VARS".into(), json_vars.join(","));
+    }
+    if let Some(images) = &images_binding {
+        worker_env.insert("OPNGW_IMAGES_BINDING".into(), images.clone());
     }
     let mut worker = serde_json::json!({
         "kind": "isolate",

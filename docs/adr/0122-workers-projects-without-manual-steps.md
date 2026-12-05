@@ -111,6 +111,8 @@ is several applications (each connected with its `path`), as it is several Worke
 | `durable_objects.bindings[]` (`name`, `class_name`) + `migrations` | resource `kind: durable_object`, `class_name`, `component: worker`, `binding` |
 | `workflows[]` (`name`, `binding`, `class_name`) | a component `kind: workflow` (`isolate:` as `worker`, same bundle, `OPNGW_WORKFLOW_CLASS=<class_name>`, `workflow.api: true`) and a resource `kind: workflow`, `binding` |
 | `services[]` (`binding`, `service`, `environment`) | resource `kind: service`, `application: <service>`, `component: worker`, `environment` |
+| `send_email[]` (`name`, `destination_address`, `allowed_destination_addresses`, `allowed_sender_addresses`) | resource `kind: email` (ADR-0108 addendum 2026-12-05) named after `name`, `binding: <name>`, the address fields one to one; both destination fields together is `binding_conflict`, an address that is not `local@domain` (senders: also a bare domain) or more than 100 per list is `invalid_config` (addendum 2026-12-05: mapped once opngw-core had `kind: email`) |
+| `images` (`binding`) | the runner's pass-through Images binding (`OPNGW_IMAGES_BINDING`; addendum 2026-12-05): `info()` reads format and size from the header, `input().transform().output()` returns the image unchanged; warning `images_passthrough` (Next.js/OpenNext and vinext bind it for image optimization) |
 | `hyperdrive[]` (`binding`) | resource `kind: postgres` (an instance of the environment), `binding`: workerd's own `hyperdrive` binding through the proxy's pool (ADR-0121 §11) |
 | `assets` (`directory`, `binding`, `html_handling`, `not_found_handling`, `run_worker_first`) | built into the image (§4) and served by the runner (§5) |
 | `[env.<name>]` | environment `<name>` (no branch: deployed by the CLI or the API); its `vars` become `environments[].overrides.worker.env`; `routes` and `triggers` of the top level apply (opngw's routes are per component); bindings are the union by binding name (§3 rule below); the build passes `--env <name>` |
@@ -235,10 +237,12 @@ Errors refuse the translation; warnings and infos are shown. Codes (each with a 
 | Code | Level | When |
 |---|---|---|
 | `no_wrangler_config` | error | no `opngw.yaml` and no Wrangler file |
+| `cloudflare_config_ts` | error | only `cloudflare.config.ts` (the `cf` CLI's TypeScript configuration, new vinext projects): not evaluated yet |
+| `images_passthrough` | warning | `images`: no transformations |
 | `invalid_config` | error | the file does not parse (line and column) |
 | `missing_compatibility_date` | error | no `compatibility_date` |
 | `unknown_compatibility_flag`, `experimental_compatibility_flag` | error | §6 |
-| `unsupported_binding` | error | `ai`, `vectorize`, `browser`, `images`, `analytics_engine_datasets`, `dispatch_namespaces`, `mtls_certificates`, `pipelines`, `secrets_store_secrets`, `ratelimits`, `containers`, `send_email` (until ADR-0108's binding exists), `version_metadata`, `worker_loaders`, `vpc_services`, `media`, `tail_consumers`, `unsafe` — each message names what opngw has instead, if anything |
+| `unsupported_binding` | error | `ai`, `vectorize`, `browser`, `analytics_engine_datasets`, `dispatch_namespaces`, `mtls_certificates`, `pipelines`, `secrets_store_secrets`, `ratelimits`, `containers`, `version_metadata`, `worker_loaders`, `vpc_services`, `media`, `tail_consumers`, `unsafe` — each message names what opngw has instead, if anything |
 | `service_worker_format` | error | `wasm_modules`, `text_blobs`, `data_blobs`, or a bundle without `export default` |
 | `workers_sites` | error | `site` (deprecated on Cloudflare; use `assets`) |
 | `python_worker` | error | `main` is a Python module (Python Workers; Python runs as a container with `opngw.yaml`) |
@@ -280,11 +284,15 @@ Errors refuse the translation; warnings and infos are shown. Codes (each with a 
   Workflows, service bindings, cron, assets with SPA and 404 handling), and one minimal app per
   framework of §7 created with the framework's own create command
   (`npm create cloudflare@<pinned> -- <name> --framework=<id> --no-deploy --no-git`, or the
-  framework's command where C3 has none).
+  framework's command where C3 has none), with the framework tool's arguments of C3's own e2e
+  configuration (`test-config.ts`) and every remaining prompt answered with its default, as C3's
+  tests do (`scripts/e2e-devhost/workers/create.sh`). C3's types `hello-world`,
+  `hello-world-with-assets`, `hello-world-durable-object`, `hello-world-workflows`, `scheduled`,
+  `queues` and `openapi` are Cloudflare's examples per binding kind.
 - Each project is translated through the endpoint, built with the generated Dockerfile on the
-  dev host, pushed to the internal registry and deployed with its manifest; the step asserts the
-  HTTP answers (status and a marker in the body), the binding round trips the templates make, a
-  cron fire and a queue delivery where configured.
+  dev host (what a runner's BuildKit build runs), pushed to the internal registry and deployed with
+  its manifest and the image; the step asserts the HTTP answers through the gateway (status 200
+  and, where known, a marker in the body: C3's `expectedText`, the templates' bindings' output).
 - Results go to `.e2e/results/workers.json` (project, framework, translate, build, deploy,
   answer, seconds).
 

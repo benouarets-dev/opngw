@@ -1565,6 +1565,24 @@ WORKERS_CHECKS = {
     "email-routing-template": {"/": ""},
     "workers-builds-notifications-template": {"/": ""},
     "durable-chat-template": {"/": ""},
+    # create-cloudflare's own expectations (its e2e test-config.ts, verifyDeploy).
+    "fw-analog": {"/": "The fullstack Angular meta-framework"},
+    "fw-angular": {"/": "Congratulations! Your app is running."},
+    "fw-astro": {"/": "Hello, Astronaut!"},
+    "fw-docusaurus": {"/": "Dinosaurs are cool"},
+    "fw-gatsby": {"/": "Gatsby!"},
+    "fw-hono": {"/message": "Hello Hono!"},
+    "fw-next": {"/": "vinext"},
+    "fw-nuxt": {"/": "Welcome to Nuxt!"},
+    "fw-qwik": {"/": "Welcome to Qwik"},
+    "fw-react-router": {"/": "React Router"},
+    "fw-redwood": {"/": "RedwoodSDK"},
+    "fw-solid": {"/": "Hello world"},
+    "fw-svelte": {"/": "SvelteKit app"},
+    "fw-tanstack-start": {"/": "TanStack Start Starter"},
+    "fw-vike": {"/": "Vike"},
+    "fw-vue": {"/": "Vite App"},
+    "fw-waku": {"/": "Waku"},
 }
 
 
@@ -1627,26 +1645,126 @@ def workers_deploy(name):
     wait_routed_any(host)
     ok = True
     for path, text in WORKERS_CHECKS.get(name, {"/": ""}).items():
-        try:
-            status, body, elapsed = gateway_request(host, "GET", path)
-            body = body.decode("utf-8", "replace")
-        except OSError as e:
-            status, body, elapsed = 0, str(e), 0
+        # A 5xx right after the switch is retried twice (recorded as `retries`): the first
+        # request of a new environment may race its bindings becoming reachable.
+        retries = 0
+        while True:
+            try:
+                # Pages as a browser opens them; API paths as code fetches them (no navigation,
+                # so a single-page app's index does not answer them).
+                status, body, elapsed = workers_get(host, path, navigate=not path.startswith(("/api", "/message")))
+                body = body.decode("utf-8", "replace")
+            except OSError as e:
+                status, body, elapsed = 0, str(e), 0
+            if status < 500 or retries == 2:
+                break
+            retries += 1
+            time.sleep(3)
         passed = status == 200 and len(body) > 0 and text in body
         ok = ok and passed
         result["checks"][path] = {"status": status, "ok": passed, "ms": round(elapsed * 1000),
+                                  **({"retries": retries} if retries else {}),
                                   **({} if passed else {"body": body[:400]})}
+    extra = WORKERS_EXTRA.get(name)
+    if extra:
+        passed, detail = extra(state, apps[name], host)
+        result["checks"][extra.__name__] = {"ok": passed, "detail": detail}
+        ok = ok and passed
     result["ok"] = ok
     return result
 
 
+def workers_workflow_runs(state, app, host):
+    """C3's workflow example: an instance created through the Worker runs its first step and
+    then waits for its event (the replay protocol through a WorkflowEntrypoint class)."""
+    status, body, _ = workers_get(host, "/", navigate=False)
+    instance = json.loads(body)["id"] if status == 200 else None
+    deadline, last = time.time() + 90, None
+    while instance and time.time() < deadline:
+        status, body, _ = workers_get(host, f"/?instanceId={instance}", navigate=False)
+        if status == 200:
+            last = json.loads(body)["status"]["status"]
+            if last in ("waiting", "complete"):
+                return True, last
+        time.sleep(3)
+    return False, f"instance {instance}: {last}"
+
+
+def workers_cron_fires(state, app, host):
+    """C3's scheduled example: its cron trigger fires and scheduled() answers."""
+    deadline = time.time() + 150
+    while time.time() < deadline:
+        runs = tenant_api(state, "GET", f"/tenants/{state['tenant']}/applications/{app}/triggers?api-version=1")["runs"]
+        done = [r for r in runs if r["status"] == "succeeded"]
+        if done:
+            return True, done[0]["scheduled_at"]
+        time.sleep(5)
+    return False, "no succeeded cron run"
+
+
+WORKERS_EXTRA = {
+    "c3-hello-world-workflows": workers_workflow_runs,
+    "c3-scheduled": workers_cron_fires,
+}
+
+
+def workers_get(host, path, hops=3, navigate=True):
+    """GET through the gateway, following the app's own redirects on the same host, as a browser
+    does (e.g. the KV to-do list redirects / to a new list)."""
+    elapsed_total = 0.0
+    for _ in range(hops + 1):
+        status, body, elapsed, location = gateway_request_located(host, path, navigate)
+        elapsed_total += elapsed
+        if status not in (301, 302, 303, 307, 308) or not location:
+            return status, body, elapsed_total
+        parsed = urllib.parse.urlsplit(location)
+        if parsed.netloc and parsed.hostname != host:
+            return status, body, elapsed_total
+        path = parsed.path + (f"?{parsed.query}" if parsed.query else "")
+    return status, body, elapsed_total
+
+
+def gateway_request_located(host, path, navigate=True, timeout=60):
+    """GET through the gateway with the answer's Location header."""
+    ctx = ssl.create_default_context()
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE
+    started = time.monotonic()
+    with socket.create_connection((PUBLIC, HTTPS_PORT), timeout=timeout) as sock:
+        with ctx.wrap_socket(sock, server_hostname=host) as tls:
+            mode = "Accept: text/html,*/*\r\nSec-Fetch-Mode: navigate\r\n" if navigate else "Accept: */*\r\n"
+            tls.sendall(f"GET {path} HTTP/1.1\r\nHost: {host}\r\n{mode}"
+                        f"Connection: close\r\n\r\n".encode())
+            chunks = []
+            while True:
+                chunk = tls.recv(65536)
+                if not chunk:
+                    break
+                chunks.append(chunk)
+    elapsed = time.monotonic() - started
+    head, _, body = b"".join(chunks).partition(b"\r\n\r\n")
+    lines = head.decode("latin-1").split("\r\n")
+    status = int(lines[0].split(" ", 2)[1])
+    headers = {k.strip().lower(): v.strip() for k, _, v in (l.partition(":") for l in lines[1:])}
+    if headers.get("transfer-encoding", "").lower() == "chunked":
+        out, rest = b"", body
+        while rest:
+            size_line, _, rest = rest.partition(b"\r\n")
+            size = int(size_line.split(b";")[0], 16)
+            if size == 0:
+                break
+            out, rest = out + rest[:size], rest[size + 2:]
+        body = out
+    return status, body, elapsed, headers.get("location")
+
+
 def wait_routed_any(host, limit=120):
-    """Until the gateway routes the host anywhere (any status but its own 404 for unknown hosts)."""
+    """Until the gateway routes the host (anything but its own `no_route` answer)."""
     deadline = time.time() + limit
     while time.time() < deadline:
         try:
             status, body, _ = gateway_get(host, "/")
-            if status != 404 or body:
+            if not (status == 404 and b'"no_route"' in body):
                 return True
         except OSError:
             pass

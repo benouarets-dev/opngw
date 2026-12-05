@@ -253,8 +253,17 @@ impl Preset {
 }
 
 /// Variables the Wrangler translator sets for the runner (ADR-0122 §5): the `WorkflowEntrypoint`
-/// class of a workflow component and the variables that are JSON values.
-pub const TRANSLATED_VARIABLES: [&str; 2] = ["OPNGW_WORKFLOW_CLASS", "OPNGW_JSON_VARS"];
+/// class of a workflow component, the variables that are JSON values and the Images binding.
+pub const TRANSLATED_VARIABLES: [&str; 3] = [
+    "OPNGW_WORKFLOW_CLASS",
+    "OPNGW_JSON_VARS",
+    "OPNGW_IMAGES_BINDING",
+];
+
+/// Installs a Workers project's dependencies from its lock file (ADR-0122 §4): npm retries with
+/// `--legacy-peer-deps` (templates with peer conflicts that npm 10 refuses), Bun lock files use
+/// Bun.
+const WRANGLER_INSTALL: &str = "RUN corepack enable \\\n    && if [ -f pnpm-lock.yaml ]; then pnpm install --frozen-lockfile; \\\n    elif [ -f yarn.lock ]; then yarn install --frozen-lockfile; \\\n    elif [ -f bun.lock ] || [ -f bun.lockb ]; then npm install -g bun@1 && bun install --frozen-lockfile; \\\n    elif [ -f package-lock.json ]; then npm ci || npm ci --legacy-peer-deps; \\\n    else npm install || npm install --legacy-peer-deps; fi\n";
 
 /// Packs Wrangler's dry-run output for an isolate (ADR-0122 §4).
 const WRANGLER_PACK: &str = include_str!("manifest/wrangler-pack.mjs");
@@ -289,7 +298,7 @@ fn wrangler_dockerfile(build: Option<&str>) -> String {
                   elif [ -f yarn.lock ]; then yarn run build; else npm run build; fi; fi";
     let build = build.unwrap_or(script);
     format!(
-        "FROM node:22-bookworm-slim AS build\nWORKDIR /app\nCOPY . .\n{NODE_INSTALL}{args}\
+        "FROM node:22-bookworm-slim AS build\nWORKDIR /app\nCOPY . .\n{WRANGLER_INSTALL}{args}\
          RUN case \",$WRANGLER_ENVS,\" in *\",$OPNGW_ENVIRONMENT,\"*) \
          if [ -n \"$OPNGW_ENVIRONMENT\" ]; then export CLOUDFLARE_ENV=\"$OPNGW_ENVIRONMENT\"; fi;; esac \
          && {build}\n\

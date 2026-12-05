@@ -70,9 +70,10 @@
 #   E2E_HOST=opngw-dev E2E_KEEP=1 scripts/e2e-devhost.sh # leave the installation running
 #   E2E_HOST=opngw-dev scripts/e2e-devhost.sh down       # clean up a kept installation
 #   (`sleep` alone reruns the sleeping class host check of step matrix on a kept installation)
-#   steps: build prepare images up test kvq objects matrix branches previews coldstart restore down (default: all of them
-#   in this order);
-#   `reset` removes the installation but keeps the images (then `up test` again)
+#   steps: build prepare images up test kvq objects matrix workers branches previews coldstart restore down (default:
+#   all of them in this order);
+#   `reset` removes the installation but keeps the images (then `up test` again); `setup` creates
+#   only the first user (for `up setup workers`)
 #
 # Settings (environment):
 #   E2E_HOST            ssh destination of the Docker host (root, or sudo without a password);
@@ -99,6 +100,9 @@
 #   E2E_SDK_REF         its commit to build (default: HEAD)
 #   E2E_AGENT_VERSION   version the built agent reports, for an unreleased one (the control plane
 #                       places isolates only on runners from agent 0.1.5 on), e.g. 0.1.6-dev
+#   E2E_TEMPLATES_REF   commit of github.com/cloudflare/templates for step workers
+#   E2E_C3_VERSION      create-cloudflare version that creates the step's examples and framework apps
+#   E2E_WORKERS         projects of step workers (default: all; names as in workers_projects)
 #   E2E_KEEP=1          skip `down` at the end of a full run
 #
 # `down` removes the compose project, containers, networks and volumes the runner created
@@ -283,14 +287,111 @@ driver() { # step args...
   matrix+="}"
   remote "docker run --rm --network container:$control -v '$dir/.e2e/driver:/state' \
     -e E2E_SETUP_TOKEN='$token' -e E2E_APP_IMAGE='$image' -e E2E_ISOLATE_IMAGE='$isolate' \
-    -e E2E_MATRIX_IMAGES='$matrix' \
+    -e E2E_MATRIX_IMAGES='$matrix' -v '$dir/.e2e/workers/src:/workers:ro' \
     -e E2E_PUBLIC_ADDRESS='$address' -e E2E_HTTPS_PORT='$https_port' \
     -e E2E_DOMAIN='$domain' -e E2E_IDLE='$idle' -e E2E_PROBE='${E2E_PROBE:-}' \
     e2e/app:local python /app/driver.py $*"
 }
 
+# Workers projects (ADR-0122), unchanged: Cloudflare's templates (cloudflare/templates at a pinned
+# commit), C3's Worker examples (one per binding kind) and one app per framework created by
+# create-cloudflare with the framework's own create tool and Cloudflare adapter. Each is translated
+# through the dry-run endpoint, built with the generated Dockerfile (what a runner's BuildKit
+# build runs), pushed, deployed with the translated manifest and asked through the gateway.
+templates_ref=${E2E_TEMPLATES_REF:-9674298a122ac464f8d4d8d2b38c3491d6b35d18}
+c3_version=${E2E_C3_VERSION:-2.75.4}
+workers_templates=(d1-template to-do-list-kv-template r2-explorer-template vite-react-template
+  durable-chat-template email-routing-template workflows-starter-template)
+workers_types=(hello-world hello-world-with-assets hello-world-durable-object hello-world-workflows
+  scheduled queues openapi)
+workers_frameworks=(analog angular astro docusaurus gatsby hono next next-opennext nuxt qwik react
+  react-router redwood solid svelte tanstack-start vike vue waku)
+
+# create-cloudflare's own arguments per framework (its e2e test-config.ts, workers platform):
+# C3 options, then `--` and the framework tool's.
+c3_args() { # framework
+  case "$1" in
+    analog) echo "-- --skipTailwind" ;;
+    angular) echo "-- --style sass" ;;
+    astro) echo "-- --skip-houston --no-install --no-git --template blog --typescript strict" ;;
+    docusaurus) echo "-- --package-manager npm" ;;
+    next) echo "--variant vinext" ;;
+    next-opennext) echo "--variant opennext" ;;
+    nuxt) echo "-- --template minimal" ;;
+    react-router) echo "-- --no-install --no-git-init" ;;
+    solid) echo "-- --ts --v2 --template basic" ;;
+    svelte) echo "-- --no-install --no-add-ons --template minimal --types ts" ;;
+    vue) echo "--ts" ;;
+  esac
+}
+
+workers_projects() {
+  local p
+  for p in "${workers_templates[@]}"; do echo "$p"; done
+  for p in "${workers_types[@]}"; do echo "c3-$p"; done
+  for p in "${workers_frameworks[@]}"; do echo "fw-$p"; done
+}
+
+step_workers() {
+  mkdir -p "$results/workers"
+  local w="$dir/.e2e/workers/src" p projects failed=0 started
+  local c3_flags="--no-deploy --no-git --no-agents --no-open --no-auto-update -y"
+  read -r -a projects <<<"${E2E_WORKERS:-$(workers_projects | tr '\n' ' ')}"
+  say "Workers projects (ADR-0122): ${#projects[@]} projects, templates @${templates_ref:0:12}, C3 $c3_version"
+  remote "set -e; mkdir -p '$w'; cd '$dir/.e2e/workers'
+    if [ ! -d templates ]; then git init -q templates; git -C templates remote add origin https://github.com/cloudflare/templates
+      git -C templates fetch -q --depth 1 origin $templates_ref; git -C templates checkout -q FETCH_HEAD; fi"
+  COPYFILE_DISABLE=1 tar --no-xattrs -C "$ROOT/scripts/e2e-devhost/workers" -cf - create.sh \
+    | remote "tar --no-same-owner -xf - -C '$dir/.e2e/workers'"
+  for p in "${projects[@]}"; do
+    started=$(date +%s)
+    local create=""
+    case "$p" in
+      c3-*) create="--type=${p#c3-} --lang=ts $c3_flags" ;;
+      fw-*) create="--framework=$(echo "${p#fw-}" | sed 's/-opennext$//') --platform=workers $c3_flags $(c3_args "${p#fw-}")" ;;
+      *) remote "[ -d '$w/$p' ] || cp -R '$dir/.e2e/workers/templates/$p' '$w/$p'" ;;
+    esac
+    if [ -n "$create" ]; then
+      remote "[ -d '$w/$p' ] || flock /srv/build/.heavy.1.lock docker run --rm -v '$w:/w' \\
+        -v '$dir/.e2e/workers/create.sh:/create.sh:ro' -w /w -e CI=1 -e C3_VERSION=$c3_version \\
+        -e ANSWER=$( [ "$p" = fw-gatsby ] && echo n ) \\
+        node:24-bookworm sh /create.sh $p $create" >"$results/workers/$p-create.log" 2>&1 \
+        || { echo "{\"project\":\"$p\",\"ok\":false,\"stage\":\"create\"}" >"$results/workers/$p.json"; failed=1; continue; }
+    fi
+    driver workers-translate "$p" | tail -n 1 >"$results/workers/$p.translate" \
+      || { echo "{\"project\":\"$p\",\"ok\":false,\"stage\":\"translate\"}" >"$results/workers/$p.json"; failed=1; continue; }
+    if ! jq -e .ok "$results/workers/$p.translate" >/dev/null; then
+      jq -c '{project, ok: false, stage: "translate", errors}' "$results/workers/$p.translate" >"$results/workers/$p.json"
+      failed=1; continue
+    fi
+    if ! remote "set -eo pipefail; cd '$dir'; flock /srv/build/.heavy.1.lock docker build --progress=plain \
+        -f '$dir/.e2e/driver/workers/$p/Dockerfile' --build-arg OPNGW_ENVIRONMENT=production \
+        -t localhost:5000/e2e/w-$p:1 '$w/$p' 2>&1 | grep -v '^#[0-9]* .*echo .Ly8g'
+      docker --config '$dir/.e2e/docker' push -q localhost:5000/e2e/w-$p:1 >/dev/null" \
+        >"$results/workers/$p-build.log" 2>&1; then
+      echo "{\"project\":\"$p\",\"ok\":false,\"stage\":\"build\"}" >"$results/workers/$p.json"
+      grep -E 'opngw: |ERR|rror' "$results/workers/$p-build.log" | tail -n 15 >&2; failed=1; continue
+    fi
+    remote "echo '$(pushed "w-$p")' > '$dir/.e2e/driver/workers/$p/image'"
+    driver workers-deploy "$p" | tail -n 1 | jq -c --argjson s "$(( $(date +%s) - started ))" '. + {seconds: $s}' \
+      | tee "$results/workers/$p.json" >&2 || { failed=1; continue; }
+    jq -e .ok "$results/workers/$p.json" >/dev/null || failed=1
+  done
+  jq -s '{ok: all(.ok), projects: map({project, ok, stage, deployment, checks, seconds})}' \
+    "$results"/workers/*.json >"$results/workers.json" || true
+  jq -c '.projects[] | [.project, .ok, (.stage // .deployment)]' "$results/workers.json" >&2 || true
+  [ "$failed" = 0 ] || { compose logs --tail 80 runner control >&2; exit 1; }
+}
+
 ip_of() { # compose service
   remote "docker inspect --format '{{(index .NetworkSettings.Networks \"opngw\").IPAddress}}' \$(cd '$dir' && docker compose ps -q $1)"
+}
+
+# The first user alone, for runs of single steps (e.g. `up setup workers`); `test` does it too.
+step_setup() {
+  mkdir -p "$results"
+  say "first user with a software passkey"
+  driver setup | tail -n 1 | tee "$results/setup.json"
 }
 
 step_test() {
@@ -549,13 +650,13 @@ steps=("$@")
 with_matrix=0
 if [[ ${#steps[@]} -eq 0 || " ${steps[*]} " == *" matrix "* ]]; then with_matrix=1; fi
 if [[ ${#steps[@]} -eq 0 ]]; then
-  steps=(build prepare images up test kvq objects matrix branches previews coldstart restore)
+  steps=(build prepare images up test kvq objects matrix workers branches previews coldstart restore)
   # A full run cleans up after itself, also when a step fails (E2E_KEEP=1 keeps everything).
   if [[ "${E2E_KEEP:-0}" != 1 ]]; then trap step_down EXIT; fi
 fi
 for s in "${steps[@]}"; do
   case "$s" in
-    build | prepare | images | up | test | kvq | objects | matrix | sleep | branches | previews | coldstart | restore | reset | down) "step_$s" ;;
+    build | prepare | images | up | setup | test | kvq | objects | matrix | sleep | workers | branches | previews | coldstart | restore | reset | down) "step_$s" ;;
     *) echo "unknown step: $s" >&2; exit 1 ;;
   esac
 done

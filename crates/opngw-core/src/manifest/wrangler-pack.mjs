@@ -56,7 +56,13 @@ const main = redirected ? redirected.main : process.env.WRANGLER_MAIN;
 if (main) {
   execFileSync(command, args, {
     stdio: "inherit",
-    env: { ...process.env, WRANGLER_SEND_METRICS: "false", CI: "1" },
+    // As `npm run deploy` would: the project's own tools (a custom build's esbuild) on PATH.
+    env: {
+      ...process.env,
+      PATH: `${path.join(app, "node_modules", ".bin")}:${process.env.PATH ?? ""}`,
+      WRANGLER_SEND_METRICS: "false",
+      CI: "1",
+    },
   });
 }
 
