@@ -326,7 +326,9 @@ async fn create_realm(
     let id = Uuid::now_v7();
     let now = clock::now();
     let domain_token = crate::sso::oidc::random();
+    let trusted = crate::domains::trusted_by(&domain, &state.trusted_domains);
     let verified = crate::realm::is_localhost(&domain)
+        || trusted.is_some()
         || match preview {
             Some(true) => true,
             Some(false) | None => org_verified(state, tenant, &domain).await?,
@@ -351,7 +353,8 @@ async fn create_realm(
     let key = new_key(state)?;
     let audit = audit(id).after(
         serde_json::json!({ "name": realm.name, "domain": realm.domain,
-        "require_mfa": realm.require_mfa, "domain_verified": verified }),
+        "require_mfa": realm.require_mfa, "domain_verified": verified,
+        "verified_by": trusted.map(|s| format!("installation trust (suffix {s})")) }),
     );
     state
         .realms
@@ -501,7 +504,13 @@ pub async fn verify_domain(
 ) -> ApiResult<Json<Realm>> {
     let (org, realm) = find(&state, &authed, tenant, id, Some(Permission::ConfigWrite)).await?;
     let (record, value) = (&realm.record_name, &realm.record_value);
-    let found = state.dns.txt(record).await.map_err(|e| {
+    let trusted = crate::domains::trusted_by(&realm.domain, &state.trusted_domains);
+    let found = if trusted.is_some() {
+        Ok(vec![value.clone()])
+    } else {
+        state.dns.txt(record).await
+    };
+    let found = found.map_err(|e| {
         tracing::info!(
             domain = realm.domain,
             error = e,
@@ -516,7 +525,10 @@ pub async fn verify_domain(
             format!("no TXT record {record} = \"{value}\" yet (DNS changes can take a while)"),
         ));
     }
-    let audit = entry(&authed, org, tenant, "realm.verify_domain", realm.id);
+    let mut audit = entry(&authed, org, tenant, "realm.verify_domain", realm.id);
+    if let Some(suffix) = trusted {
+        audit = audit.after(crate::domains::trust_detail(suffix));
+    }
     match state.realms.verify_realm_domain(realm.id, audit).await {
         Ok(()) | Err(crate::store::StoreError::NotFound) => {}
         Err(crate::store::StoreError::Conflict) => {

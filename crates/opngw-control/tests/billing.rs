@@ -256,6 +256,7 @@ async fn harness() -> Harness {
             acme_enabled: false,
             dns_webhooks: Vec::new(),
             dns_technitium: Vec::new(),
+            trusted_domains: Vec::new(),
             acme_server: store.clone(),
             sso: store.clone(),
             realms: store.clone(),

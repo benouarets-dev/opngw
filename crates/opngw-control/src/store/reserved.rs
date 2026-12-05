@@ -53,7 +53,31 @@ pub trait ReservedDomainStore: Send + Sync + std::fmt::Debug {
     ) -> StoreResult<()>;
     /// Every host claimed by an organization that is not a platform organization.
     async fn claimed_hosts(&self) -> StoreResult<Vec<ClaimedHost>>;
+    /// Unverified domains of every organization that a TXT record would verify: `directory`
+    /// (id: user directory), `org_domain` (id: the domain, no tenant) and `bucket_domain`
+    /// (id: `<bucket id>/<host>`).
+    async fn pending_domain_claims(&self) -> StoreResult<Vec<ClaimedHost>>;
 }
+
+/// Unverified domains: `SELECT id, organization, tenant, host`.
+const PENDING: &[(&str, &str)] = &[
+    (
+        "directory",
+        "SELECT r.id, t.organization_id, r.tenant_id, r.domain FROM realms r \
+         JOIN tenants t ON t.id = r.tenant_id WHERE r.domain_verified_at IS NULL",
+    ),
+    (
+        "org_domain",
+        "SELECT d.domain, d.organization_id, NULL, d.domain FROM org_domains d \
+         WHERE d.verified_at IS NULL",
+    ),
+    (
+        "bucket_domain",
+        "SELECT d.bucket_id || '/' || d.host, t.organization_id, b.tenant_id, d.host \
+         FROM storage_bucket_domains d JOIN storage_buckets b ON b.id = d.bucket_id \
+         JOIN tenants t ON t.id = b.tenant_id WHERE d.verified_at IS NULL",
+    ),
+];
 
 /// Hosts by kind: `SELECT kind-specific id, organization, tenant, host-or-JSON`. Rows of platform
 /// organizations are left out.
@@ -223,6 +247,24 @@ impl ReservedDomainStore for SqliteStore {
                 sqlx::query_as(sqlx::AssertSqlSafe(sql))
                     .fetch_all(&self.pool)
                     .await?;
+            for (id, org, tenant, host) in rows {
+                out.push(ClaimedHost {
+                    kind,
+                    id,
+                    organization_id: uuid(&org)?,
+                    tenant_id: opt_uuid(tenant.as_deref())?,
+                    host,
+                });
+            }
+        }
+        Ok(out)
+    }
+
+    async fn pending_domain_claims(&self) -> StoreResult<Vec<ClaimedHost>> {
+        let mut out = Vec::new();
+        for (kind, sql) in PENDING {
+            let rows: Vec<(String, String, Option<String>, String)> =
+                sqlx::query_as(*sql).fetch_all(&self.pool).await?;
             for (id, org, tenant, host) in rows {
                 out.push(ClaimedHost {
                     kind,

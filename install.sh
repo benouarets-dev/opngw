@@ -182,7 +182,7 @@ SETTINGS=(BASE_DOMAIN CONSOLE_DOMAIN PLATFORM_DOMAIN STORAGE_DOMAIN DATABASE_DOM
   OPNGW_TENANT_SUBNETS OPNGW_ALLOW_REGISTRIES ACME_STAGING RELEASE_CHANNEL OPNGW_REGISTRY
   BUILDKIT_MODE OPNGW_RELEASES_API OPNGW_REPO_URL
   ACME_DIRECTORY_URL INTERNAL_ACME INTERNAL_ACME_DOMAINS INTERNAL_ACME_RESOLVER INTERNAL_ACME_BIND
-  AUTO_UPDATES AUTO_UPDATE_INTERVAL PUBLIC_BUCKET_DOMAIN)
+  AUTO_UPDATES AUTO_UPDATE_INTERVAL PUBLIC_BUCKET_DOMAIN TRUSTED_DOMAINS)
 if [[ -f "$ENV_FILE" ]]; then
   while IFS='=' read -r key value; do
     for setting in "${SETTINGS[@]}"; do
@@ -256,6 +256,9 @@ INTERNAL_ACME="${INTERNAL_ACME:-false}"
 INTERNAL_ACME_DOMAINS="${INTERNAL_ACME_DOMAINS:-}"
 INTERNAL_ACME_RESOLVER="${INTERNAL_ACME_RESOLVER:-}"
 INTERNAL_ACME_BIND="${INTERNAL_ACME_BIND:-127.0.0.1:8446}"
+# Domains verified by installation trust (ADR-0115 §5): user directory, organization and bucket
+# domains at or below these suffixes need no TXT record. Lab and private installations only.
+TRUSTED_DOMAINS="${TRUSTED_DOMAINS:-}"
 # Release channel of updates: final releases only, prereleases (betas) as well, or also dev builds
 # (ADR-0079 and its addendum).
 RELEASE_CHANNEL="${CHANNEL_FLAG:-${RELEASE_CHANNEL:-final}}"
@@ -319,6 +322,8 @@ Options:
                                   container's resolver)
   --internal-acme-bind <ip:port>  Host bind of the ACME directory (default: 127.0.0.1:8446; use
                                   the LAN address for other clients such as Caddy)
+  --trusted-domains <list>        Domain suffixes verified without a TXT record, comma separated
+                                  (lab and private installations, e.g. app.lab,opngw.lab; kept)
   --install-docker                Install Docker Engine (Ubuntu/Debian) without asking
   --allow-registries <list>       Image repositories the runner may pull from, comma separated
                                   (default: localhost:5000,docker.io/library)
@@ -376,6 +381,7 @@ while [[ $# -gt 0 ]]; do
     --internal-acme-domains) INTERNAL_ACME_DOMAINS="$2"; shift 2 ;;
     --internal-acme-resolver) INTERNAL_ACME_RESOLVER="$2"; shift 2 ;;
     --internal-acme-bind) INTERNAL_ACME_BIND="$2"; shift 2 ;;
+    --trusted-domains) TRUSTED_DOMAINS="$2"; shift 2 ;;
     --install-docker) INSTALL_DOCKER="true"; shift ;;
     --allow-registries) OPNGW_ALLOW_REGISTRIES="$2"; shift 2 ;;
     --non-interactive) NON_INTERACTIVE="true"; shift ;;
@@ -740,6 +746,7 @@ INTERNAL_ACME=${INTERNAL_ACME}
 INTERNAL_ACME_DOMAINS=${INTERNAL_ACME_DOMAINS}
 INTERNAL_ACME_RESOLVER=${INTERNAL_ACME_RESOLVER}
 INTERNAL_ACME_BIND=${INTERNAL_ACME_BIND}
+TRUSTED_DOMAINS=${TRUSTED_DOMAINS}
 REGION=${REGION}
 SYNC_HOST=${SYNC_HOST}
 
@@ -819,6 +826,18 @@ done
 POSTGRES_IMAGES="${kept%, }"
 
 # 2. Write control.toml
+# Installation trust for domains (ADR-0115 §5) only with --trusted-domains.
+TRUSTED_DOMAINS_SECTION=""
+if [[ -n "$TRUSTED_DOMAINS" ]]; then
+  trusted_toml=""
+  IFS=',' read -r -a trusted_list <<<"$TRUSTED_DOMAINS"
+  for domain in "${trusted_list[@]}"; do
+    domain="${domain// /}"
+    [[ -n "$domain" ]] && trusted_toml+="\"${domain}\", "
+  done
+  TRUSTED_DOMAINS_SECTION=$'\n# Domains verified without a TXT record (ADR-0115 §5; --trusted-domains).\n[domains]\n'
+  TRUSTED_DOMAINS_SECTION+="trusted_suffixes = [${trusted_toml%, }]"$'\n'
+fi
 # Managed public URLs of buckets only with --public-bucket-domain (ADR-0127).
 PUBLIC_BUCKET_LINE=""
 if [[ -n "$PUBLIC_BUCKET_DOMAIN" ]]; then
@@ -850,6 +869,7 @@ contact = ${ACME_CONTACT}
 accept_terms = true
 ${ACME_CA_BUNDLE_LINE}
 ${ACME_DIRECTORY_SECTION}
+${TRUSTED_DOMAINS_SECTION}
 
 [sync]
 address = "0.0.0.0:8444"

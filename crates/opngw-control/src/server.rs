@@ -194,6 +194,7 @@ pub async fn state(config: &ControlConfig) -> Result<States, StartError> {
                 .as_ref()
                 .map_or_else(Vec::new, crate::config::AcmeConfig::webhook_prefixes),
             dns_technitium: config.dns.technitium.prefixes(),
+            trusted_domains: config.domains.suffixes(),
             acme_server: store.clone(),
             sso: store.clone(),
             realms: store.clone(),
@@ -399,6 +400,8 @@ fn spawn_jobs(
         tokio::spawn(crate::hosting::run(Arc::clone(state), stop_rx.clone())),
         tokio::spawn(crate::apps::run(Arc::clone(state), stop_rx.clone())),
         tokio::spawn(crate::billing::run(Arc::clone(state), stop_rx.clone())),
+        // Domains below `[domains] trusted_suffixes` (ADR-0115 §5).
+        tokio::spawn(api::domain_trust::run(Arc::clone(state), stop_rx.clone())),
         tokio::spawn(crate::updates::run(
             Arc::clone(&state.updates),
             stop_rx.clone(),

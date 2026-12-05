@@ -29,6 +29,7 @@ mod databases;
 mod declarative;
 mod discovery;
 mod dns;
+pub(crate) mod domain_trust;
 mod domains;
 mod editor;
 pub(crate) mod email;
@@ -156,6 +157,9 @@ pub struct AppState {
     /// URL prefixes allowed for Technitium DNS providers (`[dns.technitium] allowed_urls`,
     /// normalized).
     pub dns_technitium: Vec<String>,
+    /// Domain suffixes verified by installation trust (`[domains] trusted_suffixes`, ADR-0115
+    /// §5).
+    pub trusted_domains: Vec<String>,
     /// Persistence of console SSO.
     pub sso: Arc<dyn SsoStore>,
     /// Persistence of user directories.

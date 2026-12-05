@@ -67,6 +67,9 @@ pub struct ControlConfig {
     /// DNS providers of tenants (ADR-0116): which Technitium servers they may use.
     #[serde(default)]
     pub dns: DnsConfig,
+    /// Domains the installation trusts without a TXT record (ADR-0115 §5).
+    #[serde(default)]
+    pub domains: DomainsConfig,
     /// Staged rollout of new configuration versions by region (ADR-0027).
     pub rollout: Option<crate::sync::RolloutPolicy>,
     /// Setup keys declared in the file (unattended clusters, provisioning; ADR-0026).
@@ -495,6 +498,35 @@ impl AcmeConfig {
         self.dns_webhooks
             .iter()
             .filter_map(|p| crate::dns::normalize_prefix(p))
+            .collect()
+    }
+}
+
+/// Domain verification of the installation (ADR-0115 §5).
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DomainsConfig {
+    /// Domains at or below one of these suffixes count as verified without a TXT record: user
+    /// directory, organization and bucket custom domains. For lab and private installations whose
+    /// zones only the operator controls (e.g. `["app.lab", "opngw.lab"]`); empty by default, and
+    /// never a public suffix every tenant could claim names under.
+    #[serde(default)]
+    pub trusted_suffixes: Vec<String>,
+}
+
+impl DomainsConfig {
+    /// The suffixes, normalized; entries that are not domains are dropped with a warning.
+    #[must_use]
+    pub fn suffixes(&self) -> Vec<String> {
+        self.trusted_suffixes
+            .iter()
+            .filter_map(|s| {
+                let normalized = crate::domains::normalize(s);
+                if normalized.is_none() {
+                    tracing::warn!(suffix = s, "[domains] trusted_suffixes: not a domain, ignored");
+                }
+                normalized
+            })
             .collect()
     }
 }

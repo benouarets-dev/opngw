@@ -105,6 +105,11 @@ async fn session(store: &SqliteStore, user: Uuid) -> String {
     token.secret
 }
 
+thread_local! {
+    /// `[domains] trusted_suffixes` of the next harness on this test's thread (ADR-0115 §5).
+    static TRUSTED: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
 async fn harness(setup_done: bool) -> Harness {
     harness_with(setup_done, None).await
 }
@@ -295,6 +300,7 @@ async fn harness_inner(
             acme_enabled: false,
             dns_webhooks: vec!["http://127.0.0.1:9/hook/".into()],
             dns_technitium: vec!["http://127.0.0.1:9/technitium/".into()],
+            trusted_domains: TRUSTED.with(|t| t.borrow().clone()),
             acme_server: store.clone(),
             sso: store.clone(),
             realms: store.clone(),
@@ -9102,5 +9108,56 @@ async fn deployments_without_image_or_repository_are_refused() {
     assert!(
         message.contains("connect a repository or pass --image"),
         "{message}"
+    );
+}
+
+#[tokio::test]
+async fn domains_below_a_trusted_suffix_need_no_txt_record() {
+    TRUSTED.with(|t| *t.borrow_mut() = vec!["app.lab".into()]);
+    let h = harness(true).await;
+    TRUSTED.with(|t| t.borrow_mut().clear());
+    let domains = format!("/api/v1/organizations/{}/domains", h.org);
+    // Below the suffix: verified on creation, with the reason in the audit log.
+    let (status, domain) = call(
+        &h.app,
+        "POST",
+        &domains,
+        Some(&h.admin),
+        Some(json!({ "domain": "manduo.app.lab" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{domain}");
+    assert!(domain["verified_at"].is_string(), "{domain}");
+    // Elsewhere: the TXT record is still needed.
+    let (status, other) = call(
+        &h.app,
+        "POST",
+        &domains,
+        Some(&h.admin),
+        Some(json!({ "domain": "example.org" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{other}");
+    assert!(other["verified_at"].is_null(), "{other}");
+    let (status, _) = call(
+        &h.app,
+        "POST",
+        &format!("{domains}/example.org/verify"),
+        Some(&h.admin),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    let (_, audit) = call(
+        &h.app,
+        "GET",
+        &format!("/api/v1/organizations/{}/audit", h.org),
+        Some(&h.admin),
+        None,
+    )
+    .await;
+    assert!(
+        audit.to_string().contains("installation trust (suffix app.lab)"),
+        "{audit}"
     );
 }

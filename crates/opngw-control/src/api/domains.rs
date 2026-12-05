@@ -94,6 +94,10 @@ pub async fn add(
             entry(&authed, org, "domain.add", &domain),
         )
         .await?;
+    if let Some(suffix) = crate::domains::trusted_by(&domain, &state.trusted_domains) {
+        verify_trusted(&state, org, &domain, suffix, Some(authed.actor.user.id)).await?;
+        return Ok((StatusCode::CREATED, current(&state, org, &domain).await?));
+    }
     Ok((
         StatusCode::CREATED,
         Json(OrgDomain::new(org, domain, &token)),
@@ -114,6 +118,10 @@ pub async fn verify(
     let domain = domain_param(&domain)?;
     let token = state.store.domain_token(org, &domain).await?;
     let (name, value) = (record_name(&domain), record_value(&token));
+    if let Some(suffix) = crate::domains::trusted_by(&domain, &state.trusted_domains) {
+        verify_trusted(&state, org, &domain, suffix, Some(authed.actor.user.id)).await?;
+        return current(&state, org, &domain).await;
+    }
     let found = state.dns.txt(&name).await.map_err(|e| {
         tracing::info!(%domain, error = e, "domain verification lookup failed");
         ApiError::unavailable(format!("DNS lookup of {name} failed"))
@@ -141,6 +149,28 @@ pub async fn verify(
         Err(e) => return Err(e.into()),
     }
     current(&state, org, &domain).await
+}
+
+/// Verifies an organization domain below a trusted suffix (ADR-0115 §5) without a TXT lookup.
+pub(crate) async fn verify_trusted(
+    state: &AppState,
+    org: Uuid,
+    domain: &str,
+    suffix: &str,
+    actor: Option<Uuid>,
+) -> ApiResult<()> {
+    let audit = AuditEntry::new(actor, "domain.verify", format!("domain:{domain}"))
+        .org(org)
+        .after(crate::domains::trust_detail(suffix));
+    match state.store.verify_org_domain(org, domain, audit).await {
+        Ok(()) | Err(crate::store::StoreError::NotFound) => Ok(()),
+        Err(crate::store::StoreError::Conflict) => Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "conflict",
+            "another organization verified this domain",
+        )),
+        Err(e) => Err(e.into()),
+    }
 }
 
 async fn current(state: &AppState, org: Uuid, domain: &str) -> ApiResult<Json<OrgDomain>> {

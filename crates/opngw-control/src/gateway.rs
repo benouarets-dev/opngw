@@ -1570,10 +1570,16 @@ fn add_realms(
     Ok(())
 }
 
+/// The API key scope of an application route whose access configuration is invalid: keys do not
+/// carry it unless a tenant creates one with it on purpose, so the route answers 401/403.
+const CLOSED_SCOPE: &str = "opngw-route-closed";
+
 /// Adds the routing of hosted applications. A host and prefix the tenant configuration (or an
-/// earlier application) already routes stays theirs, and so do the domains of sign-in pages; an
-/// application whose routing conflicts or names an unknown directory is left out instead of
-/// failing the whole snapshot (and with it every tenant and certificate).
+/// earlier application) already routes stays theirs, and so do the domains of sign-in pages. Each
+/// route is checked on its own: a route that conflicts is left out, a route that names an unknown
+/// directory (a user directory whose domain is not verified yet) is served closed
+/// ([`CLOSED_SCOPE`]); both are logged and the application's other routes are served. An application with no route left adds nothing. Nothing here fails the
+/// whole snapshot (and with it every tenant and certificate).
 fn add_applications(snapshot: &mut RoutingSnapshot, input: &SnapshotInput) {
     let directories: Vec<DirectoryConfig> = snapshot
         .directories
@@ -1582,34 +1588,59 @@ fn add_applications(snapshot: &mut RoutingSnapshot, input: &SnapshotInput) {
         .chain(input.realms.iter().map(RealmRouting::directory))
         .collect();
     for app in &input.applications {
-        if let Err(err) = validate_access(&app.routes, &[], &directories) {
-            tracing::warn!(error = %err, "application routing left out");
-            continue;
-        }
-        if let Some(route) = app.routes.iter().find(|r| {
-            input
+        let mut kept = Vec::with_capacity(app.routes.len());
+        for route in &app.routes {
+            let host = route.host.as_deref().unwrap_or_default();
+            let mut route = route.clone();
+            if let Err(err) = validate_access(std::slice::from_ref(&route), &[], &directories) {
+                // Usually a user directory whose domain is not verified yet. The route stays,
+                // closed: leaving it out would hand its paths to a shorter, maybe public, prefix
+                // of the same host. Only an API key with the closed scope passes.
+                tracing::warn!(
+                    host,
+                    prefix = route.prefix,
+                    error = %err,
+                    "application route closed until its access configuration is valid"
+                );
+                route.access = RouteAccess {
+                    api_key: Some(opngw_core::auth::ScopeRule {
+                        scopes: vec![CLOSED_SCOPE.into()],
+                    }),
+                    ..RouteAccess::default()
+                };
+                if validate_access(std::slice::from_ref(&route), &[], &directories).is_err() {
+                    continue;
+                }
+            }
+            let route = &route;
+            if input
                 .realms
                 .iter()
-                .any(|realm| r.host.as_deref() == Some(realm.domain.as_str()))
-        }) {
-            tracing::warn!(
-                host = route.host.as_deref().unwrap_or_default(),
-                "application route on the domain of sign-in pages; left out"
-            );
-            continue;
-        }
-        let taken = app.routes.iter().find(|r| {
-            snapshot
+                .any(|realm| route.host.as_deref() == Some(realm.domain.as_str()))
+            {
+                tracing::warn!(
+                    host,
+                    prefix = route.prefix,
+                    "application route on the domain of sign-in pages; left out"
+                );
+                continue;
+            }
+            if snapshot
                 .routes
                 .iter()
-                .any(|t| t.host == r.host && t.prefix == r.prefix)
-        });
-        if let Some(route) = taken {
-            tracing::warn!(
-                host = route.host.as_deref().unwrap_or_default(),
-                prefix = route.prefix,
-                "application route already routed elsewhere; left out"
-            );
+                .chain(kept.iter())
+                .any(|t| t.host == route.host && t.prefix == route.prefix)
+            {
+                tracing::warn!(
+                    host,
+                    prefix = route.prefix,
+                    "application route already routed elsewhere; left out"
+                );
+                continue;
+            }
+            kept.push(route.clone());
+        }
+        if kept.is_empty() {
             continue;
         }
         snapshot.pools.extend(app.pools.iter().cloned());
@@ -1623,7 +1654,7 @@ fn add_applications(snapshot: &mut RoutingSnapshot, input: &SnapshotInput) {
         }
         snapshot
             .routes
-            .extend(app.routes.iter().cloned().map(|mut r| {
+            .extend(kept.into_iter().map(|mut r| {
                 r.region = r
                     .tenant
                     .as_ref()
@@ -1895,7 +1926,55 @@ mod application_routing_tests {
         };
         let snapshot = merge(1, &input, &LoginUpstream::default()).unwrap();
         let pools: Vec<&str> = snapshot.pools.iter().map(|p| p.name.as_str()).collect();
-        assert_eq!(pools, ["tenant-pool", "app-b"]);
+        assert_eq!(pools, ["tenant-pool", "app-a", "app-b"]);
+        let a = snapshot
+            .routes
+            .iter()
+            .find(|r| r.host.as_deref() == Some("a.example.com"))
+            .unwrap();
+        assert!(a.access.oauth.is_none(), "served closed");
+    }
+
+    #[test]
+    fn only_the_routes_of_an_unverified_directory_are_left_out() {
+        // Manduo on TST: `/v1` of the API needs the user directory whose domain is not verified
+        // yet; the web host and the API's other routes must still be served.
+        let mut app = routing("app-a", "web.example.com");
+        let mut api = app.routes[0].clone();
+        api.host = Some("api.example.com".into());
+        api.prefix = "/v1".into();
+        api.access = serde_json::from_value(serde_json::json!({
+            "oauth": { "directory": "unverified", "scopes": ["api"] }
+        }))
+        .unwrap();
+        let mut health = app.routes[0].clone();
+        health.host = Some("api.example.com".into());
+        health.prefix = "/healthz".into();
+        app.routes.extend([api, health]);
+        let input = SnapshotInput {
+            applications: vec![app],
+            ..SnapshotInput::default()
+        };
+        let snapshot = merge(1, &input, &LoginUpstream::default()).unwrap();
+        let routes: Vec<(Option<&str>, &str)> = snapshot
+            .routes
+            .iter()
+            .map(|r| (r.host.as_deref(), r.prefix.as_str()))
+            .collect();
+        assert!(routes.contains(&(Some("web.example.com"), "/")));
+        assert!(routes.contains(&(Some("api.example.com"), "/healthz")));
+        // `/v1` stays routed but closed, so it never falls through to a public `/`.
+        let v1 = snapshot
+            .routes
+            .iter()
+            .find(|r| r.host.as_deref() == Some("api.example.com") && r.prefix == "/v1")
+            .unwrap();
+        assert!(v1.access.oauth.is_none() && !v1.access.public);
+        assert_eq!(
+            v1.access.api_key.as_ref().unwrap().scopes,
+            [CLOSED_SCOPE.to_owned()]
+        );
+        assert!(snapshot.pools.iter().any(|p| p.name == "app-a"));
     }
 
     #[test]

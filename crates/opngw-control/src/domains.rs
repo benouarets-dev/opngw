@@ -66,6 +66,25 @@ pub fn record_value(token: &str) -> String {
     format!("opngw-verification={token}")
 }
 
+/// The suffix of `suffixes` that `domain` is equal to or below (installation trust, ADR-0115 §5).
+#[must_use]
+pub fn trusted_by<'a>(domain: &str, suffixes: &'a [String]) -> Option<&'a str> {
+    let domain = domain.trim_end_matches('.').to_ascii_lowercase();
+    suffixes
+        .iter()
+        .find(|s| domain == **s || domain.ends_with(&format!(".{s}")))
+        .map(String::as_str)
+}
+
+/// The audit detail of a verification by installation trust.
+#[must_use]
+pub fn trust_detail(suffix: &str) -> serde_json::Value {
+    serde_json::json!({
+        "verified_by": format!("installation trust (suffix {suffix})"),
+        "trusted_suffix": suffix,
+    })
+}
+
 /// The domain of an e-mail address (lower case).
 #[must_use]
 pub fn of_email(email: &str) -> Option<&str> {
@@ -190,5 +209,21 @@ mod tests {
             record_name("example.com"),
             "_opngw-verification.example.com"
         );
+    }
+}
+
+#[cfg(test)]
+mod trust_tests {
+    use super::trusted_by;
+
+    #[test]
+    fn trusted_suffixes_cover_the_domain_and_below_only() {
+        let suffixes = vec!["app.lab".to_owned(), "opngw.lab".to_owned()];
+        assert_eq!(trusted_by("app.lab", &suffixes), Some("app.lab"));
+        assert_eq!(trusted_by("Id.Manduo.App.Lab.", &suffixes), Some("app.lab"));
+        assert_eq!(trusted_by("login.opngw.lab", &suffixes), Some("opngw.lab"));
+        assert_eq!(trusted_by("evilapp.lab", &suffixes), None);
+        assert_eq!(trusted_by("app.lab.example.com", &suffixes), None);
+        assert_eq!(trusted_by("example.com", &[]), None);
     }
 }

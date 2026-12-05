@@ -361,9 +361,12 @@ pub async fn add_custom_domain(
     });
     check_cache(cache)?;
     // A host under a domain the organization proved (ADR-0043) needs no record of its own.
-    let proven = state.store.org_domains(org).await?.into_iter().any(|d| {
-        d.verified_at.is_some() && (host == d.domain || host.ends_with(&format!(".{}", d.domain)))
-    });
+    let trusted = crate::domains::trusted_by(&host, &state.trusted_domains);
+    let proven = trusted.is_some()
+        || state.store.org_domains(org).await?.into_iter().any(|d| {
+            d.verified_at.is_some()
+                && (host == d.domain || host.ends_with(&format!(".{}", d.domain)))
+        });
     let now = crate::clock::now();
     let domain = BucketDomain {
         host: host.clone(),
@@ -384,7 +387,8 @@ pub async fn add_custom_domain(
         "storage.bucket.domain.add",
         format!("bucket:{name}"),
     )
-    .after(serde_json::json!({ "domain": host, "verified": proven }));
+    .after(serde_json::json!({ "domain": host, "verified": proven,
+        "verified_by": trusted.map(|s| format!("installation trust (suffix {s})")) }));
     match state.storage.create_bucket_domain(&domain, entry).await {
         Err(crate::store::StoreError::Conflict) => {
             return Err(ApiError::new(
@@ -421,7 +425,13 @@ pub async fn verify_custom_domain(
         return Ok(Json(view(domain)));
     }
     let (record, value) = (record_name(&domain.host), record_value(&domain.token));
-    let found = state.dns.txt(&record).await.map_err(|e| {
+    let trusted = crate::domains::trusted_by(&domain.host, &state.trusted_domains);
+    let found = if trusted.is_some() {
+        Ok(vec![value.clone()])
+    } else {
+        state.dns.txt(&record).await
+    };
+    let found = found.map_err(|e| {
         tracing::info!(
             domain = domain.host,
             error = e,
@@ -444,7 +454,8 @@ pub async fn verify_custom_domain(
         "storage.bucket.domain.verify",
         format!("bucket:{name}"),
     )
-    .after(serde_json::json!({ "domain": domain.host }));
+    .after(serde_json::json!({ "domain": domain.host,
+        "verified_by": trusted.map(|s| format!("installation trust (suffix {s})")) }));
     state.storage.update_bucket_domain(&domain, entry).await?;
     publish(&state).await?;
     Ok(Json(view(domain)))
