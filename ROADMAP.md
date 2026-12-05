@@ -38,7 +38,7 @@
 | [M27 – Realtime & TURN](#m27--realtime--turn) | ⚪ not started (0/4) |
 | [M28 – Browser Run](#m28--browser-run) | 🟡 in progress (3/4) |
 | [M29 – Global network](#m29--global-network) | ⚪ not started (0/8) |
-| [M30 – More platform products](#m30--more-platform-products) | ⚪ not started (0/3) |
+| [M30 – More platform products](#m30--more-platform-products) | 🟡 in progress (0/3) |
 | [M31 – Database platform (Supabase-style)](#m31--database-platform-supabase-style) | 🟡 in progress (5/13) |
 | [M32 – Vulnerability scanning & SBOM monitoring (v0.2.1)](#m32--vulnerability-scanning--sbom-monitoring-v021) | ⚪ not started (0/9) |
 | [M33 – Consoles, design system & developer sites](#m33--consoles-design-system--developer-sites) | 🟡 in progress (8/11) |
@@ -1088,7 +1088,15 @@ domain onboarding and verification).
 
 ## M30 – More platform products
 
-- [ ] Images (resizing, formats, caching), Stream (upload, transcoding, HLS)
+- [ ] Images (resizing, formats, caching), Stream (upload, transcoding, HLS) (ADR-0131)
+  - [x] Images: one pure-Rust engine (`opngw-images`) with Cloudflare's options, limits and 9xxx
+    codes; `/cdn-cgi/image/<options>/<source>` on the hosts of applications with a
+    `kind: images` resource (same-host paths, allowed `origins`, `format=auto`, cached by the
+    gateways); the `images` binding (`input().transform().draw().output()`, `info()`) in every
+    SDK language, run on the control plane's bindings API
+  - [ ] Stream: direct and tus uploads, ffmpeg HLS/DASH on runners, signed URLs, `stream` and
+    `media` bindings
+  - [ ] Lossy WebP output and AVIF/HEIC input (native codecs)
 - [ ] AI with bring your own key (user decision 2026-12-05, done last in v0.2.0): an `ai` binding and an AI gateway that forward to the tenant's own provider keys (Mistral, OpenAI, Anthropic, …) sealed in the vault, with usage, caching and rate limits; Cloudflare's `ai` binding maps onto it. Own GPU inference is not planned (vector search is pgvector, M31)
 - [ ] Analytics Engine-like event storage, Turnstile-like challenges, Pub/Sub
 

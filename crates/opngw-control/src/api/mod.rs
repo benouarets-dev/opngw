@@ -41,6 +41,7 @@ mod email_routing;
 mod email_sending;
 mod exports;
 mod firewall;
+pub mod image_bindings;
 mod import;
 mod infrastructure;
 mod live;

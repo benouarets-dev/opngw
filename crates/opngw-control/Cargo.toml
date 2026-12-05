@@ -34,6 +34,7 @@ percent-encoding.workspace = true
 opngw-proto.workspace = true
 opngw-storage.workspace = true
 opngw-wrangler.workspace = true
+opngw-images.workspace = true
 ring.workspace = true
 rsa.workspace = true
 rustls.workspace = true

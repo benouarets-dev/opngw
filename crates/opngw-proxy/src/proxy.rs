@@ -357,9 +357,27 @@ pub struct Gateway {
     waiting_rooms: crate::waiting_room::WaitingRooms,
     spam: crate::spam::Spam,
     sequences: crate::sequence::SequenceTracker,
+    /// The gateway itself, for requests it makes to its own hosts (image sources, ADR-0131).
+    this: std::sync::OnceLock<std::sync::Weak<Gateway>>,
 }
 
 impl Gateway {
+    /// The routing tables in effect.
+    #[must_use]
+    pub fn routing(&self) -> &Arc<Routing> {
+        &self.routing
+    }
+
+    /// Lets the gateway send requests to its own hosts (`/cdn-cgi/image/` sources, ADR-0131).
+    pub fn bind_self(self: &Arc<Self>) {
+        let _ = self.this.set(Arc::downgrade(self));
+    }
+
+    /// The gateway as an `Arc`, once [`Gateway::bind_self`] ran.
+    pub(crate) fn this(&self) -> Option<Arc<Self>> {
+        self.this.get().and_then(std::sync::Weak::upgrade)
+    }
+
     /// The rate limit counters (shared with the region by [`crate::gossip`]).
     #[must_use]
     pub const fn limiter(&self) -> &Limiter {
@@ -403,6 +421,7 @@ impl Gateway {
             waiting_rooms: crate::waiting_room::WaitingRooms::default(),
             spam: crate::spam::Spam::default(),
             sequences: crate::sequence::SequenceTracker::default(),
+            this: std::sync::OnceLock::new(),
         }
     }
 
@@ -1785,6 +1804,7 @@ impl Gateway {
         self.quota(route, client, credential, trace)
     }
 
+    #[allow(clippy::too_many_lines)]
     async fn forward(
         &self,
         mut request: Request<InboundBody>,
@@ -1808,6 +1828,27 @@ impl Gateway {
             return self
                 .handle_well_known(&active, request, host.as_deref(), peer, trace)
                 .await;
+        }
+        // URL transformations of hosts with an images resource (ADR-0131 §3).
+        if let Some(image_host) =
+            crate::images::wanted(self, path, request.headers(), host.as_deref())
+        {
+            trace.tenant = Some(image_host.tenant.clone());
+            trace.route = Some(Arc::from("cdn-cgi/image"));
+            let path_and_query = request
+                .uri()
+                .path_and_query()
+                .map_or(path, http::uri::PathAndQuery::as_str)
+                .to_owned();
+            return Ok(crate::images::serve(
+                self,
+                request.method(),
+                request.headers(),
+                &path_and_query,
+                &image_host,
+                peer,
+            )
+            .await);
         }
         let region = self.own_region();
         let selected = select_route(

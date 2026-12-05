@@ -32,6 +32,7 @@ hyper-rustls.workspace = true
 hyper-util.workspace = true
 opngw-core.workspace = true
 opngw-identity.workspace = true
+opngw-images.workspace = true
 opngw-proto.workspace = true
 opngw-waf.workspace = true
 prometheus-client.workspace = true

@@ -32,6 +32,7 @@ pub(crate) async fn resources(
     email_bindings(state, scope, manifest, present, audit, &mut bindings).await?;
     vector_indexes(manifest, &mut bindings);
     browsers(manifest, &mut bindings);
+    image_bindings(state, manifest, &mut bindings)?;
     object_namespaces(scope, manifest, &mut bindings);
     variables.extend(postgres(state, scope, manifest, present, audit).await?);
     variables.extend(standalone(state, scope, manifest, present, audit, &mut bindings).await?);
@@ -497,6 +498,41 @@ async fn email_bindings(
         bindings.push(crate::store::EnvironmentBinding {
             name: name.clone(),
             kind: "email".into(),
+            target: name.clone(),
+            address: Some(control.clone()),
+            workload: None,
+        });
+    }
+    Ok(())
+}
+
+/// The image bindings of the manifest (ADR-0131 §2): routes to the control plane's bindings API,
+/// which runs the transformations; no token, as the calls reach no tenant data.
+fn image_bindings(
+    state: &AppState,
+    manifest: &Manifest,
+    bindings: &mut Vec<crate::store::EnvironmentBinding>,
+) -> Result<(), PrepareError> {
+    let wanted: Vec<&String> = manifest
+        .resources
+        .iter()
+        .filter(|(_, spec)| spec.kind == ResourceKind::Images)
+        .map(|(name, _)| name)
+        .collect();
+    if wanted.is_empty() {
+        return Ok(());
+    }
+    let control = bindings_config(state)
+        .and_then(|c| c.control.clone())
+        .ok_or_else(|| {
+            PrepareError::Refused(
+                "images bindings reach the control plane through the gateways; this installation has no bindings API ([hosting.bindings] control)".into(),
+            )
+        })?;
+    for name in wanted {
+        bindings.push(crate::store::EnvironmentBinding {
+            name: name.clone(),
+            kind: "images".into(),
             target: name.clone(),
             address: Some(control.clone()),
             workload: None,

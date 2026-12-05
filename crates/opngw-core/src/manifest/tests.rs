@@ -2642,3 +2642,46 @@ fn browsers() {
         "{found:?}"
     );
 }
+
+/// ADR-0131 §2–§3: image transformations, with remote origins for URL transformations.
+#[test]
+fn images_resources() {
+    let with = |resources: &str| {
+        format!(
+            "version: 1\nname: shop\ncomponents:\n  api:\n    kind: api\n    image: api\n    port: 8080\nresources:\n{resources}"
+        )
+    };
+    let manifest = parse(&with(
+        "  images:\n    kind: images\n    binding: IMAGES\n    origins: [cdn.example.net, \"*.images.example\", cdn.example.net]\n",
+    ))
+    .unwrap_or_else(|e| panic!("{e:?}"));
+    let images = &manifest.resources["images"];
+    assert_eq!(images.kind, ResourceKind::Images);
+    assert!(images.is_binding());
+    assert!(images.variables().is_empty() && images.secrets().is_empty());
+    assert_eq!(images.origins, vec!["cdn.example.net", "*.images.example"]);
+    for (resources, expected) in [
+        (
+            "  images: { kind: images, origins: [\"https://cdn.example.net\"] }\n",
+            "is not a host name",
+        ),
+        (
+            "  images: { kind: images, origins: [Example.com] }\n",
+            "is not a host name",
+        ),
+        (
+            "  kv: { kind: kv, origins: [cdn.example.net] }\n",
+            "only images resources have origins",
+        ),
+        (
+            "  images: { kind: images, provider: external }\n",
+            "always opngw's",
+        ),
+    ] {
+        let found = problems(&with(resources));
+        assert!(
+            found.iter().any(|p| p.contains(expected)),
+            "{resources}: {found:?}"
+        );
+    }
+}

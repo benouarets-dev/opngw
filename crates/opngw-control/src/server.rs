@@ -712,7 +712,8 @@ async fn spawn_bindings_api(
         listener,
         None,
         api::workflow_bindings::router(Arc::clone(state))
-            .merge(api::email_bindings::router(Arc::clone(state))),
+            .merge(api::email_bindings::router(Arc::clone(state)))
+            .merge(api::image_bindings::router(Arc::clone(state))),
         stop_rx.clone(),
     ))))
 }

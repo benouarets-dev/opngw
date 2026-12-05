@@ -1337,6 +1337,10 @@ pub struct TenantRouting {
     /// OpenAPI request validation of the tenant's APIs.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub schemas: Vec<opngw_core::firewall::SchemaConfig>,
+    /// Hosts with `/cdn-cgi/image/` URL transformations (applications with an `images`
+    /// resource, ADR-0131 §3).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<opngw_core::snapshot::ImageHost>,
 }
 
 impl TenantRouting {
@@ -1416,6 +1420,7 @@ impl TenantRouting {
                 ddos: w.ddos.clone(),
             }),
             schemas: draft.apis.iter().flat_map(api_schemas).collect(),
+            images: Vec::new(),
         };
         validate_routing(&routing.pools, &mut routing.routes).map_err(|e| e.to_string())?;
         let dirs: Vec<DirectoryConfig> = directories.iter().map(Directory::to_config).collect();
@@ -1610,6 +1615,12 @@ fn add_applications(snapshot: &mut RoutingSnapshot, input: &SnapshotInput) {
         snapshot.pools.extend(app.pools.iter().cloned());
         // OpenAPI validation of `api` components (ADR-0082).
         snapshot.schemas.extend(app.schemas.iter().cloned());
+        // URL transformations of the application's hosts (ADR-0131 §3), one entry per host.
+        for image in &app.images {
+            if !snapshot.image_hosts.iter().any(|h| h.host == image.host) {
+                snapshot.image_hosts.push(image.clone());
+            }
+        }
         snapshot
             .routes
             .extend(app.routes.iter().cloned().map(|mut r| {
@@ -1677,6 +1688,7 @@ pub fn merge(
                 targets: b.targets.clone(),
             })
             .collect(),
+        image_hosts: Vec::new(),
     };
     add_platform_routes(&mut snapshot, login)?;
     add_applications(&mut snapshot, input);

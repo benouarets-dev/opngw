@@ -67,6 +67,23 @@ pub struct RoutingSnapshot {
     /// (ADR-0083). Left out while empty, so older gateways accept snapshots without them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub bindings: Vec<BindingRoute>,
+    /// Hosts of applications with an `images` resource: `/cdn-cgi/image/` URL transformations
+    /// (ADR-0131 §3). Left out while empty, so older gateways accept snapshots without them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub image_hosts: Vec<ImageHost>,
+}
+
+/// A host whose `/cdn-cgi/image/<options>/<source>` paths the gateway transforms (ADR-0131 §3).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ImageHost {
+    /// Exact host name.
+    pub host: String,
+    /// Owning tenant (cache isolation and metering).
+    pub tenant: String,
+    /// Remote origins sources may come from (`images.example.com`, `*.example.com`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub origins: Vec<String>,
 }
 
 /// URI SAN prefix of an environment's identity: `spiffe://opngw/environment/<application id>/
@@ -275,6 +292,7 @@ mod tests {
             client_trust: Vec::new(),
             dns_zones: Vec::new(),
             bindings: Vec::new(),
+            image_hosts: Vec::new(),
         };
         let bytes = snapshot.to_json().unwrap();
         assert_eq!(RoutingSnapshot::from_json(&bytes).unwrap(), snapshot);

@@ -124,6 +124,8 @@ pub struct Routing {
     pool_index: ArcSwap<HashMap<String, Arc<Pool>>>,
     /// Standalone PostgreSQL databases by host (ADR-0081).
     bindings: Arc<crate::bindings::Routes>,
+    /// Hosts with `/cdn-cgi/image/` URL transformations (ADR-0131 §3).
+    image_hosts: ArcSwap<HashMap<String, Arc<opngw_core::snapshot::ImageHost>>>,
     /// Pools of sleeping components: activity, held requests, wake requests (ADR-0085).
     wakes: Arc<crate::wake::Wakes>,
     /// Edge node: only certificates and node trust apply, no routes or target pools.
@@ -165,6 +167,7 @@ impl Routing {
             identity_keys: ArcSwap::from_pointee(Vec::new()),
             dns_zones: ArcSwap::from_pointee(crate::dns::DnsZones::default()),
             bindings: Arc::default(),
+            image_hosts: ArcSwap::from_pointee(HashMap::new()),
             pool_index: ArcSwap::from_pointee(HashMap::new()),
             wakes: Arc::default(),
             edge: false,
@@ -388,6 +391,12 @@ impl Routing {
         &self.listener
     }
 
+    /// The URL transformations of a host (lower case, without port; ADR-0131 §3).
+    #[must_use]
+    pub fn image_host(&self, host: &str) -> Option<Arc<opngw_core::snapshot::ImageHost>> {
+        self.image_hosts.load().get(host).cloned()
+    }
+
     /// Standalone PostgreSQL databases of the snapshot in effect (ADR-0081).
     #[must_use]
     pub fn bindings(&self) -> &Arc<crate::bindings::Routes> {
@@ -429,6 +438,7 @@ impl Routing {
     ///
     /// # Errors
     /// Rejects invalid route CRS rules before applying any part of the snapshot.
+    #[allow(clippy::too_many_lines)]
     pub fn apply(&self, snapshot: &RoutingSnapshot) -> Result<(), String> {
         let (version, pools, routes) = (snapshot.version, &snapshot.pools, &snapshot.routes);
         if self.edge {
@@ -476,6 +486,13 @@ impl Routing {
         })?;
         self.apply_node_parts(snapshot);
         self.bindings.set(&snapshot.bindings);
+        self.image_hosts.store(Arc::new(
+            snapshot
+                .image_hosts
+                .iter()
+                .map(|h| (h.host.to_ascii_lowercase(), Arc::new(h.clone())))
+                .collect(),
+        ));
 
         let (stop, stop_rx) = watch::channel(false);
         for (config, pool) in pools.iter().zip(&new_pools) {
@@ -638,6 +655,7 @@ mod tests {
             client_trust: Vec::new(),
             dns_zones: Vec::new(),
             bindings: Vec::new(),
+            image_hosts: Vec::new(),
         }
     }
 

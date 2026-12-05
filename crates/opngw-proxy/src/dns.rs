@@ -1484,6 +1484,7 @@ mod tests {
             client_trust: Vec::new(),
             dns_zones: vec![zone],
             bindings: Vec::new(),
+            image_hosts: Vec::new(),
         };
         opngw_core::dns::validate_dns_zones(&mut snap.dns_zones).unwrap();
         routing.apply(&snap).unwrap();

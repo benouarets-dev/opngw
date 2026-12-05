@@ -106,9 +106,16 @@ do not deploy.
   lifetime (no `Cache-Control` → 1 hour; `no-store`/`private` sources are transformed every time
   with `Warning: cf-images 299 "cache-control is too restrictive"`). Results bigger than the
   source in the same format answer the source instead (`Warning: … "original is smaller"`).
-  Purging a path purges its transformations.
+  Purging the host (or the prefix `/cdn-cgi/image/`) purges its transformations; otherwise they
+  expire with the source's freshness. The cache key adds the chosen format (`format=auto`) and
+  the width hint (`width=auto`).
+- The source fetch through the host's route runs the whole gateway pipeline (firewall, access,
+  rate limits) for the gateway itself, without the client's credentials: sources behind sign-in
+  are not transformable by URL (use the binding).
 - Transformations run on a bounded blocking pool (one task per core, a queue of 64; a full queue
-  answers 503 with `Retry-After: 1`), each limited to 30 s (9529).
+  answers 9422 with 503 and `Retry-After: 1`), each limited to 30 s (9529). Errors answer with
+  the HTTP status of their kind (400 options, 403 loop or origin 4xx, 404 source not found, 413
+  too large, 415 not an image or unsupported, 502 origin 5xx or unreachable, 504 timeout).
 
 ### 4. Stream: storage and API
 

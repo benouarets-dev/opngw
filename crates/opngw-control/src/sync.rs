@@ -1547,6 +1547,7 @@ mod tests {
             client_trust: Vec::new(),
             dns_zones: Vec::new(),
             bindings: Vec::new(),
+            image_hosts: Vec::new(),
         }
     }
 

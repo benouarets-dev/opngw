@@ -166,6 +166,7 @@ impl Server {
             .with_geoip(geoip.clone())
             .with_leaked(leaked.clone()),
         );
+        gateway.bind_self();
         let mut file_routing = config
             .sync
             .is_none()
@@ -555,6 +556,7 @@ fn file_snapshot(config: &GatewayConfig) -> Result<RoutingSnapshot, ServerError>
         client_trust,
         dns_zones: Vec::new(),
         bindings: Vec::new(),
+        image_hosts: Vec::new(),
     })
 }
 

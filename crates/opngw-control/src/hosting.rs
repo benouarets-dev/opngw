@@ -1164,7 +1164,40 @@ fn routing(
             }
         }
     }
+    routing.images = image_hosts(&manifest, &routing.routes, d.tenant_id);
     Some(routing)
+}
+
+/// The hosts of an application with an `images` resource (ADR-0131 §3): every host its routes
+/// serve, with the origins of all its `images` resources.
+fn image_hosts(
+    manifest: &opngw_core::manifest::Manifest,
+    routes: &[RouteConfig],
+    tenant: Uuid,
+) -> Vec<opngw_core::snapshot::ImageHost> {
+    let images: Vec<_> = manifest
+        .resources
+        .values()
+        .filter(|spec| spec.kind == opngw_core::manifest::ResourceKind::Images)
+        .collect();
+    if images.is_empty() {
+        return Vec::new();
+    }
+    let mut origins: Vec<String> = images.iter().flat_map(|s| s.origins.clone()).collect();
+    origins.sort();
+    origins.dedup();
+    let mut hosts: Vec<&str> = routes.iter().filter_map(|r| r.host.as_deref()).collect();
+    hosts.sort_unstable();
+    hosts.dedup();
+    hosts
+        .into_iter()
+        .filter(|h| !h.starts_with("*."))
+        .map(|host| opngw_core::snapshot::ImageHost {
+            host: host.to_owned(),
+            tenant: tenant.to_string(),
+            origins: origins.clone(),
+        })
+        .collect()
 }
 
 /// The options of a manifest route on its gateway route (ADR-0082): timeout, retries, CORS,

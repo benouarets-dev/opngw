@@ -462,6 +462,9 @@ pub enum ResourceKind {
     /// Headless Chromium like Cloudflare Browser Run: sessions in containers of the runner, CDP
     /// and quick actions through the bindings RPC (ADR-0130).
     Browser,
+    /// Image transformations like Cloudflare Images (ADR-0131): the `images` binding and
+    /// `/cdn-cgi/image/` URL transformations on the application's hosts.
+    Images,
 }
 
 /// Who provides a resource.
@@ -500,7 +503,8 @@ impl ResourceKind {
             | Self::DurableObject
             | Self::Email
             | Self::Vectorize
-            | Self::Browser => &[],
+            | Self::Browser
+            | Self::Images => &[],
         }
     }
 
@@ -520,7 +524,8 @@ impl ResourceKind {
             | Self::DurableObject
             | Self::Email
             | Self::Vectorize
-            | Self::Browser => &[],
+            | Self::Browser
+            | Self::Images => &[],
         }
     }
 }
@@ -579,6 +584,11 @@ pub struct ResourceSpec {
     /// The change stream of a SQLite resource or a PostgreSQL resource opngw runs (ADR-0128).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub changes: Option<ChangeStream>,
+    /// Remote origins the URL transformations of a `kind: images` resource may fetch sources
+    /// from (`images.example.com` or `*.example.com`; ADR-0131 §3); none: only the host's own
+    /// paths.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub origins: Vec<String>,
 }
 
 /// The change stream of a database resource (ADR-0128 §1).
@@ -1096,7 +1106,8 @@ impl ResourceSpec {
                 | ResourceKind::Workflow
                 | ResourceKind::Email
                 | ResourceKind::Vectorize
-                | ResourceKind::Browser => true,
+                | ResourceKind::Browser
+                | ResourceKind::Images => true,
                 ResourceKind::Postgres => self.database.is_some(),
                 ResourceKind::Mysql | ResourceKind::Oidc | ResourceKind::DurableObject => false,
             }
@@ -1412,6 +1423,7 @@ impl Manifest {
                     ResourceKind::Email => serde_json::json!({ "kind": "email" }),
                     // Sessions run on the runner (ADR-0130).
                     ResourceKind::Browser => serde_json::json!({ "kind": "browser" }),
+                    ResourceKind::Images => serde_json::json!({ "kind": "images" }),
                     // The proxy keeps the index in its store (ADR-0126); the SDKs' dev runtimes
                     // apply dimensions and metric.
                     ResourceKind::Vectorize => {
@@ -1527,7 +1539,8 @@ fn external_secrets(
             | ResourceKind::DurableObject
             | ResourceKind::Email
             | ResourceKind::Vectorize
-            | ResourceKind::Browser => {}
+            | ResourceKind::Browser
+            | ResourceKind::Images => {}
         }
     }
 }
@@ -2236,6 +2249,7 @@ struct RawResource {
     store: Option<Spanned<String>>,
     metadata_indexes: Option<Spanned<BTreeMap<String, MetadataIndexType>>>,
     changes: Option<Spanned<RawChanges>>,
+    origins: Option<Spanned<Vec<String>>>,
 }
 
 /// `changes: true` or `changes: { tables, retention }` (ADR-0128 §1).
@@ -2664,11 +2678,13 @@ impl Check {
                                 | ResourceKind::DurableObject
                                 | ResourceKind::Email
                                 | ResourceKind::Vectorize
-                                | ResourceKind::Browser,
+                                | ResourceKind::Browser
+                                | ResourceKind::Images,
                                 ResourceProvider::External,
                             ) => Some(
                                 "KV namespaces, queues, workflows, Durable Objects, email \
-                                 bindings, vector indexes and browsers are always opngw's",
+                                 bindings, vector indexes, browsers and images are always \
+                                 opngw's",
                             ),
                             _ => None,
                         };
@@ -2867,6 +2883,7 @@ impl Check {
                 if let Some(index) = &vectorize {
                     stores.push((name.clone(), index.store.clone(), resource.referenced));
                 }
+                let origins = self.image_origins(&name, kind, resource.value.origins);
                 (
                     name,
                     ResourceSpec {
@@ -2887,6 +2904,7 @@ impl Check {
                         extensions,
                         vectorize,
                         changes,
+                        origins,
                     },
                     binding,
                 )
@@ -2990,6 +3008,55 @@ impl Check {
 
     /// The `extensions` of a resource (ADR-0126 §2): only on PostgreSQL resources opngw runs,
     /// each from [`POSTGRES_EXTENSIONS`] and at most once.
+    /// The remote origins of a `kind: images` resource (ADR-0131 §3): host names, optionally
+    /// with a leading `*.`, lower case, without scheme or path.
+    fn image_origins(
+        &mut self,
+        name: &str,
+        kind: ResourceKind,
+        origins: Option<Spanned<Vec<String>>>,
+    ) -> Vec<String> {
+        let Some(origins) = origins else {
+            return Vec::new();
+        };
+        let path = format!("resources.{name}.origins");
+        if kind != ResourceKind::Images {
+            self.at(
+                &origins.referenced,
+                path,
+                "only images resources have origins",
+            );
+            return Vec::new();
+        }
+        let mut out: Vec<String> = Vec::new();
+        for origin in origins.value {
+            let host = origin.strip_prefix("*.").unwrap_or(&origin);
+            let valid = !host.is_empty()
+                && host.len() <= 253
+                && host.contains('.')
+                && host.split('.').all(|label| {
+                    !label.is_empty()
+                        && label.len() <= 63
+                        && label
+                            .bytes()
+                            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+                });
+            if !valid {
+                self.at(
+                    &origins.referenced,
+                    &path,
+                    format!(
+                        "{origin} is not a host name (lower case, like images.example.com or \
+                         *.example.com, without scheme or path)"
+                    ),
+                );
+            } else if !out.contains(&origin) {
+                out.push(origin);
+            }
+        }
+        out
+    }
+
     fn postgres_extensions(
         &mut self,
         name: &str,
