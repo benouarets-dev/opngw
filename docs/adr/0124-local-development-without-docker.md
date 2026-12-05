@@ -208,6 +208,11 @@ sends it to its bindings proxy on the environment's socket; the proxy holds the 
 for every binding call. Bodies are limited to 4 MiB each way; `production` is used only when
 `--remote-env production` names it explicitly.
 
+**Status (2026-12-05):** the CLI side is in place (an installation without the endpoint answers
+`404`, which `opngw dev` reports as `501 not_supported`). The endpoint and the `BindingCalls`
+stream follow once opngw-agent can depend on an `opngw-proto` release that has them (the agent
+pins `opngw-proto` by tag).
+
 ## Consequences
 
 - opngw-cli depends on `opngw-core`, `opngw-wrangler` (opngw), `opngw-workerd` (opngw-agent) and

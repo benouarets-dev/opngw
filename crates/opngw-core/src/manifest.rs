@@ -20,6 +20,9 @@ use crate::firewall::WafMode;
 use crate::ratelimit::RateLimit;
 use crate::transform::CorsConfig;
 
+mod local;
+pub use local::{Dev, LocalSteps, wrangler_pack};
+
 /// Version of the manifest format.
 pub const FORMAT: u32 = 1;
 /// Largest manifest file.
@@ -210,9 +213,11 @@ impl Preset {
             )
         };
         Some(match self {
-            Self::Nextjs | Self::Vinext | Self::Hono | Self::Express => node(3000, "npm start"),
-            Self::Astro => node(4321, "node ./dist/server/entry.mjs"),
-            Self::Angular => node(4000, "node \"$(ls dist/*/server/server.mjs | head -n 1)\""),
+            Self::Nextjs | Self::Vinext | Self::Hono | Self::Express => {
+                node(3000, local::node_start(self))
+            }
+            Self::Astro => node(4321, local::node_start(self)),
+            Self::Angular => node(4000, local::node_start(self)),
             Self::Static => {
                 let build = build.map_or_else(
                     || format!("if [ -f package.json ]; then {}; fi", node_script("build")),
@@ -233,18 +238,14 @@ impl Preset {
                 "FROM golang:1.25-alpine AS build\nWORKDIR /src\nCOPY . .\nRUN {}\n\
                  FROM gcr.io/distroless/static-debian12:nonroot\nCOPY --from=build /out/ /app/\n\
                  ENV PORT=8080\nEXPOSE 8080\nCMD {}\n",
-                build.unwrap_or("mkdir -p /out && CGO_ENABLED=0 go build -trimpath -o /out/server ."),
+                build.unwrap_or(local::GO_BUILD),
                 start.map_or_else(|| "[\"/app/server\"]".to_owned(), shell_cmd)
             ),
             Self::Fastapi => format!(
                 "FROM python:3.13-slim\nWORKDIR /app\nCOPY . .\nRUN {}\n\
                  ENV PORT=8000 PYTHONUNBUFFERED=1\nEXPOSE 8000\nCMD {}\n",
-                build.unwrap_or(
-                    "if [ -f requirements.txt ]; then pip install --no-cache-dir -r requirements.txt; \
-                     elif [ -f pyproject.toml ]; then pip install --no-cache-dir .; fi \
-                     && pip install --no-cache-dir 'uvicorn[standard]'"
-                ),
-                shell_cmd(start.unwrap_or("uvicorn main:app --host 0.0.0.0 --port 8000"))
+                build.unwrap_or(local::FASTAPI_INSTALL),
+                shell_cmd(start.unwrap_or(local::FASTAPI_START))
             ),
             Self::Wrangler => wrangler_dockerfile(build),
             Self::Python | Self::Typescript => return None,
@@ -293,11 +294,7 @@ fn wrangler_dockerfile(build: Option<&str>) -> String {
         out.push_str("=\"\"\n");
         out
     });
-    let script = "if node -e 'const s = require(\"./package.json\").scripts?.build; \
-                  process.exit(s && !/wrangler\\s+deploy/.test(s) ? 0 : 1)'; then \
-                  if [ -f pnpm-lock.yaml ]; then pnpm run build; \
-                  elif [ -f yarn.lock ]; then yarn run build; else npm run build; fi; fi";
-    let build = build.unwrap_or(script);
+    let build = build.unwrap_or(local::WRANGLER_BUILD);
     format!(
         "FROM node:22-bookworm AS build\nWORKDIR /app\nCOPY . .\n{WRANGLER_INSTALL}{args}\
          RUN case \",$WRANGLER_ENVS,\" in *\",$OPNGW_ENVIRONMENT,\"*) \
@@ -1075,6 +1072,7 @@ pub fn postgres_component(
         cron: Vec::new(),
         callers: None,
         consumers: Vec::new(),
+        dev: None,
         email: false,
     }
 }
@@ -1099,6 +1097,73 @@ impl Manifest {
             .iter()
             .find(|c| c.name == object.component)
             .and_then(object_runtime)
+    }
+
+    /// `{"<name>": {"kind": …}}` of the manifest's bindings and PostgreSQL instances (ADR-0083),
+    /// the value of `OPNGW_BINDINGS`: PostgreSQL with `host`, `port`, `database` and `user` of
+    /// the application role from `variables` (`<name>-host`, …); none without either. Durable
+    /// Object namespaces only with `unique_key` (class name → the namespace's unique key: the
+    /// control plane's `<application id>-<environment>-<class>`, `opngw dev`'s own, ADR-0124).
+    #[must_use]
+    pub fn bindings_description(
+        &self,
+        variables: &BTreeMap<String, String>,
+        unique_key: Option<&dyn Fn(&str) -> String>,
+    ) -> Option<String> {
+        let map: serde_json::Map<String, serde_json::Value> = self
+            .resources
+            .iter()
+            .filter(|(_, spec)| {
+                spec.is_binding()
+                    || spec.runs_postgres()
+                    || (unique_key.is_some() && spec.kind == ResourceKind::DurableObject)
+            })
+            .map(|(name, spec)| {
+                let mut value = match spec.kind {
+                    // The runner builds the namespace in the environment's object host
+                    // (ADR-0091) or the component's class host; the SDKs make ids from the
+                    // unique key (ADR-0121).
+                    ResourceKind::DurableObject => serde_json::json!({
+                        "kind": "durable_object",
+                        "class_name": spec.durable_object.as_ref().map(|o| &o.class_name),
+                        "component": spec.durable_object.as_ref().map(|o| &o.component),
+                        "runtime": self.object_runtime(spec).map(ObjectRuntime::as_str),
+                        "unique_key": unique_key
+                            .zip(spec.durable_object.as_ref())
+                            .map(|(key, o)| key(&o.class_name)),
+                    }),
+                    ResourceKind::Bucket => serde_json::json!({ "kind": "bucket" }),
+                    ResourceKind::Sqlite => serde_json::json!({ "kind": "sqlite" }),
+                    ResourceKind::Service => serde_json::json!({ "kind": "service" }),
+                    ResourceKind::Kv => serde_json::json!({ "kind": "kv" }),
+                    ResourceKind::Queue => serde_json::json!({ "kind": "queue" }),
+                    ResourceKind::Workflow => {
+                        serde_json::json!({ "kind": "workflow", "workflow": spec.workflow })
+                    }
+                    ResourceKind::Email => serde_json::json!({ "kind": "email" }),
+                    _ => {
+                        let value =
+                            |suffix: &str| variables.get(&format!("{name}-{suffix}")).cloned();
+                        serde_json::json!({
+                            "kind": "postgres",
+                            "host": value("host").unwrap_or_else(|| name.clone()),
+                            "port": value("port").and_then(|p| p.parse::<u16>().ok()).unwrap_or(5432),
+                            "database": value("database"),
+                            "user": value("user"),
+                        })
+                    }
+                };
+                // The name isolates see it under in `env` (ADR-0122).
+                if let (Some(binding), Some(object)) = (&spec.binding, value.as_object_mut()) {
+                    object.insert(
+                        "binding".to_owned(),
+                        serde_json::Value::from(binding.clone()),
+                    );
+                }
+                (name.clone(), value)
+            })
+            .collect();
+        (!map.is_empty()).then(|| serde_json::Value::Object(map).to_string())
     }
 
     /// The container components that host Durable Object classes (ADR-0121 §2).
@@ -1372,6 +1437,10 @@ pub struct Component {
     /// ADR-0111).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub email: bool,
+    /// What `opngw dev` runs instead of the preset's local steps (ADR-0124); deployments
+    /// ignore it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dev: Option<Dev>,
 }
 
 /// Most cron expressions of one component.
@@ -1934,6 +2003,27 @@ struct RawComponent {
     openapi: Option<Spanned<RawOpenApi>>,
     triggers: Option<Spanned<RawTriggers>>,
     callers: Option<Spanned<Vec<Spanned<String>>>>,
+    dev: Option<Spanned<RawDev>>,
+}
+
+/// `dev: <command>` or `dev: { command, watch }` (ADR-0124).
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum RawDev {
+    Command(String),
+    Settings(RawDevSettings),
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawDevSettings {
+    command: String,
+    #[serde(default = "default_true")]
+    watch: bool,
+}
+
+const fn default_true() -> bool {
+    true
 }
 
 #[derive(Debug, Deserialize)]
@@ -3191,6 +3281,29 @@ impl Check {
             self.command(&start, &format!("{path}.start"));
             start.value
         });
+        let dev = raw.dev.map(|dev| {
+            let (command, watch) = match dev.value {
+                RawDev::Command(command) => (command, true),
+                RawDev::Settings(s) => (s.command, s.watch),
+            };
+            let checked = Spanned {
+                value: command,
+                referenced: dev.referenced,
+                defined: dev.defined,
+            };
+            self.command(&checked, &format!("{path}.dev"));
+            if !watch && kind == ComponentKind::Isolate {
+                self.at(
+                    &checked.referenced,
+                    format!("{path}.dev.watch"),
+                    "an isolate's dev command builds its bundle once per change; watch: false is for processes",
+                );
+            }
+            Dev {
+                command: checked.value,
+                watch,
+            }
+        });
         let worker = kind == ComponentKind::Worker;
         let release = raw.release.map(|release| {
             if workflow {
@@ -3530,6 +3643,7 @@ impl Check {
             callers,
             consumers,
             email,
+            dev,
         }
     }
 

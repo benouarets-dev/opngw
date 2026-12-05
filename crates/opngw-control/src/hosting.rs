@@ -8,9 +8,7 @@ use std::time::Duration;
 
 use std::collections::BTreeSet;
 
-use opngw_core::manifest::{
-    ComponentKind, Generate, Manifest, ObjectRuntime, Protocol, SecretSource,
-};
+use opngw_core::manifest::{ComponentKind, Generate, Manifest, Protocol, SecretSource};
 use opngw_core::workload::{self, Health, Mount, Workload, WorkloadKind};
 use time::OffsetDateTime;
 use tokio::sync::watch;
@@ -737,10 +735,10 @@ pub fn workloads(
         // Workflows run on demand; Durable Objects would put them into their environment's
         // object host, whose every change restarts the objects (ADR-0091).
         let objects = component.kind != ComponentKind::Workflow;
-        if let Some(description) = bindings_description(
-            manifest,
+        let unique_key = |class: &str| object_unique_key(application, environment, class);
+        if let Some(description) = manifest.bindings_description(
             variables,
-            objects.then_some((application, environment)),
+            objects.then_some(&unique_key as &dyn Fn(&str) -> String),
         ) {
             vars.insert(
                 "OPNGW_BINDINGS_URL".to_owned(),
@@ -903,83 +901,6 @@ pub fn binding_password_variable(name: &str) -> String {
         "OPNGW_BINDING_{}_PASSWORD",
         name.to_ascii_uppercase().replace('-', "_")
     )
-}
-
-/// `{"<name>": {"kind": …}}` of the manifest's bindings and PostgreSQL instances (ADR-0083),
-/// PostgreSQL with `host`, `port`, `database` and `user` of the application role; none without
-/// either. Durable Object namespaces only with `objects` (the application and environment their
-/// unique keys are made of).
-fn bindings_description(
-    manifest: &Manifest,
-    variables: &BTreeMap<String, String>,
-    objects: Option<(Uuid, &str)>,
-) -> Option<String> {
-    let map: serde_json::Map<String, serde_json::Value> = manifest
-        .resources
-        .iter()
-        .filter(|(_, spec)| {
-            spec.is_binding()
-                || spec.runs_postgres()
-                || (objects.is_some()
-                    && spec.kind == opngw_core::manifest::ResourceKind::DurableObject)
-        })
-        .map(|(name, spec)| {
-            let value = match spec.kind {
-                // The runner builds the namespace in the environment's object host (ADR-0091) or
-                // the component's class host; the SDKs make ids from the unique key (ADR-0121).
-                opngw_core::manifest::ResourceKind::DurableObject => serde_json::json!({
-                    "kind": "durable_object",
-                    "class_name": spec.durable_object.as_ref().map(|o| &o.class_name),
-                    "component": spec.durable_object.as_ref().map(|o| &o.component),
-                    "runtime": manifest.object_runtime(spec).map(ObjectRuntime::as_str),
-                    "unique_key": objects.zip(spec.durable_object.as_ref()).map(
-                        |((application, environment), o)| {
-                            object_unique_key(application, environment, &o.class_name)
-                        }
-                    ),
-                }),
-                opngw_core::manifest::ResourceKind::Bucket => {
-                    serde_json::json!({ "kind": "bucket" })
-                }
-                opngw_core::manifest::ResourceKind::Sqlite => {
-                    serde_json::json!({ "kind": "sqlite" })
-                }
-                opngw_core::manifest::ResourceKind::Service => {
-                    serde_json::json!({ "kind": "service" })
-                }
-                opngw_core::manifest::ResourceKind::Kv => serde_json::json!({ "kind": "kv" }),
-                opngw_core::manifest::ResourceKind::Queue => {
-                    serde_json::json!({ "kind": "queue" })
-                }
-                opngw_core::manifest::ResourceKind::Workflow => {
-                    serde_json::json!({ "kind": "workflow", "workflow": spec.workflow })
-                }
-                opngw_core::manifest::ResourceKind::Email => {
-                    serde_json::json!({ "kind": "email" })
-                }
-                _ => {
-                    let value = |suffix: &str| variables.get(&format!("{name}-{suffix}")).cloned();
-                    serde_json::json!({
-                        "kind": "postgres",
-                        "host": value("host").unwrap_or_else(|| name.clone()),
-                        "port": value("port").and_then(|p| p.parse::<u16>().ok()).unwrap_or(5432),
-                        "database": value("database"),
-                        "user": value("user"),
-                    })
-                }
-            };
-            // The name isolates see it under in `env` (ADR-0122).
-            let mut value = value;
-            if let (Some(binding), Some(object)) = (&spec.binding, value.as_object_mut()) {
-                object.insert(
-                    "binding".to_owned(),
-                    serde_json::Value::from(binding.clone()),
-                );
-            }
-            (name.clone(), value)
-        })
-        .collect();
-    (!map.is_empty()).then(|| serde_json::Value::Object(map).to_string())
 }
 
 /// What the reported containers say about a set of workloads.

@@ -148,7 +148,7 @@ fn reports_syntax_errors_with_positions() {
     assert_eq!(
         problems(&component("    kind: api\n    prt: 80\n")),
         [
-            "6:5: unknown field `prt`, expected one of kind, preset, build, image, start, release, port, protocol, replicas, resources, health, volumes, env, secrets, depends_on, routes, workflow, scale_to_zero, isolate, openapi, triggers, callers"
+            "6:5: unknown field `prt`, expected one of kind, preset, build, image, start, release, port, protocol, replicas, resources, health, volumes, env, secrets, depends_on, routes, workflow, scale_to_zero, isolate, openapi, triggers, callers, dev"
         ]
     );
     let unknown_kind = problems(&component("    kind: job\n"));
@@ -2194,4 +2194,76 @@ fn email_bindings() {
             "{resources}: {found:?}"
         );
     }
+}
+
+#[test]
+fn dev_commands_and_local_steps() {
+    let manifest = parse(
+        "version: 1\nname: shop\ncomponents:\n  web:\n    kind: application\n    preset: nextjs\n    dev: { command: next dev, watch: false }\n  api:\n    kind: api\n    preset: go\n    dev: go run .\n  edge:\n    kind: isolate\n    image: edge\n    isolate: { compatibility_date: 2026-11-01 }\n",
+    )
+    .unwrap_or_else(|e| panic!("{e:?}"));
+    let dev = |name: &str| {
+        manifest
+            .components
+            .iter()
+            .find(|c| c.name == name)
+            .and_then(|c| c.dev.clone())
+    };
+    assert_eq!(
+        dev("web"),
+        Some(Dev {
+            command: "next dev".into(),
+            watch: false
+        })
+    );
+    assert_eq!(
+        dev("api").map(|d| (d.command, d.watch)),
+        Some(("go run .".into(), true))
+    );
+    assert_eq!(dev("edge"), None);
+    let problems = parse(
+        "version: 1\nname: shop\ncomponents:\n  edge:\n    kind: isolate\n    image: edge\n    isolate: { compatibility_date: 2026-11-01 }\n    dev: { command: esbuild, watch: false }\n",
+    )
+    .unwrap_err();
+    assert!(
+        problems
+            .iter()
+            .any(|p| p.path == "components.edge.dev.watch"),
+        "{problems:?}"
+    );
+
+    // The local steps are the Dockerfile's.
+    let go = Preset::Go.local(None, None).unwrap();
+    assert_eq!(
+        go.build.as_deref(),
+        Some(
+            "mkdir -p \"$OPNGW_DEV_OUT\" && CGO_ENABLED=0 go build -trimpath -o \"$OPNGW_DEV_OUT\"/server ."
+        )
+    );
+    assert!(
+        Preset::Go
+            .dockerfile(None, None)
+            .unwrap()
+            .contains(local::GO_BUILD)
+    );
+    let next = Preset::Nextjs
+        .local(Some("pnpm turbo build"), None)
+        .unwrap();
+    assert_eq!(next.build.as_deref(), Some("pnpm turbo build"));
+    assert_eq!(next.start.as_deref(), Some("npm start"));
+    assert_eq!(next.installed, Some("node_modules"));
+    let fastapi = Preset::Fastapi.local(None, None).unwrap();
+    assert!(fastapi.start.unwrap().contains("--port \"$PORT\""));
+    let site = Preset::Static.local(None, None).unwrap();
+    assert!(site.start.is_none() && site.serve.contains(&"dist"));
+    let worker = Preset::Wrangler.local(None, None).unwrap();
+    assert!(worker.pack);
+    assert!(
+        Preset::Wrangler
+            .dockerfile(None, None)
+            .unwrap()
+            .contains("wrangler\\s+deploy")
+    );
+    assert!(wrangler_pack().contains("OPNGW_PACK_OUT"));
+    assert!(Preset::Python.local(None, None).is_none());
 }

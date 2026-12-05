@@ -1,6 +1,6 @@
 // opngw-pack.mjs (opngw ADR-0122 §4): runs Wrangler's own dry-run deploy and packs its output
-// for an opngw isolate: the modules into /out/worker (main module index.js), the static assets
-// and their manifest into /out/opngw, D1 migrations into /out/opngw/d1.json.
+// for an opngw isolate: the modules into <out>/worker (main module index.js), the static assets
+// and their manifest into <out>/opngw, D1 migrations into <out>/opngw/d1.json (<out>: /out).
 // Inputs (build arguments of the generated Dockerfile): WRANGLER_CONFIG (the file),
 // WRANGLER_MAIN, WRANGLER_ASSETS (the `assets` block as JSON), WRANGLER_D1 (JSON list of
 // {binding, dir, table}), OPNGW_ENVIRONMENT and WRANGLER_ENVS (comma list).
@@ -24,8 +24,10 @@ const json = (name, fallback) => {
 };
 
 const app = process.cwd();
-const OUT_WORKER = "/out/worker";
-const OUT_OPNGW = "/out/opngw";
+// OPNGW_PACK_OUT: `opngw dev` packs into its state directory (ADR-0124); the image build into /out.
+const OUT = process.env.OPNGW_PACK_OUT || "/out";
+const OUT_WORKER = path.join(OUT, "worker");
+const OUT_OPNGW = path.join(OUT, "opngw");
 fs.mkdirSync(OUT_WORKER, { recursive: true });
 fs.mkdirSync(OUT_OPNGW, { recursive: true });
 
