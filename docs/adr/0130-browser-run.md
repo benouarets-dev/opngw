@@ -261,6 +261,28 @@ Viewer → server:
   1 MiB lowers the quality. The server pings every 20 s; a viewer silent for 60 s is closed.
 - In `view` mode every interactive message answers `error` `read_only`.
 
+**Failures before and after the upgrade** (the same on both URLs):
+
+| Case | HTTP (before the upgrade) | WebSocket close (after) | Client |
+|---|---|---|---|
+| Not signed in, bad or unknown token | 401 | 4401 | failed |
+| Permission denied (`interactive` without `apps:deploy`, `view` without `apps:read`) | 403 | 4403 | failed |
+| Session or target gone | 404 | 4404 (after `closed` when the session ends while watched) | ended |
+| Signed URL expired (not connected within its lifetime) | 410 | 4410 | failed |
+| Viewer limit reached, input over the rate, protocol violation | 429 / 400 | 1008 | failed |
+| Session ended normally while watched | — | 1000 after `closed` | ended |
+| Runner unreachable, tunnel lost, control plane restart | 502 / 503 | 1011 or 1001 | reconnect |
+
+**Sessions list** (`GET …/environments/{e}/browser/sessions`), always all three keys:
+`{"sessions": [{"sessionId", "startTime", "connectionId"?, "connectionStartTime"?, "viewers",
+"targets": [{"targetId", "type", "url", "title"}]}], "history": [{"sessionId", "startTime",
+"endTime", "closeReason", "closeReasonText"}], "limits": {"max_concurrent_sessions",
+"new_sessions_per_minute", "max_keep_alive_ms", "quick_actions_per_minute"}}`.
+
+**Authentication of the WebSocket:** `Authorization: Bearer <token>` (API and app tokens) or the
+console's session cookie on `…/sessions/{id}/live`; the signed URL needs neither. Browsers, which
+cannot set headers, use the cookie or a signed URL.
+
 ### L4. Clients
 
 The console gets a "Browser sessions" page per environment (sessions, history, limits, close,
