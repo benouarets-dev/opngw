@@ -568,7 +568,7 @@ step_replicas() {
   mkdir -p "$results"
   say "SQLite read replicas (ADR-0125): a second database node, sessions, forwarded writes, lag"
   local key image network
-  key=$(driver replicas-key | tail -n 1)
+  key=$(driver replicas-key | tail -n 1 | jq -r .)
   image=$(remote "docker inspect --format '{{.Config.Image}}' \$(docker ps -qf label=com.docker.compose.service=database | head -n 1)")
   network=$(remote "docker inspect --format '{{range \$k, \$v := .NetworkSettings.Networks}}{{\$k}} {{end}}' \$(docker ps -qf label=com.docker.compose.service=database | head -n 1)" | awk '{print $1}')
   remote "docker rm -f opngw-e2e-database2 >/dev/null 2>&1 || true
