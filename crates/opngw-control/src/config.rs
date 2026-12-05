@@ -956,6 +956,26 @@ mod tests {
         assert_eq!(config.email.unwrap().return_path, "opngw-bounce");
         let remote = email.replace("127.0.0.1", "relay.example.com");
         assert!(ControlConfig::from_toml(&format!("{base}{pki}{remote}")).is_err());
+        // Without [email.delivery] the relay stays; direct delivery is the default otherwise
+        // (ADR-0123 §1).
+        let email = config_email(&format!("{base}{pki}{email}"));
+        assert_eq!(email.mode(), crate::email::mta::Mode::Relay);
+        let direct = "[email]\n[email.delivery]\nsource_addresses = [\"192.0.2.7\"]\n";
+        let email = config_email(&format!("{base}{pki}{direct}"));
+        assert_eq!(email.mode(), crate::email::mta::Mode::Direct);
+        assert_eq!(email.spf_mechanisms(), "ip4:192.0.2.7");
+        // Direct without source addresses needs the SPF mechanisms; relay mode needs a relay.
+        assert!(ControlConfig::from_toml(&format!("{base}{pki}[email]\n")).is_err());
+        assert!(
+            ControlConfig::from_toml(&format!(
+                "{base}{pki}[email]\nspf = \"ip4:192.0.2.7\"\n[email.delivery]\nmode = \"relay\"\n"
+            ))
+            .is_err()
+        );
+    }
+
+    fn config_email(text: &str) -> crate::email::EmailConfig {
+        ControlConfig::from_toml(text).unwrap().email.unwrap()
     }
 
     #[test]

@@ -156,7 +156,7 @@ impl fmt::Debug for Message {
 }
 
 /// Why a mail was not sent.
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug, Clone, thiserror::Error)]
 #[error("{message}")]
 pub struct SendError {
     /// Message.
@@ -254,6 +254,39 @@ pub trait RawTransport: Send + Sync + fmt::Debug {
     ///
     /// Returns why the server did not take it.
     async fn send_raw(&self, from: &str, to: &[String], message: &[u8]) -> Result<(), SendError>;
+
+    /// Delivers `message` for `tenant` and answers per recipient (ADR-0123 §1): the own MTA asks
+    /// each recipient's server; a relay (this default) answers once for all of them.
+    async fn deliver(
+        &self,
+        tenant: Option<uuid::Uuid>,
+        from: &str,
+        to: &[String],
+        message: &[u8],
+    ) -> Vec<RecipientResult> {
+        let _ = tenant;
+        let result = self
+            .send_raw(from, to, message)
+            .await
+            .map(|()| String::new());
+        to.iter()
+            .map(|recipient| RecipientResult {
+                recipient: recipient.clone(),
+                result: result.clone(),
+            })
+            .collect()
+    }
+
+    /// Housekeeping between passes of the email worker (closing idle connections).
+    async fn tidy(&self) {}
+}
+
+/// What became of one recipient of a delivery.
+#[derive(Debug, Clone)]
+pub struct RecipientResult {
+    pub recipient: String,
+    /// Accepted with the server's reply, or why not.
+    pub result: Result<String, SendError>,
 }
 
 /// The upstream relay of email sending (ADR-0108).

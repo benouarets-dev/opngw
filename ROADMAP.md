@@ -805,6 +805,8 @@ This milestone adds a mail submission service; the existing SMTP client alone is
   (needs: dedicated egress IPs with reverse DNS for direct delivery)
   - [x] Upstream relay `[email.relay]` with the M17 client (ADR-0108), checked against Mailpit
   - [ ] Direct delivery with dedicated egress IPs, reverse DNS, bounce processing and monitoring
+    (the MTA, bounce processing and monitoring exist: ADR-0123, below; needs: dedicated egress
+    IPs with reverse DNS and open outbound port 25 for real Internet delivery)
 - [x] Sign outgoing messages with per-domain DKIM keys held in the vault. Generate a DNS plan for a
   new DKIM selector, a dedicated return-path/bounce subdomain and its SPF/DMARC records as needed.
   Validate alignment and DNS propagation before enabling sending. (ADR-0108: RSA 2048,
@@ -856,10 +858,17 @@ This milestone adds a mail submission service; the existing SMTP client alone is
   Exchange or other mail setup continues unchanged (the check with a real domain and a real
   Exchange setup is skipped by user decision 2026-12-05; verified against the reference zone in
   tests and Mailpit/a local MX in the lab).
-  - [ ] Own outbound MTA (relay) instead of an external provider: queue with retries/backoff, MX
+  - [x] Own outbound MTA (relay) instead of an external provider: queue with retries/backoff, MX
     lookup, STARTTLS, MTA-STS/DANE where possible, DKIM, DSN/ARF processing into suppressions and
     events, per-tenant limits, egress IP selection (user decision 2026-12-05); real Internet
-    delivery needs: dedicated egress IPs with reverse DNS
+    delivery needs: dedicated egress IPs with reverse DNS (ADR-0123: `[email.delivery] mode =
+    "direct"` is the default, the relay stays an option; MX with null and implicit MX,
+    opportunistic STARTTLS, MTA-STS enforcement with a cache, no DANE without a DNSSEC-validating
+    resolver, connection reuse and limits per destination and tenant, exponential retries up to
+    5 days, `delivered`/`bounced` per recipient and Cloudflare-like suppressions with
+    `soft_bounce` and expiries, source addresses and HELO/PTR, `GET /platform/email/delivery`;
+    tests against an in-process MX, lab `scripts/e2e-mta.sh`: a binding's mail through the own MTA
+    to a Postfix MX and its DSN back through the edge into the suppression list)
 
 ## M23 – Bindings & runtime
 

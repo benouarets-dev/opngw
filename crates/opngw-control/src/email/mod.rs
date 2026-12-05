@@ -9,6 +9,7 @@
 pub mod autodns;
 pub mod dkim;
 pub mod events;
+pub mod mta;
 pub mod plan;
 pub mod raw;
 pub mod routing;
@@ -49,8 +50,12 @@ const BACKOFF: [Duration; 7] = [
     Duration::from_hours(6),
     Duration::from_hours(12),
 ];
-/// Messages handed to the relay at the same time.
+/// Messages handed to the relay at the same time (direct delivery: 16, ADR-0123 §4).
 const PARALLEL: i64 = 4;
+const PARALLEL_DIRECT: i64 = 16;
+/// The first pause of direct delivery's retries, doubled each time up to the longest.
+const DIRECT_FIRST: Duration = Duration::from_mins(1);
+const DIRECT_LONGEST: Duration = Duration::from_hours(4);
 /// How long a claimed message is reserved for its attempt.
 const LEASE: Duration = Duration::from_secs(120);
 /// Pause between passes when nothing wakes the worker.
@@ -76,10 +81,16 @@ const fn default_recipients() -> usize {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EmailConfig {
-    /// The upstream SMTP relay that delivers the messages.
-    pub relay: RelayConfig,
-    /// SPF mechanisms that authorize the relay's servers, placed in the return-path record as
-    /// `v=spf1 <spf> -all`, e.g. `include:spf.relay.example` or `ip4:203.0.113.0/24`.
+    /// How messages leave: opngw's own MTA (default) or the relay (ADR-0123).
+    #[serde(default)]
+    pub delivery: Option<mta::DeliveryConfig>,
+    /// The upstream SMTP relay of `mode = "relay"`.
+    #[serde(default)]
+    pub relay: Option<RelayConfig>,
+    /// SPF mechanisms that authorize the sending servers, placed in the return-path record as
+    /// `v=spf1 <spf> -all`, e.g. `include:spf.relay.example` or `ip4:203.0.113.0/24`; in direct
+    /// mode the source addresses by default.
+    #[serde(default)]
     pub spf: String,
     /// Label of the return-path subdomain of each sending domain (default `opngw-bounce`).
     #[serde(default = "default_return_path")]
@@ -87,7 +98,8 @@ pub struct EmailConfig {
     /// Host that receives bounces for the return-path subdomains; adds an optional MX record to
     /// each DNS plan. Bounce processing itself is not part of this version.
     pub bounce_mx: Option<String>,
-    /// `EHLO` name towards the relay (default: the host of `public_origin`).
+    /// `EHLO` name towards the relay and the MX hosts (default: the host of `public_origin`); in
+    /// direct mode the PTR name of every source address.
     pub helo: Option<String>,
     /// Messages each tenant may send per minute (default 60; short bursts up to that many).
     #[serde(default = "default_rate")]
@@ -116,8 +128,27 @@ impl EmailConfig {
     ///
     /// Returns what is wrong.
     pub fn check(&self) -> Result<(), &'static str> {
-        self.relay.check()?;
-        let spf = self.spf.trim();
+        if let Some(relay) = &self.relay {
+            relay.check()?;
+        }
+        match self.mode() {
+            mta::Mode::Relay if self.relay.is_none() => {
+                return Err("email.delivery.mode \"relay\" needs [email.relay]");
+            }
+            _ => {}
+        }
+        if let Some(delivery) = &self.delivery {
+            delivery.check()?;
+        }
+        if self.spf_mechanisms().trim().is_empty() {
+            return Err(
+                "email.spf lists the SPF mechanisms of the sending servers (e.g. \
+                 ip4:198.51.100.7 or include:spf.relay.example); in direct mode the default \
+                 comes from email.delivery.source_addresses",
+            );
+        }
+        let spf = self.spf_mechanisms();
+        let spf = spf.trim();
         if spf.is_empty()
             || spf.contains(['"', ';'])
             || spf
@@ -151,6 +182,37 @@ impl EmailConfig {
         }
         Ok(())
     }
+
+    /// How messages leave (ADR-0123 §1): the configured mode; without `[email.delivery]`, an
+    /// `[email.relay]` keeps the relay; otherwise opngw's own MTA.
+    #[must_use]
+    pub fn mode(&self) -> mta::Mode {
+        match (&self.delivery, &self.relay) {
+            (
+                Some(mta::DeliveryConfig {
+                    mode: Some(mode), ..
+                }),
+                _,
+            ) => *mode,
+            (None, Some(_)) => mta::Mode::Relay,
+            _ => mta::Mode::Direct,
+        }
+    }
+
+    /// The direct delivery settings (defaults without `[email.delivery]`).
+    #[must_use]
+    pub fn delivery_settings(&self) -> mta::DeliveryConfig {
+        self.delivery.clone().unwrap_or_default()
+    }
+
+    /// The SPF mechanisms of the return path: `spf`, or in direct mode the source addresses.
+    #[must_use]
+    pub fn spf_mechanisms(&self) -> String {
+        if !self.spf.trim().is_empty() || self.mode() == mta::Mode::Relay {
+            return self.spf.clone();
+        }
+        self.delivery_settings().spf()
+    }
 }
 
 /// A token bucket per tenant.
@@ -182,6 +244,8 @@ pub struct Email {
     unsubscribe_key: OnceCell<Vec<u8>>,
     /// Automatic DNS through this record API instead of the tenant's provider (tests).
     record_api: Option<Arc<dyn autodns::RecordApi>>,
+    /// The own MTA of direct delivery (ADR-0123), for its counters.
+    mta: Option<mta::Mta>,
 }
 
 impl std::fmt::Debug for Email {
@@ -196,12 +260,13 @@ impl Email {
     /// The service; [`run`] delivers what it queues.
     #[must_use]
     pub fn new(
-        config: EmailConfig,
+        mut config: EmailConfig,
         store: Arc<dyn EmailStore>,
         vault: Arc<Vault>,
         dns: Arc<dyn survey::Dns>,
         transport: Arc<dyn RawTransport>,
     ) -> Self {
+        config.spf = config.spf_mechanisms();
         Self {
             config,
             store,
@@ -218,7 +283,28 @@ impl Email {
             origin: "http://localhost".into(),
             unsubscribe_key: OnceCell::new(),
             record_api: None,
+            mta: None,
         }
+    }
+
+    /// Delivers through opngw's own MTA (direct mode, ADR-0123).
+    #[must_use]
+    pub fn with_mta(mut self, mta: mta::Mta) -> Self {
+        self.transport = Arc::new(mta.clone());
+        self.mta = Some(mta);
+        self
+    }
+
+    /// The own MTA, in direct mode.
+    #[must_use]
+    pub fn mta(&self) -> Option<&mta::Mta> {
+        self.mta.as_ref()
+    }
+
+    /// Whether messages go out through the own MTA.
+    #[must_use]
+    pub fn direct(&self) -> bool {
+        self.config.mode() == mta::Mode::Direct
     }
 
     /// Automatic DNS through `api` instead of the tenants' DNS providers (tests).
@@ -444,10 +530,19 @@ impl Email {
 
     /// One pass: attempts every due message (up to a batch); how many were attempted.
     pub async fn deliver_due(&self) -> usize {
-        let now = clock::now();
+        self.deliver_due_at(clock::now()).await
+    }
+
+    /// One pass as of `now` (tests look ahead to retries and the maximum age).
+    pub async fn deliver_due_at(&self, now: time::OffsetDateTime) -> usize {
+        let parallel = if self.direct() {
+            PARALLEL_DIRECT
+        } else {
+            PARALLEL
+        };
         let claimed = match self
             .store
-            .claim_email_messages(now, now + LEASE, PARALLEL * 4)
+            .claim_email_messages(now, now + LEASE, parallel * 4)
             .await
         {
             Ok(claimed) => claimed,
@@ -459,10 +554,13 @@ impl Email {
         let count = claimed.len();
         let mut chunks = claimed.into_iter().peekable();
         while chunks.peek().is_some() {
-            let batch: Vec<ClaimedMessage> = chunks.by_ref().take(4).collect();
+            let batch: Vec<ClaimedMessage> = chunks
+                .by_ref()
+                .take(usize::try_from(parallel).unwrap_or(4))
+                .collect();
             let mut set = tokio::task::JoinSet::new();
             for claimed in batch {
-                let attempt = self.attempt(&claimed);
+                let attempt = self.attempt(&claimed, now);
                 set.spawn(async move { (claimed.message, attempt.await) });
             }
             while let Some(done) = set.join_next().await {
@@ -485,6 +583,7 @@ impl Email {
     fn attempt(
         &self,
         claimed: &ClaimedMessage,
+        now: time::OffsetDateTime,
     ) -> impl std::future::Future<Output = EmailAttempt> + Send + 'static {
         let store = Arc::clone(&self.store);
         let vault = Arc::clone(&self.vault);
@@ -492,8 +591,15 @@ impl Email {
         let return_path = self.config.return_path.clone();
         let message = claimed.message.clone();
         let sealed = claimed.sealed_content.clone();
+        // Direct delivery retries until the message is this old (ADR-0123 §5).
+        let max_age = self.direct().then(|| {
+            Duration::from_hours(u64::from(self.config.delivery_settings().max_age_hours))
+        });
         async move {
             let failed = |error: String| EmailAttempt::Failed { error };
+            let retry = |message: &crate::store::EmailMessage, error: String| {
+                retry(message, error, max_age, now)
+            };
             let domain = match store
                 .email_domain(message.tenant_id, &message.from_domain)
                 .await
@@ -556,30 +662,198 @@ impl Email {
                 message.id.simple(),
                 domain.domain
             );
-            match transport.send_raw(&bounce, &recipients, &signed).await {
-                Ok(()) => {
-                    tracing::info!(message = %message.id, "email sent to the relay");
-                    EmailAttempt::Sent
-                }
-                Err(error) if error.permanent => {
-                    tracing::warn!(message = %message.id, "email rejected by the relay");
-                    failed(error.message)
-                }
-                Err(error) => retry(&message, error.message),
+            if max_age.is_none() {
+                return match transport.send_raw(&bounce, &recipients, &signed).await {
+                    Ok(()) => {
+                        tracing::info!(message = %message.id, "email sent to the relay");
+                        EmailAttempt::Sent
+                    }
+                    Err(error) if error.permanent => {
+                        tracing::warn!(message = %message.id, "email rejected by the relay");
+                        failed(error.message)
+                    }
+                    Err(error) => retry(&message, error.message),
+                };
             }
+            let delivery = Delivery {
+                bounce: &bounce,
+                signed: &signed,
+                max_age,
+                now,
+            };
+            direct_attempt(&*store, &*transport, &message, recipients, &delivery).await
         }
     }
 }
 
-/// A temporary failure: another attempt after the next pause, or failed when none is left.
-fn retry(message: &crate::store::EmailMessage, error: String) -> EmailAttempt {
-    match usize::try_from(message.attempts)
-        .ok()
-        .and_then(|n| BACKOFF.get(n))
+/// Direct delivery of one attempt (ADR-0123 §5, §6): only recipients without a final outcome,
+/// `delivered` and `bounced` events per recipient, suppressions for bounces, and the message's
+/// status from what is left.
+/// What one direct attempt sends.
+struct Delivery<'a> {
+    /// The envelope sender.
+    bounce: &'a str,
+    /// The DKIM-signed message.
+    signed: &'a [u8],
+    max_age: Option<Duration>,
+    now: time::OffsetDateTime,
+}
+
+#[allow(clippy::too_many_lines)] // one attempt from the results to the status, as in ADR-0123 §5
+async fn direct_attempt(
+    store: &dyn EmailStore,
+    transport: &dyn RawTransport,
+    message: &crate::store::EmailMessage,
+    recipients: Vec<String>,
+    delivery: &Delivery<'_>,
+) -> EmailAttempt {
+    let Delivery {
+        bounce,
+        signed,
+        max_age,
+        now,
+    } = *delivery;
+    let finished = if message.attempts > 0 {
+        match store.finished_email_recipients(message.id).await {
+            Ok(finished) => finished,
+            Err(error) => return retry(message, format!("store: {error}"), max_age, now),
+        }
+    } else {
+        Vec::new()
+    };
+    let mut delivered_before = finished.iter().any(|(_, kind)| kind == "delivered");
+    let pending: Vec<String> = recipients
+        .into_iter()
+        .filter(|r| !finished.iter().any(|(done, _)| done == r))
+        .collect();
+    let mut events = Vec::new();
+    let mut suppressions = Vec::new();
+    let mut waiting: Vec<(String, String)> = Vec::new();
+    if !pending.is_empty() {
+        for result in transport
+            .deliver(Some(message.tenant_id), bounce, &pending, signed)
+            .await
+        {
+            match result.result {
+                Ok(reply) => {
+                    delivered_before = true;
+                    events.push(crate::store::new_email_event(
+                        message,
+                        "delivered",
+                        Some(result.recipient),
+                        Some(reply),
+                    ));
+                }
+                Err(error) if error.permanent => {
+                    let status =
+                        events::status_of(&error.message).unwrap_or_else(|| "5.0.0".into());
+                    suppressions.extend(events::suppression_for(
+                        message,
+                        &result.recipient,
+                        &status,
+                        Some(error.message.clone()),
+                    ));
+                    events.push(crate::store::new_email_event(
+                        message,
+                        "bounced",
+                        Some(result.recipient),
+                        Some(error.message),
+                    ));
+                }
+                Err(error) => waiting.push((result.recipient, error.message)),
+            }
+        }
+    }
+    let summary = |list: &[(String, String)]| {
+        list.iter()
+            .map(|(r, e)| format!("{r}: {e}"))
+            .collect::<Vec<_>>()
+            .join("; ")
+    };
+    let mut attempt = if waiting.is_empty() {
+        None
+    } else if let deferred @ EmailAttempt::Deferred { .. } =
+        retry(message, summary(&waiting), max_age, now)
     {
+        Some(deferred)
+    } else {
+        // Out of time: the recipients still waiting bounce for good (ADR-0123 §6).
+        for (recipient, error) in &waiting {
+            let detail = format!("gave up after {} attempts: {error}", message.attempts + 1);
+            suppressions.push(events::suppression(
+                message,
+                recipient,
+                "hard_bounce",
+                None,
+                Some(detail.clone()),
+            ));
+            events.push(crate::store::new_email_event(
+                message,
+                "bounced",
+                Some(recipient.clone()),
+                Some(detail),
+            ));
+        }
+        None
+    };
+    for suppression in &suppressions {
+        if let Err(error) = store.add_suppression(suppression, None).await {
+            tracing::error!(%error, message = %message.id, "suppression not recorded");
+        }
+    }
+    if let Err(error) = store.record_email_events(&events).await {
+        tracing::error!(%error, message = %message.id, "delivery events not recorded");
+    }
+    tracing::info!(
+        message = %message.id,
+        delivered = events.iter().filter(|e| e.kind == "delivered").count(),
+        bounced = events.iter().filter(|e| e.kind == "bounced").count(),
+        waiting = waiting.len(),
+        "email delivered directly"
+    );
+    attempt.take().unwrap_or_else(|| {
+        if delivered_before {
+            EmailAttempt::Sent
+        } else {
+            let first = events
+                .iter()
+                .find(|e| e.kind == "bounced")
+                .and_then(|e| e.detail.clone())
+                .unwrap_or_else(|| "no recipient left".into());
+            EmailAttempt::Failed {
+                error: format!("every recipient bounced: {first}"),
+            }
+        }
+    })
+}
+
+/// A temporary failure: another attempt after the next pause, or failed when none is left. The
+/// relay keeps ADR-0108's schedule; direct delivery (`max_age`) doubles its pause from 1 min up
+/// to 4 h until the message is `max_age` old (ADR-0123 §5).
+fn retry(
+    message: &crate::store::EmailMessage,
+    error: String,
+    max_age: Option<Duration>,
+    now: time::OffsetDateTime,
+) -> EmailAttempt {
+    let pause = match max_age {
+        None => usize::try_from(message.attempts)
+            .ok()
+            .and_then(|n| BACKOFF.get(n))
+            .copied(),
+        Some(max_age) => {
+            let exponent = u32::try_from(message.attempts.clamp(0, 16)).unwrap_or(16);
+            let pause = DIRECT_FIRST
+                .saturating_mul(2u32.saturating_pow(exponent))
+                .min(DIRECT_LONGEST);
+            let deadline = message.created_at + max_age;
+            (now + pause <= deadline).then_some(pause)
+        }
+    };
+    match pause {
         Some(pause) => EmailAttempt::Deferred {
             error,
-            next_at: clock::now() + *pause,
+            next_at: now + pause,
         },
         None => EmailAttempt::Failed {
             error: format!("gave up after {} attempts: {error}", message.attempts + 1),
@@ -593,6 +867,7 @@ pub async fn run(email: Arc<Email>, mut stop: watch::Receiver<bool>) {
     loop {
         while email.deliver_due().await > 0 {}
         while email.deliver_webhooks().await > 0 {}
+        email.transport.tidy().await;
         if purged.is_none_or(|at| at.elapsed() >= Duration::from_secs(3600)) {
             match email
                 .store
@@ -774,7 +1049,9 @@ mod tests {
         bad.max_message_bytes = MAX_MESSAGE_BYTES + 1;
         assert!(bad.check().is_err());
         let mut bad = good;
-        bad.relay.host = "relay.example.com".into();
+        if let Some(relay) = bad.relay.as_mut() {
+            relay.host = "relay.example.com".into();
+        }
         assert!(bad.check().is_err(), "plain text to a remote relay");
     }
 

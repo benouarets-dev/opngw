@@ -84,12 +84,15 @@ async fn member(
 #[derive(Debug, Serialize, ToSchema)]
 pub struct SuppressionView {
     pub address: String,
-    /// `hard_bounce`, `complaint`, `unsubscribe` or `manual`.
+    /// `hard_bounce`, `soft_bounce`, `complaint`, `unsubscribe` or `manual`.
     pub reason: String,
     pub detail: Option<String>,
     /// The message whose bounce, complaint or unsubscribe caused it.
     pub message_id: Option<Uuid>,
     pub created_at: String,
+    /// When the address is no longer suppressed; `null` = never (a soft bounce lasts 24 hours,
+    /// a hard bounce other than an unknown mailbox or domain 7 days; ADR-0123 §6).
+    pub expires_at: Option<String>,
 }
 
 /// A page of the suppression list, newest first.
@@ -106,6 +109,7 @@ fn suppression_view(s: Suppression) -> SuppressionView {
         detail: s.detail,
         message_id: s.message_id,
         created_at: clock::format(s.created_at),
+        expires_at: s.expires_at.map(clock::format),
     }
 }
 
@@ -200,6 +204,7 @@ pub async fn add_suppression(
         detail,
         message_id: None,
         created_at: clock::now(),
+        expires_at: None,
     };
     let entry = audit(
         &authed,
@@ -830,6 +835,7 @@ pub async fn unsubscribe(
                 detail: Some("one-click unsubscribe".into()),
                 message_id: Some(what.message),
                 created_at: clock::now(),
+                expires_at: None,
             },
             Some(entry),
         )

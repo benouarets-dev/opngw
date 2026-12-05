@@ -31,6 +31,7 @@ pub(crate) mod email;
 pub mod email_bindings;
 mod email_delivery;
 mod email_dns;
+mod email_mta;
 mod email_routing;
 mod exports;
 mod firewall;
@@ -592,6 +593,7 @@ async fn require_api_version(request: Request, next: Next) -> Response {
         email_delivery::create_webhook, email_delivery::delete_webhook,
         email_delivery::test_webhook, email_delivery::unsubscribe_state,
         email_delivery::unsubscribe, email_dns::preview, email_dns::apply, email_dns::rollback,
+        email_mta::delivery,
         billing::settings, billing::set_settings, billing::set_provider, billing::remove_provider,
         billing::plans, billing::create_plan, billing::update_plan, billing::delete_plan,
         billing::accounts, billing::set_account, billing::account_invoices, billing::set_invoice,
@@ -1259,6 +1261,7 @@ pub fn router(state: AppStateRef) -> Router {
             .merge(platform_routes())
             .merge(billing::platform_routes())
             .merge(github::platform_routes())
+            .merge(email_mta::platform_routes())
             .merge(apps::routes());
     } else {
         // Tenant members see their organizations; creating them is a platform task.

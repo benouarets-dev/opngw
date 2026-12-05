@@ -29,7 +29,13 @@ pub const EVENT_TYPES: [&str; 9] = [
 ];
 
 /// Why mail no longer goes to an address.
-pub const SUPPRESSION_REASONS: [&str; 4] = ["hard_bounce", "complaint", "unsubscribe", "manual"];
+pub const SUPPRESSION_REASONS: [&str; 5] = [
+    "hard_bounce",
+    "soft_bounce",
+    "complaint",
+    "unsubscribe",
+    "manual",
+];
 
 /// An address on a tenant's suppression list.
 #[derive(Debug, Clone)]
@@ -43,6 +49,8 @@ pub struct Suppression {
     /// The message whose bounce, complaint or unsubscribe caused it.
     pub message_id: Option<Uuid>,
     pub created_at: OffsetDateTime,
+    /// When it stops suppressing; `None` = never (ADR-0123 §6).
+    pub expires_at: Option<OffsetDateTime>,
 }
 
 /// Something that happened to a message.
@@ -158,7 +166,8 @@ pub trait EmailServiceStore: Send + Sync {
         tenant: Uuid,
         addresses: &[String],
     ) -> StoreResult<Vec<String>>;
-    /// Adds an address; `false` when it was on the list already (kept as it was).
+    /// Adds an address; `false` when it was on the list already and stays as it was (an entry
+    /// that expires sooner than the new one is extended).
     async fn add_suppression(
         &self,
         suppression: &Suppression,
@@ -248,6 +257,7 @@ struct SuppressionRow {
     detail: Option<String>,
     message_id: Option<String>,
     created_at: String,
+    expires_at: Option<String>,
 }
 
 impl SuppressionRow {
@@ -259,6 +269,7 @@ impl SuppressionRow {
             detail: self.detail,
             message_id: opt_uuid(self.message_id.as_deref())?,
             created_at: ts(&self.created_at)?,
+            expires_at: opt_ts(self.expires_at.as_deref())?,
         })
     }
 }
@@ -380,15 +391,18 @@ impl EmailServiceStore for SqliteStore {
         limit: i64,
     ) -> StoreResult<(Vec<Suppression>, i64)> {
         const WHERE: &str = " FROM email_suppressions WHERE tenant_id = ?1 \
-            AND (?2 IS NULL OR instr(address, ?2) > 0) AND (?3 IS NULL OR reason = ?3)";
+            AND (?2 IS NULL OR instr(address, ?2) > 0) AND (?3 IS NULL OR reason = ?3) \
+            AND (expires_at IS NULL OR expires_at > ?4)";
         let q = q.map(str::to_ascii_lowercase);
+        let now = clock::format(clock::now());
         let rows: Vec<SuppressionRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-            "SELECT tenant_id, address, reason, detail, message_id, created_at{WHERE} \
-             ORDER BY created_at DESC, address LIMIT ?4 OFFSET ?5"
+            "SELECT tenant_id, address, reason, detail, message_id, created_at, expires_at{WHERE} \
+             ORDER BY created_at DESC, address LIMIT ?5 OFFSET ?6"
         )))
         .bind(tenant.to_string())
         .bind(&q)
         .bind(reason)
+        .bind(&now)
         .bind(limit)
         .bind(offset)
         .fetch_all(&self.pool)
@@ -397,6 +411,7 @@ impl EmailServiceStore for SqliteStore {
             .bind(tenant.to_string())
             .bind(&q)
             .bind(reason)
+            .bind(&now)
             .fetch_one(&self.pool)
             .await?;
         let list = rows
@@ -418,10 +433,12 @@ impl EmailServiceStore for SqliteStore {
             serde_json::to_string(addresses).map_err(|e| StoreError::Corrupt(e.to_string()))?;
         let found: Vec<String> = sqlx::query_scalar(
             "SELECT address FROM email_suppressions WHERE tenant_id = ? \
-             AND address IN (SELECT value FROM json_each(?)) ORDER BY address",
+             AND address IN (SELECT value FROM json_each(?)) \
+             AND (expires_at IS NULL OR expires_at > ?) ORDER BY address",
         )
         .bind(tenant.to_string())
         .bind(list)
+        .bind(clock::format(clock::now()))
         .fetch_all(&self.pool)
         .await?;
         Ok(found)
@@ -433,9 +450,17 @@ impl EmailServiceStore for SqliteStore {
         audit: Option<AuditEntry>,
     ) -> StoreResult<bool> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        // An entry is only ever extended: an expired one is replaced, a lasting one stays
+        // (ADR-0123 §6).
         let result = sqlx::query(
-            "INSERT OR IGNORE INTO email_suppressions \
-             (tenant_id, address, reason, detail, message_id, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+            "INSERT INTO email_suppressions \
+             (tenant_id, address, reason, detail, message_id, created_at, expires_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) \
+             ON CONFLICT (tenant_id, address) DO UPDATE SET reason = excluded.reason, \
+             detail = excluded.detail, message_id = excluded.message_id, \
+             created_at = excluded.created_at, expires_at = excluded.expires_at \
+             WHERE email_suppressions.expires_at IS NOT NULL AND (excluded.expires_at IS NULL \
+             OR excluded.expires_at > email_suppressions.expires_at)",
         )
         .bind(suppression.tenant_id.to_string())
         .bind(&suppression.address)
@@ -443,6 +468,7 @@ impl EmailServiceStore for SqliteStore {
         .bind(&suppression.detail)
         .bind(suppression.message_id.map(|m| m.to_string()))
         .bind(clock::format(suppression.created_at))
+        .bind(suppression.expires_at.map(clock::format))
         .execute(&mut *tx)
         .await?;
         let added = result.rows_affected() > 0;

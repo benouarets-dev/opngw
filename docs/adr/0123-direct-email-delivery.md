@@ -34,7 +34,8 @@ over, not a second mail system.
   where outbound port 25 is blocked or an operator wants a provider.
 - **Compatibility:** without `[email.delivery]`, an `[email]` section with `[email.relay]` keeps
   `relay` (existing installations do not change behaviour on update); without both, `direct`.
-  `mode = "relay"` without `[email.relay]` is a configuration error. `install.sh` writes
+  `mode = "relay"` without `[email.relay]` is a configuration error. The example
+  configuration (`deploy/config/control.example.toml`) shows `[email.delivery]` with
   `mode = "direct"`.
 - The worker, the queue, the content sealing, DKIM, the suppression check, events, webhooks and
   bounce processing are shared. The transport contract (`mail::RawTransport`) gains `deliver`,

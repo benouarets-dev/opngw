@@ -141,14 +141,85 @@ pub fn parse_report(raw: &[u8]) -> Report {
     }
 }
 
-/// Whether a permanent failure with `status` says the address is bad, not the message: those
-/// suppress the address (ADR-0108 §12).
+/// What a failure with the enhanced status `status` (`5.1.1`) does to the address, after
+/// Cloudflare's Email Service (ADR-0123 §6): the suppression reason and how long it lasts (`None`
+/// = never), or nothing when the status is about the message, not the address. Used for
+/// delivery status notifications and for direct delivery's own SMTP answers alike.
+#[must_use]
+pub fn classify(status: &str) -> Option<(&'static str, Option<time::Duration>)> {
+    match status {
+        // The mailbox or the domain does not exist; null MX (RFC 7505).
+        "5.1.1" | "5.1.2" | "5.1.3" | "5.1.6" | "5.1.10" => Some(("hard_bounce", None)),
+        // Mailbox full.
+        "5.2.2" | "4.2.2" => Some(("soft_bounce", Some(time::Duration::hours(24)))),
+        // Too large; policy and content: about this message.
+        "5.3.4" => None,
+        s if s.starts_with("5.7.") => None,
+        s if s.starts_with("5.") => Some(("hard_bounce", Some(time::Duration::days(7)))),
+        _ => None,
+    }
+}
+
+/// Whether a permanent failure with `status` suppresses the address for good or for a while.
 #[must_use]
 pub fn hard_bounce(status: &str) -> bool {
-    status.starts_with("5.")
-        && status != "5.2.2"
-        && status != "5.3.4"
-        && !status.starts_with("5.7.")
+    classify(status).is_some_and(|(reason, _)| reason == "hard_bounce")
+}
+
+/// The enhanced status code (RFC 3463) in an SMTP reply or diagnostic, e.g. `5.1.1` in
+/// `550 5.1.1 user unknown`; without one, the class of the reply code (`5.0.0`, `4.0.0`).
+#[must_use]
+pub fn status_of(reply: &str) -> Option<String> {
+    let enhanced = reply
+        .split(|c: char| c.is_whitespace() || c == ';')
+        .find(|word| {
+            let parts: Vec<&str> = word.split('.').collect();
+            parts.len() == 3
+                && matches!(parts[0], "2" | "4" | "5")
+                && parts[1..]
+                    .iter()
+                    .all(|p| (1..=3).contains(&p.len()) && p.bytes().all(|b| b.is_ascii_digit()))
+        });
+    if let Some(found) = enhanced {
+        return Some(found.to_owned());
+    }
+    reply
+        .split(|c: char| !c.is_ascii_digit())
+        .find(|w| w.len() == 3 && matches!(w.as_bytes()[0], b'2' | b'4' | b'5'))
+        .map(|code| format!("{}.0.0", &code[..1]))
+}
+
+/// The suppression of `recipient` that a failure of `message` with `status` causes, if any.
+#[must_use]
+pub fn suppression_for(
+    message: &EmailMessage,
+    recipient: &str,
+    status: &str,
+    detail: Option<String>,
+) -> Option<Suppression> {
+    let (reason, lasts) = classify(status)?;
+    Some(suppression(message, recipient, reason, lasts, detail))
+}
+
+/// A suppression of `recipient` because of `message`, from now on for `lasts` (`None` = never).
+#[must_use]
+pub fn suppression(
+    message: &EmailMessage,
+    recipient: &str,
+    reason: &str,
+    lasts: Option<time::Duration>,
+    detail: Option<String>,
+) -> Suppression {
+    let now = clock::now();
+    Suppression {
+        tenant_id: message.tenant_id,
+        address: recipient.to_ascii_lowercase(),
+        reason: reason.to_owned(),
+        detail,
+        message_id: Some(message.id),
+        created_at: now,
+        expires_at: lasts.map(|d| now + d),
+    }
 }
 
 /// Events and suppressions of a report about `message`.
@@ -156,7 +227,6 @@ pub fn hard_bounce(status: &str) -> bool {
 pub fn outcome(message: &EmailMessage, report: &Report) -> (Vec<EmailEvent>, Vec<Suppression>) {
     let mut events = Vec::new();
     let mut suppressions = Vec::new();
-    let now = clock::now();
     let known = |r: &str| message.recipients.iter().any(|m| m == r);
     match report {
         Report::Delivery(list) => {
@@ -177,15 +247,11 @@ pub fn outcome(message: &EmailMessage, report: &Report) -> (Vec<EmailEvent>, Vec
                     Some(s.recipient.clone()),
                     detail.clone(),
                 ));
-                if kind == "bounced" && hard_bounce(&s.status) {
-                    suppressions.push(Suppression {
-                        tenant_id: message.tenant_id,
-                        address: s.recipient.clone(),
-                        reason: "hard_bounce".into(),
-                        detail,
-                        message_id: Some(message.id),
-                        created_at: now,
-                    });
+                if kind == "bounced"
+                    && let Some(suppression) =
+                        suppression_for(message, &s.recipient, &s.status, detail)
+                {
+                    suppressions.push(suppression);
                 }
             }
         }
@@ -202,14 +268,7 @@ pub fn outcome(message: &EmailMessage, report: &Report) -> (Vec<EmailEvent>, Vec
                 detail.clone(),
             ));
             if let Some(address) = recipient {
-                suppressions.push(Suppression {
-                    tenant_id: message.tenant_id,
-                    address,
-                    reason: "complaint".into(),
-                    detail,
-                    message_id: Some(message.id),
-                    created_at: now,
-                });
+                suppressions.push(suppression(message, &address, "complaint", None, detail));
             }
         }
         Report::Other => {}
@@ -452,9 +511,16 @@ mod tests {
         let (events, suppressions) = outcome(&m, &report);
         let kinds: Vec<&str> = events.iter().map(|e| e.kind.as_str()).collect();
         assert_eq!(kinds, ["bounced", "bounced", "deferred"]);
-        assert_eq!(suppressions.len(), 1, "5.2.2 is about the message");
+        assert_eq!(suppressions.len(), 2, "5.2.2 is a soft bounce");
         assert_eq!(suppressions[0].address, "gone@example.org");
         assert_eq!(suppressions[0].reason, "hard_bounce");
+        assert_eq!(
+            suppressions[0].expires_at, None,
+            "5.1.1: the mailbox does not exist"
+        );
+        assert_eq!(suppressions[1].address, "full@example.org");
+        assert_eq!(suppressions[1].reason, "soft_bounce");
+        assert!(suppressions[1].expires_at.is_some());
         // Recipients the message did not have are ignored.
         let (events, _) = outcome(&message(&["other@example.org"]), &report);
         assert!(events.is_empty());
@@ -487,6 +553,21 @@ mod tests {
         assert_eq!(bounce_message("bounce-xyz"), None);
         assert_eq!(bounce_message("SRS0=a=b=c=d"), None);
         assert!(hard_bounce("5.1.1") && !hard_bounce("5.7.1") && !hard_bounce("4.4.7"));
+        assert_eq!(
+            classify("5.4.1"),
+            Some(("hard_bounce", Some(time::Duration::days(7))))
+        );
+        assert_eq!(classify("5.3.4"), None);
+        assert_eq!(
+            status_of("550 5.1.1 <a@b.example>: user unknown").as_deref(),
+            Some("5.1.1")
+        );
+        assert_eq!(status_of("smtp; 554 rejected").as_deref(), Some("5.0.0"));
+        assert_eq!(
+            status_of("451 4.7.1 try again later").as_deref(),
+            Some("4.7.1")
+        );
+        assert_eq!(status_of("no reply"), None);
         let m = message(&["a@example.org"]);
         let event = new_email_event(&m, "sent", None, None);
         let (body, signature) = signed(&event, b"secret", 1_700_000_000);

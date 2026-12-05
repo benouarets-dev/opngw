@@ -273,8 +273,12 @@ pub trait EmailStore:
         attempt: &Attempt,
         at: OffsetDateTime,
     ) -> StoreResult<()>;
-    /// Removes sent and failed messages last changed before `before`; how many.
+    /// Removes sent and failed messages last changed before `before` and expired suppressions;
+    /// how many messages.
     async fn purge_email_messages(&self, before: OffsetDateTime) -> StoreResult<u64>;
+    /// Recipients of a message with a final outcome and its event type (`delivered` or
+    /// `bounced`): direct delivery does not attempt them again (ADR-0123 §5).
+    async fn finished_email_recipients(&self, message: Uuid) -> StoreResult<Vec<(String, String)>>;
 }
 
 #[derive(FromRow)]
@@ -941,6 +945,16 @@ impl EmailStore for SqliteStore {
         Ok(())
     }
 
+    async fn finished_email_recipients(&self, message: Uuid) -> StoreResult<Vec<(String, String)>> {
+        Ok(sqlx::query_as(
+            "SELECT DISTINCT recipient, type FROM email_events WHERE message_id = ? \
+             AND type IN ('delivered', 'bounced') AND recipient IS NOT NULL ORDER BY recipient",
+        )
+        .bind(message.to_string())
+        .fetch_all(&self.pool)
+        .await?)
+    }
+
     async fn purge_email_messages(&self, before: OffsetDateTime) -> StoreResult<u64> {
         let before = clock::format(before);
         let result = sqlx::query(
@@ -951,6 +965,11 @@ impl EmailStore for SqliteStore {
         .await?;
         sqlx::query("DELETE FROM email_events WHERE created_at < ?")
             .bind(&before)
+            .execute(&self.pool)
+            .await?;
+        // Expired suppressions (ADR-0123 §6).
+        sqlx::query("DELETE FROM email_suppressions WHERE expires_at <= ?")
+            .bind(clock::format(clock::now()))
             .execute(&self.pool)
             .await?;
         sqlx::query(

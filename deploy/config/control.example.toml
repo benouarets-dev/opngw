@@ -65,18 +65,32 @@ master_key = "data/pki-master.key"
 # ca = "certs/mail-ca.pem"        # additional certificate authority
 
 # Email sending for applications (ADR-0108); requires [pki] (DKIM keys are sealed). Tenants verify
-# sending domains and send through /api/v1/tenants/{tenant}/email/messages; the control plane signs
-# every message with the domain's DKIM key and hands it to this relay. `spf` lists the relay's SPF
-# mechanisms; every domain's return-path record becomes "v=spf1 <spf> -all".
+# sending domains and send through /api/v1/tenants/{tenant}/email/messages, bindings or SMTP; the
+# control plane signs every message with the domain's DKIM key and delivers it itself through its
+# own MTA (ADR-0123, [email.delivery] mode "direct", the default) or hands it to [email.relay]
+# (mode "relay", e.g. where outbound port 25 is blocked). Every domain's return-path record becomes
+# "v=spf1 <spf> -all"; in direct mode `spf` defaults to the source addresses.
 # [email]
-# spf = "include:spf.relay.example"
+# spf = "ip4:198.51.100.7"         # the sending servers (relay: e.g. "include:spf.relay.example")
 # return_path = "opngw-bounce"     # label of the envelope-sender subdomain of each domain
 # bounce_mx = "bounce.relay.example"  # optional MX for the return path (bounces)
-# helo = "control.example.com"     # EHLO name (default: host of public_origin)
+# helo = "mta.example.com"         # EHLO name (default: host of public_origin); direct mode: the
+#                                  # PTR name of every source address, resolving back to it
 # rate_per_minute = 60             # messages per tenant and minute
 # queue_limit = 1000               # messages per tenant waiting
 # max_message_bytes = 1048576      # at most 5 MiB
 # max_recipients = 50              # to, cc and bcc together, at most 100
+# [email.delivery]
+# mode = "direct"                  # or "relay"; without this section [email.relay] keeps "relay"
+# source_addresses = ["198.51.100.7", "2001:db8::7"]  # egress IPs (PTR = helo); a tenant keeps one
+# tls = "opportunistic"            # or "required"; MTA-STS "enforce" policies are always honoured
+# mta_sts = true
+# nameservers = ["10.0.0.53"]      # instead of the system's resolver (ip or ip:port)
+# connections_per_domain = 4
+# messages_per_minute_per_domain = 120
+# messages_per_connection = 100
+# tenant_parallel = 4              # messages of one tenant delivered at once
+# max_age_hours = 120              # retried with exponential backoff, then bounced
 # [email.relay]
 # host = "smtp.relay.example"
 # port = 587
@@ -85,7 +99,7 @@ master_key = "data/pki-master.key"
 # password_file = "secrets/relay-password"
 # Email routing (ADR-0111): edges with [smtp] receive mail for the tenants' routing domains; the
 # MX records of every routing domain point at these hosts (the edges' [smtp] hostname). Forwarded
-# mail goes out through [email.relay] with SRS on the return-path subdomain.
+# mail goes out like sent mail (own MTA or [email.relay]) with SRS on the return-path subdomain.
 # [email.routing]
 # mx = ["mx1.example.com", "mx2.example.com"]
 

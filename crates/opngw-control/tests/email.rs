@@ -7,6 +7,9 @@
 // Test helpers abort on setup errors; end-to-end scenarios read best as one sequence.
 #![allow(clippy::unwrap_used, clippy::too_many_lines)]
 
+#[path = "support/fake_mx.rs"]
+mod fake_mx;
+
 use std::sync::{Arc, Mutex};
 
 use axum::Router;
@@ -151,8 +154,18 @@ async fn harness_with(
     let vault = Arc::new(opngw_pki::vault::Vault::from_key(&[9; 32]).unwrap());
     let dns = Arc::new(StaticDns::default());
     let email = email.map(|(config, transport)| {
+        let routing = config.routing.clone();
         let email = Email::new(config, store.clone(), vault.clone(), dns.clone(), transport)
             .with_origin("https://api.example.test");
+        // Inbound mail (bounces at the return path) when the settings have [routing].
+        let email = match routing {
+            Some(routing) => email.with_routing(opngw_control::email::routing::Routing::new(
+                routing,
+                store.clone(),
+                dns.clone(),
+            )),
+            None => email,
+        };
         Arc::new(match records.clone() {
             Some(api) => email.with_record_api(api),
             None => email,
@@ -944,7 +957,9 @@ async fn mailpit_receives_signed_mail() {
         return;
     }
     let settings = config(60, 100);
-    let relay = Arc::new(opngw_control::mail::Relay::new(&settings.relay, "localhost").unwrap());
+    let relay = Arc::new(
+        opngw_control::mail::Relay::new(settings.relay.as_ref().unwrap(), "localhost").unwrap(),
+    );
     let h = harness(Some((settings, relay))).await;
     let t = h.tenant;
     verified_domain(&h).await;
@@ -2267,4 +2282,474 @@ async fn automatic_dns_creates_only_new_records_and_rolls_back_its_own() {
     )
     .await;
     assert_eq!(status, StatusCode::NO_CONTENT);
+}
+
+/// Sends a structured message from `a@example.com` to `to`; the message id.
+async fn send_to(h: &Harness, to: &[&str]) -> String {
+    let t = h.tenant;
+    let (status, sent) = call(
+        h,
+        "POST",
+        &format!("/api/v1/tenants/{t}/email/messages"),
+        &Auth::Session(&h.owner),
+        Some(json!({ "from": "a@example.com", "to": to, "subject": "Hi", "text": "Hello" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{sent}");
+    sent["id"].as_str().unwrap().to_owned()
+}
+
+/// The event types of a message per recipient (`-` for the message itself), oldest first.
+async fn events_of(h: &Harness, id: &str) -> Vec<(String, String, String)> {
+    let t = h.tenant;
+    let (_, page) = call(
+        h,
+        "GET",
+        &format!("/api/v1/tenants/{t}/email/messages/{id}/events"),
+        &Auth::Session(&h.owner),
+        None,
+    )
+    .await;
+    let mut events: Vec<(String, String, String)> = page["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| {
+            (
+                e["type"].as_str().unwrap().to_owned(),
+                e["recipient"].as_str().unwrap_or("-").to_owned(),
+                e["detail"].as_str().unwrap_or_default().to_owned(),
+            )
+        })
+        .collect();
+    events.reverse();
+    events
+}
+
+/// Direct delivery (ADR-0123) through the queue: per recipient `delivered` and `bounced` events,
+/// Cloudflare-like suppressions, retries only for the recipients still waiting, and bounces at
+/// the maximum age.
+#[tokio::test]
+async fn direct_delivery_records_outcomes_per_recipient() {
+    use opngw_control::email::mta::dns::{Mx, StaticResolve};
+    let mx = fake_mx::FakeMx::start(None).await;
+    let resolve = Arc::new(StaticResolve::default());
+    resolve.set_mx(
+        "customer.example",
+        Mx::Hosts(vec![(10, "mx.customer.example".into())]),
+    );
+    resolve.set_addresses("mx.customer.example", &["127.0.0.1".parse().unwrap()]);
+    resolve.set_mx("nomail.example", Mx::Null);
+    let config: EmailConfig = toml::from_str(&format!(
+        "[delivery]\nport = {}\nsource_addresses = [\"127.0.0.1\"]\n",
+        mx.address.port()
+    ))
+    .unwrap();
+    config.check().unwrap();
+    assert_eq!(config.spf_mechanisms(), "ip4:127.0.0.1");
+    let mta = opngw_control::email::mta::Mta::new(
+        config.delivery_settings(),
+        "mta.example.com",
+        resolve,
+        Arc::new(opngw_control::email::mta::sts::StaticFetch::default()),
+    )
+    .unwrap();
+    let transport: Arc<dyn RawTransport> = Arc::new(mta);
+    let h = harness(Some((config, transport))).await;
+    let t = h.tenant;
+    let owner = Auth::Session(&h.owner);
+    let domain = verified_domain(&h).await;
+    let spf = domain["records"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["purpose"] == "return_path_spf")
+        .unwrap();
+    assert_eq!(spf["value"], "v=spf1 ip4:127.0.0.1 -all");
+    let email = h.email.clone().unwrap();
+    let path = format!("/api/v1/tenants/{t}/email/messages");
+
+    // One recipient accepted, one unknown: sent, delivered and bounced, a lasting suppression.
+    mx.answer("gone@customer.example", &["550 5.1.1 no such user"]);
+    let id = send_to(&h, &["mara@customer.example", "gone@customer.example"]).await;
+    assert_eq!(email.deliver_due().await, 1);
+    let (_, view) = call(&h, "GET", &format!("{path}/{id}"), &owner, None).await;
+    assert_eq!(view["status"], "sent", "{view}");
+    let events = events_of(&h, &id).await;
+    let kinds: Vec<(&str, &str)> = events
+        .iter()
+        .map(|(k, r, _)| (k.as_str(), r.as_str()))
+        .collect();
+    assert!(
+        kinds.contains(&("delivered", "mara@customer.example")),
+        "{events:?}"
+    );
+    assert!(
+        kinds.contains(&("bounced", "gone@customer.example")),
+        "{events:?}"
+    );
+    assert!(kinds.contains(&("sent", "-")), "{events:?}");
+    let received = mx.take();
+    assert_eq!(received.len(), 1);
+    assert_eq!(received[0].to, ["mara@customer.example"]);
+    assert!(received[0].data.contains("DKIM-Signature: "));
+    assert!(received[0].from.starts_with("bounce-"));
+    let (_, list) = call(
+        &h,
+        "GET",
+        &format!("/api/v1/tenants/{t}/email/suppressions"),
+        &owner,
+        None,
+    )
+    .await;
+    assert_eq!(list["suppressions"][0]["address"], "gone@customer.example");
+    assert_eq!(list["suppressions"][0]["reason"], "hard_bounce");
+    assert_eq!(list["suppressions"][0]["expires_at"], Value::Null);
+
+    // Greylisted: deferred for that recipient only; the retry goes only to it.
+    mx.answer("slow@customer.example", &["451 4.2.0 greylisted"]);
+    let id = send_to(&h, &["slow@customer.example", "fast@customer.example"]).await;
+    assert_eq!(email.deliver_due().await, 1);
+    let (_, view) = call(&h, "GET", &format!("{path}/{id}"), &owner, None).await;
+    assert_eq!(view["status"], "deferred", "{view}");
+    assert!(
+        view["last_error"]
+            .as_str()
+            .unwrap()
+            .contains("slow@customer.example: 451")
+    );
+    let next = clock::parse(view["next_attempt_at"].as_str().unwrap()).unwrap();
+    assert!(next - clock::now() <= time::Duration::seconds(60));
+    assert_eq!(mx.take()[0].to, ["fast@customer.example"]);
+    assert_eq!(
+        email
+            .deliver_due_at(clock::now() + time::Duration::minutes(2))
+            .await,
+        1
+    );
+    let (_, view) = call(&h, "GET", &format!("{path}/{id}"), &owner, None).await;
+    assert_eq!(view["status"], "sent", "{view}");
+    assert_eq!(
+        mx.take()[0].to,
+        ["slow@customer.example"],
+        "fast is not sent twice"
+    );
+
+    // Still failing after the maximum age (5 days): a bounce and a lasting suppression.
+    mx.answer(
+        "down@customer.example",
+        &["451 4.4.0 down", "451 4.4.0 down"],
+    );
+    let id = send_to(&h, &["down@customer.example"]).await;
+    assert_eq!(email.deliver_due().await, 1);
+    assert_eq!(
+        email
+            .deliver_due_at(clock::now() + time::Duration::days(6))
+            .await,
+        1
+    );
+    let (_, view) = call(&h, "GET", &format!("{path}/{id}"), &owner, None).await;
+    assert_eq!(view["status"], "failed", "{view}");
+    let events = events_of(&h, &id).await;
+    assert!(
+        events.iter().any(|(k, r, d)| k == "bounced"
+            && r == "down@customer.example"
+            && d.contains("gave up")),
+        "{events:?}"
+    );
+
+    // A null MX bounces at once; 5.7.1 (content) is not suppressed; a full mailbox is a soft
+    // bounce for 24 hours.
+    mx.answer("strict@customer.example", &["550 5.7.1 message refused"]);
+    mx.answer("full@customer.example", &["552 5.2.2 mailbox full"]);
+    let id = send_to(
+        &h,
+        &[
+            "x@nomail.example",
+            "strict@customer.example",
+            "full@customer.example",
+        ],
+    )
+    .await;
+    assert_eq!(email.deliver_due().await, 1);
+    let (_, view) = call(&h, "GET", &format!("{path}/{id}"), &owner, None).await;
+    assert_eq!(view["status"], "failed", "{view}");
+    assert!(
+        view["last_error"]
+            .as_str()
+            .unwrap()
+            .starts_with("every recipient bounced"),
+        "{view}"
+    );
+    let (_, list) = call(
+        &h,
+        "GET",
+        &format!("/api/v1/tenants/{t}/email/suppressions?limit=50"),
+        &owner,
+        None,
+    )
+    .await;
+    let entries: Vec<(String, String, bool)> = list["suppressions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| {
+            (
+                s["address"].as_str().unwrap().to_owned(),
+                s["reason"].as_str().unwrap().to_owned(),
+                s["expires_at"].is_string(),
+            )
+        })
+        .collect();
+    for expected in [
+        ("gone@customer.example", "hard_bounce", false),
+        ("down@customer.example", "hard_bounce", false),
+        ("x@nomail.example", "hard_bounce", false),
+        ("full@customer.example", "soft_bounce", true),
+    ] {
+        assert!(
+            entries.contains(&(expected.0.into(), expected.1.into(), expected.2)),
+            "{expected:?} in {entries:?}"
+        );
+    }
+    assert!(
+        !entries
+            .iter()
+            .any(|(a, _, _)| a == "strict@customer.example"),
+        "5.7.1 is about the message"
+    );
+    assert!(mx.take().is_empty());
+}
+
+/// The edge's SMTP listener in front of the routing, without the gRPC hop (lab).
+#[derive(Debug)]
+struct Edge(Arc<AppState>);
+
+impl opngw_proxy::mail::Inbound for Edge {
+    fn recipient(
+        &self,
+        request: opngw_proto::mail::RecipientRequest,
+    ) -> opngw_proxy::mail::BoxFuture<'_, Result<opngw_proto::mail::Verdict, String>> {
+        Box::pin(
+            async move { Ok(opngw_control::email::routing::recipient(&self.0, request).await) },
+        )
+    }
+
+    fn deliver(
+        &self,
+        message: opngw_proto::mail::InboundMessage,
+    ) -> opngw_proxy::mail::BoxFuture<'_, Result<opngw_proto::mail::DeliverResponse, String>> {
+        Box::pin(async move { Ok(opngw_control::email::routing::deliver(&self.0, message).await) })
+    }
+}
+
+/// Direct delivery in a lab (ADR-0123, `scripts/e2e-mta.sh`): an application's email binding
+/// sends through opngw's own MTA to the lab's MX (Postfix behind the lab's DNS), which accepts
+/// `ok@lab.test` and later bounces `nobody@lab.test`; the DSN comes back through the edge's SMTP
+/// listener (M26's inbound path) and suppresses the address. Runs only with
+/// `OPNGW_MTA_LAB_DNS` (the lab's name server) and `OPNGW_MTA_LAB_EDGE` (the edge's address on
+/// the lab network, port 25).
+#[tokio::test]
+async fn lab_direct_delivery_and_bounces_through_the_edge() {
+    use opngw_control::store::{
+        AppDeployment, Application, ApplicationStore, DeploymentStatus, HostingStore,
+    };
+    let (Ok(dns_server), Ok(edge)) = (
+        std::env::var("OPNGW_MTA_LAB_DNS"),
+        std::env::var("OPNGW_MTA_LAB_EDGE"),
+    ) else {
+        return;
+    };
+    let config: EmailConfig = toml::from_str(&format!(
+        "spf = \"ip4:192.0.2.25\"\n[delivery]\nnameservers = [\"{dns_server}\"]\n\
+         [routing]\nmx = [\"bounce.lab.test\"]\n"
+    ))
+    .unwrap();
+    config.check().unwrap();
+    let mta =
+        opngw_control::email::mta::Mta::from_config(config.delivery_settings(), "mta.opngw.lab")
+            .unwrap();
+    let transport: Arc<dyn RawTransport> = Arc::new(mta.clone());
+    let h = harness(Some((config, transport))).await;
+    let t = h.tenant;
+    verified_domain(&h).await;
+    let email = h.email.clone().unwrap();
+
+    // The edge on the lab network.
+    let smtp_config = opngw_core::config::SmtpConfig {
+        address: edge.clone(),
+        hostname: "bounce.lab.test".into(),
+        max_message_bytes: 25 * 1024 * 1024,
+        max_recipients: 50,
+        messages_per_minute_per_ip: 30,
+        max_connections: 8,
+        max_connections_per_ip: 8,
+        require_tls: false,
+    };
+    let key = rcgen::generate_simple_self_signed(vec!["bounce.lab.test".to_owned()]).unwrap();
+    let tls = rustls::ServerConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_no_client_auth()
+    .with_single_cert(
+        vec![key.cert.der().clone()],
+        rustls::pki_types::PrivateKeyDer::Pkcs8(key.signing_key.serialize_der().into()),
+    )
+    .unwrap();
+    let checker = opngw_proxy::mail::auth::Checker::offline("bounce.lab.test").unwrap();
+    let smtp = opngw_proxy::mail::SmtpServer::bind(
+        &smtp_config,
+        &tls,
+        Arc::new(Edge(h.state.clone())),
+        Arc::new(checker),
+    )
+    .await
+    .unwrap();
+    let (_stop, stopped) = tokio::sync::watch::channel(false);
+    tokio::spawn(smtp.serve(stopped));
+
+    // An application with an email binding and its environment's token.
+    let manifest = "version: 1\nname: shop\ncomponents:\n  api:\n    kind: api\n    image: api\n    port: 8080\nresources:\n  mail: { kind: email }\n";
+    let application = Uuid::now_v7();
+    let now = clock::now();
+    let audit = || AuditEntry::new(None, "test", "test");
+    h.store
+        .create_application(
+            &Application {
+                id: application,
+                tenant_id: t,
+                name: "shop".into(),
+                manifest: manifest.into(),
+                created_at: now,
+                updated_at: now,
+            },
+            audit(),
+        )
+        .await
+        .unwrap();
+    h.store
+        .create_app_deployment(
+            &AppDeployment {
+                id: Uuid::now_v7(),
+                tenant_id: t,
+                application_id: application,
+                environment: "production".into(),
+                manifest: manifest.into(),
+                images: std::collections::BTreeMap::default(),
+                releases: Vec::new(),
+                services: Vec::new(),
+                node_id: Uuid::now_v7(),
+                status: DeploymentStatus::Succeeded,
+                message: None,
+                created_by: None,
+                created_at: now,
+                updated_at: now,
+            },
+            &[],
+            audit(),
+        )
+        .await
+        .unwrap();
+    let vault = h.state.vault.clone().unwrap();
+    let sealed = opngw_control::hosting::seal_secret(
+        &vault,
+        application,
+        "production",
+        "opngw-email-token",
+        b"lab-token",
+    )
+    .unwrap();
+    h.store
+        .set_app_secret(
+            application,
+            "production",
+            "opngw-email-token",
+            &sealed,
+            audit(),
+        )
+        .await
+        .unwrap();
+    let request = Request::builder()
+        .method("POST")
+        .uri(format!(
+            "/v1/environments/{application}/production/email/mail/messages"
+        ))
+        .header("authorization", "Bearer lab-token")
+        .header("content-type", "application/json")
+        .body(Body::from(
+            json!({
+                "from": "noreply@example.com",
+                "to": ["ok@lab.test", "nobody@lab.test"],
+                "subject": "Lab delivery",
+                "text": "Sent by opngw's own MTA.",
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    let response = api::email_bindings::router(h.state.clone())
+        .oneshot(request)
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::ACCEPTED);
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    let sent: Value = serde_json::from_slice(&bytes).unwrap();
+    let id = sent["id"].as_str().unwrap().to_owned();
+    println!("LAB message {id}");
+
+    // The MX takes both (Postfix accepts unlisted recipients and bounces them later).
+    while email.deliver_due().await > 0 {}
+    let (_, view) = call(
+        &h,
+        "GET",
+        &format!("/api/v1/tenants/{t}/email/messages/{id}"),
+        &Auth::Session(&h.owner),
+        None,
+    )
+    .await;
+    assert_eq!(view["status"], "sent", "{view}");
+    let stats = mta.stats();
+    println!(
+        "LAB mta delivered={} tls={} plain={}",
+        stats.delivered, stats.tls_sessions, stats.plaintext_sessions
+    );
+    assert_eq!(stats.delivered, 2);
+    assert_eq!(stats.tls_sessions, 1, "Postfix offers STARTTLS");
+
+    // The DSN arrives at bounce-<id>@opngw-bounce.example.com through the edge.
+    let mut bounced = false;
+    for _ in 0..120 {
+        let events = events_of(&h, &id).await;
+        if events
+            .iter()
+            .any(|(k, r, _)| k == "bounced" && r == "nobody@lab.test")
+        {
+            println!("LAB events {events:?}");
+            assert!(
+                events
+                    .iter()
+                    .any(|(k, r, _)| k == "delivered" && r == "ok@lab.test")
+            );
+            bounced = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    }
+    assert!(bounced, "no bounce came back");
+    let (_, list) = call(
+        &h,
+        "GET",
+        &format!("/api/v1/tenants/{t}/email/suppressions"),
+        &Auth::Session(&h.owner),
+        None,
+    )
+    .await;
+    assert_eq!(
+        list["suppressions"][0]["address"], "nobody@lab.test",
+        "{list}"
+    );
+    assert_eq!(list["suppressions"][0]["reason"], "hard_bounce");
+    println!("LAB suppression {}", list["suppressions"][0]);
+    mta.close_idle().await;
 }

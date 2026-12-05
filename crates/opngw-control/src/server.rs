@@ -277,8 +277,8 @@ fn mailer(config: &ControlConfig) -> Result<Option<crate::mail::Mailer>, StartEr
     Ok(Some(crate::mail::Mailer::start(Arc::new(smtp))))
 }
 
-/// The email service (ADR-0108), if `[email]` is configured; the relay client is created now,
-/// connections only when messages go out.
+/// The email service (ADR-0108), if `[email]` is configured; the relay client or the own MTA
+/// (ADR-0123) is created now, connections only when messages go out.
 fn email(
     config: &ControlConfig,
     store: &Arc<SqliteStore>,
@@ -293,14 +293,37 @@ fn email(
         .clone()
         .or_else(|| config.public_origin.host_str().map(str::to_owned))
         .unwrap_or_else(|| "localhost".into());
-    let relay = crate::mail::Relay::new(&settings.relay, &hello).map_err(StartError::Mail)?;
-    let mut email = crate::email::Email::new(
-        settings.clone(),
-        store.clone(),
-        Arc::clone(vault),
-        Arc::new(crate::domains::SystemDns),
-        Arc::new(relay),
-    )
+    // The relay (ADR-0108) or opngw's own MTA (ADR-0123).
+    let mut email = match (settings.mode(), &settings.relay) {
+        (crate::email::mta::Mode::Relay, Some(relay)) => {
+            let relay = crate::mail::Relay::new(relay, &hello).map_err(StartError::Mail)?;
+            crate::email::Email::new(
+                settings.clone(),
+                store.clone(),
+                Arc::clone(vault),
+                Arc::new(crate::domains::SystemDns),
+                Arc::new(relay),
+            )
+        }
+        (crate::email::mta::Mode::Relay, None) => {
+            return Err(StartError::Mail(
+                "email.delivery.mode \"relay\" needs [email.relay]".into(),
+            ));
+        }
+        (crate::email::mta::Mode::Direct, _) => {
+            let mta = crate::email::mta::Mta::from_config(settings.delivery_settings(), &hello)
+                .map_err(StartError::Mail)?;
+            tracing::info!(helo = %hello, "email leaves through opngw's own MTA (direct delivery)");
+            crate::email::Email::new(
+                settings.clone(),
+                store.clone(),
+                Arc::clone(vault),
+                Arc::new(crate::domains::SystemDns),
+                Arc::new(mta.clone()),
+            )
+            .with_mta(mta)
+        }
+    }
     .with_origin(config.public_origin.as_str());
     // Inbound mail through the edges (ADR-0111).
     if let Some(routing) = &settings.routing {
