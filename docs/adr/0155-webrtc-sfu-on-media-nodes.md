@@ -1,0 +1,107 @@
+# ADR-0155: A WebRTC SFU on media nodes, compatible with Cloudflare Realtime SFU
+
+- **Status:** accepted
+- **Date:** 2026-12-05
+- **Context:** M27 item "WebRTC SFU on media nodes: sessions, tracks, simulcast, recording into
+  buckets"; ADR-0154 (TURN on edges, `realtime` binding, `realtime_usage`), ADR-0053 (runner
+  nodes, `opngw-agent`), ADR-0061 (storage nodes and buckets), ADR-0010 (sync API, setup keys);
+  Cloudflare Realtime SFU as the model: `developers.cloudflare.com/realtime/sfu`, its HTTPS API
+  (`rtc.live.cloudflare.com/v1/apps/{appId}/sessions/new`, `…/tracks/new`, `…/renegotiate`,
+  `…/tracks/close`, `…/datachannels/new`, `GET …/sessions/{id}`); str0m (sans-I/O WebRTC in Rust)
+
+## Context
+
+Group calls need a selective forwarding unit: every participant sends its tracks once and
+receives the tracks it asks for. Cloudflare's SFU has no rooms or participants; it has **apps**
+(id and secret), **sessions** (one PeerConnection each) and **tracks** (a local track is pushed by
+the session's client, a remote track pulls a track of another session by session id and track
+name). The application's backend makes every call with the app secret and passes SDP between its
+clients and the API; RealtimeKit (ADR-0156) is built on top. A compatible API lets existing
+applications move by changing the base URL and lets ADR-0156 reuse it.
+
+Where the SFU runs: runners host tenant code inside private networks and publish ports only on
+private addresses (ADR-0053); an SFU needs a public UDP port per node, steady CPU and no tenant
+code next to it. Edges are public but must stay stateless (ADR-0024). A separate role keeps
+media off both, scales on its own and can still share a host with a runner.
+
+## Decision
+
+### 1. Node role `media`, served by `opngw-agent media`
+
+- `NodeRole::Media` next to edge, gateway, runner, storage and database; nodes join with a setup
+  key of that role (`opngw-agent enroll`) and cannot call the data-plane or runner methods.
+- `opngw-agent media --public-address <ip> --udp <addr:port>` runs the SFU (str0m with its pure
+  Rust crypto, `rust-crypto` feature) on **one UDP socket** (default port 3480): ICE-lite host
+  candidate `public-address:port`, packets demultiplexed by ICE ufrag and then by the remote
+  address, as in str0m's `chat` example. Clients that cannot reach it use the edges' TURN
+  (ADR-0154), whose peer filter admits media nodes' addresses.
+- **Control stream:** a new service `opngw.media.v1.Media` on the sync listener with one method,
+  `Connect(stream MediaUp) returns (stream MediaDown)`. The node opens it and sends `Hello
+  {public_address, software_version}`; the control plane sends **calls** `{id, app, tenant, op,
+  session, body (JSON)}` and the node answers each with `{id, status, body}`. Every 10 s and on
+  session close the node sends **reports**: open sessions per app and `MediaUsage {app, tenant,
+  day, sessions, bytes_in, bytes_out, track_seconds}`. Answers time out after 10 s (504).
+
+### 2. Apps and the API
+
+- **Realtime apps:** `POST /tenants/{t}/realtime/apps {name}` → `201 {uid, name, secret, created,
+  modified}` (secret once, stored as SHA-256), `GET`, `PATCH`, `DELETE` (`config:write`, audited
+  `realtime.app.*`), like Cloudflare's `/accounts/{id}/calls/apps`. Stored in `realtime_apps`
+  (migration 0181).
+- **The SFU API** on the management API, `https://<api host>/realtime/v1/apps/{appId}/…` with
+  `Authorization: Bearer <app secret>`, bodies and answers as Cloudflare's:
+  - `POST sessions/new` (optional `{sessionDescription}`; `?thirdparty=true` accepted) → `201
+    {sessionId, sessionDescription?}`;
+  - `POST sessions/{id}/tracks/new` `{sessionDescription?, tracks: [{location: "local", mid,
+    trackName} | {location: "remote", sessionId, trackName, mid?, simulcast?}], autoDiscover?}` →
+    `{requiresImmediateRenegotiation, sessionDescription?, tracks: [{trackName, mid, sessionId,
+    errorCode?, errorDescription?}]}`;
+  - `PUT sessions/{id}/renegotiate {sessionDescription}` → `{sessionDescription?}`;
+  - `PUT sessions/{id}/tracks/close {tracks: [{mid}], sessionDescription?, force}` →
+    `{requiresImmediateRenegotiation, sessionDescription?, tracks}`;
+  - `PUT sessions/{id}/tracks/update {tracks: [{mid, simulcast}]}` (preferred layer);
+  - `POST sessions/{id}/datachannels/new {dataChannels: [{location, sessionId?, dataChannelName}]}`
+    → `{dataChannels: [{id, dataChannelName, location, sessionId}]}`;
+  - `GET sessions/{id}` → `{tracks: [{location, mid, trackName, status}], dataChannels}`.
+  Errors use Cloudflare's `{errorCode, errorDescription}`.
+- **Placement:** all sessions of an app live on one media node, chosen by rendezvous hashing of
+  the app uid over the connected media nodes (of the tenant's data region first, ADR-0042). A
+  session id encodes its node (`<node short id>.<random>`), so later calls go straight there; a
+  node that disconnects ends its sessions (`410 session_gone`). Pulling a track of another node
+  is out of scope (single node per app); cascading follows with demand.
+
+### 3. Forwarding, simulcast, data channels
+
+- A pushed track (`location: local`) is received by its session's `Rtc`; a pull creates a sender
+  in the pulling session's `Rtc` with the pushed track's codec, and every media packet is written
+  to all pullers (payload type rewritten per receiver, str0m's packetizer untouched: RTP mode).
+  Keyframe requests (PLI/FIR) from a puller go to the pusher, at most one per second per track.
+- **Simulcast:** pushed tracks with RIDs keep each layer; a pull's `simulcast: {preferredRid,
+  priorityOrdering: "none"|"asciibetical", ridNotAvailable: "none"|"asciibetical"}` picks the
+  layer, switching on the next keyframe; `tracks/update` changes it.
+- **Data channels:** `location: local` creates a channel the session's client writes; `remote`
+  subscribes to another session's channel and receives its messages (one-to-many), as Cloudflare.
+
+### 4. Recording into buckets
+
+- `POST /realtime/v1/apps/{appId}/sessions/{id}/recordings {tracks: [trackName…], bucket,
+  prefix?}` (opngw's; Cloudflare records only in RealtimeKit) starts recording pushed tracks;
+  `DELETE …/recordings/{rid}` stops. Audio is written as Ogg/Opus, video as IVF (VP8/VP9/AV1),
+  one object per track, `<prefix><session>/<trackName>-<start>.ogg|ivf`, uploaded in parts to the
+  tenant's bucket through the storage node's S3 API with a key the control plane issues for the
+  recording. Muxing into WebM/MP4 is a later job (Stream, ADR-0131).
+
+### 5. Metering, binding, console
+
+- Usage per app and day in `realtime_usage` (kind `sfu`, subject the app uid): sessions,
+  bytes in and out, track-seconds; `GET /tenants/{t}/realtime/usage` includes it.
+- The `realtime` binding gets `env.REALTIME.sfu` with the same calls for an environment-owned
+  app created at provisioning (`<app>/<env>`), so components never hold the app secret.
+- Console: `Realtime → Apps` (create with the secret shown once) and `Realtime → Sessions` (open
+  sessions per app with tracks, from the media nodes' reports, paged).
+
+## Consequences
+
+- Media nodes need a public UDP port; without one, clients reach them over the edges' TURN.
+- An app is bounded by one media node's capacity (some hundred participants) until cascading.
+- Signaling passes through the control plane; it carries SDP only, never media.
