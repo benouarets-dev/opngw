@@ -10,7 +10,7 @@ use tracing_subscriber::EnvFilter;
 
 /// opngw gateway: routes HTTPS traffic to target pools.
 #[derive(Debug, Parser)]
-#[command(version)]
+#[command(version = opngw_core::VERSION)]
 struct Args {
     /// Path of the TOML configuration file.
     #[arg(

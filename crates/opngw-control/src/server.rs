@@ -393,6 +393,10 @@ fn spawn_jobs(
         tokio::spawn(crate::hosting::run(Arc::clone(state), stop_rx.clone())),
         tokio::spawn(crate::apps::run(Arc::clone(state), stop_rx.clone())),
         tokio::spawn(crate::billing::run(Arc::clone(state), stop_rx.clone())),
+        tokio::spawn(crate::updates::run(
+            Arc::clone(&state.updates),
+            stop_rx.clone(),
+        )),
         tokio::spawn(api::login::run_purge(
             Arc::clone(&state.realms),
             stop_rx.clone(),

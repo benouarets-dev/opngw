@@ -1,6 +1,6 @@
-//! In-dashboard updates (ADR-0079): releases of the chosen channel, the release channel, and update
-//! requests the updater container carries out. Plain JSON on the platform surface, for the platform
-//! console and the app alike.
+//! In-dashboard updates (ADR-0079): releases of the chosen channel, the release channel, automatic
+//! updates (addendum 2026-12-05), and update requests the updater container carries out. Plain
+//! JSON on the platform surface, for the platform console and the app alike.
 
 use std::cmp::Ordering;
 
@@ -26,6 +26,11 @@ pub struct UpdateStatus {
     pub current: String,
     /// The release channel.
     pub channel: Channel,
+    /// Whether the installation updates itself to the newest release of its channel (with a
+    /// health gate and a rollback when it fails).
+    pub auto: bool,
+    /// How often automatic updates look for a release, in seconds.
+    pub auto_interval_secs: u64,
     /// The newest release of the channel.
     pub latest: Option<Release>,
     /// Whether `latest` is newer than `current`.
@@ -34,6 +39,11 @@ pub struct UpdateStatus {
     pub releases: Vec<Release>,
     /// The current or last update job.
     pub job: Option<Job>,
+    /// Finished update jobs, newest first (at most 20), with their outcome: `succeeded`,
+    /// `failed` or `rolled_back`.
+    pub history: Vec<Job>,
+    /// Versions that failed the health gate and were rolled back; automatic updates skip them.
+    pub bad: Vec<String>,
     /// When the releases were fetched from GitHub (cached for ten minutes).
     #[serde(with = "time::serde::rfc3339::option")]
     pub checked_at: Option<OffsetDateTime>,
@@ -45,8 +55,16 @@ pub struct UpdateStatus {
 #[derive(Debug, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ChannelRequest {
-    /// `final` or `beta`.
+    /// `final`, `beta` or `dev`.
     pub channel: Channel,
+}
+
+/// Request to turn automatic updates on or off.
+#[derive(Debug, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AutoRequest {
+    /// Whether the installation updates itself.
+    pub enabled: bool,
 }
 
 /// Request to update the installation.
@@ -67,6 +85,21 @@ pub async fn status(
 ) -> ApiResult<Json<UpdateStatus>> {
     authed.require(Permission::PlatformManage, Scope::Platform)?;
     Ok(Json(current_status(&state).await?))
+}
+
+/// Readiness of the control plane (`GET /readyz`, no credential): `200` when its database
+/// answers, else `503`. The updater's health gate asks it after every update.
+pub async fn ready(State(state): State<AppStateRef>) -> (StatusCode, Json<serde_json::Value>) {
+    match state.updates.store().update_channel().await {
+        Ok(_) => (StatusCode::OK, Json(serde_json::json!({ "ready": true }))),
+        Err(error) => {
+            tracing::warn!(%error, "not ready: the database does not answer");
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(serde_json::json!({ "ready": false })),
+            )
+        }
+    }
 }
 
 /// Checks GitHub for releases now instead of using the list cached for ten minutes (at most once
@@ -90,8 +123,12 @@ async fn current_status(state: &AppStateRef) -> ApiResult<UpdateStatus> {
         Ok(all) => (all, None),
         Err(error) => (Vec::new(), Some(error)),
     };
+    let bad = updates.bad();
     let mut releases = channel_releases(&all, channel);
     releases.truncate(LISTED);
+    for release in &mut releases {
+        release.bad = bad.contains(&release.version);
+    }
     let latest = releases.first().cloned();
     let current = updates.current_version();
     let update_available = latest
@@ -102,10 +139,14 @@ async fn current_status(state: &AppStateRef) -> ApiResult<UpdateStatus> {
         available: updates.available(),
         current: updates.current().to_owned(),
         channel,
+        auto: updates.auto().await?,
+        auto_interval_secs: updates.auto_interval().as_secs(),
         latest,
         update_available,
         releases,
         job: updates.job(),
+        history: updates.history(),
+        bad,
         checked_at,
         error,
     })
@@ -133,6 +174,42 @@ pub async fn set_channel(
         .updates
         .store()
         .set_update_channel(input.channel.as_str(), entry)
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Turns automatic updates on or off. With them on, the installation installs the newest release
+/// of its channel on its own (`requested_by: auto`); the updater checks its health afterwards and
+/// returns to the previous version, database included, when a check fails.
+#[utoipa::path(put, path = "/api/v1/platform/updates/auto", tag = "platform",
+    request_body = AutoRequest,
+    responses((status = 204), (status = 403, body = super::ErrorBody),
+        (status = 503, description = "`updates_unavailable`", body = super::ErrorBody)))]
+pub async fn set_auto(
+    State(state): State<AppStateRef>,
+    authed: Authed,
+    Json(input): Json<AutoRequest>,
+) -> ApiResult<StatusCode> {
+    authed.require(Permission::PlatformManage, Scope::Platform)?;
+    if !state.updates.available() {
+        return Err(ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "updates_unavailable",
+            "this installation has no updater (no [updates] section in control.toml)",
+        ));
+    }
+    let before = state.updates.auto().await?;
+    let entry = AuditEntry::new(
+        Some(authed.actor.user.id),
+        "platform.update.auto",
+        "updates",
+    )
+    .before(serde_json::json!({ "enabled": before }))
+    .after(serde_json::json!({ "enabled": input.enabled }));
+    state
+        .updates
+        .store()
+        .set_update_auto(input.enabled, entry)
         .await?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -214,7 +291,7 @@ pub async fn request(
         }
     }
     let job = updates
-        .write_request(&release.version, channel, &authed.actor.user.email)
+        .write_request(&release.version, channel, &authed.actor.user.email, false)
         .map_err(|e| ApiError::internal(&e))?;
     let entry = AuditEntry::new(
         Some(authed.actor.user.id),

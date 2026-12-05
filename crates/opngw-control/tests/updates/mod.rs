@@ -66,6 +66,9 @@ async fn updates_harness(status: StatusCode) -> (Harness, std::path::PathBuf, Ar
         UpdatesConfig {
             dir: dir.clone(),
             releases_url: Url::parse(&url).unwrap(),
+            channel: None,
+            auto: false,
+            auto_interval_secs: 900,
         },
         "0.1.10",
     )
@@ -324,6 +327,104 @@ async fn the_beta_channel_offers_prereleases() {
     .await;
     assert_eq!(status, StatusCode::ACCEPTED, "{job}");
     assert_eq!(job["channel"], "beta");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn automatic_updates_history_and_bad_releases() {
+    let (h, dir, _) = updates_harness(StatusCode::OK).await;
+    let admin = Some(h.admin.as_str());
+    // Readiness for the updater's health gate, without a credential, on both surfaces.
+    for app in [&h.app, &h.tenant_app] {
+        let (status, body) = call(app, "GET", "/readyz", None, None).await;
+        assert_eq!(
+            (status, body["ready"].as_bool()),
+            (StatusCode::OK, Some(true))
+        );
+    }
+    let (_, body) = call(&h.app, "GET", "/api/v1/platform/updates", admin, None).await;
+    assert_eq!(body["auto"], false);
+    assert_eq!(body["auto_interval_secs"], 900);
+    assert_eq!(body["history"], json!([]));
+    assert_eq!(body["bad"], json!([]));
+
+    let (status, _) = call(
+        &h.app,
+        "PUT",
+        "/api/v1/platform/updates/auto",
+        admin,
+        Some(json!({ "enabled": true })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert_eq!(actions(&h, "platform.update.auto").await, 1);
+    let (status, _) = call(
+        &h.app,
+        "PUT",
+        "/api/v1/platform/updates/channel",
+        admin,
+        Some(json!({ "channel": "dev" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+
+    // What the updater reports: a rolled-back release and the finished jobs.
+    std::fs::write(dir.join("bad.json"), r#"["0.1.11"]"#).unwrap();
+    std::fs::write(
+        dir.join("history.json"),
+        json!([{
+            "id": "j2", "version": "0.1.11", "channel": "dev", "state": "rolled_back",
+            "requested_by": "auto", "requested_at": "2026-12-05T10:00:00Z",
+            "started_at": "2026-12-05T10:00:05Z", "finished_at": "2026-12-05T10:06:00Z",
+            "message": "the health gate failed (route): console answered 502; 0.1.10 runs again",
+            "auto": true, "previous": "0.1.10", "gate": "route",
+        }, {
+            "id": "j1", "version": "0.1.10", "channel": "final", "state": "succeeded",
+            "requested_by": "ops@example.com", "auto": false, "previous": "0.1.9",
+        }])
+        .to_string(),
+    )
+    .unwrap();
+    let (_, body) = call(&h.app, "GET", "/api/v1/platform/updates", admin, None).await;
+    assert_eq!(body["auto"], true);
+    assert_eq!(body["channel"], "dev");
+    assert_eq!(body["bad"], json!(["0.1.11"]));
+    let history = body["history"].as_array().unwrap();
+    assert_eq!(history.len(), 2);
+    assert_eq!(history[0]["state"], "rolled_back");
+    assert_eq!(history[0]["gate"], "route");
+    assert_eq!(history[0]["previous"], "0.1.10");
+    assert_eq!(history[0]["auto"], true);
+    assert_eq!(history[1]["state"], "succeeded");
+    let release = body["releases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["version"] == "0.1.11")
+        .unwrap();
+    assert_eq!(release["bad"], true);
+
+    // Turned off again; members cannot switch it.
+    let (_, member) = member(&h, "dev@example.com").await;
+    let (status, _) = call(
+        &h.app,
+        "PUT",
+        "/api/v1/platform/updates/auto",
+        Some(&member),
+        Some(json!({ "enabled": false })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    call(
+        &h.app,
+        "PUT",
+        "/api/v1/platform/updates/auto",
+        admin,
+        Some(json!({ "enabled": false })),
+    )
+    .await;
+    let (_, body) = call(&h.app, "GET", "/api/v1/platform/updates", admin, None).await;
+    assert_eq!(body["auto"], false);
     std::fs::remove_dir_all(dir).unwrap();
 }
 

@@ -10,7 +10,7 @@ use tracing_subscriber::EnvFilter;
 
 /// opngw edge: distributes HTTPS traffic over the gateways of the cluster.
 #[derive(Debug, Parser)]
-#[command(version)]
+#[command(version = opngw_core::VERSION)]
 struct Args {
     /// Path of the TOML configuration file.
     #[arg(

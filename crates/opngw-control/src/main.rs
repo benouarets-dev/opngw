@@ -10,7 +10,7 @@ use tracing_subscriber::EnvFilter;
 
 /// opngw control plane: management API for console, CLI and automation.
 #[derive(Debug, Parser)]
-#[command(version)]
+#[command(version = opngw_core::VERSION)]
 struct Args {
     /// Path of the TOML configuration file.
     #[arg(

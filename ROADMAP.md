@@ -247,6 +247,9 @@ once those are available.
 - [x] In-dashboard updates with release channels `final` and `beta` (ADR-0079): prereleases
       `vX.Y.Z-beta.N`, `install.sh --version/--channel`, updater container, platform API
       `/platform/updates` and the platform console's Updates page
+- [x] Automatic updates (opt-in) with a health gate and rollback incl. the control database, bad
+      releases, update history, channel `dev`, lab publishing of `main` without GitHub
+      (`scripts/publish-lab.sh`; ADR-0079 addendum 2026-12-05)
 - [ ] **Outcome:** release 1.0 (target: 1.0, not 0.2.0)
 
 ## M11 – Advanced WAF & API protection

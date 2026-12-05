@@ -130,3 +130,80 @@
 - Installations from before this ADR get the updater with their next `./install.sh --update`.
 - Downgrades are not offered: migrations only go forward.
 - The `updater` package on ghcr.io must be made public once, like the others (ADR-0075).
+
+## Addendum 2026-12-05: automatic updates, health gate, rollback, channel `dev`
+
+- **Context:** the lab installation (TST) should run every green `main` build, through the same
+  update path production uses, without GitHub; and an update that breaks an installation should
+  undo itself instead of waiting for an operator. "Manual only" (above) is lifted as an opt-in.
+
+### Channel `dev`
+
+- A third channel. `dev` offers every release, including **dev builds** `vX.Y.Z-dev.N` (lab
+  builds of `main`, `N` a UTC timestamp `YYYYMMDDHHMM`); `beta` keeps offering final releases and
+  prereleases but **not** dev builds, so a dev build that reaches a feed never goes to beta
+  installations. A dev build ranks like any prerelease: above `X.Y.Z-beta.N` (`dev` > `beta`),
+  below `X.Y.Z`. Reusing `beta` was rejected for that reason: it would mix untested `main` builds
+  into the channel operators use to try release candidates.
+- `install.sh --channel dev`, `PUT /platform/updates/channel {"channel": "dev"}`, migration 0124
+  (the channel's CHECK constraint). Releases of every channel can come from a private feed in the
+  GitHub releases format (`--releases-api`, `[updates] releases_url`) and a Git mirror
+  (`--repo-url`), see the self-hosting guide "Updates".
+
+### Automatic updates (opt-in per installation)
+
+- Off by default. `[updates] auto = true` (install.sh `--auto-updates on`, kept in `.env` as
+  `AUTO_UPDATES`) is the default until a platform administrator switches it in the platform
+  console: `PUT /api/v1/platform/updates/auto {"enabled": true|false}` → `204`, audit
+  `platform.update.auto`, stored in `platform_updates.auto_update` (migration 0124). Likewise
+  `[updates] channel` (install.sh writes `RELEASE_CHANNEL`) is the channel until one is chosen.
+- The control plane looks every `[updates] auto_interval_secs` (default 900, at least 30;
+  install.sh `--auto-update-interval`) at the release list, fetched fresh, and requests the
+  **newest release of the channel that is newer than the running version and not marked bad**
+  — like a manual request, with `requested_by: "auto"`, `auto: true` in `request.json` and the
+  audit record `platform.update.request` (no actor). Nothing is requested while a job is pending
+  or running. Never a downgrade.
+- `GET /api/v1/platform/updates` adds `auto`, `auto_interval_secs`, `history` (finished jobs,
+  newest first, at most 20), `bad` (versions rolled back here) and `bad` per release. Jobs carry
+  `auto`, `previous` (the version that ran before) and `gate` (the failed check).
+- The outcome of every finished job (manual or automatic) goes to the audit log once:
+  `platform.update.result` (before: previous version; after: version, state, gate, message,
+  auto, requested_by), deduplicated by job id (`platform_update_results`).
+
+### Health gate and rollback (every update, manual or automatic)
+
+- **Before** the installer runs, the updater copies the control database (SQLite online backup
+  with `sqlite3 .backup`, run as the control plane's user in a throwaway container with the
+  control container's volumes, into the shared directory's `snapshot/`). Without SQLite or a
+  control container no copy is taken and a rollback keeps the database.
+- **After** the installer, the gate waits up to `OPNGW_UPDATER_GATE_TIMEOUT` (300 s) for all of:
+  the control plane runs the version (image tag), the control plane answers `GET /readyz`
+  (new, no credential: `200 {"ready": true}` when its database answers, else `503`), the
+  gateway's admin `/readyz`, and **through the gateway** (TLS, the installation's host names
+  resolved to the local listener) `https://<console>/login` and `https://<platform>/login`
+  answer 2xx/3xx and `https://<registry>/v2/` answers 401.
+- **When the installer fails or times out, or the gate fails:** the version is added to
+  `bad.json`; the control plane is stopped, the database copy put back (WAL files removed), the
+  previous version installed again with `install.sh --update --version v<previous>` (no
+  downgrade guard in the installer) and gated the same way. Outcome `rolled_back` (message names
+  the failed check and that the previous version runs again with the database as before), or
+  `failed` if the rollback failed too. `status.json` gains `previous` and `gate`; finished jobs
+  are kept in `history.json` (newest first, 20).
+- A bad version is never requested automatically again; a newer release is. An administrator
+  may still request it by hand.
+- The updater that supervises an update is the one of the running (known good) version: a
+  release cannot switch off its own gate. Its new image takes over after the job, as before.
+- Host-level steps (firewall, AppArmor) stay as before: the updater does not touch them, so they
+  need no rollback.
+
+### Consequences
+
+- The lab follows `main`: `scripts/publish-lab.sh` (workstation) pushes the five repositories'
+  branches to the dev host, which builds `X.Y.Z-dev.<timestamp>` (binaries report it through
+  `OPNGW_BUILD_VERSION`, read by `opngw_core::VERSION`), pushes the images to the lab registry,
+  tags the lab Git mirror and adds the release to the lab feed; installations on channel `dev`
+  with automatic updates install it within `auto_interval_secs`. `--break <component>` publishes
+  a deliberately broken build to exercise the gate and the rollback.
+- Production uses the same code path with GitHub's releases API, ghcr.io and the `final` channel.
+- Rolled-back migrations: the database copy is the rollback; data written between the copy and
+  the rollback (minutes) is lost. That is the trade-off for an installation that keeps working.

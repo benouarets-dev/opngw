@@ -97,9 +97,24 @@ pub struct UpdatesConfig {
     /// Directory shared with the updater: the control plane writes `request.json` there, the
     /// updater `status.json` and `log.txt`.
     pub dir: PathBuf,
-    /// The GitHub releases API of opngw (a list of releases, newest first).
+    /// The GitHub releases API of opngw (a list of releases, newest first), or a private feed in
+    /// the same format.
     #[serde(default = "default_releases_url")]
     pub releases_url: Url,
+    /// Release channel until one is chosen in the platform console (`final`, `beta`, `dev`).
+    #[serde(default)]
+    pub channel: Option<crate::updates::Channel>,
+    /// Whether the installation updates itself to the newest release of its channel until this is
+    /// switched in the platform console (ADR-0079 addendum; default off).
+    #[serde(default)]
+    pub auto: bool,
+    /// How often automatic updates look for a new release, in seconds (at least 30).
+    #[serde(default = "default_auto_interval")]
+    pub auto_interval_secs: u64,
+}
+
+const fn default_auto_interval() -> u64 {
+    900
 }
 
 fn default_releases_url() -> Url {
@@ -1070,11 +1085,25 @@ mod tests {
             updates.releases_url.as_str(),
             "https://api.github.com/repos/benouarets-dev/opngw/releases"
         );
+        assert_eq!(updates.channel, None);
+        assert!(!updates.auto);
+        assert_eq!(updates.auto_interval_secs, 900);
         assert!(ControlConfig::from_toml(base).unwrap().updates.is_none());
+        // As install.sh writes it for automatic updates (ADR-0079 addendum).
+        let auto = ControlConfig::from_toml(&format!(
+            "{base}[updates]\ndir = \"/u\"\nchannel = \"dev\"\nauto = true\nauto_interval_secs = 120\n"
+        ))
+        .unwrap()
+        .updates
+        .unwrap();
+        assert_eq!(auto.channel, Some(crate::updates::Channel::Dev));
+        assert!(auto.auto);
+        assert_eq!(auto.auto_interval_secs, 120);
         for bad in [
             "dir = \"updates\"",
             "dir = \"/u\"\nreleases_url = \"ftp://example.com/releases\"",
-            "dir = \"/u\"\nchannel = \"beta\"",
+            "dir = \"/u\"\nchannel = \"nightly\"",
+            "dir = \"/u\"\nautomatic = true",
         ] {
             assert!(
                 ControlConfig::from_toml(&format!("{base}[updates]\n{bad}\n")).is_err(),

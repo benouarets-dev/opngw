@@ -14,7 +14,7 @@
 #     --domain example.com \
 #     --acme-email ops@example.com \
 #     --no-platform-letsencrypt                   # opt out of Let's Encrypt for platform console
-#   ./install.sh --update                         # newest release of the channel (final or beta)
+#   ./install.sh --update                         # newest release of the channel (final, beta, dev)
 #   ./install.sh --update --version v0.1.11       # exactly this release
 #
 # Without GitHub (a mirror of the repository and a release feed of your own, e.g. a lab):
@@ -79,14 +79,15 @@ semver_max() {
 }
 
 # Tags of the published releases of a channel (GitHub releases API on standard input): `final`
-# final releases only, `beta` prereleases as well; drafts never.
+# final releases only, `beta` prereleases as well except dev builds (vX.Y.Z-dev.N), `dev` every
+# release; drafts never.
 channel_tags() { # channel
   # shellcheck disable=SC2020 # three characters, each to a newline
   tr ',{}' '\n\n\n' | awk -v channel="$1" '
     /^ *"tag_name": *"/ { tag = $0; sub(/^ *"tag_name": *"/, "", tag); sub(/".*/, "", tag); draft = 0 }
     /^ *"draft": *true/ { draft = 1 }
     /^ *"prerelease": *(true|false)/ {
-      if (tag != "" && !draft && (channel == "beta" || $0 ~ /false/)) print tag
+      if (tag != "" && !draft && (channel == "dev" || (channel == "beta" && tag !~ /-dev\./) || $0 ~ /false/)) print tag
       tag = ""
     }'
 }
@@ -180,7 +181,8 @@ SETTINGS=(BASE_DOMAIN CONSOLE_DOMAIN PLATFORM_DOMAIN STORAGE_DOMAIN DATABASE_DOM
   EDGE_LISTENER_BIND BUILD_IMAGES OPNGW_SUBNET OPNGW_BRIDGE_ADDRESS
   OPNGW_TENANT_SUBNETS OPNGW_ALLOW_REGISTRIES ACME_STAGING RELEASE_CHANNEL OPNGW_REGISTRY
   BUILDKIT_MODE OPNGW_RELEASES_API OPNGW_REPO_URL
-  ACME_DIRECTORY_URL INTERNAL_ACME INTERNAL_ACME_DOMAINS INTERNAL_ACME_RESOLVER INTERNAL_ACME_BIND)
+  ACME_DIRECTORY_URL INTERNAL_ACME INTERNAL_ACME_DOMAINS INTERNAL_ACME_RESOLVER INTERNAL_ACME_BIND
+  AUTO_UPDATES AUTO_UPDATE_INTERVAL)
 if [[ -f "$ENV_FILE" ]]; then
   while IFS='=' read -r key value; do
     for setting in "${SETTINGS[@]}"; do
@@ -252,8 +254,13 @@ INTERNAL_ACME="${INTERNAL_ACME:-false}"
 INTERNAL_ACME_DOMAINS="${INTERNAL_ACME_DOMAINS:-}"
 INTERNAL_ACME_RESOLVER="${INTERNAL_ACME_RESOLVER:-}"
 INTERNAL_ACME_BIND="${INTERNAL_ACME_BIND:-127.0.0.1:8446}"
-# Release channel of updates: final releases only, or prereleases (betas) as well (ADR-0079).
+# Release channel of updates: final releases only, prereleases (betas) as well, or also dev builds
+# (ADR-0079 and its addendum).
 RELEASE_CHANNEL="${CHANNEL_FLAG:-${RELEASE_CHANNEL:-final}}"
+# Automatic updates with a health gate and rollback (ADR-0079 addendum): the default until the
+# platform console switches them; how often (seconds) the control plane looks for a release.
+AUTO_UPDATES="${AUTO_UPDATES:-off}"
+AUTO_UPDATE_INTERVAL="${AUTO_UPDATE_INTERVAL:-900}"
 # Set by the updater container: it recreates every service except itself (ADR-0079).
 OPNGW_UPDATER="${OPNGW_UPDATER:-}"
 
@@ -319,8 +326,14 @@ Options:
                                   GitHub's), for mirrors and installations without GitHub; kept
   --repo-url <url>                Git repository releases are fetched from (default: GitHub's
                                   benouarets-dev/opngw); kept
-  --channel <final|beta>          Release channel of updates (kept for later runs; default:
-                                  final); beta also offers prereleases (vX.Y.Z-beta.N)
+  --channel <final|beta|dev>      Release channel of updates (kept for later runs; default:
+                                  final); beta also offers prereleases (vX.Y.Z-beta.N), dev
+                                  also dev builds (vX.Y.Z-dev.N, e.g. of a lab feed)
+  --auto-updates <on|off>         Install new releases of the channel automatically, with a
+                                  health gate and a rollback (kept; default: off; the platform
+                                  console can switch it)
+  --auto-update-interval <secs>   How often automatic updates look for a release (kept;
+                                  default: 900)
   -h, --help                      Show this help
 EOF
 }
@@ -365,13 +378,23 @@ while [[ $# -gt 0 ]]; do
     --channel) RELEASE_CHANNEL="$2"; shift 2 ;;
     --releases-api) OPNGW_RELEASES_API="$2"; shift 2 ;;
     --repo-url) OPNGW_REPO_URL="$2"; shift 2 ;;
+    --auto-updates) AUTO_UPDATES="$2"; shift 2 ;;
+    --auto-update-interval) AUTO_UPDATE_INTERVAL="$2"; shift 2 ;;
     -h|--help) usage; exit 0 ;;
     *) echo "Unknown option: $1" >&2; usage >&2; exit 1 ;;
   esac
 done
 
-if [[ "$RELEASE_CHANNEL" != "final" && "$RELEASE_CHANNEL" != "beta" ]]; then
-  echo "Error: --channel must be final or beta." >&2
+if [[ "$RELEASE_CHANNEL" != "final" && "$RELEASE_CHANNEL" != "beta" && "$RELEASE_CHANNEL" != "dev" ]]; then
+  echo "Error: --channel must be final, beta or dev." >&2
+  exit 1
+fi
+if [[ "$AUTO_UPDATES" != "on" && "$AUTO_UPDATES" != "off" ]]; then
+  echo "Error: --auto-updates must be on or off." >&2
+  exit 1
+fi
+if [[ ! "$AUTO_UPDATE_INTERVAL" =~ ^[0-9]+$ || "$AUTO_UPDATE_INTERVAL" -lt 30 ]]; then
+  echo "Error: --auto-update-interval must be a number of seconds, at least 30." >&2
   exit 1
 fi
 if [[ "$BUILDKIT_MODE" != "rootless" && "$BUILDKIT_MODE" != "privileged" ]]; then
@@ -679,6 +702,8 @@ OPNGW_RELEASE=${OPNGW_TAG}
 OPNGW_RELEASE_COMMIT=${HEAD_COMMIT}
 BUILD_IMAGES=${BUILD_IMAGES}
 RELEASE_CHANNEL=${RELEASE_CHANNEL}
+AUTO_UPDATES=${AUTO_UPDATES}
+AUTO_UPDATE_INTERVAL=${AUTO_UPDATE_INTERVAL}
 OPNGW_RELEASES_API=${OPNGW_RELEASES_API}
 OPNGW_REPO_URL=${OPNGW_REPO_URL}
 BUILDKIT_MODE=${BUILDKIT_MODE}
@@ -823,6 +848,10 @@ upstream_password_env = "OPNGW_REGISTRY_PASSWORD"
 [updates]
 dir = "/var/lib/opngw/updates"
 ${UPDATES_RELEASES_LINE}
+# Defaults until chosen in the platform console (ADR-0079 addendum).
+channel = "${RELEASE_CHANNEL}"
+auto = $([[ "$AUTO_UPDATES" == on ]] && echo true || echo false)
+auto_interval_secs = ${AUTO_UPDATE_INTERVAL}
 ${PLATFORM_ROUTES}
 # Local single-host gateway joins automatically.
 [[setup_key]]

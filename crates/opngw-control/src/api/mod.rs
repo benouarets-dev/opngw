@@ -653,7 +653,7 @@ async fn require_api_version(request: Request, next: Next) -> Response {
         cli_login::device, cli_login::approve, cli_login::deny,
         apps::authorize, apps::token, apps::list, apps::revoke, apps::sign_out, apps::set_push,
         apps::clear_push, updates::status, updates::set_channel, updates::request,
-        updates::check,
+        updates::check, updates::set_auto,
     ),
     components(schemas(ErrorBody)),
     tags((name = "account", description = "Setup, sign-in and own account"),
@@ -703,6 +703,7 @@ fn platform_routes() -> Router<AppStateRef> {
             get(updates::status).post(updates::request),
         )
         .route("/platform/updates/channel", put(updates::set_channel))
+        .route("/platform/updates/auto", put(updates::set_auto))
         .route("/platform/updates/check", post(updates::check))
         .route(
             "/platform/infrastructure/providers",
@@ -1322,6 +1323,8 @@ pub fn router(state: AppStateRef) -> Router {
     // The app redeems its sign-in code without a credential and without an `Origin`, on the surface
     // whose console approved it (ADR-0078).
     router = router.merge(Router::new().nest("/api/v1", apps::public_routes()));
+    // Readiness for the updater's health gate (ADR-0079 addendum): no credential.
+    router = router.route("/readyz", get(updates::ready));
     router
         .layer(DefaultBodyLimit::max(64 * 1024))
         .with_state(state)

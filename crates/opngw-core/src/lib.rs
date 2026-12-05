@@ -15,8 +15,13 @@ pub mod snapshot;
 pub mod transform;
 pub mod workload;
 
-/// Version of the opngw components (from the workspace).
-pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+/// Version of the opngw components: `OPNGW_BUILD_VERSION` at build time when set (a release built
+/// for a version that is not in `Cargo.toml`, such as a lab build `0.2.0-dev.202612051200`), else
+/// the workspace version.
+pub const VERSION: &str = match option_env!("OPNGW_BUILD_VERSION") {
+    Some(version) if !version.is_empty() => version,
+    _ => env!("CARGO_PKG_VERSION"),
+};
 
 /// Role of a network node in the cluster (PLAN §6.4).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
