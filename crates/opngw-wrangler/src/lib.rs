@@ -188,14 +188,10 @@ const ROADMAP: &str = "https://github.com/benouarets-dev/opngw/blob/main/ROADMAP
 
 /// Bindings without an opngw equivalent yet: what is planned (the ROADMAP item, all v0.2.0) and
 /// what to use until then.
-const UNSUPPORTED: [(&str, &str); 10] = [
+const UNSUPPORTED: [(&str, &str); 9] = [
     (
         "ai",
         "Workers AI comes as an ai binding with an AI gateway to the tenant's own provider keys (Mistral, OpenAI, Anthropic, …; no own GPU inference): ROADMAP M30, v0.2.0 (#m30--more-platform-products). Until then call the provider's HTTP API with a secret",
-    ),
-    (
-        "browser",
-        "Browser Rendering comes with Browser Run: ROADMAP M28, v0.2.0 (#m28--browser-run)",
     ),
     (
         "dispatch_namespaces",
@@ -229,9 +225,10 @@ const UNSUPPORTED: [(&str, &str); 10] = [
 ];
 
 /// Every other top-level key Wrangler knows (handled below).
-const HANDLED: [&str; 32] = [
+const HANDLED: [&str; 33] = [
     "images",
     "vectorize",
+    "browser",
     "version_metadata",
     "ratelimits",
     "secrets_store_secrets",
@@ -530,6 +527,19 @@ fn bindings(
             name,
             format!("{at}vectorize[{i}]"),
             serde_json::json!({ "kind": "vectorize", "metric": "cosine" }),
+            resource_name,
+            out,
+        );
+    }
+    // Browser Run (opngw ADR-0130): `browser = { binding }` is one headless Chromium binding;
+    // `remote` (Wrangler's local development) does not apply.
+    if let Some(b) = level.get("browser").and_then(Value::as_object) {
+        let name = text(b, "binding");
+        let resource_name = name.clone().unwrap_or_default();
+        add(
+            name,
+            format!("{at}browser"),
+            serde_json::json!({ "kind": "browser" }),
             resource_name,
             out,
         );

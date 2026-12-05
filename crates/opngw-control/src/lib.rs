@@ -9,6 +9,7 @@ pub mod auth;
 pub mod billing;
 pub mod bootstrap;
 pub mod branches;
+pub mod browser;
 pub mod bucket_objects;
 pub mod build_output;
 pub mod ca;

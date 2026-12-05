@@ -57,7 +57,11 @@ What the libraries need from the binding (`@cloudflare/puppeteer` 1.x, `Puppetee
 
 ### 2. The pool: a container per session, scale to zero
 
-- The **runner's agent** owns the browsers. A session is one container from the browser image
+- The **runner's agent** (`opngw-agent run`, which holds the Docker socket) owns the browsers;
+  the bindings proxy (`opngw-agent bindings`, in its container without Docker) forwards every
+  `/v1/browser/…` request, WebSocket upgrades included, over a Unix socket in the directory it
+  shares with the runner (`browser.sock`), adding the environment, the tenant and its limits
+  from the binding. The runner reaches the browsers on their bridge from the host. A session is one container from the browser image
   (default `chromedp/headless-shell` at a pinned version, `--browser-image` /
   `OPNGW_BROWSER_IMAGE` to override, pulled on first use), started with
   `--remote-debugging-address=0.0.0.0 --remote-debugging-port=9222 --no-sandbox` (the
@@ -68,7 +72,7 @@ What the libraries need from the binding (`@cloudflare/puppeteer` 1.x, `Puppetee
   labels `com.opngw.managed=true` and `com.opngw.browser=<tenant>/<session>`.
 - **Network:** `opngw-browsers`, an isolated bridge (no traffic between its containers, ICC off):
   a browser reaches the internet like a container of the host, never the environments' private
-  networks, other browsers or the bindings proxy. Filtering private addresses (cloud metadata
+  networks, other browsers or the bindings proxy; only the runner talks to its port 9222. Filtering private addresses (cloud metadata
   services, the runner's LAN) is not done in this step; operators with such networks block them
   for the bridge (documented), an egress proxy in the agent is a follow-up.
 - **Session end** (Cloudflare's close reasons): the client closes the browser (`Browser.close`,
@@ -113,14 +117,15 @@ behind the binding:
   `history`, `limits`, `close`, the CDP WebSocket URL of a session (for `puppeteer.connect({
   browserWSEndpoint })`, `playwright.chromium.connectOverCDP`, chromedp, pyppeteer) and the
   quick actions as typed calls returning bytes or JSON; its dev runtimes answer with
-  `unsupported_in_dev` unless `OPNGW_DEV_BROWSER_URL` names a local Chromium's CDP endpoint.
+  `unsupported_in_dev` (501): a local Chromium is the developer's own business.
 
 ### 4. Limits per tenant
 
 - Stored per tenant (`tenant_browser_limits`, migration 0140), read by members with the
-  configuration permission, set by tenant admins within the installation's ceilings
-  (`[browser]` in the control plane's configuration): `GET/PUT
-  /api/v1/tenants/{t}/browser/limits`, audited `tenant.browser_limits.update`.
+  configuration permission, set by the installation's operators (platform admins: the browsers
+  run on their runners, so a tenant cannot raise its own share), within ceilings that are
+  Cloudflare's paid plan: `GET/PUT /api/v1/tenants/{t}/browser/limits`, audited
+  `tenant.browser_limits.update`.
 - **Defaults** (a self-hosted runner is no data centre, so below Cloudflare's paid plan):
   `max_concurrent_sessions` 10 (ceiling 200, Cloudflare's), `new_sessions_per_minute` 60
   (ceiling 180, Cloudflare's 3 per second), `max_keep_alive_ms` 600 000 (ceiling 1 200 000),
@@ -163,8 +168,8 @@ removes it after the answer.
 
 ### 6. Console and documentation
 
-The console shows the tenant's browser limits (Settings → Browser Run, editable by admins) and
-lists `kind: browser` resources like other bindings. Docs: a guide "Browser Run", the binding in
+The console shows the tenant's browser limits (Browser Run, read-only: operators set them
+through the API) and lists `kind: browser` resources like other bindings. Docs: a guide "Browser Run", the binding in
 the SDK reference and the Wrangler table.
 
 ## Consequences

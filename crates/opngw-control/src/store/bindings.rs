@@ -14,7 +14,8 @@ pub struct EnvironmentBinding {
     /// Resource name; the name the binding has in the environment's network.
     pub name: String,
     /// `bucket`, `sqlite`, `postgres`, `service` (ADR-0087), `kv`, `queue`, `workflow` or
-    /// `durable_object` (ADR-0121).
+    /// `durable_object` (ADR-0121), `browser` (ADR-0130; for the runners its target is the
+    /// tenant's limits as JSON).
     pub kind: String,
     /// Bucket id, SQLite database id, standalone PostgreSQL instance id, for a service
     /// `<application id>/<environment>/<component>`, for a Durable Object namespace
@@ -150,8 +151,17 @@ impl BindingStore for SqliteStore {
         .fetch_all(&self.pool)
         .await?;
         let mut out: Vec<RunnerEnvironment> = Vec::new();
-        for (tenant, application, environment, name, kind, target, address, workload) in rows {
+        let mut limits = std::collections::HashMap::new();
+        for (tenant, application, environment, name, kind, mut target, address, workload) in rows {
             let (tenant, application) = (uuid(&tenant)?, uuid(&application)?);
+            // A browser carries its tenant's current limits (ADR-0130 §1), so a change reaches
+            // the runners as a new binding set.
+            if kind == "browser" {
+                if let std::collections::hash_map::Entry::Vacant(entry) = limits.entry(tenant) {
+                    entry.insert(super::browser::get(&self.pool, tenant).await?);
+                }
+                target = limits[&tenant].settings(tenant);
+            }
             let binding = EnvironmentBinding {
                 name,
                 kind,

@@ -243,7 +243,7 @@ Errors refuse the translation; warnings and infos are shown. Codes (each with a 
 | `invalid_config` | error | the file does not parse (line and column) |
 | `missing_compatibility_date` | error | no `compatibility_date` |
 | `unknown_compatibility_flag`, `experimental_compatibility_flag` | error | §6 |
-| `unsupported_binding` | error | `ai`, `vectorize`, `browser`, `analytics_engine_datasets`, `dispatch_namespaces`, `mtls_certificates`, `pipelines`, `secrets_store_secrets`, `ratelimits`, `containers`, `version_metadata`, `worker_loaders`, `vpc_services`, `media`, `tail_consumers`, `unsafe` — each message names what opngw has instead, if anything |
+| `unsupported_binding` | error | `ai`, `vectorize`, `browser` (until ADR-0130), `analytics_engine_datasets`, `dispatch_namespaces`, `mtls_certificates`, `pipelines`, `secrets_store_secrets`, `ratelimits`, `containers`, `version_metadata`, `worker_loaders`, `vpc_services`, `media`, `tail_consumers`, `unsafe` — each message names what opngw has instead, if anything |
 | `service_worker_format` | error | `wasm_modules`, `text_blobs`, `data_blobs`, or a bundle without `export default` |
 | `workers_sites` | error | `site` (deprecated on Cloudflare; use `assets`) |
 | `python_worker` | error | `main` is a Python module (Python Workers; Python runs as a container with `opngw.yaml`) |
@@ -396,11 +396,12 @@ user uploads (usually the upstream's CA), which a certificate issued by opngw's 
 
 `vectorize` is no longer refused (2026-12-05): it becomes a `kind: vectorize` resource on pgvector,
 stored in the project's PostgreSQL resource or in `vectorize` added for it (ADR-0126 §8).
+`browser` is no longer refused (2026-12-05): `browser = { binding }` becomes a `kind: browser`
+resource, headless Chromium on the runners (ADR-0130).
 
 | Wrangler key | Diagnostic points to | Owner |
 |---|---|---|
 | `ai` | M30: an `ai` binding with an AI gateway to the tenant's own provider keys (bring your own key, no own GPU inference) | opngw-fd |
-| `browser` | M28 Browser Run | opngw-fd |
 | `media` | M30 Images and Stream | opngw-fd |
 | `vpc_services` | M29 tunnels and backbone | opngw-fd |
 | `containers` | M23: Cloudflare Containers (container instances behind Durable Objects on ADR-0121's class hosts) | this repository |

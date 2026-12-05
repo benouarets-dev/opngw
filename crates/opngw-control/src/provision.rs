@@ -31,6 +31,7 @@ pub(crate) async fn resources(
     workflows(state, scope, manifest, present, audit, &mut bindings).await?;
     email_bindings(state, scope, manifest, present, audit, &mut bindings).await?;
     vector_indexes(manifest, &mut bindings);
+    browsers(manifest, &mut bindings);
     object_namespaces(scope, manifest, &mut bindings);
     variables.extend(postgres(state, scope, manifest, present, audit).await?);
     variables.extend(standalone(state, scope, manifest, present, audit, &mut bindings).await?);
@@ -523,6 +524,22 @@ fn vector_indexes(manifest: &Manifest, bindings: &mut Vec<crate::store::Environm
             address: None,
             workload: None,
         });
+    }
+}
+
+/// The browsers of the manifest (ADR-0130 §1): nothing to create; the runners' agents start a
+/// container per session.
+fn browsers(manifest: &Manifest, bindings: &mut Vec<crate::store::EnvironmentBinding>) {
+    for (name, spec) in &manifest.resources {
+        if spec.kind == ResourceKind::Browser {
+            bindings.push(crate::store::EnvironmentBinding {
+                name: name.clone(),
+                kind: "browser".into(),
+                target: name.clone(),
+                address: None,
+                workload: None,
+            });
+        }
     }
 }
 
@@ -1715,6 +1732,22 @@ mod tests {
                 "metric": "euclidean",
                 "metadata_indexes": { "genre": "string" },
             })
+        );
+    }
+
+    /// ADR-0130: a browser is a binding without anything to create.
+    #[test]
+    fn browser_bindings() {
+        let manifest = opngw_core::manifest::parse(
+            "version: 1\nname: shop\ncomponents:\n  api: { kind: api, image: api, port: 8080 }\nresources:\n  chrome: { kind: browser }\n",
+        )
+        .unwrap_or_else(|e| panic!("{e:?}"));
+        let mut bindings = Vec::new();
+        browsers(&manifest, &mut bindings);
+        assert_eq!(bindings.len(), 1);
+        assert_eq!(
+            (bindings[0].name.as_str(), bindings[0].kind.as_str()),
+            ("chrome", "browser")
         );
     }
 }

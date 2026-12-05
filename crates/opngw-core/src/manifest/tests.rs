@@ -2516,3 +2516,35 @@ fn vector_indexes() {
         );
     }
 }
+
+#[test]
+fn browsers() {
+    let with = |resources: &str| {
+        format!(
+            "version: 1\nname: shop\ncomponents:\n  api:\n    kind: api\n    image: api\n    port: 8080\nresources:\n{resources}"
+        )
+    };
+    let manifest =
+        parse(&with("  browser: { kind: browser }\n")).unwrap_or_else(|e| panic!("{e:?}"));
+    let browser = &manifest.resources["browser"];
+    assert_eq!(browser.kind, ResourceKind::Browser);
+    assert!(browser.is_binding());
+    assert!(browser.variables().is_empty() && browser.secrets().is_empty());
+    let described = manifest
+        .bindings_description(&BTreeMap::new(), None)
+        .unwrap_or_default();
+    assert!(
+        described.contains(r#""browser":{"kind":"browser"}"#),
+        "{described}"
+    );
+    let found = problems(&with("  browser: { kind: browser, provider: external }\n"));
+    assert!(
+        found.iter().any(|p| p.contains("always opngw's")),
+        "{found:?}"
+    );
+    let found = problems(&with("  browser: { kind: browser, dimensions: 3 }\n"));
+    assert!(
+        found.iter().any(|p| p.contains("only vector indexes")),
+        "{found:?}"
+    );
+}

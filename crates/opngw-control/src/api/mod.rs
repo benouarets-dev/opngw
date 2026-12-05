@@ -17,6 +17,7 @@ mod workflows;
 mod wrangler;
 pub(crate) use config::republish;
 pub(crate) use hosting::redeploy_environment;
+mod browser;
 mod bucket_objects;
 mod cache;
 mod cli_login;
@@ -649,7 +650,8 @@ async fn require_api_version(request: Request, next: Next) -> Response {
         firewall::lists, firewall::create_list, firewall::update_list, firewall::delete_list,
         firewall::waf, firewall::set_waf, firewall::security_events, simulate::simulate,
         discovery::list, discovery::schema, scripts::inventory, traffic::traffic,
-        retention::retention, retention::set_retention, exports::list, exports::create,
+        retention::retention, retention::set_retention, browser::limits, browser::set_limits,
+        exports::list, exports::create,
         exports::update, exports::delete, live::live, live::live_ws,
         registry::info, registry::repositories, registry::tags, registry::delete_manifest,
         registry::device, registry::approve, registry::deny, registry::logins,
@@ -673,7 +675,8 @@ async fn require_api_version(request: Request, next: Next) -> Response {
          (name = "email", description = "Email sending: domains, sending keys, messages"),
          (name = "billing", description = "Usage and billing: plans, invoices, payment provider"),
          (name = "email-routing", description = "Email routing: routing domains, rules, destination addresses, activity"),
-         (name = "logs", description = "Traffic log, retention periods and log export"))
+         (name = "logs", description = "Traffic log, retention periods and log export"),
+         (name = "browser", description = "Browser Run: limits of a tenant's browser sessions"))
 )]
 pub struct ApiDoc;
 
@@ -1169,6 +1172,10 @@ fn firewall_routes() -> Router<AppStateRef> {
         .route(
             "/tenants/{tenant}/retention",
             get(retention::retention).put(retention::set_retention),
+        )
+        .route(
+            "/tenants/{tenant}/browser/limits",
+            get(browser::limits).put(browser::set_limits),
         )
         .route("/tenants/{tenant}/live", get(live::live))
         .route("/tenants/{tenant}/live/ws", get(live::live_ws))

@@ -100,6 +100,7 @@ pub const TABLES: &[TableSpec] = &[
     t("waf_settings", TENANT),
     t("security_events", TENANT),
     t("tenant_retention", TENANT),
+    t("tenant_browser_limits", TENANT),
     TableSpec {
         sealed: &[("secret", "log-export:{id}")],
         reset: &[

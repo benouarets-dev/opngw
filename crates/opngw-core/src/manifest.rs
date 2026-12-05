@@ -451,6 +451,9 @@ pub enum ResourceKind {
     /// A vector index like Cloudflare Vectorize, stored with pgvector in a PostgreSQL resource of
     /// the application and reached through the bindings RPC (ADR-0126).
     Vectorize,
+    /// Headless Chromium like Cloudflare Browser Run: sessions in containers of the runner, CDP
+    /// and quick actions through the bindings RPC (ADR-0130).
+    Browser,
 }
 
 /// Who provides a resource.
@@ -488,7 +491,8 @@ impl ResourceKind {
             | Self::Workflow
             | Self::DurableObject
             | Self::Email
-            | Self::Vectorize => &[],
+            | Self::Vectorize
+            | Self::Browser => &[],
         }
     }
 
@@ -507,7 +511,8 @@ impl ResourceKind {
             | Self::Workflow
             | Self::DurableObject
             | Self::Email
-            | Self::Vectorize => &[],
+            | Self::Vectorize
+            | Self::Browser => &[],
         }
     }
 }
@@ -1043,7 +1048,8 @@ impl ResourceSpec {
                 | ResourceKind::Queue
                 | ResourceKind::Workflow
                 | ResourceKind::Email
-                | ResourceKind::Vectorize => true,
+                | ResourceKind::Vectorize
+                | ResourceKind::Browser => true,
                 ResourceKind::Postgres => self.database.is_some(),
                 ResourceKind::Mysql | ResourceKind::Oidc | ResourceKind::DurableObject => false,
             }
@@ -1330,6 +1336,8 @@ impl Manifest {
                         serde_json::json!({ "kind": "workflow", "workflow": spec.workflow })
                     }
                     ResourceKind::Email => serde_json::json!({ "kind": "email" }),
+                    // Sessions run on the runner (ADR-0130).
+                    ResourceKind::Browser => serde_json::json!({ "kind": "browser" }),
                     // The proxy keeps the index in its store (ADR-0126); the SDKs' dev runtimes
                     // apply dimensions and metric.
                     ResourceKind::Vectorize => {
@@ -1444,7 +1452,8 @@ fn external_secrets(
             | ResourceKind::Workflow
             | ResourceKind::DurableObject
             | ResourceKind::Email
-            | ResourceKind::Vectorize => {}
+            | ResourceKind::Vectorize
+            | ResourceKind::Browser => {}
         }
     }
 }
@@ -2564,11 +2573,12 @@ impl Check {
                                 | ResourceKind::Workflow
                                 | ResourceKind::DurableObject
                                 | ResourceKind::Email
-                                | ResourceKind::Vectorize,
+                                | ResourceKind::Vectorize
+                                | ResourceKind::Browser,
                                 ResourceProvider::External,
                             ) => Some(
                                 "KV namespaces, queues, workflows, Durable Objects, email \
-                                 bindings and vector indexes are always opngw's",
+                                 bindings, vector indexes and browsers are always opngw's",
                             ),
                             _ => None,
                         };

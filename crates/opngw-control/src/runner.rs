@@ -965,6 +965,10 @@ async fn credentials(
     if binding.kind == "vectorize" {
         vector_index(bindings, (application, environment), b, &mut binding).await?;
     }
+    if binding.kind == "browser" {
+        // The tenant and its limits (ADR-0130 §1), filled in by the store.
+        binding.settings.clone_from(&b.target);
+    }
     if binding.kind == "workflow" {
         // The proxy names the environment in the path and proves it with the token (ADR-0091).
         binding.component.clone_from(&b.target);

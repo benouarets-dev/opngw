@@ -158,6 +158,15 @@ pub trait ConfigStore: Send + Sync + std::fmt::Debug {
         retention: &Retention,
         audit: AuditEntry,
     ) -> StoreResult<()>;
+    /// Browser limits of a tenant (defaults if never set, ADR-0130 §4).
+    async fn browser_limits(&self, tenant: Uuid) -> StoreResult<crate::browser::BrowserLimits>;
+    /// Stores the browser limits of a tenant.
+    async fn set_browser_limits(
+        &self,
+        tenant: Uuid,
+        limits: &crate::browser::BrowserLimits,
+        audit: AuditEntry,
+    ) -> StoreResult<()>;
     /// Deletes expired data of every tenant, recording each deletion in the audit log.
     async fn apply_retention(&self, now: OffsetDateTime) -> StoreResult<Vec<RetentionRun>>;
     /// Newest traffic log entries of a tenant.
@@ -1716,6 +1725,19 @@ impl ConfigStore for SqliteStore {
         audit: AuditEntry,
     ) -> StoreResult<()> {
         super::retention::set(&self.pool, tenant, retention, audit).await
+    }
+
+    async fn browser_limits(&self, tenant: Uuid) -> StoreResult<crate::browser::BrowserLimits> {
+        super::browser::get(&self.pool, tenant).await
+    }
+
+    async fn set_browser_limits(
+        &self,
+        tenant: Uuid,
+        limits: &crate::browser::BrowserLimits,
+        audit: AuditEntry,
+    ) -> StoreResult<()> {
+        super::browser::set(&self.pool, tenant, limits, audit).await
     }
 
     async fn apply_retention(&self, now: OffsetDateTime) -> StoreResult<Vec<RetentionRun>> {

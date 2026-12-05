@@ -8785,3 +8785,52 @@ async fn kv_namespaces_and_queues_are_provisioned_as_databases() {
         "{error}"
     );
 }
+
+/// ADR-0130 §4: a tenant's browser limits, defaults until an operator sets them.
+#[tokio::test]
+async fn browser_limits_per_tenant() {
+    let h = harness(true).await;
+    let path = format!("/api/v1/tenants/{}/browser/limits", h.tenant);
+    let (status, defaults) = call(&h.app, "GET", &path, Some(&h.admin), None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        defaults,
+        json!({
+            "max_concurrent_sessions": 10,
+            "new_sessions_per_minute": 60,
+            "max_keep_alive_ms": 600_000,
+            "quick_actions_per_minute": 600,
+        })
+    );
+    let mut wanted = defaults.clone();
+    wanted["max_concurrent_sessions"] = json!(201);
+    let (status, _) = call(&h.app, "PUT", &path, Some(&h.admin), Some(wanted.clone())).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    wanted["max_concurrent_sessions"] = json!(3);
+    let (editor, editor_session) = member(&h, "editor@example.com").await;
+    call(
+        &h.app,
+        "PUT",
+        &format!("/api/v1/tenants/{}/members/{editor}", h.tenant),
+        Some(&h.admin),
+        Some(json!({ "role": "admin" })),
+    )
+    .await;
+    let (status, _) = call(
+        &h.app,
+        "PUT",
+        &path,
+        Some(&editor_session),
+        Some(wanted.clone()),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "only operators, not tenant admins"
+    );
+    let (status, _) = call(&h.app, "PUT", &path, Some(&h.admin), Some(wanted.clone())).await;
+    assert_eq!(status, StatusCode::OK);
+    let (_, stored) = call(&h.app, "GET", &path, Some(&h.admin), None).await;
+    assert_eq!(stored, wanted);
+}

@@ -9,6 +9,7 @@ mod apps;
 mod billing;
 mod bindings;
 mod branches;
+mod browser;
 mod config;
 mod databases;
 mod domains;

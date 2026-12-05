@@ -508,3 +508,28 @@ fn vectorize_maps_to_vector_indexes() {
     assert_eq!(m.resources["docs"].vectorize.clone().unwrap().store, "a");
     assert!(t.diagnostics.iter().any(|d| d.code == "store_chosen"));
 }
+
+/// opngw ADR-0130: Wrangler's `browser` binding is a `kind: browser` resource.
+#[test]
+fn browser_maps_to_browser_run() {
+    let t = translate(&files(&[(
+        "wrangler.json",
+        r#"{"name": "m", "main": "a.js", "compatibility_date": "2026-03-24",
+            "browser": {"binding": "MYBROWSER", "remote": true}}"#,
+    )]));
+    assert!(t.ok, "{:?}", t.diagnostics);
+    let m = manifest(&t);
+    let (_, browser) = m
+        .resources
+        .iter()
+        .find(|(_, r)| r.kind == opngw_core::manifest::ResourceKind::Browser)
+        .unwrap();
+    assert_eq!(browser.binding.as_deref(), Some("MYBROWSER"));
+    assert!(
+        !t.diagnostics
+            .iter()
+            .any(|d| d.code == "unsupported_binding" || d.path.starts_with("browser")),
+        "{:?}",
+        t.diagnostics
+    );
+}
