@@ -39,7 +39,7 @@
 | [M28 – Browser Run](#m28--browser-run) | 🟡 in progress (3/4) |
 | [M29 – Global network](#m29--global-network) | ⚪ not started (0/8) |
 | [M30 – More platform products](#m30--more-platform-products) | 🟡 in progress (0/3) |
-| [M31 – Database platform (Supabase-style)](#m31--database-platform-supabase-style) | 🟡 in progress (6/13) |
+| [M31 – Database platform (Supabase-style)](#m31--database-platform-supabase-style) | 🟡 in progress (7/13) |
 | [M32 – Vulnerability scanning & SBOM monitoring (v0.2.1)](#m32--vulnerability-scanning--sbom-monitoring-v021) | ⚪ not started (0/9) |
 | [M33 – Consoles, design system & developer sites](#m33--consoles-design-system--developer-sites) | 🟡 in progress (8/11) |
 | [Later](#later) | ⚪ not started (0/2) |
@@ -1142,7 +1142,11 @@ pg_graphql are not adopted.
   webhook, at least once and in order, retries 1 s–5 min, dropped after the retention, history
   and `…/changes/{db}/webhooks/{w}/deliveries|retry` (ADR-0128 §6, migration 0151)
 - [ ] Bucket policies by user and path, signed URLs
-- [ ] Claims for RLS policies from opngw's user directories (`auth.uid()`-like helpers)
+- [x] Claims for RLS policies from opngw's user directories (`auth.uid()`-like helpers): schema
+  `auth` with `auth.jwt()`, `auth.uid()` (text), `auth.role()` and `auth.has_scope()` in every
+  instance opngw runs, reading the transaction's `request.jwt.claims`; the SDKs build the claims
+  from the verified identity header and the `set_config` statement (`identityClaims`,
+  `claimsStatement` in every language) (ADR-0129)
 - [ ] Read replicas in other regions
 - [ ] Advisors (security and performance) and query logs
 - [ ] **Outcome:** the database experience of Supabase on opngw's own infrastructure

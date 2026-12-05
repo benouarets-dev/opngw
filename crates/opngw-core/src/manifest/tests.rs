@@ -806,6 +806,14 @@ fn postgres_resources_run_as_workers_with_two_roles() {
     assert!(script.contains("CREATE ROLE shop_app_changes LOGIN REPLICATION;"));
     assert!(script.contains("GRANT CONNECT ON DATABASE shop_app TO shop_app_changes;"));
     assert!(script.contains("-f /tmp/opngw-start.sql"));
+    // The claims helpers (ADR-0129 §1), left alone where another role owns them.
+    assert!(script.contains("GRANT USAGE ON SCHEMA auth TO shop_app_owner, shop_app_app;"));
+    for (name, _) in POSTGRES_AUTH_FUNCTIONS {
+        assert!(script.contains(&format!(
+            "('{name}', $s$CREATE OR REPLACE FUNCTION auth.{name}("
+        )));
+    }
+    assert!(script.contains("belongs to another role; left alone"));
     assert!(db.postgres);
     assert_eq!(db.secrets["POSTGRES_PASSWORD"], "db-superuser-password");
     assert!(manifest.resource_secrets().contains("db-owner-url"));

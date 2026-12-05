@@ -38,8 +38,9 @@ functions in the resource's database:
 | `auth.role()` | `text`: the claim `role`; else `authenticated` with a `sub`, `anon` without |
 | `auth.has_scope(scope text)` | `boolean`: whether the claim `scopes` (an array) contains `scope` |
 
-- All are `LANGUAGE sql STABLE` with an empty `search_path`, so the planner evaluates them once
-  per statement in a policy, as Supabase recommends wrapping them in `(SELECT auth.uid())`.
+- All are `LANGUAGE sql STABLE` with an empty `search_path` (nothing a role puts on its path can
+  change what they call). Policies write `(SELECT auth.uid())`, as Supabase recommends, so the
+  planner evaluates the helper once per statement instead of once per row.
 - `auth.uid()` is `text`, not `uuid` as on Supabase: opngw's subjects are not always UUIDs
   (`key:<id>` for API keys). A policy on a `uuid` column compares `owner_id::text = auth.uid()` or
   casts `auth.uid()::uuid` when every caller comes from a directory with UUID subjects.

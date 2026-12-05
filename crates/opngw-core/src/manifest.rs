@@ -1283,17 +1283,71 @@ pub fn postgres_changes_role(application: &str) -> String {
     format!("{}_changes", postgres_names(application).0)
 }
 
-/// What the superuser sets up in `database` at every start, in the background like the
-/// extensions (ADR-0128 §4): the change stream's role with `CONNECT` on the database.
+/// The helpers in schema `auth` that row-level security policies call (ADR-0129 §1): name and
+/// definition. They read the transaction's `request.jwt.claims`.
+pub const POSTGRES_AUTH_FUNCTIONS: [(&str, &str); 4] = [
+    (
+        "jwt",
+        "CREATE OR REPLACE FUNCTION auth.jwt() RETURNS jsonb LANGUAGE sql STABLE SET search_path = '' AS $f$ SELECT coalesce(nullif(current_setting('request.jwt.claims', true), '')::jsonb, '{}'::jsonb) $f$",
+    ),
+    (
+        "uid",
+        "CREATE OR REPLACE FUNCTION auth.uid() RETURNS text LANGUAGE sql STABLE SET search_path = '' AS $f$ SELECT nullif(auth.jwt() ->> 'sub', '') $f$",
+    ),
+    (
+        "role",
+        "CREATE OR REPLACE FUNCTION auth.role() RETURNS text LANGUAGE sql STABLE SET search_path = '' AS $f$ SELECT coalesce(nullif(auth.jwt() ->> 'role', ''), CASE WHEN auth.uid() IS NULL THEN 'anon' ELSE 'authenticated' END) $f$",
+    ),
+    (
+        "has_scope",
+        "CREATE OR REPLACE FUNCTION auth.has_scope(scope text) RETURNS boolean LANGUAGE sql STABLE SET search_path = '' AS $f$ SELECT coalesce(auth.jwt() -> 'scopes' ? scope, false) $f$",
+    ),
+];
+
+/// What the superuser sets up in the resource's database at every start, in the background like
+/// the extensions: the change stream's role with `CONNECT` on the database (ADR-0128 §4), and
+/// schema `auth` with the claims helpers (ADR-0129 §1) for the owner and application roles. A
+/// helper another role owns (an application's own schema `auth`) is left alone, and nothing in
+/// it fails the script.
 #[must_use]
-pub fn postgres_start_sql(database: &str, changes_role: &str) -> String {
+pub fn postgres_start_sql(application: &str) -> String {
+    let (database, owner, app) = postgres_names(application);
+    let changes_role = postgres_changes_role(application);
+    let functions: Vec<String> = POSTGRES_AUTH_FUNCTIONS
+        .iter()
+        .map(|(name, definition)| format!("    ('{name}', $s${definition}$s$)"))
+        .collect();
     format!(
         "DO $$ BEGIN\n\
            IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = '{changes_role}') THEN\n\
              CREATE ROLE {changes_role} LOGIN REPLICATION;\n\
            END IF;\n\
          END $$;\n\
-         GRANT CONNECT ON DATABASE {database} TO {changes_role};\n"
+         GRANT CONNECT ON DATABASE {database} TO {changes_role};\n\
+         DO $$ BEGIN\n\
+           IF NOT EXISTS (SELECT FROM pg_namespace WHERE nspname = 'auth') THEN\n\
+             CREATE SCHEMA auth;\n\
+           END IF;\n\
+         END $$;\n\
+         GRANT USAGE ON SCHEMA auth TO {owner}, {app};\n\
+         DO $opngw$\n\
+         DECLARE f record;\n\
+         BEGIN\n\
+           FOR f IN SELECT * FROM (VALUES\n{}\n  ) AS d(name, definition) LOOP\n\
+             IF EXISTS (SELECT FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace\n\
+                        WHERE n.nspname = 'auth' AND p.proname = f.name\n\
+                        AND p.proowner <> (SELECT oid FROM pg_roles WHERE rolname = current_user)) THEN\n\
+               RAISE NOTICE 'auth.% belongs to another role; left alone', f.name;\n\
+               CONTINUE;\n\
+             END IF;\n\
+             BEGIN\n\
+               EXECUTE f.definition;\n\
+             EXCEPTION WHEN others THEN\n\
+               RAISE NOTICE 'auth.%: %', f.name, SQLERRM;\n\
+             END;\n\
+           END LOOP;\n\
+         END $opngw$;\n",
+        functions.join(",\n")
     )
 }
 
@@ -1313,7 +1367,7 @@ pub fn postgres_component(
     let (database, owner, app) = postgres_names(application);
     let setup = postgres_setup(&database, application, grants);
     let extensions = postgres_extension_script(&database, extensions);
-    let start_sql = postgres_start_sql(&database, &postgres_changes_role(application));
+    let start_sql = postgres_start_sql(application);
     // Also for a database created before: retried until the owner role exists (the init script
     // creates it on the first start) and the server answers on its socket.
     let bypass = if owner_role == Owner::BypassRls {
