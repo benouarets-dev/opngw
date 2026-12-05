@@ -426,3 +426,25 @@ Settles what L1–L3 left open, as implemented (opngw control plane, opngw-agent
   `@ws { path /api/v1/*; header Upgrade websocket }` → `reverse_proxy <control>`), which also
   serves the app's bearer-authenticated `…/sessions/{id}/live`; plain requests keep going to the
   console's `/api/v1` passthrough.
+
+## Addendum 2026-12-05: target order and egress failures
+
+Two findings of the e2e test of `@opngw/browser-live-view` against the lab's DEV host.
+
+- **Targets in the order they were opened.** Chromium keeps no creation time for a target and
+  lists the most recently active one first (`/json/list`), so the tabs came newest first. The
+  runner stamps each page target of a session when it first sees it (targets new in one look
+  oldest first, each stamp later than every earlier one; a target no longer listed is
+  forgotten) and reports it as `BrowserTarget.open_time` (runner.proto field 5, Unix ms). The
+  runner orders its report and the `hello`/`targets` frames of L3 by it, and the control plane
+  sorts each session's targets by it before answering the sessions list (a stable sort, so an
+  older runner's order is kept).
+- **Egress failures are not refusals.** The filter is a process of the agent on the host: it
+  resolves with the host's resolver and connects through the host's routes, so a Docker Engine
+  with `"iptables": false` does not cut it off (E1's note concerns processes in the container,
+  not the filter). It answered `403` "public addresses only" also when a name did not resolve or
+  no address answered, which made a DNS problem look like a policy refusal. Now only a refused
+  address answers `403`; a name the runner's resolver does not know answers `502` "the host name
+  does not resolve (DNS of the runner)" and a host whose addresses all fail `502` "the host did
+  not answer", each logged with the browser's address. (On the DEV host the LAN resolver answers
+  NXDOMAIN for `example.com`; other public names load.)
