@@ -961,14 +961,17 @@ through bindings, a common SDK and more load per node.
   gateway on :8787, cron/queue triggers, captured email, live reload, `--remote`
 - [ ] Cloudflare Containers (Wrangler `containers`, ADR-0122 addendum; v0.2.0): container
   instances behind Durable Objects (`getContainer`, `Container` class with ports, sleep after
-  idle, instance types) on ADR-0121's class hosts
+  idle, instance types) on ADR-0121's class hosts (designed: ADR-0136 §2, a filtered container API
+  per object host)
 - [ ] Workers for Platforms (Wrangler `dispatch_namespaces`; v0.2.0): dispatch namespaces of
   tenant-uploaded Workers, a dispatch Worker that routes to them, outbound Workers and limits
+  (designed: ADR-0135 §2, on Worker Loaders and a hidden KV namespace)
 - [x] Worker Loaders (Wrangler `worker_loaders`; v0.2.0): Workers loaded at run time from code
   given to `env.LOADER.get(id, …)`, isolated like other isolates (workerd's own binding,
   ADR-0135 §1)
 - [ ] Pipelines (Wrangler `pipelines`, Basin-like; v0.2.0): streams written from Workers and
-  HTTP, batched into buckets as Iceberg tables, queried with SQL
+  HTTP, batched into buckets as Iceberg tables, queried with SQL (designed: ADR-0136 §1, a queue
+  per pipeline whose batches become gzip NDJSON files in a bucket; Iceberg and SQL later)
 - [x] Tail Workers (Wrangler `tail_consumers`; v0.2.0): a Worker's `tail()` handler fed with the
   trace events (logs, exceptions, outcome, the event in Cloudflare's shape) of the Workers that
   name it, through a service binding per consumer (ADR-0134 §1)
