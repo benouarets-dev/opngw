@@ -759,11 +759,11 @@ pub(crate) async fn serve_http(
             );
             if let Some(acceptor) = acceptor {
                 if let Ok(tls) = acceptor.accept(stream).await {
-                    let conn = builder.serve_connection(TokioIo::new(tls), service);
+                    let conn = builder.serve_connection_with_upgrades(TokioIo::new(tls), service);
                     let _ = watcher.watch(conn.into_owned()).await;
                 }
             } else {
-                let conn = builder.serve_connection(TokioIo::new(stream), service);
+                let conn = builder.serve_connection_with_upgrades(TokioIo::new(stream), service);
                 let _ = watcher.watch(conn.into_owned()).await;
             }
         });
