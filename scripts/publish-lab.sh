@@ -12,6 +12,7 @@
 #   scripts/publish-lab.sh --gate          # run scripts/check.sh on main first (devbuild), then publish
 #   scripts/publish-lab.sh --force         # publish even if the sources did not change
 #   scripts/publish-lab.sh --break console # a deliberately broken build (tests health gate + rollback)
+#   scripts/publish-lab.sh --priority      # urgent fix (installation down): devbuild's priority slot
 #
 # It pushes every local branch of the five repositories to bare repositories on the dev host
 # (/srv/lab/src/<repo>.git; only committed state, never the working tree) and runs
@@ -39,6 +40,7 @@ workstation() {
     case $1 in
       --gate) gate=1; shift ;;
       --force) args+=(--force); shift ;;
+      --priority) args+=(--priority); shift ;;
       --break) args+=(--break "${2:?--break <component>}"); shift 2 ;;
       -h|--help) sed -n '2,26p' "${BASH_SOURCE[0]}"; exit 0 ;;
       *) echo "unknown option: $1" >&2; exit 2 ;;
@@ -70,10 +72,11 @@ workstation() {
 
 # --- Dev host ------------------------------------------------------------------------------------
 host() {
-  local force=0 broken=""
+  local force=0 broken="" priority=0
   while [[ $# -gt 0 ]]; do
     case $1 in
       --force) force=1; shift ;;
+      --priority) priority=1; shift ;;
       --break) broken="${2:?--break <component>}"; shift 2 ;;
       *) echo "unknown option: $1" >&2; exit 2 ;;
     esac
@@ -144,12 +147,18 @@ host() {
 
   # The heavy builds take a devbuild slot of the host.
   local slot
+  if [[ $priority == 1 ]]; then
+    # devbuild's priority slot (DEVBUILD_PRIORITY=1): only for urgent fixes.
+    exec 9>/srv/build/.heavy.prio.lock
+    flock -w 7200 9
+  fi
   for slot in 1 2; do
+    [[ $priority == 0 ]] || break
     exec 9>"/srv/build/.heavy.$slot.lock"
     flock -n 9 && break
     exec 9>&-
   done
-  if ! { true >&9; } 2>/dev/null; then exec 9>/srv/build/.heavy.1.lock; flock -w 7200 9; fi
+  if [[ $priority == 0 ]] && ! { true >&9; } 2>/dev/null; then exec 9>/srv/build/.heavy.1.lock; flock -w 7200 9; fi
 
   say "binaries (OPNGW_BUILD_VERSION=$version)"
   (cd "$lab/opngw" && OPNGW_BUILD_VERSION="$version" CARGO_TARGET_DIR="$work/target/opngw" \
