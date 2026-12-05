@@ -188,14 +188,10 @@ const ROADMAP: &str = "https://github.com/benouarets-dev/opngw/blob/main/ROADMAP
 
 /// Bindings without an opngw equivalent yet: what is planned (the ROADMAP item, all v0.2.0) and
 /// what to use until then.
-const UNSUPPORTED: [(&str, &str); 11] = [
+const UNSUPPORTED: [(&str, &str); 10] = [
     (
         "ai",
         "Workers AI comes as an ai binding with an AI gateway to the tenant's own provider keys (Mistral, OpenAI, Anthropic, …; no own GPU inference): ROADMAP M30, v0.2.0 (#m30--more-platform-products). Until then call the provider's HTTP API with a secret",
-    ),
-    (
-        "vectorize",
-        "a Vectorize-compatible binding on PostgreSQL with pgvector is planned: ROADMAP M31, v0.2.0 (#m31--database-platform-supabase-style). Until then use pgvector through a hyperdrive binding",
     ),
     (
         "browser",
@@ -233,8 +229,9 @@ const UNSUPPORTED: [(&str, &str); 11] = [
 ];
 
 /// Every other top-level key Wrangler knows (handled below).
-const HANDLED: [&str; 31] = [
+const HANDLED: [&str; 32] = [
     "images",
+    "vectorize",
     "version_metadata",
     "ratelimits",
     "secrets_store_secrets",
@@ -351,6 +348,63 @@ fn kind_of(b: &Binding) -> &str {
     b.resource.get("kind").and_then(Value::as_str).unwrap_or("")
 }
 
+/// The PostgreSQL resource that stores the vector indexes (opngw ADR-0126 §4): `vectorize`, added
+/// when the project has vector indexes and no PostgreSQL resource; with several, the first stores
+/// them (a warning says which).
+fn vector_store(
+    resources: &mut BTreeMap<String, Value>,
+    taken: &mut BTreeSet<String>,
+    out: &mut Out,
+) {
+    let indexes: Vec<String> = resources
+        .iter()
+        .filter(|(_, r)| r["kind"] == "vectorize")
+        .map(|(n, _)| n.clone())
+        .collect();
+    if indexes.is_empty() {
+        return;
+    }
+    let stores: Vec<String> = resources
+        .iter()
+        .filter(|(_, r)| r["kind"] == "postgres")
+        .map(|(n, _)| n.clone())
+        .collect();
+    match stores.as_slice() {
+        [] => {
+            let mut name = "vectorize".to_owned();
+            let mut n = 2;
+            while taken.contains(&name) || resources.contains_key(&name) {
+                name = format!("vectorize-{n}");
+                n += 1;
+            }
+            taken.insert(name.clone());
+            resources.insert(name.clone(), serde_json::json!({ "kind": "postgres" }));
+            out.info(
+                "vectorize",
+                "store_added",
+                format!(
+                    "the vector indexes live in a PostgreSQL instance of the environment, {name} (pgvector)"
+                ),
+            );
+        }
+        [_] => {}
+        [first, ..] => {
+            for index in &indexes {
+                if let Some(Value::Object(r)) = resources.get_mut(index) {
+                    r.insert("store".into(), Value::from(first.clone()));
+                }
+            }
+            out.warn(
+                "vectorize",
+                "store_chosen",
+                format!(
+                    "the vector indexes live in the PostgreSQL resource {first}; set store in opngw.yaml for another"
+                ),
+            );
+        }
+    }
+}
+
 /// Bindings of one configuration level (top level or an `env.<name>` section).
 #[allow(clippy::too_many_lines)]
 fn bindings(
@@ -463,6 +517,22 @@ fn bindings(
             let queue = text(p, "queue").unwrap_or_default();
             add(text(p, "binding"), path, resource, queue, out);
         }
+    }
+    // Vectorize (opngw ADR-0126): a vector index named after the index, cosine unless opngw.yaml
+    // says otherwise, its dimensions fixed by the first write (Wrangler's configuration does not
+    // carry them); the store is added below when the project has no PostgreSQL resource.
+    for (i, v) in list("vectorize") {
+        let name = text(&v, "binding");
+        let resource_name = text(&v, "index_name")
+            .or_else(|| name.clone())
+            .unwrap_or_default();
+        add(
+            name,
+            format!("{at}vectorize[{i}]"),
+            serde_json::json!({ "kind": "vectorize", "metric": "cosine" }),
+            resource_name,
+            out,
+        );
     }
     for (i, d) in list("hyperdrive") {
         let name = text(&d, "binding");
@@ -1471,6 +1541,8 @@ fn translate_config(
             resources.insert(queue, serde_json::json!({ "kind": "queue" }));
         }
     }
+
+    vector_store(&mut resources, &mut taken, out);
 
     for (resource, value) in runtime::analytics_resources(&provided) {
         let mut name = resource.clone();

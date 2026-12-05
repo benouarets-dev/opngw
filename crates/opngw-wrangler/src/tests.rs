@@ -457,3 +457,54 @@ fn resolved_configurations_with_empty_keys() {
     assert!(t.ok, "{}", t.errors());
     assert!(codes(&t, Level::Warning).is_empty(), "{:?}", t.diagnostics);
 }
+
+/// opngw ADR-0126: Wrangler's `vectorize` bindings are vector indexes named after the index,
+/// stored in the project's PostgreSQL resource, or in `vectorize` added for them.
+#[test]
+fn vectorize_maps_to_vector_indexes() {
+    let t = translate(&files(&[(
+        "wrangler.json",
+        r#"{"name": "m", "main": "a.js", "compatibility_date": "2026-01-01",
+            "vectorize": [{"binding": "VECTORIZE", "index_name": "docs-index"},
+                          {"binding": "OTHER", "index_name": "other"}]}"#,
+    )]));
+    let m = manifest(&t);
+    let docs = &m.resources["docs-index"];
+    assert_eq!(docs.kind, opngw_core::manifest::ResourceKind::Vectorize);
+    assert_eq!(docs.binding.as_deref(), Some("VECTORIZE"));
+    let index = docs.vectorize.clone().unwrap();
+    assert_eq!(index.store, "vectorize");
+    assert_eq!(index.metric, opngw_core::manifest::VectorMetric::Cosine);
+    assert_eq!(index.dimensions, None);
+    assert_eq!(
+        m.resources["other"].vectorize.clone().unwrap().store,
+        "vectorize"
+    );
+    assert!(m.resources["vectorize"].runs_postgres());
+    assert!(
+        !t.diagnostics
+            .iter()
+            .any(|d| d.code == "unsupported_binding"),
+        "{:?}",
+        t.diagnostics
+    );
+    // With a Hyperdrive binding the index lives in that instance; with two, in the first.
+    let t = translate(&files(&[(
+        "wrangler.json",
+        r#"{"name": "m", "main": "a.js", "compatibility_date": "2026-01-01",
+            "hyperdrive": [{"binding": "DB", "id": "x"}],
+            "vectorize": [{"binding": "VECTORIZE", "index_name": "docs"}]}"#,
+    )]));
+    let m = manifest(&t);
+    assert_eq!(m.resources["docs"].vectorize.clone().unwrap().store, "db");
+    assert!(!m.resources.contains_key("vectorize"));
+    let t = translate(&files(&[(
+        "wrangler.json",
+        r#"{"name": "m", "main": "a.js", "compatibility_date": "2026-01-01",
+            "hyperdrive": [{"binding": "B", "id": "x"}, {"binding": "A", "id": "y"}],
+            "vectorize": [{"binding": "VECTORIZE", "index_name": "docs"}]}"#,
+    )]));
+    let m = manifest(&t);
+    assert_eq!(m.resources["docs"].vectorize.clone().unwrap().store, "a");
+    assert!(t.diagnostics.iter().any(|d| d.code == "store_chosen"));
+}

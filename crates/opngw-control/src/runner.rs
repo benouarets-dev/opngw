@@ -1082,7 +1082,7 @@ async fn binding_set(
                     env.environment,
                     binding.name,
                     binding.kind,
-                    binding.database.clone() + &binding.component,
+                    binding.database.clone() + &binding.component + &binding.settings,
                     ring::digest::digest(
                         &ring::digest::SHA256,
                         format!(

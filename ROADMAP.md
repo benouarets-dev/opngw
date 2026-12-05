@@ -1086,8 +1086,10 @@ pg_graphql are not adopted.
 - [x] pgvector: vector columns and HNSW/IVFFlat indexes, typed in Strata (opngw's vector search):
   pgvector 0.8.7 in opngw's PostgreSQL image, Strata's `vectorIndex` (HNSW default, IVFFlat) and
   distance functions in TypeScript and Go (ADR-0126)
-  - [ ] A Vectorize-compatible binding on pgvector (Wrangler `vectorize`: `insert`, `upsert`,
-    `query` with filters, `getByIds`, `deleteByIds`, metadata indexes; ADR-0122 addendum)
+  - [x] A Vectorize-compatible binding on pgvector (Wrangler `vectorize`: `insert`, `upsert`,
+    `query` with filters, `getByIds`, `deleteByIds`, metadata indexes; ADR-0122 addendum):
+    `kind: vectorize` in the app's PostgreSQL resource, run by the bindings proxy (agent 0.1.6),
+    Cloudflare's API in TypeScript and the same calls in Go, Python and Rust (ADR-0126)
 - [x] Extensions allow-list (PostGIS, pg_trgm, …) through the manifest: `extensions: [...]` on
   PostgreSQL resources run by opngw, 24 extensions created by the superuser at every start;
   opngw's own `postgres:<major>-alpine` image with pgvector and PostGIS per release (ADR-0126)

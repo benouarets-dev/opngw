@@ -394,10 +394,12 @@ user uploads (usually the upstream's CA), which a certificate issued by opngw's 
 
 ### A4. Still refused, and where it lands (all v0.2.0)
 
+`vectorize` is no longer refused (2026-12-05): it becomes a `kind: vectorize` resource on pgvector,
+stored in the project's PostgreSQL resource or in `vectorize` added for it (ADR-0126 §8).
+
 | Wrangler key | Diagnostic points to | Owner |
 |---|---|---|
 | `ai` | M30: an `ai` binding with an AI gateway to the tenant's own provider keys (bring your own key, no own GPU inference) | opngw-fd |
-| `vectorize` | M31: a Vectorize-compatible binding on pgvector | this repository |
 | `browser` | M28 Browser Run | opngw-fd |
 | `media` | M30 Images and Stream | opngw-fd |
 | `vpc_services` | M29 tunnels and backbone | opngw-fd |
