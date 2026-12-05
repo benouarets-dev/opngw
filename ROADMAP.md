@@ -1037,7 +1037,7 @@ domain onboarding and verification).
 ## M30 – More platform products
 
 - [ ] Images (resizing, formats, caching), Stream (upload, transcoding, HLS)
-- [ ] Workers AI-like inference on GPU nodes (vector search is pgvector, M31) (needs: GPU nodes)
+- [ ] AI with bring your own key (user decision 2026-12-05, done last in v0.2.0): an `ai` binding and an AI gateway that forward to the tenant's own provider keys (Mistral, OpenAI, Anthropic, …) sealed in the vault, with usage, caching and rate limits; Cloudflare's `ai` binding maps onto it. Own GPU inference is not planned (vector search is pgvector, M31)
 - [ ] Analytics Engine-like event storage, Turnstile-like challenges, Pub/Sub
 
 ## M31 – Database platform (Supabase-style)
