@@ -93,8 +93,8 @@ fn key(id: Uuid, environment: &str) -> String {
     format!("{id}/{environment}")
 }
 
-/// Sessions of the environment's `browser` bindings with their targets, the history and the
-/// tenant's limits (readable with the configuration permission).
+/// Sessions of the environment's `browser` bindings with their targets (in the order they were
+/// opened), the history and the tenant's limits (readable with the configuration permission).
 #[utoipa::path(get,
     path = "/api/v1/tenants/{tenant}/applications/{id}/environments/{environment}/browser/sessions",
     tag = "browser",

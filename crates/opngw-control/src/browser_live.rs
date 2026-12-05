@@ -128,6 +128,9 @@ impl BrowserLive {
         for (node, report) in self.fresh() {
             for session in report.sessions {
                 if session.tenant == tenant && session.environment == environment {
+                    let mut session = session;
+                    // In the order they were opened (stable for runners without open times).
+                    session.targets.sort_by_key(|t| t.open_time);
                     sessions.push(Located { node, session });
                 }
             }
@@ -385,5 +388,43 @@ mod tests {
         );
         assert!(live.reported_by(node, &tenant.to_string(), "a/production", "s1"));
         assert!(!live.reported_by(Uuid::new_v4(), &tenant.to_string(), "a/production", "s1"));
+    }
+
+    #[test]
+    fn targets_in_the_order_they_were_opened() {
+        let live = BrowserLive::default();
+        let tenant = Uuid::new_v4();
+        let target = |id: &str, open_time| opngw_proto::runner::BrowserTarget {
+            target_id: id.into(),
+            r#type: "page".into(),
+            open_time,
+            ..Default::default()
+        };
+        live.report(
+            Uuid::new_v4(),
+            BrowserSessionsReport {
+                sessions: vec![opngw_proto::runner::BrowserSessionInfo {
+                    tenant: tenant.to_string(),
+                    environment: "a/production".into(),
+                    session_id: "s1".into(),
+                    // As Chromium lists them: the newest first.
+                    targets: vec![
+                        target("third", 30),
+                        target("first", 10),
+                        target("second", 20),
+                    ],
+                    ..Default::default()
+                }],
+                history: Vec::new(),
+            },
+        );
+        let (sessions, _) = live.environment(tenant, "a/production");
+        let ids: Vec<&str> = sessions[0]
+            .session
+            .targets
+            .iter()
+            .map(|t| t.target_id.as_str())
+            .collect();
+        assert_eq!(ids, ["first", "second", "third"]);
     }
 }

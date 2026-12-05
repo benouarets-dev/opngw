@@ -106,6 +106,9 @@ message BrowserTarget {
   string type = 2;
   string url = 3;
   string title = 4;
+  // Unix milliseconds the runner first saw it (0 from runners before it); the control plane
+  // lists a session's targets by it, the order they were opened.
+  uint64 open_time = 5;
 }
 
 message BrowserHistoryEntry {

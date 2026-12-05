@@ -8879,6 +8879,7 @@ async fn browser_sessions_and_live_view_access() {
                     r#type: "page".into(),
                     url: "https://example.com/".into(),
                     title: "Example".into(),
+                    open_time: 1,
                 }],
                 ..Default::default()
             }],
