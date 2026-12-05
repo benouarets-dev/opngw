@@ -192,6 +192,7 @@ pub async fn state(config: &ControlConfig) -> Result<States, StartError> {
                 .acme
                 .as_ref()
                 .map_or_else(Vec::new, crate::config::AcmeConfig::webhook_prefixes),
+            dns_technitium: config.dns.technitium.prefixes(),
             acme_server: store.clone(),
             sso: store.clone(),
             realms: store.clone(),

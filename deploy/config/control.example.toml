@@ -126,6 +126,12 @@ master_key = "data/pki-master.key"
 # orders_per_hour = 300                     # per account
 # accounts_per_hour = 50
 
+# DNS providers of tenants (ADR-0116). A Technitium DNS Server usually sits in the LAN and tenants
+# choose the URL, so the control plane calls only the servers listed here (prefixes of the web
+# service's base URL); empty = Technitium providers disabled.
+# [dns.technitium]
+# allowed_urls = ["http://10.0.0.10:5380/"]
+
 # Staged rollout (ADR-0027): new versions reach the nodes of these regions first and the others
 # once every connected canary node activated them and the bake time passed.
 # [rollout]

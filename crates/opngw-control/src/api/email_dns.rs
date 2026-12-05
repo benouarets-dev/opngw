@@ -41,7 +41,7 @@ pub(super) fn routes() -> Router<AppStateRef> {
 #[derive(Debug, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct DnsProviderChoice {
-    /// A DNS provider of the tenant (`/tenants/{tenant}/dns-providers`); Cloudflare only.
+    /// A DNS provider of the tenant (`/tenants/{tenant}/dns-providers`): Cloudflare or Technitium.
     pub provider_id: Uuid,
 }
 
@@ -84,7 +84,8 @@ fn service(state: &AppStateRef) -> ApiResult<&Email> {
         .ok_or_else(|| ApiError::unavailable("email sending is not configured ([email])"))
 }
 
-/// The provider's record API: the test override, or the tenant's Cloudflare provider.
+/// The provider's record API: the test override, or the tenant's DNS provider (Cloudflare or
+/// Technitium).
 async fn records(
     state: &AppStateRef,
     email: &Email,
@@ -94,8 +95,8 @@ async fn records(
     if let Some(api) = email.record_api() {
         return Ok(api);
     }
-    let provider = super::acme::cloudflare_provider(state, tenant, provider).await?;
-    Ok(Arc::new(autodns::Cloudflare {
+    let provider = super::acme::record_provider(state, tenant, provider).await?;
+    Ok(Arc::new(autodns::ProviderRecords {
         provider,
         client: crate::dns::Client::default(),
     }))

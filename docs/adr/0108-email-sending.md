@@ -421,7 +421,8 @@ replaces the sketch under "Binding" above where they differ.
   Provider specifics — zone lookup, TXT quoting, the ownership marker (Cloudflare keeps
   `opngw-managed:<operation id>` in the record's comment) — stay behind the trait. **Technitium
   DNS Server** (HTTP API with a token: zones and records get/add/delete) is the second adapter,
-  M15's "second portable adapter", added right after this.
+  M15's "second portable adapter" (ADR-0116): the same marker in the record's `comments`, IDs
+  derived from it; the email code is unchanged and uses `autodns::ProviderRecords` for both.
 - **Opt-in per domain, preview first:** `POST …/email/domains/{domain}/dns/preview
   {"provider_id"}` compares every planned record with the provider's records at its exact name:
   `create` (nothing of that type there), `exists` (the same record), `managed` (created and

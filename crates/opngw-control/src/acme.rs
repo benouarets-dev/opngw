@@ -310,7 +310,13 @@ async fn dns_provider(
     let secret = String::from_utf8(secret).map_err(|e| e.to_string())?;
     let settings: dns::Settings =
         serde_json::from_value(record.settings).map_err(|e| e.to_string())?;
-    let provider = dns::Provider::new(&record.kind, &settings, secret, &config.cloudflare_api)?;
+    let provider = dns::Provider::new(
+        &record.kind,
+        &settings,
+        secret,
+        &config.cloudflare_api,
+        &state.dns_technitium,
+    )?;
     Ok((provider, Duration::from_secs(settings.propagation_seconds)))
 }
 

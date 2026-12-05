@@ -3,7 +3,8 @@
 //! tracked — never a record it did not create.
 //!
 //! [`RecordApi`] is the small provider-neutral contract this needs (M15's general record API does
-//! not exist yet); Cloudflare implements it with [`crate::dns::Provider`]'s managed-record code.
+//! not exist yet); [`ProviderRecords`] implements it with [`crate::dns::Provider`]'s
+//! managed-record code for every provider that manages records (Cloudflare, Technitium).
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -35,8 +36,8 @@ impl From<&PlannedRecord> for Desired {
 }
 
 /// The records of a DNS provider, as far as automatic DNS needs them: the provider-neutral
-/// contract every adapter implements (Cloudflare first, Technitium DNS Server next, ADR-0108
-/// §13). Provider specifics (zones, quoting, markers in comments) stay behind it.
+/// contract every adapter implements (Cloudflare and Technitium DNS Server, ADR-0108 §13,
+/// ADR-0116). Provider specifics (zones, quoting, markers in comments) stay behind it.
 #[async_trait]
 pub trait RecordApi: Send + Sync {
     /// Every record at exactly `name`.
@@ -64,15 +65,15 @@ pub trait RecordApi: Send + Sync {
     ) -> Result<(), ManagedMutationError>;
 }
 
-/// [`RecordApi`] through a Cloudflare provider.
+/// [`RecordApi`] through a DNS provider that manages records (Cloudflare or Technitium).
 #[derive(Debug, Clone)]
-pub struct Cloudflare {
+pub struct ProviderRecords {
     pub provider: dns::Provider,
     pub client: dns::Client,
 }
 
 #[async_trait]
-impl RecordApi for Cloudflare {
+impl RecordApi for ProviderRecords {
     async fn records_at(&self, name: &str) -> Result<Vec<ExternalRecord>, String> {
         self.provider.records_at(&self.client, name).await
     }

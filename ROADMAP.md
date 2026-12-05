@@ -406,7 +406,11 @@ Builds on M6 (setup keys, images, edge); can follow right after it.
     report across all owned records, `POST /tenants/{tenant}/managed-dns-records/reconcile` with
     pre-mutation `abort_on_drift` gate, pending-intent recovery, multi-revision orphan cleanup,
     and `managed_dns.reconcile` audit summary).
-  - [ ] Add Hetzner DNS and a second portable adapter to the same record contract.
+  - [x] Add a second portable adapter to the same record contract: Technitium DNS Server
+    (ADR-0116; operator allowlist `[dns.technitium] allowed_urls`, marker in `comments`, IDs
+    derived from it; DNS-01, route records and automatic email DNS; tests against a real server
+    via `scripts/technitium-test.sh`).
+  - [ ] Add Hetzner DNS to the same record contract.
 - [x] Deployment configuration can reference a DNS provider and zone and declare the public
   A/AAAA/CNAME records for its gateway or application hostnames. Show a diff before apply, verify
   zone ownership, reconcile idempotently and track the exact records opngw created. A conflict
@@ -820,7 +824,7 @@ This milestone adds a mail submission service; the existing SMTP client alone is
     is reported as a conflict, never replaced (ADR-0108)
   - [x] Automatic DNS through a configured provider: opt-in per domain, preview, apply of new
     records only, update and rollback by tracked ids after re-checking (`email::autodns::RecordApi`,
-    Cloudflare first, Technitium next; ADR-0108 §13)
+    Cloudflare and Technitium; ADR-0108 §13, ADR-0116)
 - [x] Never edit, replace or delete existing apex MX, Exchange/Autodiscover, SPF, DKIM, DMARC or
   other mail-provider records. Do not change inbound routing. Delete/rollback only record IDs
   created and tracked by opngw, after rechecking their contents and ownership. (ADR-0108 and

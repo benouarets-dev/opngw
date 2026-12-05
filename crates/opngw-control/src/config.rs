@@ -64,6 +64,9 @@ pub struct ControlConfig {
     /// Platform ACME directory (ADR-0114): issues certificates from the installation's own PKI
     /// after real HTTP-01/DNS-01 validation, for installations without a public CA; needs `[pki]`.
     pub acme_directory: Option<AcmeDirectoryConfig>,
+    /// DNS providers of tenants (ADR-0116): which Technitium servers they may use.
+    #[serde(default)]
+    pub dns: DnsConfig,
     /// Staged rollout of new configuration versions by region (ADR-0027).
     pub rollout: Option<crate::sync::RolloutPolicy>,
     /// Setup keys declared in the file (unattended clusters, provisioning; ADR-0026).
@@ -430,6 +433,38 @@ impl AcmeConfig {
     #[must_use]
     pub fn webhook_prefixes(&self) -> Vec<String> {
         self.dns_webhooks
+            .iter()
+            .filter_map(|p| crate::dns::normalize_prefix(p))
+            .collect()
+    }
+}
+
+/// DNS providers (ADR-0018, ADR-0116).
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DnsConfig {
+    /// Technitium DNS Server providers.
+    #[serde(default)]
+    pub technitium: TechnitiumConfig,
+}
+
+/// Technitium DNS Server providers (ADR-0116).
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TechnitiumConfig {
+    /// URL prefixes of the Technitium servers tenants may use, e.g. `http://10.0.0.10:5380/`.
+    /// Empty: Technitium providers are disabled. These servers are usually inside the LAN and
+    /// tenants choose the URL, so list only servers meant for them (otherwise the control plane
+    /// could be used to send requests into internal networks).
+    #[serde(default)]
+    pub allowed_urls: Vec<String>,
+}
+
+impl TechnitiumConfig {
+    /// Allowed prefixes, normalized (see [`crate::dns::normalize_prefix`]).
+    #[must_use]
+    pub fn prefixes(&self) -> Vec<String> {
+        self.allowed_urls
             .iter()
             .filter_map(|p| crate::dns::normalize_prefix(p))
             .collect()

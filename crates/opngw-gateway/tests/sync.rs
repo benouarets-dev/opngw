@@ -223,6 +223,11 @@ async fn control_full(
         acme_wake: Arc::new(tokio::sync::Notify::new()),
         acme_enabled: true,
         dns_webhooks: vec![hook_prefix()],
+        // ADR-0116: the Technitium server of `scripts/technitium-test.sh`, when it runs.
+        dns_technitium: technitium_env()
+            .into_iter()
+            .map(|(url, _)| format!("{url}/"))
+            .collect(),
         acme_server: store.clone(),
         sso: store.clone(),
         realms: store.clone(),
@@ -1763,6 +1768,188 @@ async fn platform_acme_directory_issues_through_the_same_client() {
         .unwrap();
     assert!(record.revoked_at.is_some());
     assert!(owner.revoke(&revoke).await.is_err(), "already revoked");
+    let _ = stop.send(true);
+}
+
+/// The Technitium DNS Server of `scripts/technitium-test.sh` (ADR-0116): base URL and API token.
+fn technitium_env() -> Option<(String, String)> {
+    let url = std::env::var("OPNGW_TECHNITIUM_URL").ok()?;
+    let token = std::env::var("OPNGW_TECHNITIUM_TOKEN").ok()?;
+    Some((url.trim_end_matches('/').to_owned(), token))
+}
+
+/// ADR-0116 with ADR-0114: a wildcard and its base name through DNS-01 with a tenant's
+/// Technitium provider, validated by the platform ACME directory against the same Technitium
+/// server as resolver. Runs only with `scripts/technitium-test.sh` (a real Technitium container);
+/// skipped otherwise.
+#[tokio::test]
+async fn platform_acme_directory_dns01_through_technitium() {
+    let Some((technitium, _)) = technitium_env() else {
+        eprintln!("skipped: OPNGW_TECHNITIUM_URL/OPNGW_TECHNITIUM_TOKEN not set");
+        return;
+    };
+    let (_, token) = technitium_env().unwrap();
+    let resolver: SocketAddr = std::env::var("OPNGW_TECHNITIUM_DNS")
+        .expect("OPNGW_TECHNITIUM_DNS")
+        .parse()
+        .unwrap();
+    let dir = temp_dir("acme-technitium");
+    let control = control(&dir).await;
+    let (app, session) = (&control.app, control.session.as_str());
+    let (status, _) = call(app, session, "POST", "/api/v1/pki/setup", None).await;
+    assert_eq!(status, StatusCode::CREATED);
+    let roots = control.state.pki.authorities().await.unwrap();
+    let root = roots
+        .iter()
+        .find(|c| c.id == "root")
+        .unwrap()
+        .cert_der
+        .clone();
+    let root_pem = dir.join("installation-root.pem");
+    std::fs::write(
+        &root_pem,
+        opngw_pki::export::pem(&CertificateDer::from(root.clone())),
+    )
+    .unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (stop, stop_rx) = watch::channel(false);
+    let directory_config = opngw_control::config::AcmeDirectoryConfig {
+        address: listener.local_addr().unwrap(),
+        names: vec!["localhost".into()],
+        domains: vec!["opngw.test".into()],
+        resolver: Some(resolver),
+        http_port: 9,
+        validity_days: 30,
+        orders_per_hour: 300,
+        accounts_per_hour: 50,
+    };
+    opngw_control::acme_server::platform::serve(
+        Arc::clone(&control.state),
+        directory_config,
+        listener,
+        stop_rx.clone(),
+    )
+    .await
+    .unwrap();
+    let directory = format!("https://localhost:{port}/acme/platform/directory");
+
+    let base = format!("/api/v1/tenants/{}", control.tenant);
+    let target = upstream("tech").await;
+    let (_, api_obj) = call(
+        app,
+        session,
+        "POST",
+        &format!("{base}/apis"),
+        Some(json!({ "name": "tech" })),
+    )
+    .await;
+    let (_, pool) = call(
+        app,
+        session,
+        "POST",
+        &format!("{base}/pools"),
+        Some(json!({ "name": "tech", "targets": [target.to_string()] })),
+    )
+    .await;
+    for host in ["app.opngw.test", "shop.app.opngw.test"] {
+        let route = json!({ "api_id": api_obj["id"], "host": host, "prefix": "/", "pool_id": pool["id"], "access": { "public": true } });
+        let (status, body) =
+            call(app, session, "POST", &format!("{base}/routes"), Some(route)).await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+    }
+    call(app, session, "POST", &format!("{base}/deployments"), None).await;
+    // Not allowed by the operator: refused before anything is stored.
+    let (status, _) = call(app, session, "POST", &format!("{base}/dns-providers"), Some(json!({ "name": "lan", "kind": "technitium", "url": "http://10.0.0.10:5380", "secret": "x" }))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let provider = json!({ "name": "technitium", "kind": "technitium", "url": technitium, "secret": token, "propagation_seconds": 0 });
+    let (status, created) = call(
+        app,
+        session,
+        "POST",
+        &format!("{base}/dns-providers"),
+        Some(provider),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    assert!(
+        !created.to_string().contains(&token),
+        "the token is never returned"
+    );
+    let certs_path = format!("{base}/public-certificates");
+    let (status, body) = call(app, session, "POST", &certs_path, Some(json!({ "hosts": ["*.app.opngw.test", "app.opngw.test"], "challenge": "dns-01", "dns_provider_id": created["id"] }))).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+
+    let acme = opngw_control::config::AcmeConfig {
+        directory: url::Url::parse(&directory).unwrap(),
+        contact: vec![],
+        accept_terms: true,
+        ca_bundle: Some(root_pem.clone()),
+        dns_webhooks: vec![],
+        cloudflare_api: String::new(),
+    };
+    tokio::spawn(opngw_control::acme::run(
+        Arc::clone(&control.state),
+        acme,
+        stop_rx,
+    ));
+    let deadline = Instant::now() + Duration::from_secs(90);
+    loop {
+        let (_, list) = call(app, session, "GET", &certs_path, None).await;
+        let certs = list.as_array().unwrap();
+        if let Some(failed) = certs.iter().find(|c| c["status"] == "failed") {
+            panic!("ACME order failed: {failed}");
+        }
+        if !certs.is_empty() && certs.iter().all(|c| c["status"] == "valid") {
+            break;
+        }
+        assert!(Instant::now() < deadline, "certificate not issued: {list}");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    let stored = control.state.acme.public_certs().await.unwrap();
+    let cert = stored
+        .iter()
+        .find(|c| c.hosts.iter().any(|h| h == "*.app.opngw.test"))
+        .unwrap();
+    let chain = CertificateDer::pem_slice_iter(cert.chain_pem.as_deref().unwrap().as_bytes())
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    let (_, leaf) = x509_parser::parse_x509_certificate(&chain[0]).unwrap();
+    let names: Vec<String> = leaf
+        .subject_alternative_name()
+        .unwrap()
+        .unwrap()
+        .value
+        .general_names
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+    assert!(
+        names.iter().any(|n| n.contains("*.app.opngw.test")),
+        "{names:?}"
+    );
+
+    // Both challenge records were removed again.
+    let provider = opngw_control::dns::Provider::new(
+        "technitium",
+        &opngw_control::dns::Settings {
+            url: Some(technitium.clone()),
+            propagation_seconds: 0,
+        },
+        token,
+        "",
+        &[format!("{technitium}/")],
+    )
+    .unwrap();
+    let left = provider
+        .records_at(
+            &opngw_control::dns::Client::default(),
+            "_acme-challenge.app.opngw.test",
+        )
+        .await
+        .unwrap();
+    assert!(left.is_empty(), "DNS-01 records left: {left:?}");
     let _ = stop.send(true);
 }
 

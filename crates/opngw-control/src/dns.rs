@@ -1,7 +1,8 @@
 //! DNS providers for ACME DNS-01 (ADR-0018): create and remove the `_acme-challenge` TXT records.
 //!
 //! Providers belong to a tenant; their credentials are sealed with the vault and only opened by
-//! the ACME client while an order runs. Two kinds exist:
+//! the ACME client while an order runs, or for managed records (route records, ADR-0065;
+//! automatic email DNS, ADR-0108 §13). Three kinds exist:
 //!
 //! - `cloudflare` – Cloudflare API with an API token (permission "Zone → DNS → Edit"); the zone is
 //!   found by walking up the name.
@@ -10,6 +11,14 @@
 //!   provider) and an optional bearer token. Tenants choose the URL, so it must start with one of
 //!   the prefixes the operator allows in `[acme] dns_webhooks`; otherwise the control plane could
 //!   be used to send requests into internal networks.
+//! - `technitium` – a Technitium DNS Server (ADR-0116) with an API token of a user that may edit
+//!   the zones; usually inside the LAN, so its base URL must start with one of the prefixes the
+//!   operator allows in `[dns.technitium] allowed_urls`, like webhooks.
+//!
+//! Cloudflare and Technitium manage records (`records_at`, `ensure_managed_record`,
+//! `mutate_managed_record`); webhooks only present and clean up DNS-01 challenges.
+
+mod technitium;
 
 use std::time::Duration;
 
@@ -377,7 +386,13 @@ pub fn txt_content(content: &str) -> String {
 }
 
 /// Kinds a tenant can configure.
-pub const KINDS: [&str; 2] = ["cloudflare", "webhook"];
+pub const KINDS: [&str; 3] = ["cloudflare", "technitium", "webhook"];
+
+/// Whether providers of `kind` can list, create, update and delete records (not only DNS-01).
+#[must_use]
+pub fn manages_records(kind: &str) -> bool {
+    matches!(kind, "cloudflare" | "technitium")
+}
 /// Default wait between creating the records and asking the CA to validate.
 pub const DEFAULT_PROPAGATION: u64 = 30;
 /// Upper bound of the propagation wait.
@@ -407,7 +422,7 @@ pub enum ManagedMutationError {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Settings {
-    /// Webhook base URL (`webhook` only).
+    /// Base URL (`webhook` and `technitium`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
     /// Seconds to wait for the records to reach all authoritative name servers.
@@ -424,6 +439,7 @@ pub fn validate(
     kind: &str,
     settings: &Settings,
     allowed_webhooks: &[String],
+    allowed_technitium: &[String],
 ) -> Result<(), String> {
     if settings.propagation_seconds > MAX_PROPAGATION {
         return Err(format!(
@@ -433,35 +449,57 @@ pub fn validate(
     match (kind, &settings.url) {
         ("cloudflare", None) => Ok(()),
         ("cloudflare", Some(_)) => Err("cloudflare providers take no URL".into()),
-        ("webhook", Some(url)) => webhook_allowed(url, allowed_webhooks),
+        ("webhook", Some(url)) => url_allowed(url, allowed_webhooks, WEBHOOK_ALLOWLIST),
         ("webhook", None) => Err("webhook providers need a URL".into()),
+        ("technitium", Some(url)) => url_allowed(url, allowed_technitium, TECHNITIUM_ALLOWLIST),
+        ("technitium", None) => Err("Technitium providers need the server's URL".into()),
         _ => Err(format!("kind must be one of {}", KINDS.join(", "))),
     }
 }
 
-/// A webhook URL must start with an allowed prefix (each ends with `/`, see [`normalize_prefix`]).
-fn webhook_allowed(url: &str, allowed: &[String]) -> Result<(), String> {
-    let parsed = url::Url::parse(url).map_err(|_| "invalid webhook URL".to_owned())?;
+/// Where the operator allows the URLs of one provider kind.
+#[derive(Clone, Copy)]
+struct Allowlist {
+    what: &'static str,
+    setting: &'static str,
+}
+
+const WEBHOOK_ALLOWLIST: Allowlist = Allowlist {
+    what: "webhook",
+    setting: "[acme] dns_webhooks",
+};
+
+const TECHNITIUM_ALLOWLIST: Allowlist = Allowlist {
+    what: "Technitium",
+    setting: "[dns.technitium] allowed_urls",
+};
+
+/// A provider URL must start with an allowed prefix (each ends with `/`, see
+/// [`normalize_prefix`]).
+fn url_allowed(url: &str, allowed: &[String], list: Allowlist) -> Result<(), String> {
+    let Allowlist { what, setting } = list;
+    let parsed = url::Url::parse(url).map_err(|_| format!("invalid {what} URL"))?;
     if !matches!(parsed.scheme(), "https" | "http")
         || !parsed.username().is_empty()
         || parsed.password().is_some()
         || parsed.query().is_some()
         || parsed.fragment().is_some()
     {
-        return Err(
-            "the webhook URL must be http(s) without credentials, query or fragment".into(),
-        );
+        return Err(format!(
+            "the {what} URL must be http(s) without credentials, query or fragment"
+        ));
     }
     let with_slash = format!("{}/", parsed.as_str().trim_end_matches('/'));
     if allowed.iter().any(|prefix| with_slash.starts_with(prefix)) {
         Ok(())
     } else if allowed.is_empty() {
-        Err("webhook DNS providers are disabled ([acme] dns_webhooks in control.toml)".into())
+        Err(format!(
+            "{what} DNS providers are disabled ({setting} in control.toml)"
+        ))
     } else {
-        Err(
-            "the webhook URL is not in the list allowed by the operator ([acme] dns_webhooks)"
-                .into(),
-        )
+        Err(format!(
+            "the {what} URL is not in the list allowed by the operator ({setting})"
+        ))
     }
 }
 
@@ -490,6 +528,13 @@ pub enum Provider {
         /// Bearer token (may be empty).
         token: String,
     },
+    /// Operator-approved Technitium DNS Server.
+    Technitium {
+        /// Base URL of the web service (without `/api`).
+        url: String,
+        /// API token.
+        token: String,
+    },
 }
 
 impl Provider {
@@ -499,10 +544,15 @@ impl Provider {
     ///
     /// Returns a message if the provider cannot resolve zones or the request fails.
     pub async fn zone_for_name(&self, client: &Client, name: &str) -> Result<String, String> {
-        let Self::Cloudflare { api, token } = self else {
-            return Err("this DNS provider cannot resolve zones".into());
-        };
-        cloudflare_zone(client, api, token, name).await
+        match self {
+            Self::Cloudflare { api, token } => cloudflare_zone(client, api, token, name).await,
+            Self::Technitium { url, token } => {
+                technitium::Api::new(client, url, token)
+                    .zone_for_name(name)
+                    .await
+            }
+            Self::Webhook { .. } => Err("this DNS provider cannot resolve zones".into()),
+        }
     }
 
     /// Reads records at exactly one DNS name. Webhooks remain ACME-only until they implement
@@ -516,8 +566,14 @@ impl Provider {
         client: &Client,
         name: &str,
     ) -> Result<Vec<ExternalRecord>, String> {
-        let Self::Cloudflare { api, token } = self else {
-            return Err("this DNS provider cannot list records".into());
+        let (api, token) = match self {
+            Self::Cloudflare { api, token } => (api, token),
+            Self::Technitium { url, token } => {
+                return technitium::Api::new(client, url, token)
+                    .records_at(name)
+                    .await;
+            }
+            Self::Webhook { .. } => return Err("this DNS provider cannot list records".into()),
         };
         let zone = cloudflare_zone(client, api, token, name).await?;
         let mut records = Vec::new();
@@ -590,8 +646,16 @@ impl Provider {
         priority: Option<u16>,
         operation_id: uuid::Uuid,
     ) -> Result<(String, String), String> {
-        let Self::Cloudflare { api, token } = self else {
-            return Err("this DNS provider cannot create managed records".into());
+        let (api, token) = match self {
+            Self::Cloudflare { api, token } => (api, token),
+            Self::Technitium { url, token } => {
+                return technitium::Api::new(client, url, token)
+                    .ensure_managed_record(name, kind, content, priority, operation_id)
+                    .await;
+            }
+            Self::Webhook { .. } => {
+                return Err("this DNS provider cannot create managed records".into());
+            }
         };
         let records = self.records_at(client, name).await?;
         let marker = format!("opngw-managed:{operation_id}");
@@ -660,7 +724,7 @@ impl Provider {
     ///
     /// Returns [`ManagedMutationError::Conflict`] if the record changed outside opngw and
     /// [`ManagedMutationError::Unavailable`] if the provider cannot be reached or is unsupported.
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     pub async fn mutate_managed_record(
         &self,
         client: &Client,
@@ -672,8 +736,22 @@ impl Provider {
         zone_id: &str,
         record_id: &str,
     ) -> Result<(), ManagedMutationError> {
-        let Self::Cloudflare { api, token } = self else {
-            return Err(ManagedMutationError::Unavailable);
+        let (api, token) = match self {
+            Self::Cloudflare { api, token } => (api, token),
+            Self::Technitium { url, token } => {
+                return technitium::Api::new(client, url, token)
+                    .mutate_managed_record(
+                        name,
+                        kind,
+                        old_content,
+                        desired,
+                        operation_id,
+                        zone_id,
+                        record_id,
+                    )
+                    .await;
+            }
+            Self::Webhook { .. } => return Err(ManagedMutationError::Unavailable),
         };
         if !valid_provider_id(zone_id) || !valid_provider_id(record_id) {
             return Err(ManagedMutationError::Conflict);
@@ -763,16 +841,20 @@ impl Provider {
         Ok(())
     }
 
-    /// Builds a provider from its stored kind, settings and opened secret.
+    /// Builds a provider from its stored kind, settings and opened secret. A Technitium URL is
+    /// checked against the operator's allowlist again, so removing a prefix from
+    /// `[dns.technitium] allowed_urls` stops providers that were created before.
     ///
     /// # Errors
     ///
-    /// Returns an error for unknown kinds or a webhook without URL.
+    /// Returns an error for unknown kinds, a webhook or Technitium server without URL, or a
+    /// Technitium URL the operator no longer allows.
     pub fn new(
         kind: &str,
         settings: &Settings,
         secret: String,
         cloudflare_api: &str,
+        allowed_technitium: &[String],
     ) -> Result<Self, String> {
         match kind {
             "cloudflare" => Ok(Self::Cloudflare {
@@ -788,6 +870,17 @@ impl Provider {
                     .to_owned(),
                 token: secret,
             }),
+            "technitium" => {
+                let url = settings
+                    .url
+                    .as_deref()
+                    .ok_or("Technitium provider without URL")?;
+                url_allowed(url, allowed_technitium, TECHNITIUM_ALLOWLIST)?;
+                Ok(Self::Technitium {
+                    url: url.trim_end_matches('/').to_owned(),
+                    token: secret,
+                })
+            }
             other => Err(format!("unknown DNS provider kind {other}")),
         }
     }
@@ -829,6 +922,11 @@ impl Provider {
                     .await?;
                 Ok(String::new())
             }
+            Self::Technitium { url, token } => {
+                technitium::Api::new(client, url, token)
+                    .present(fqdn, value)
+                    .await
+            }
         }
     }
 
@@ -863,6 +961,11 @@ impl Provider {
                     .call(Method::POST, &format!("{url}/cleanup"), token, Some(&body))
                     .await?;
                 Ok(())
+            }
+            Self::Technitium { url, token } => {
+                technitium::Api::new(client, url, token)
+                    .cleanup(fqdn, value, record)
+                    .await
             }
         }
     }
@@ -913,6 +1016,23 @@ impl Default for Client {
 }
 
 impl Client {
+    /// POSTs a form (`application/x-www-form-urlencoded`) without an `Authorization` header and
+    /// returns the JSON answer of a 2xx response. The token of APIs like Technitium's travels in
+    /// the body, so it never appears in URLs or access logs.
+    async fn post_form(&self, url: &str, form: &[(&str, &str)]) -> Result<Value, String> {
+        let body = url::form_urlencoded::Serializer::new(String::new())
+            .extend_pairs(form)
+            .finish();
+        let request = Request::builder()
+            .method(Method::POST)
+            .uri(url)
+            .header(header::ACCEPT, "application/json")
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(Full::from(body))
+            .map_err(|e| e.to_string())?;
+        self.send(url, request).await
+    }
+
     async fn call(
         &self,
         method: Method,
@@ -934,6 +1054,10 @@ impl Client {
             None => request.body(Full::default()),
         }
         .map_err(|e| e.to_string())?;
+        self.send(url, request).await
+    }
+
+    async fn send(&self, url: &str, request: Request<Full<Bytes>>) -> Result<Value, String> {
         let response = tokio::time::timeout(TIMEOUT, self.http.request(request))
             .await
             .map_err(|_| format!("{url}: timeout"))?
@@ -1493,7 +1617,8 @@ mod tests {
             validate(
                 "webhook",
                 &settings("https://dns-hook.example/acme"),
-                &allowed
+                &allowed,
+                &[]
             )
             .is_ok()
         );
@@ -1501,7 +1626,8 @@ mod tests {
             validate(
                 "webhook",
                 &settings("https://dns-hook.example/acme/t1"),
-                &allowed
+                &allowed,
+                &[]
             )
             .is_ok()
         );
@@ -1514,22 +1640,30 @@ mod tests {
             "file:///etc/passwd",
         ] {
             assert!(
-                validate("webhook", &settings(bad), &allowed).is_err(),
+                validate("webhook", &settings(bad), &allowed, &[]).is_err(),
                 "{bad}"
             );
         }
-        assert!(validate("webhook", &settings("https://dns-hook.example/acme"), &[]).is_err());
+        assert!(
+            validate(
+                "webhook",
+                &settings("https://dns-hook.example/acme"),
+                &[],
+                &[]
+            )
+            .is_err()
+        );
         let cf = Settings {
             url: None,
             propagation_seconds: 30,
         };
-        assert!(validate("cloudflare", &cf, &[]).is_ok());
-        assert!(validate("route53", &cf, &[]).is_err());
+        assert!(validate("cloudflare", &cf, &[], &[]).is_ok());
+        assert!(validate("route53", &cf, &[], &[]).is_err());
         let slow = Settings {
             url: None,
             propagation_seconds: MAX_PROPAGATION + 1,
         };
-        assert!(validate("cloudflare", &slow, &[]).is_err());
+        assert!(validate("cloudflare", &slow, &[], &[]).is_err());
     }
 
     /// Cloudflare: zone lookup walks up the name, the record is created and deleted by id.
@@ -1596,7 +1730,8 @@ mod tests {
             url: None,
             propagation_seconds: 0,
         };
-        let provider = Provider::new("cloudflare", &settings, "cf-token".into(), &api).unwrap();
+        let provider =
+            Provider::new("cloudflare", &settings, "cf-token".into(), &api, &[]).unwrap();
         let client = Client::default();
         let fqdn = "_acme-challenge.api.example.com.";
         let record = provider.present(&client, fqdn, "v4lue").await.unwrap();

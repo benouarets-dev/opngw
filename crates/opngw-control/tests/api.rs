@@ -288,6 +288,7 @@ async fn harness_inner(
             acme_wake: Arc::new(tokio::sync::Notify::new()),
             acme_enabled: false,
             dns_webhooks: vec!["http://127.0.0.1:9/hook/".into()],
+            dns_technitium: vec!["http://127.0.0.1:9/technitium/".into()],
             acme_server: store.clone(),
             sso: store.clone(),
             realms: store.clone(),
@@ -6294,6 +6295,66 @@ async fn platform_docker_provider_needs_no_secret_while_cloud_providers_require_
         .await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{kind}: {body}");
     }
+}
+
+/// ADR-0116: Technitium providers only with an operator-allowed URL and a token; the token is
+/// sealed and never returned, and they can be used for DNS declarations like Cloudflare.
+#[tokio::test]
+async fn technitium_dns_providers_need_an_allowed_url_and_a_token() {
+    let h = harness(true).await;
+    let base = format!("/api/v1/tenants/{}", h.tenant);
+    let create = |body: Value| {
+        let app = h.app.clone();
+        let admin = h.admin.clone();
+        let path = format!("{base}/dns-providers");
+        async move { call(&app, "POST", &path, Some(&admin), Some(body)).await }
+    };
+    for (body, why) in [
+        (
+            json!({ "name": "lan", "kind": "technitium", "url": "http://10.0.0.10:5380", "secret": "t" }),
+            "not allowed",
+        ),
+        (
+            json!({ "name": "lan", "kind": "technitium", "url": "http://127.0.0.1:9/technitiumX", "secret": "t" }),
+            "prefix only",
+        ),
+        (
+            json!({ "name": "lan", "kind": "technitium", "secret": "t" }),
+            "no URL",
+        ),
+        (
+            json!({ "name": "lan", "kind": "technitium", "url": "http://127.0.0.1:9/technitium", "secret": " " }),
+            "no token",
+        ),
+        (
+            json!({ "name": "lan", "kind": "webhook", "url": "http://127.0.0.1:9/technitium" }),
+            "not a webhook prefix",
+        ),
+    ] {
+        let (status, body) = create(body).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{why}: {body}");
+    }
+    let (status, provider) = create(json!({
+        "name": "lan",
+        "kind": "technitium",
+        "url": "http://127.0.0.1:9/technitium",
+        "secret": "technitium-api-token"
+    }))
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{provider}");
+    assert_eq!(provider["kind"], "technitium");
+    assert_eq!(provider["url"], "http://127.0.0.1:9/technitium");
+    assert!(!provider.to_string().contains("technitium-api-token"));
+    let (status, list) = call(
+        &h.app,
+        "GET",
+        &format!("{base}/dns-providers"),
+        Some(&h.admin),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(!list.to_string().contains("technitium-api-token"));
 }
 
 #[tokio::test]

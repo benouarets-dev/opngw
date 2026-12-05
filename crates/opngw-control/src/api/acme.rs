@@ -411,9 +411,9 @@ pub struct DnsProvider {
     pub id: Uuid,
     /// Name.
     pub name: String,
-    /// `cloudflare` or `webhook`.
+    /// `cloudflare`, `technitium` or `webhook`.
     pub kind: String,
-    /// Webhook URL.
+    /// Webhook or Technitium URL.
     pub url: Option<String>,
     /// Wait before validation, in seconds.
     pub propagation_seconds: u64,
@@ -445,12 +445,13 @@ impl TryFrom<DnsProviderRecord> for DnsProvider {
 pub struct DnsProviderRequest {
     /// Name, unique in the tenant.
     pub name: String,
-    /// `cloudflare` or `webhook`.
+    /// `cloudflare`, `technitium` or `webhook`.
     pub kind: String,
-    /// Webhook base URL (must start with a prefix allowed in `[acme] dns_webhooks`).
+    /// Webhook base URL (must start with a prefix allowed in `[acme] dns_webhooks`) or
+    /// Technitium base URL (a prefix allowed in `[dns.technitium] allowed_urls`).
     #[serde(default)]
     pub url: Option<String>,
-    /// Cloudflare API token or webhook bearer token (optional for webhooks).
+    /// Cloudflare or Technitium API token, or webhook bearer token (optional for webhooks).
     #[serde(default)]
     pub secret: String,
     /// Seconds to wait for propagation before validation (default 30, at most 600).
@@ -542,9 +543,11 @@ pub async fn save_dns_declarations(
             .acme
             .dns_provider(provider_id)
             .await?
-            .filter(|provider| provider.tenant_id == tenant && provider.kind == "cloudflare")
+            .filter(|provider| provider.tenant_id == tenant && dns::manages_records(&provider.kind))
             .ok_or_else(|| {
-                ApiError::bad_request("DNS provider must be a Cloudflare provider of this tenant")
+                ApiError::bad_request(
+                    "DNS provider must be a Cloudflare or Technitium provider of this tenant",
+                )
             })?;
     }
     if declarations.iter().any(|a| {
@@ -662,6 +665,7 @@ struct DeploymentDnsRuntime<'a> {
     acme: &'a dyn crate::store::AcmeStore,
     vault: Option<&'a opngw_pki::vault::Vault>,
     api_base: &'a str,
+    technitium_urls: &'a [String],
 }
 
 impl<'a> DeploymentDnsRuntime<'a> {
@@ -672,16 +676,17 @@ impl<'a> DeploymentDnsRuntime<'a> {
             acme: state.acme.as_ref(),
             vault: state.vault.as_deref(),
             api_base,
+            technitium_urls: &state.dns_technitium,
         }
     }
 }
 
-pub(super) async fn cloudflare_provider(
+pub(super) async fn record_provider(
     state: &AppStateRef,
     tenant: Uuid,
     id: Uuid,
 ) -> ApiResult<dns::Provider> {
-    cloudflare_provider_with_runtime(
+    record_provider_with_runtime(
         &DeploymentDnsRuntime::from_state(state, dns::CLOUDFLARE_API),
         tenant,
         id,
@@ -689,7 +694,7 @@ pub(super) async fn cloudflare_provider(
     .await
 }
 
-async fn cloudflare_provider_with_runtime(
+async fn record_provider_with_runtime(
     runtime: &DeploymentDnsRuntime<'_>,
     tenant: Uuid,
     id: Uuid,
@@ -700,7 +705,7 @@ async fn cloudflare_provider_with_runtime(
         .await?
         .filter(|provider| provider.tenant_id == tenant)
         .ok_or_else(ApiError::not_found)?;
-    if record.kind != "cloudflare" {
+    if !dns::manages_records(&record.kind) {
         return Err(ApiError::bad_request(
             "this DNS provider cannot manage records",
         ));
@@ -715,8 +720,14 @@ async fn cloudflare_provider_with_runtime(
         .map_err(|_| ApiError::unavailable("invalid DNS provider credential"))?;
     let settings: dns::Settings = serde_json::from_value(record.settings)
         .map_err(|_| ApiError::unavailable("invalid DNS provider settings"))?;
-    dns::Provider::new(&record.kind, &settings, secret, runtime.api_base)
-        .map_err(ApiError::unavailable)
+    dns::Provider::new(
+        &record.kind,
+        &settings,
+        secret,
+        runtime.api_base,
+        runtime.technitium_urls,
+    )
+    .map_err(ApiError::unavailable)
 }
 
 #[utoipa::path(post, path = "/api/v1/tenants/{tenant}/dns-providers/{id}/records/preview", tag = "acme",
@@ -732,7 +743,7 @@ pub async fn preview_dns_record(
     let (_, scope) = tenant_scope(&state, &authed, tenant).await?;
     authed.require(Permission::ConfigWrite, scope)?;
     let (name, content) = validate_managed_dns_input(&state, tenant, &input).await?;
-    let provider = cloudflare_provider(&state, tenant, id).await?;
+    let provider = record_provider(&state, tenant, id).await?;
     let records = provider
         .records_at(&dns::Client::default(), &name)
         .await
@@ -820,7 +831,7 @@ async fn build_deployment_dns_plan(
         .deployment_config(tenant, revision)
         .await?
         .ok_or_else(ApiError::not_found)?;
-    let provider = cloudflare_provider_with_runtime(runtime, tenant, input.dns_provider_id).await?;
+    let provider = record_provider_with_runtime(runtime, tenant, input.dns_provider_id).await?;
     let managed = runtime.acme.managed_dns_records(tenant).await?;
     let client = dns::Client::default();
     let mut seen = std::collections::HashSet::new();
@@ -2194,7 +2205,7 @@ async fn cached_provider<'a>(
     match providers.entry(provider_id) {
         Entry::Occupied(entry) => Ok(entry.into_mut()),
         Entry::Vacant(entry) => {
-            let provider = cloudflare_provider_with_runtime(runtime, tenant, provider_id).await?;
+            let provider = record_provider_with_runtime(runtime, tenant, provider_id).await?;
             Ok(entry.insert(provider))
         }
     }
@@ -2267,7 +2278,7 @@ pub async fn create_managed_dns_record(
     let (org, scope) = tenant_scope(&state, &authed, tenant).await?;
     authed.require(Permission::ConfigWrite, scope)?;
     let (name, content) = validate_managed_dns_input(&state, tenant, &input).await?;
-    let provider = cloudflare_provider(&state, tenant, id).await?;
+    let provider = record_provider(&state, tenant, id).await?;
     let client = dns::Client::default();
     let existing = state
         .acme
@@ -2397,7 +2408,7 @@ pub async fn update_managed_dns_record(
     if record.content == content && record.pending_action.is_none() {
         return Ok(Json(record.into()));
     }
-    let provider = cloudflare_provider(&state, tenant, record.dns_provider_id).await?;
+    let provider = record_provider(&state, tenant, record.dns_provider_id).await?;
     let record = state
         .acme
         .begin_managed_dns_mutation(
@@ -2475,7 +2486,7 @@ pub async fn delete_managed_dns_record(
         .into_iter()
         .find(|record| record.id == id)
         .ok_or_else(ApiError::not_found)?;
-    let provider = cloudflare_provider(&state, tenant, record.dns_provider_id).await?;
+    let provider = record_provider(&state, tenant, record.dns_provider_id).await?;
     let record = state
         .acme
         .begin_managed_dns_mutation(
@@ -2571,8 +2582,14 @@ pub async fn create_dns_provider(
             .propagation_seconds
             .unwrap_or(dns::DEFAULT_PROPAGATION),
     };
-    dns::validate(&input.kind, &settings, &state.dns_webhooks).map_err(ApiError::bad_request)?;
-    if input.kind == "cloudflare" && input.secret.trim().is_empty() {
+    dns::validate(
+        &input.kind,
+        &settings,
+        &state.dns_webhooks,
+        &state.dns_technitium,
+    )
+    .map_err(ApiError::bad_request)?;
+    if dns::manages_records(&input.kind) && input.secret.trim().is_empty() {
         return Err(ApiError::bad_request("an API token is required"));
     }
     if input.secret.len() > 4096 {
@@ -2964,6 +2981,7 @@ mod tests {
             acme: &store,
             vault: Some(&vault),
             api_base: &api_base,
+            technitium_urls: &[],
         };
 
         // Rev 1: two conflict-free creates + one unowned conflict; MX coexists untouched.
@@ -3117,6 +3135,7 @@ mod tests {
             acme: &store,
             vault: Some(&vault),
             api_base: &api_base,
+            technitium_urls: &[],
         };
 
         // Rev 1: initial reconcile creates both records and reports everything in sync.

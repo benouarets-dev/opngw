@@ -204,6 +204,7 @@ async fn harness_with(
             acme_wake: Arc::new(tokio::sync::Notify::new()),
             acme_enabled: false,
             dns_webhooks: Vec::new(),
+            dns_technitium: Vec::new(),
             acme_server: store.clone(),
             sso: store.clone(),
             realms: store.clone(),

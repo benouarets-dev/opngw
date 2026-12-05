@@ -146,6 +146,9 @@ pub struct AppState {
     pub acme_enabled: bool,
     /// URL prefixes allowed for webhook DNS providers (`[acme] dns_webhooks`, normalized).
     pub dns_webhooks: Vec<String>,
+    /// URL prefixes allowed for Technitium DNS providers (`[dns.technitium] allowed_urls`,
+    /// normalized).
+    pub dns_technitium: Vec<String>,
     /// Persistence of console SSO.
     pub sso: Arc<dyn SsoStore>,
     /// Persistence of user directories.
