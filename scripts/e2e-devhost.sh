@@ -209,7 +209,7 @@ step_prepare() {
 step_images() {
   # Built on the host from what step build left there, one build at a time with other agents'.
   say "images $registry/{control,gateway,agent,workerd}:local and the test applications (on $host)"
-  remote "flock -w 7200 /srv/build/.heavy.1.lock bash -c '
+  remote "$heavy flock -w 7200 /srv/build/.heavy.1.lock bash -c '
     set -e; cd $remote_src
     rm -rf ctx workerd && mkdir ctx workerd
     cp e2e/node/Dockerfile $remote_bin/opngw-control $remote_bin/opngw-gateway $remote_bin/opngw-agent ctx/
@@ -325,6 +325,10 @@ c3_args() { # framework
   esac
 }
 
+# Host-side heavy work stays off cores 0-1 (the dev UI servers): a systemd scope for the
+# processes, --cpuset-cpus for the containers whose CPU time lands in dockerd's cgroup.
+heavy="systemd-run --scope -q -p AllowedCPUs=2-11 -p CPUWeight=50 -p IOWeight=50"
+
 workers_projects() {
   local p
   for p in "${workers_templates[@]}"; do echo "$p"; done
@@ -352,7 +356,7 @@ step_workers() {
       *) remote "[ -d '$w/$p' ] || cp -R '$dir/.e2e/workers/templates/$p' '$w/$p'" ;;
     esac
     if [ -n "$create" ]; then
-      remote "[ -d '$w/$p' ] || flock /srv/build/.heavy.1.lock docker run --rm -v '$w:/w' \\
+      remote "[ -d '$w/$p' ] || $heavy flock /srv/build/.heavy.1.lock docker run --rm --cpuset-cpus 2-11 -v '$w:/w' \\
         -v '$dir/.e2e/workers/create.sh:/create.sh:ro' -w /w -e CI=1 -e C3_VERSION=$c3_version \\
         -e ANSWER=$( [ "$p" = fw-gatsby ] && echo n ) \\
         node:24-bookworm sh /create.sh $p $create" >"$results/workers/$p-create.log" 2>&1 \
@@ -364,7 +368,7 @@ step_workers() {
       jq -c '{project, ok: false, stage: "translate", errors}' "$results/workers/$p.translate" >"$results/workers/$p.json"
       failed=1; continue
     fi
-    if ! remote "set -eo pipefail; cd '$dir'; flock /srv/build/.heavy.1.lock docker build --progress=plain \
+    if ! remote "set -eo pipefail; cd '$dir'; $heavy flock /srv/build/.heavy.1.lock docker build --progress=plain --cpuset-cpus 2-11 \
         -f '$dir/.e2e/driver/workers/$p/Dockerfile' --build-arg OPNGW_ENVIRONMENT=production \
         -t localhost:5000/e2e/w-$p:1 '$w/$p' 2>&1 | grep -v '^#[0-9]* .*echo .Ly8g'
       docker --config '$dir/.e2e/docker' push -q localhost:5000/e2e/w-$p:1 >/dev/null" \
