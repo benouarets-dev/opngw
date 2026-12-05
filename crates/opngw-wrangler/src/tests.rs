@@ -313,6 +313,28 @@ fn images_pass_through_and_cf_config_is_refused() {
     assert_eq!(codes(&t, Level::Warning), Vec::<&str>::new());
 }
 
+#[test]
+fn stream_and_media_bindings_become_resources() {
+    let t = translate(&files(&[(
+        "wrangler.json",
+        r#"{"name": "n", "main": "src/index.js", "compatibility_date": "2026-01-01",
+            "stream": {"binding": "STREAM"}, "media": {"binding": "MEDIA", "remote": true}}"#,
+    )]));
+    assert!(t.ok, "{:?}", t.diagnostics);
+    let m = manifest(&t);
+    assert_eq!(
+        m.resources["stream"].kind,
+        opngw_core::manifest::ResourceKind::Stream
+    );
+    assert_eq!(m.resources["stream"].binding.as_deref(), Some("STREAM"));
+    assert_eq!(
+        m.resources["media"].kind,
+        opngw_core::manifest::ResourceKind::Media
+    );
+    assert_eq!(m.resources["media"].binding.as_deref(), Some("MEDIA"));
+    assert_eq!(codes(&t, Level::Warning), Vec::<&str>::new());
+}
+
 /// ADR-0122 addendum: a cf CLI project is translated from the configuration its build wrote.
 #[test]
 fn cloudflare_config_ts_is_translated_after_the_build() {

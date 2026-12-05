@@ -285,6 +285,7 @@ async fn harness_inner(
                     github_api: url.into(),
                     github_web: url.into(),
                     github_oidc: url.into(),
+                    stream: None,
                     internal_dns: opngw_control::internal_dns::InternalDnsConfig::default(),
                 }
             }),
@@ -9160,4 +9161,421 @@ async fn domains_below_a_trusted_suffix_need_no_txt_record() {
         audit.to_string().contains("installation trust (suffix app.lab)"),
         "{audit}"
     );
+}
+
+/// A request with headers of its own (Stream's tus and job calls).
+async fn stream_raw(
+    app: &Router,
+    method: &str,
+    path: &str,
+    session: Option<&str>,
+    headers: &[(&str, &str)],
+    body: Vec<u8>,
+) -> (StatusCode, axum::http::HeaderMap, Vec<u8>) {
+    let mut request = Request::builder().method(method).uri(path);
+    if let Some(s) = session {
+        request = request
+            .header(header::COOKIE, format!("{SESSION_COOKIE}={s}"))
+            .header(header::ORIGIN, ORIGIN);
+    }
+    for (name, value) in headers {
+        request = request.header(*name, *value);
+    }
+    let response = app
+        .clone()
+        .oneshot(request.body(Body::from(body)).unwrap())
+        .await
+        .unwrap();
+    let status = response.status();
+    let headers = response.headers().clone();
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    (status, headers, bytes.to_vec())
+}
+
+/// Stream (ADR-0131 §4–§6): a tus upload in chunks, a direct creator upload, the list, changes,
+/// a signing key and tokens, a transcoder job reporting through the job API, and playback with
+/// and without signed URLs.
+#[tokio::test]
+async fn stream_videos_are_uploaded_transcoded_and_played() {
+    use opngw_control::store::StorageStore as _;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let h = harness_full(true, None, Some(endpoint)).await;
+    storage_node(h.store.clone(), listener).await;
+    let app = &h.app;
+    let base = format!("/api/v1/tenants/{}/stream", h.tenant);
+    let path_of = |url: &str| format!("/{}", url.splitn(4, '/').nth(3).unwrap());
+
+    // tus: 5 MiB + a short last chunk; the storage node learns the bucket within moments.
+    let length = 5 * 1024 * 1024 + 10;
+    let (status, headers, body) = stream_raw(
+        app,
+        "POST",
+        &base,
+        Some(&h.admin),
+        &[
+            ("tus-resumable", "1.0.0"),
+            ("upload-length", &length.to_string()),
+            ("upload-metadata", "name Y2xpcC5tcDQ=,requiresignedurls"),
+        ],
+        Vec::new(),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "{}",
+        String::from_utf8_lossy(&body)
+    );
+    let uid = headers["stream-media-id"].to_str().unwrap().to_owned();
+    let upload = path_of(headers["location"].to_str().unwrap());
+    let status = eventually(|| async {
+        let (status, _, body) = stream_raw(
+            app,
+            "PATCH",
+            &upload,
+            None,
+            &[
+                ("tus-resumable", "1.0.0"),
+                ("upload-offset", "0"),
+                ("content-type", "application/offset+octet-stream"),
+            ],
+            vec![1u8; 5 * 1024 * 1024],
+        )
+        .await;
+        if status == StatusCode::NO_CONTENT {
+            Ok(status)
+        } else {
+            Err(format!("{status}: {}", String::from_utf8_lossy(&body)))
+        }
+    })
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, headers, _) = stream_raw(
+        app,
+        "HEAD",
+        &upload,
+        None,
+        &[("tus-resumable", "1.0.0")],
+        Vec::new(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        headers["upload-offset"],
+        (5 * 1024 * 1024).to_string().as_str()
+    );
+    // A wrong offset conflicts; a chunk that is no multiple of 256 KiB is refused.
+    let tus = |offset: &'static str| {
+        [
+            ("tus-resumable", "1.0.0"),
+            ("upload-offset", offset),
+            ("content-type", "application/offset+octet-stream"),
+        ]
+    };
+    let (status, _, _) = stream_raw(app, "PATCH", &upload, None, &tus("0"), vec![2; 10]).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let (status, _, _) =
+        stream_raw(app, "PATCH", &upload, None, &tus("5242880"), vec![2; 10]).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, video) = call(app, "GET", &format!("{base}/{uid}"), Some(&h.admin), None).await;
+    assert_eq!(status, StatusCode::OK, "{video}");
+    assert_eq!(video["success"], true);
+    assert_eq!(video["result"]["status"]["state"], "queued");
+    assert_eq!(video["result"]["requireSignedURLs"], true);
+    assert_eq!(video["result"]["meta"]["name"], "clip.mp4");
+    assert_eq!(video["result"]["size"], length);
+    // The upload URL is gone once the upload is complete.
+    let (status, _, _) = stream_raw(app, "HEAD", &upload, None, &[], Vec::new()).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // A direct creator upload: one multipart POST without a credential, then never again.
+    let (status, direct) = call(
+        app,
+        "POST",
+        &format!("{base}/direct_upload"),
+        Some(&h.admin),
+        Some(json!({ "maxDurationSeconds": 60, "creator": "c1" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{direct}");
+    let direct_url = path_of(direct["result"]["uploadURL"].as_str().unwrap());
+    let form = b"--b\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.mp4\"\r\nContent-Type: video/mp4\r\n\r\nvideo-bytes\r\n--b--\r\n".to_vec();
+    let multipart = [("content-type", "multipart/form-data; boundary=b")];
+    let (status, _, body) =
+        stream_raw(app, "POST", &direct_url, None, &multipart, form.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let (status, _, _) = stream_raw(app, "POST", &direct_url, None, &multipart, form).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (_, missing) = call(
+        app,
+        "POST",
+        &format!("{base}/direct_upload"),
+        Some(&h.admin),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(missing["errors"][0]["code"], 10006);
+
+    // The list with Cloudflare's filters; tenant bucket listings leave the Stream bucket out.
+    let (_, list) = call(
+        app,
+        "GET",
+        &format!("{base}?creator=c1"),
+        Some(&h.admin),
+        None,
+    )
+    .await;
+    assert_eq!(list["result"].as_array().unwrap().len(), 1);
+    assert_eq!(list["total"], 1);
+    let (_, all) = call(app, "GET", &format!("{base}?limit=1"), Some(&h.admin), None).await;
+    assert_eq!(all["total"], 2);
+    assert_eq!(all["range"], 1);
+    let (_, buckets) = call(
+        app,
+        "GET",
+        &format!("/api/v1/tenants/{}/storage/buckets", h.tenant),
+        Some(&h.admin),
+        None,
+    )
+    .await;
+    assert!(!buckets.to_string().contains("opngw-stream-"), "{buckets}");
+
+    // Changes are validated.
+    let (status, changed) = call(
+        app,
+        "POST",
+        &format!("{base}/{uid}"),
+        Some(&h.admin),
+        Some(json!({ "meta": {"name": "renamed"}, "allowedOrigins": ["example.com"] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{changed}");
+    assert_eq!(changed["result"]["meta"]["name"], "renamed");
+    let (status, _) = call(
+        app,
+        "POST",
+        &format!("{base}/{uid}"),
+        Some(&h.admin),
+        Some(json!({"thumbnailTimestampPct": 3})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // The transcoder: a job handed to a container reports through the job API.
+    let db = h.store.stream().unwrap();
+    let job = db
+        .jobs("queued", 10)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|j| j.video_uid.as_deref() == Some(uid.as_str()))
+        .unwrap();
+    let token = "t".repeat(64);
+    assert!(
+        db.start_job(
+            &job.id,
+            "runner",
+            &opngw_control::stream::digest_hex(&token)
+        )
+        .await
+        .unwrap()
+    );
+    let jobs = format!("/api/v1/stream/jobs/{}", job.id);
+    let bearer = format!("Bearer {token}");
+    let auth = [("authorization", bearer.as_str())];
+    let (status, _, original) = stream_raw(
+        app,
+        "GET",
+        &format!("{jobs}/input"),
+        None,
+        &auth,
+        Vec::new(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(original.len(), length);
+    let (status, _, _) = stream_raw(
+        app,
+        "GET",
+        &format!("{jobs}/input"),
+        None,
+        &[("authorization", "Bearer x")],
+        Vec::new(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    for (file, bytes) in [
+        ("manifest/video.m3u8", b"#EXTM3U\n".to_vec()),
+        ("manifest/chunk-0-00001.m4s", vec![0; 100]),
+        ("thumbnail.jpg", vec![0xff, 0xd8]),
+    ] {
+        let (status, _, _) = stream_raw(
+            app,
+            "PUT",
+            &format!("{jobs}/files/{file}"),
+            None,
+            &auth,
+            bytes,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{file}");
+    }
+    let (status, _, _) = stream_raw(
+        app,
+        "PUT",
+        &format!("{jobs}/files/../x"),
+        None,
+        &auth,
+        vec![1],
+    )
+    .await;
+    assert_ne!(status, StatusCode::NO_CONTENT);
+    let json_auth = [
+        ("authorization", bearer.as_str()),
+        ("content-type", "application/json"),
+    ];
+    let (status, _, _) = stream_raw(
+        app,
+        "POST",
+        &format!("{jobs}/progress"),
+        None,
+        &json_auth,
+        br#"{"pct": 50}"#.to_vec(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (_, video) = call(app, "GET", &format!("{base}/{uid}"), Some(&h.admin), None).await;
+    assert_eq!(video["result"]["status"]["state"], "inprogress");
+    assert_eq!(video["result"]["status"]["pctComplete"], "50");
+    let result = br#"{"ok": true, "duration": 12.5, "width": 1280, "height": 720, "renditions": [240, 360, 480, 720]}"#;
+    let (status, _, _) = stream_raw(
+        app,
+        "POST",
+        &format!("{jobs}/result"),
+        None,
+        &json_auth,
+        result.to_vec(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (_, video) = call(app, "GET", &format!("{base}/{uid}"), Some(&h.admin), None).await;
+    assert_eq!(video["result"]["status"]["state"], "ready");
+    assert_eq!(video["result"]["readyToStream"], true);
+    assert_eq!(video["result"]["duration"], 12.5);
+    // The token stops working with the job.
+    let (status, _, _) = stream_raw(
+        app,
+        "GET",
+        &format!("{jobs}/input"),
+        None,
+        &auth,
+        Vec::new(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    // Playback: the uid is refused for a signed video; a token from the managed key or an own
+    // key plays, from allowed origins only.
+    let play = format!("/api/v1/stream/play/{uid}/manifest/video.m3u8");
+    let origin = [("origin", "https://example.com")];
+    let (status, _, _) = stream_raw(app, "GET", &play, None, &origin, Vec::new()).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (status, signed) = call(
+        app,
+        "POST",
+        &format!("{base}/{uid}/token"),
+        Some(&h.admin),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{signed}");
+    let token = signed["result"]["token"].as_str().unwrap().to_owned();
+    let played = format!("/api/v1/stream/play/{token}/manifest/video.m3u8");
+    let (status, headers, body) = stream_raw(app, "GET", &played, None, &origin, Vec::new()).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body, b"#EXTM3U\n");
+    assert_eq!(headers["content-type"], "application/vnd.apple.mpegurl");
+    let (status, _, _) = stream_raw(
+        app,
+        "GET",
+        &played,
+        None,
+        &[("origin", "https://evil.com")],
+        Vec::new(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let segment = format!("/api/v1/stream/play/{token}/manifest/chunk-0-00001.m4s");
+    let (status, headers, _) = stream_raw(app, "GET", &segment, None, &[], Vec::new()).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        headers["cache-control"]
+            .to_str()
+            .unwrap()
+            .contains("immutable")
+    );
+    let (status, key) = call(app, "POST", &format!("{base}/keys"), Some(&h.admin), None).await;
+    assert_eq!(status, StatusCode::OK, "{key}");
+    let (status, own) = call(
+        app,
+        "POST",
+        &format!("{base}/{uid}/token"),
+        Some(&h.admin),
+        Some(
+            json!({ "id": key["result"]["id"], "pem": key["result"]["pem"],
+            "accessRules": [{"type": "ip.src", "action": "block", "ip": ["192.0.2.0/24"]}] }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{own}");
+    let own = own["result"]["token"].as_str().unwrap();
+    let own_play = format!("/api/v1/stream/play/{own}/manifest/video.m3u8");
+    let (status, _, _) = stream_raw(app, "GET", &own_play, None, &origin, Vec::new()).await;
+    assert_eq!(status, StatusCode::OK);
+    let blocked = [
+        ("origin", "https://example.com"),
+        ("x-forwarded-for", "192.0.2.7"),
+    ];
+    let (status, _, _) = stream_raw(app, "GET", &own_play, None, &blocked, Vec::new()).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (_, keys) = call(app, "GET", &format!("{base}/keys"), Some(&h.admin), None).await;
+    assert_eq!(keys["result"].as_array().unwrap().len(), 1);
+    let (_, revoked) = call(
+        app,
+        "DELETE",
+        &format!("{base}/keys/{}", key["result"]["id"].as_str().unwrap()),
+        Some(&h.admin),
+        None,
+    )
+    .await;
+    assert_eq!(revoked["result"], "Revoked");
+    let (status, _, _) = stream_raw(app, "GET", &own_play, None, &origin, Vec::new()).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    // Cloudflare's paths work as well.
+    let (status, cf) = call(
+        app,
+        "GET",
+        &format!("/client/v4/accounts/{}/stream/{uid}", h.tenant),
+        Some(&h.admin),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{cf}");
+    assert_eq!(cf["result"]["uid"], uid);
+
+    // Deleting removes the video.
+    let (status, _) = call(
+        app,
+        "DELETE",
+        &format!("{base}/{uid}"),
+        Some(&h.admin),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, gone) = call(app, "GET", &format!("{base}/{uid}"), Some(&h.admin), None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(gone["errors"][0]["code"], 10005);
 }

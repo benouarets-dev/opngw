@@ -341,6 +341,27 @@ pub const EXCLUDED: &[(&str, &str)] = &[
         "history of database webhook deliveries in this installation (ADR-0128)",
     ),
     (
+        "stream_videos",
+        "videos live in this installation's object storage; not moved yet (ADR-0131)",
+    ),
+    ("stream_uploads", "uploads in progress (ADR-0131)"),
+    (
+        "stream_signing_keys",
+        "Stream's signing keys go with the videos; not moved yet (ADR-0131)",
+    ),
+    (
+        "stream_jobs",
+        "transcoding jobs of this installation (ADR-0131)",
+    ),
+    (
+        "stream_watermarks",
+        "watermark images live in this installation's object storage (ADR-0131)",
+    ),
+    (
+        "stream_webhooks",
+        "Stream's webhook goes with the videos; not moved yet (ADR-0131)",
+    ),
+    (
         "application_deployments",
         "images live in this installation's registry",
     ),

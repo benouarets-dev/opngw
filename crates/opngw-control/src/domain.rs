@@ -230,6 +230,12 @@ pub enum TokenScope {
     /// Push images to it (and pull them).
     #[serde(rename = "registry:push")]
     RegistryPush,
+    /// Read Stream's videos, keys and webhook (ADR-0131 §4).
+    #[serde(rename = "stream:read")]
+    StreamRead,
+    /// Upload, change and delete videos, keys, watermarks and the webhook.
+    #[serde(rename = "stream:write")]
+    StreamWrite,
 }
 
 impl TokenScope {
@@ -244,7 +250,8 @@ impl TokenScope {
             Self::AuditRead => Some(Permission::AuditRead),
             Self::PeopleRead => Some(Permission::PeopleRead),
             Self::PeopleManage => Some(Permission::PeopleManage),
-            Self::RegistryPull | Self::RegistryPush => None,
+            // Only Stream's API counts these (ADR-0131 §4).
+            Self::RegistryPull | Self::RegistryPush | Self::StreamRead | Self::StreamWrite => None,
         }
     }
 }

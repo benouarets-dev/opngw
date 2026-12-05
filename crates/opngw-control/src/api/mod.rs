@@ -71,6 +71,11 @@ mod secrets;
 mod simulate;
 mod sso;
 mod storage;
+pub(crate) mod stream;
+pub mod stream_bindings;
+mod stream_jobs;
+mod stream_play;
+mod stream_upload;
 pub(crate) mod tokens;
 mod traffic;
 mod transfer;
@@ -668,7 +673,11 @@ async fn require_api_version(request: Request, next: Next) -> Response {
         firewall::lists, firewall::create_list, firewall::update_list, firewall::delete_list,
         firewall::waf, firewall::set_waf, firewall::security_events, simulate::simulate,
         discovery::list, discovery::schema, scripts::inventory, traffic::traffic,
-        retention::retention, retention::set_retention, browser::limits, browser::set_limits, browser::egress, browser::set_egress, browser_live::sessions, browser_live::close, browser_live::live, browser_live::live_signed, browser_live::live_url,
+        retention::retention, retention::set_retention, browser::limits, browser::set_limits,
+        stream::list, stream::create, stream::copy, stream::direct_upload, stream::clip,
+        stream::video, stream::update_video, stream::delete_video, stream::create_token,
+        stream::keys, stream::create_key, stream::delete_key, stream::webhook,
+        stream::set_webhook, stream::delete_webhook, browser::egress, browser::set_egress, browser_live::sessions, browser_live::close, browser_live::live, browser_live::live_signed, browser_live::live_url,
         exports::list, exports::create,
         exports::update, exports::delete, live::live, live::live_ws,
         registry::info, registry::repositories, registry::tags, registry::delete_manifest,
@@ -694,7 +703,8 @@ async fn require_api_version(request: Request, next: Next) -> Response {
          (name = "billing", description = "Usage and billing: plans, invoices, payment provider"),
          (name = "email-routing", description = "Email routing: routing domains, rules, destination addresses, activity"),
          (name = "logs", description = "Traffic log, retention periods and log export"),
-         (name = "browser", description = "Browser Run: limits of a tenant's browser sessions"))
+         (name = "browser", description = "Browser Run: limits of a tenant's browser sessions"),
+         (name = "stream", description = "Stream: videos, uploads, signing keys and the webhook (Cloudflare's paths and envelope)"))
 )]
 pub struct ApiDoc;
 
@@ -1313,7 +1323,8 @@ pub fn router(state: AppStateRef) -> Router {
         .merge(editor::routes())
         .merge(transfer::routes())
         .merge(github::tenant_routes())
-        .merge(github_oidc::routes());
+        .merge(github_oidc::routes())
+        .merge(stream::routes("/tenants/{tenant}/stream"));
     let platform = state.surface == Surface::Platform;
     if platform {
         api = api
@@ -1375,12 +1386,34 @@ pub fn router(state: AppStateRef) -> Router {
             // credential (ADR-0108 §11).
             .merge(Router::new().nest("/api/v1", email_delivery::public_routes()));
     }
+    router = stream_routes(router, &state);
     // The app redeems its sign-in code without a credential and without an `Origin`, on the surface
     // whose console approved it (ADR-0078).
     router = router.merge(Router::new().nest("/api/v1", apps::public_routes()));
     // Readiness for the updater's health gate (ADR-0079 addendum): no credential.
     router = router.route("/readyz", get(updates::ready));
+    stream_play::on_host(router.layer(DefaultBodyLimit::max(64 * 1024)), state)
+}
+
+/// Stream in Cloudflare's paths (ADR-0131 §4), so its SDKs work with another base URL, and its
+/// upload URLs, playback and job API, whose secret or token in the path is the credential.
+fn stream_routes(router: Router<AppStateRef>, state: &AppStateRef) -> Router<AppStateRef> {
     router
-        .layer(DefaultBodyLimit::max(64 * 1024))
-        .with_state(state)
+        .nest(
+            "/client/v4",
+            stream::routes("/accounts/{tenant}/stream")
+                .layer(middleware::from_fn_with_state(
+                    Arc::clone(state),
+                    billing::gate,
+                ))
+                .layer(middleware::from_fn_with_state(Arc::clone(state), guard)),
+        )
+        .merge(
+            Router::new().nest(
+                "/api/v1",
+                stream_upload::public_routes()
+                    .merge(stream_play::public_routes())
+                    .merge(stream_jobs::public_routes()),
+            ),
+        )
 }

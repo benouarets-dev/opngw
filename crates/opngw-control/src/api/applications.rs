@@ -240,6 +240,8 @@ const fn kind_name(kind: ResourceKind) -> &'static str {
         ResourceKind::Vectorize => "vectorize",
         ResourceKind::Browser => "browser",
         ResourceKind::Images => "images",
+        ResourceKind::Stream => "stream",
+        ResourceKind::Media => "media",
     }
 }
 

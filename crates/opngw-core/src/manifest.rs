@@ -469,6 +469,12 @@ pub enum ResourceKind {
     /// Image transformations like Cloudflare Images (ADR-0131): the `images` binding and
     /// `/cdn-cgi/image/` URL transformations on the application's hosts.
     Images,
+    /// Videos like Cloudflare Stream (ADR-0131 §7): the `stream` binding reaches the tenant's
+    /// Stream library through the bindings RPC.
+    Stream,
+    /// Media Transformations like Cloudflare's `media` binding (ADR-0131 §7): resize, clip,
+    /// frames, spritesheets and audio from video, run by the transcoder.
+    Media,
 }
 
 /// Who provides a resource.
@@ -508,7 +514,9 @@ impl ResourceKind {
             | Self::Email
             | Self::Vectorize
             | Self::Browser
-            | Self::Images => &[],
+            | Self::Images
+            | Self::Stream
+            | Self::Media => &[],
         }
     }
 
@@ -529,7 +537,9 @@ impl ResourceKind {
             | Self::Email
             | Self::Vectorize
             | Self::Browser
-            | Self::Images => &[],
+            | Self::Images
+            | Self::Stream
+            | Self::Media => &[],
         }
     }
 }
@@ -1172,7 +1182,9 @@ impl ResourceSpec {
                 | ResourceKind::Email
                 | ResourceKind::Vectorize
                 | ResourceKind::Browser
-                | ResourceKind::Images => true,
+                | ResourceKind::Images
+                | ResourceKind::Stream
+                | ResourceKind::Media => true,
                 ResourceKind::Postgres => self.database.is_some(),
                 ResourceKind::Mysql | ResourceKind::Oidc | ResourceKind::DurableObject => false,
             }
@@ -1543,6 +1555,8 @@ impl Manifest {
                     // Sessions run on the runner (ADR-0130).
                     ResourceKind::Browser => serde_json::json!({ "kind": "browser" }),
                     ResourceKind::Images => serde_json::json!({ "kind": "images" }),
+                    ResourceKind::Stream => serde_json::json!({ "kind": "stream" }),
+                    ResourceKind::Media => serde_json::json!({ "kind": "media" }),
                     // The proxy keeps the index in its store (ADR-0126); the SDKs' dev runtimes
                     // apply dimensions and metric.
                     ResourceKind::Vectorize => {
@@ -1659,7 +1673,9 @@ fn external_secrets(
             | ResourceKind::Email
             | ResourceKind::Vectorize
             | ResourceKind::Browser
-            | ResourceKind::Images => {}
+            | ResourceKind::Images
+            | ResourceKind::Stream
+            | ResourceKind::Media => {}
         }
     }
 }
@@ -2924,12 +2940,14 @@ impl Check {
                                 | ResourceKind::Email
                                 | ResourceKind::Vectorize
                                 | ResourceKind::Browser
-                                | ResourceKind::Images,
+                                | ResourceKind::Images
+                                | ResourceKind::Stream
+                                | ResourceKind::Media,
                                 ResourceProvider::External,
                             ) => Some(
                                 "KV namespaces, queues, workflows, Durable Objects, email \
-                                 bindings, vector indexes, browsers and images are always \
-                                 opngw's",
+                                 bindings, vector indexes, browsers, images, Stream and media \
+                                 are always opngw's",
                             ),
                             _ => None,
                         };

@@ -166,6 +166,8 @@ for app in console platform login; do
 done
 # The updater installs packages: the other platform builds under emulation.
 image updater deploy/updater/Dockerfile deploy/updater opngw
+# Stream's transcoder (ADR-0131 §5): installs ffmpeg, so the other platform builds under emulation.
+image opngw-transcoder deploy/transcoder/Dockerfile deploy/transcoder opngw
 # opngw's PostgreSQL image per major version (ADR-0126 §1), compiled under emulation for the other
 # platform as well.
 for major in 16 17 18; do

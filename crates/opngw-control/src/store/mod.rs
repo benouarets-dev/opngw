@@ -51,6 +51,7 @@ mod secrets;
 mod sqlite;
 mod sso;
 mod storage;
+pub mod stream;
 mod triggers;
 mod workflows;
 

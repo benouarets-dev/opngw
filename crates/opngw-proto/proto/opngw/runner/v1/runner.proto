@@ -77,7 +77,42 @@ service Runner {
   // checked that the session belongs to the binding's tenant and environment; the control plane
   // signs with the installation's key.
   rpc LiveViewUrl(LiveViewUrlRequest) returns (LiveViewUrlResponse);
+  // One-off containers (ADR-0131 §5: Stream's transcoder): the runner runs every job it receives
+  // with `docker run --rm` (image, environment, limits) on a network that reaches the control
+  // plane's public API, and reports how the container ended. The job itself reports its outcome
+  // through the API; ContainerJobResult only tells failures of the container apart. Optional: a
+  // runner without it never opens the stream and gets no jobs.
+  rpc ContainerJobs(ContainerJobsRequest) returns (stream ContainerJob);
+  rpc ContainerJobResult(ContainerJobReport) returns (ContainerJobReportResponse);
 }
+
+message ContainerJobsRequest {}
+
+message ContainerJob {
+  string id = 1;
+  // Image reference, pulled if missing.
+  string image = 2;
+  // Environment of the container.
+  map<string, string> env = 3;
+  // Killed after this many seconds.
+  uint32 timeout_seconds = 4;
+  // Memory limit; 0 = the runner's default.
+  uint64 memory_bytes = 5;
+  // CPU limit in thousandths of a core; 0 = the runner's default.
+  uint32 cpus_milli = 6;
+}
+
+message ContainerJobReport {
+  string id = 1;
+  // The container's exit code (-1 when it did not start or was killed).
+  int32 exit_code = 2;
+  // Why it did not start or was killed; empty otherwise.
+  string error = 3;
+  // The last lines of its output (at most 4 KiB).
+  string log_tail = 4;
+}
+
+message ContainerJobReportResponse {}
 
 message BrowserSessionsReport {
   repeated BrowserSessionInfo sessions = 1;

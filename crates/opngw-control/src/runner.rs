@@ -21,6 +21,9 @@ use opngw_proto::runner::{
     BrowserCommand, BrowserCommandsRequest, BrowserSessionsReport, BrowserSessionsResponse,
     LiveViewMessage, LiveViewUrlRequest, LiveViewUrlResponse,
 };
+use opngw_proto::runner::{
+    ContainerJob, ContainerJobReport, ContainerJobReportResponse, ContainerJobsRequest,
+};
 use tokio::sync::{mpsc, watch};
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Request, Response, Status};
@@ -63,6 +66,8 @@ pub struct RunnerHub {
     pub build_output: crate::build_output::BuildOutputs,
     /// Browser sessions and Live View tunnels (ADR-0130 addendum L1).
     pub browsers: crate::browser_live::BrowserLive,
+    /// Runners that take one-off containers (ADR-0131 §5).
+    pub containers: crate::stream::jobs::ContainerHub,
 }
 
 impl Default for RunnerHub {
@@ -76,6 +81,7 @@ impl Default for RunnerHub {
             queues: crate::queues::Signals::default(),
             build_output: crate::build_output::BuildOutputs::default(),
             browsers: crate::browser_live::BrowserLive::default(),
+            containers: crate::stream::jobs::ContainerHub::default(),
         }
     }
 }
@@ -1038,6 +1044,26 @@ async fn credentials(
                 .unwrap_or_default();
         }
     }
+    if binding.kind == "stream" || binding.kind == "media" {
+        // The proxy names the environment in the path; `stream` proves it with the token
+        // (ADR-0131 §7).
+        binding.caller = format!("{application}/{environment}");
+        if binding.kind == "stream"
+            && let Some((hosting, _)) = &bindings.secrets
+        {
+            binding.token = bindings
+                .secret(
+                    hosting.as_ref(),
+                    (
+                        application,
+                        environment,
+                        crate::api::stream_bindings::STREAM_SECRET,
+                    ),
+                )
+                .await?
+                .unwrap_or_default();
+        }
+    }
     if binding.kind == "vectorize" {
         vector_index(bindings, (application, environment), b, &mut binding).await?;
     }
@@ -1322,6 +1348,36 @@ impl Runner for RunnerService {
     type InvocationsStream = ReceiverStream<Result<Invocation, Status>>;
     type BrowserCommandsStream = ReceiverStream<Result<BrowserCommand, Status>>;
     type LiveViewStream = ReceiverStream<Result<LiveViewMessage, Status>>;
+    type ContainerJobsStream = ReceiverStream<Result<ContainerJob, Status>>;
+
+    async fn container_jobs(
+        &self,
+        request: Request<ContainerJobsRequest>,
+    ) -> Result<Response<Self::ContainerJobsStream>, Status> {
+        let node = self.authenticate(&request).await?;
+        let (tx, mut rx) = mpsc::channel::<ContainerJob>(8);
+        let (out_tx, out_rx) = mpsc::channel::<Result<ContainerJob, Status>>(8);
+        let generation = self.hub.containers.register(node.id, tx);
+        let hub = Arc::clone(&self.hub);
+        tokio::spawn(async move {
+            while let Some(job) = rx.recv().await {
+                if out_tx.send(Ok(job)).await.is_err() {
+                    break;
+                }
+            }
+            hub.containers.unregister(node.id, generation);
+        });
+        Ok(Response::new(ReceiverStream::new(out_rx)))
+    }
+
+    async fn container_job_result(
+        &self,
+        request: Request<ContainerJobReport>,
+    ) -> Result<Response<ContainerJobReportResponse>, Status> {
+        let node = self.authenticate(&request).await?;
+        self.hub.containers.ended(node.id, request.into_inner());
+        Ok(Response::new(ContainerJobReportResponse {}))
+    }
 
     async fn browser_sessions(
         &self,

@@ -296,6 +296,11 @@ pub struct HostingConfig {
     /// The internal DNS zone runners answer (ADR-0118).
     #[serde(default)]
     pub internal_dns: crate::internal_dns::InternalDnsConfig,
+    /// Stream (ADR-0131 §4–§6): the playback host, transcoder containers and their image.
+    /// Without it Stream works with the defaults (playback below the console origin, videos wait
+    /// in `queued` until a transcoder image is set).
+    #[serde(default)]
+    pub stream: Option<crate::stream::StreamConfig>,
     /// GitHub REST API (only changed for tests).
     #[serde(default = "default_github_api")]
     pub github_api: String,
@@ -418,6 +423,9 @@ pub struct PlatformRoute {
     /// Time to the response head (at most 300 000 ms); absent: the gateways' request timeout.
     #[serde(default)]
     pub timeout_ms: Option<u64>,
+    /// Cache `GET` answers by their `Cache-Control` (the Stream host, ADR-0131 §6).
+    #[serde(default)]
+    pub cache: bool,
 }
 
 /// Platform API listener and the origin of the platform console.
@@ -523,7 +531,10 @@ impl DomainsConfig {
             .filter_map(|s| {
                 let normalized = crate::domains::normalize(s);
                 if normalized.is_none() {
-                    tracing::warn!(suffix = s, "[domains] trusted_suffixes: not a domain, ignored");
+                    tracing::warn!(
+                        suffix = s,
+                        "[domains] trusted_suffixes: not a domain, ignored"
+                    );
                 }
                 normalized
             })
@@ -948,6 +959,11 @@ impl ControlConfig {
             if public.rate_limit_per_minute == 0 {
                 return invalid("hosting.public_buckets.rate_limit_per_minute is at least 1");
             }
+        }
+        if let Some(stream) = self.hosting.as_ref().and_then(|h| h.stream.as_ref())
+            && let Err(e) = stream.validate()
+        {
+            return Err(ConfigError::Invalid(e));
         }
         if let Some(registry) = &self.registry {
             check_registry(registry, self)?;

@@ -112,6 +112,8 @@ is several applications (each connected with its `path`), as it is several Worke
 | `workflows[]` (`name`, `binding`, `class_name`) | a component `kind: workflow` (`isolate:` as `worker`, same bundle, `OPNGW_WORKFLOW_CLASS=<class_name>`, `workflow.api: true`) and a resource `kind: workflow`, `binding` |
 | `services[]` (`binding`, `service`, `environment`) | resource `kind: service`, `application: <service>`, `component: worker`, `environment` |
 | `send_email[]` (`name`, `destination_address`, `allowed_destination_addresses`, `allowed_sender_addresses`) | resource `kind: email` (ADR-0108 addendum 2026-12-05) named after `name`, `binding: <name>`, the address fields one to one; both destination fields together is `binding_conflict`, an address that is not `local@domain` (senders: also a bare domain) or more than 100 per list is `invalid_config` (addendum 2026-12-05: mapped once opngw-core had `kind: email`) |
+| `stream` (`binding`) | a `kind: stream` resource named `stream` with the binding's name (ADR-0131 §7): the tenant's Stream videos through the bindings RPC, authenticated with the environment's Stream token |
+| `media` (`binding`, `remote` ignored) | a `kind: media` resource named `media` with the binding's name (ADR-0131 §7): Media Transformations run by the transcoder containers on the runners |
 | `images` (`binding`) | a `kind: images` resource named `images` with the binding's name (ADR-0131 §8): real transformations through the bindings RPC and `/cdn-cgi/image/` on the application's hosts; until 2026-12-05 a pass-through binding (`OPNGW_IMAGES_BINDING`, warning `images_passthrough`) |
 | `hyperdrive[]` (`binding`) | resource `kind: postgres` (an instance of the environment), `binding`: workerd's own `hyperdrive` binding through the proxy's pool (ADR-0121 §11) |
 | `assets` (`directory`, `binding`, `html_handling`, `not_found_handling`, `run_worker_first`) | built into the image (§4) and served by the runner (§5) |
@@ -242,7 +244,7 @@ Errors refuse the translation; warnings and infos are shown. Codes (each with a 
 | `invalid_config` | error | the file does not parse (line and column) |
 | `missing_compatibility_date` | error | no `compatibility_date` |
 | `unknown_compatibility_flag`, `experimental_compatibility_flag` | error | §6 |
-| `unsupported_binding` | error | `ai`, `vectorize`, `browser` (until ADR-0130), `analytics_engine_datasets`, `dispatch_namespaces`, `mtls_certificates`, `pipelines`, `secrets_store_secrets`, `ratelimits`, `containers`, `version_metadata`, `worker_loaders`, `vpc_services`, `media`, `tail_consumers`, `unsafe` — each message names what opngw has instead, if anything |
+| `unsupported_binding` | error | `ai`, `vectorize`, `browser` (until ADR-0130), `analytics_engine_datasets`, `dispatch_namespaces`, `mtls_certificates`, `pipelines`, `secrets_store_secrets`, `ratelimits`, `containers`, `version_metadata`, `worker_loaders`, `vpc_services`, `media` (until ADR-0131 §8), `tail_consumers`, `unsafe` — each message names what opngw has instead, if anything |
 | `service_worker_format` | error | `wasm_modules`, `text_blobs`, `data_blobs`, or a bundle without `export default` |
 | `workers_sites` | error | `site` (deprecated on Cloudflare; use `assets`) |
 | `python_worker` | error | `main` is a Python module (Python Workers; Python runs as a container with `opngw.yaml`) |
@@ -415,11 +417,13 @@ own Worker Loader binding (ADR-0135 §1). `transferred_classes` from another Wor
 refused (2026-12-05): the class keeps that application's unique key and its objects are copied
 once from the source's backup (`resources.<r>.application`, ADR-0134 §2); the diagnostic
 `durable_object_migration` is gone, a transfer without `from_script` is `invalid_config`.
+`media` is no longer refused (2026-12-05): `media = { binding }` becomes a `kind: media` resource
+named `media` (Media Transformations in opngw's transcoder), and `stream = { binding }` a
+`kind: stream` resource named `stream` (the tenant's Stream library; ADR-0131 §7, §8).
 
 | Wrangler key | Diagnostic points to | Owner |
 |---|---|---|
 | `ai` | M30: an `ai` binding with an AI gateway to the tenant's own provider keys (bring your own key, no own GPU inference) | opngw-fd |
-| `media` | M30 Images and Stream | opngw-fd |
 | `vpc_services` | M29 tunnels and backbone | opngw-fd |
 | `containers` | M23: Cloudflare Containers (container instances behind Durable Objects on ADR-0121's class hosts) | this repository |
 | `dispatch_namespaces` | M23: Workers for Platforms | this repository |

@@ -186,6 +186,8 @@ jobs:
           - { name: postgres, kind: postgres, source: opngw, major: '16' }
           - { name: postgres, kind: postgres, source: opngw, major: '17' }
           - { name: postgres, kind: postgres, source: opngw, major: '18' }
+          # Stream's transcoder (ADR-0131 §5): alpine with ffmpeg and the job driver.
+          - { name: opngw-transcoder, kind: transcoder, source: opngw }
     steps:
       - uses: actions/checkout@v4
         with:
@@ -221,7 +223,7 @@ jobs:
       # The updater and PostgreSQL install packages and compile (RUN): the other platform builds
       # under emulation.
       - uses: docker/setup-qemu-action@v3
-        if: matrix.kind == 'updater' || matrix.kind == 'postgres'
+        if: matrix.kind == 'updater' || matrix.kind == 'postgres' || matrix.kind == 'transcoder'
       - uses: docker/setup-buildx-action@v3
       # ghcr.io answers EOF now and then; a few attempts instead of a failed release.
       - name: Log in to ghcr.io
@@ -281,7 +283,26 @@ jobs:
             index,manifest:org.opencontainers.image.source=https://github.com/benouarets-dev/opngw
             index,manifest:org.opencontainers.image.licenses=PostgreSQL
       - uses: docker/build-push-action@v6
-        if: matrix.kind != 'workerd' && matrix.kind != 'postgres'
+        if: matrix.kind == 'transcoder'
+        with:
+          context: deploy/transcoder
+          file: deploy/transcoder/Dockerfile
+          platforms: linux/amd64,linux/arm64
+          push: true
+          provenance: mode=max
+          sbom: true
+          tags: |
+            ${{ env.REGISTRY }}/opngw-transcoder:${{ needs.plan.outputs.version }}
+            ${{ env.REGISTRY }}/opngw-transcoder:${{ needs.plan.outputs.channel_tag }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/benouarets-dev/opngw
+            org.opencontainers.image.licenses=AGPL-3.0-only
+            org.opencontainers.image.version=${{ needs.plan.outputs.version }}
+          annotations: |
+            index,manifest:org.opencontainers.image.source=https://github.com/benouarets-dev/opngw
+            index,manifest:org.opencontainers.image.licenses=AGPL-3.0-only
+      - uses: docker/build-push-action@v6
+        if: matrix.kind != 'workerd' && matrix.kind != 'postgres' && matrix.kind != 'transcoder'
         with:
           context: ${{ matrix.kind == 'updater' && 'deploy/updater' || 'stage' }}
           file: ${{ matrix.kind == 'updater' && 'deploy/updater/Dockerfile' || (matrix.kind == 'rust' && 'deploy/docker/release.Dockerfile' || 'deploy/docker/web-release.Dockerfile') }}

@@ -1054,7 +1054,7 @@ fn add_platform_routes(
             protocol: opngw_core::config::UpstreamProtocol::Http1,
             wake: false,
         });
-        let config = serde_json::json!({
+        let mut config = serde_json::json!({
             "host": route.host,
             "prefix": "/",
             "pool": pool,
@@ -1064,6 +1064,15 @@ fn add_platform_routes(
             "max_body_bytes": route.max_body_bytes,
             "timeout_ms": route.timeout_ms,
         });
+        if route.cache {
+            // Segments are a few MiB and immutable; manifests say how long they stay.
+            config["cache"] = serde_json::json!({
+                "enabled": true,
+                "default_ttl_seconds": 60,
+                "max_ttl_seconds": 604_800,
+                "max_body_bytes": 10_485_760,
+            });
+        }
         snapshot
             .routes
             .push(serde_json::from_value(config).map_err(|e| e.to_string())?);
@@ -1652,15 +1661,13 @@ fn add_applications(snapshot: &mut RoutingSnapshot, input: &SnapshotInput) {
                 snapshot.image_hosts.push(image.clone());
             }
         }
-        snapshot
-            .routes
-            .extend(kept.into_iter().map(|mut r| {
-                r.region = r
-                    .tenant
-                    .as_ref()
-                    .and_then(|t| input.tenant_regions.get(t).cloned());
-                r
-            }));
+        snapshot.routes.extend(kept.into_iter().map(|mut r| {
+            r.region = r
+                .tenant
+                .as_ref()
+                .and_then(|t| input.tenant_regions.get(t).cloned());
+            r
+        }));
     }
 }
 
@@ -2073,6 +2080,7 @@ mod application_routing_tests {
                 upstream_tls: false,
                 max_body_bytes: None,
                 timeout_ms: None,
+                cache: false,
             }],
             ..LoginUpstream::default()
         };

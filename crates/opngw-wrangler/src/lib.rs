@@ -188,7 +188,7 @@ const ROADMAP: &str = "https://github.com/benouarets-dev/opngw/blob/main/ROADMAP
 
 /// Bindings without an opngw equivalent yet: what is planned (the ROADMAP item, all v0.2.0) and
 /// what to use until then.
-const UNSUPPORTED: [(&str, &str); 7] = [
+const UNSUPPORTED: [(&str, &str); 6] = [
     (
         "ai",
         "Workers AI comes as an ai binding with an AI gateway to the tenant's own provider keys (Mistral, OpenAI, Anthropic, …; no own GPU inference): ROADMAP M30, v0.2.0 (#m30--more-platform-products). Until then call the provider's HTTP API with a secret",
@@ -209,18 +209,16 @@ const UNSUPPORTED: [(&str, &str); 7] = [
         "vpc_services",
         "VPC services come with opngw's tunnels and backbone: ROADMAP M29, v0.2.0 (#m29--global-network). Until then use a service binding to an opngw application",
     ),
-    (
-        "media",
-        "Media Transformations come with Images and Stream: ROADMAP M30, v0.2.0 (#m30--more-platform-products)",
-    ),
     ("unsafe", "unsafe bindings are Cloudflare internals"),
 ];
 
 /// Every other top-level key Wrangler knows (handled below).
-const HANDLED: [&str; 35] = [
+const HANDLED: [&str; 37] = [
     "worker_loaders",
     "tail_consumers",
     "images",
+    "media",
+    "stream",
     "vectorize",
     "browser",
     "version_metadata",
@@ -548,6 +546,19 @@ fn bindings(
             "images".to_owned(),
             out,
         );
+    }
+    // Stream and Media Transformations (opngw ADR-0131 §7, §8): kind: stream reaches the tenant's
+    // Stream library, kind: media runs transformations in the transcoder.
+    for (key, kind) in [("stream", "stream"), ("media", "media")] {
+        if let Some(binding) = level.get(key).and_then(Value::as_object) {
+            add(
+                text(binding, "binding"),
+                format!("{at}{key}"),
+                serde_json::json!({ "kind": kind }),
+                kind.to_owned(),
+                out,
+            );
+        }
     }
     for (i, d) in list("hyperdrive") {
         let name = text(&d, "binding");

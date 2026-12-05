@@ -50,6 +50,7 @@ pub mod server;
 pub mod sso;
 pub mod storage;
 pub mod store;
+pub mod stream;
 pub mod sync;
 pub mod tenant_archive;
 pub mod transfer;

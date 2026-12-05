@@ -204,3 +204,45 @@ do not deploy.
   and visible (9520, a `Warning` header), never silent.
 - Stream adds a container image (`opngw-transcoder`) to every release.
 - Live inputs (RTMP/SRT/WebRTC), AI captions and the Stream player's analytics are out of scope.
+
+## Addendum (2026-12-05): Stream as built
+
+- **Storage.** Bucket names are unique in the installation, so the Stream bucket of a tenant is
+  `opngw-stream-<tenant id without dashes>` (created on first use, a bucket of the tenant that
+  its listings leave out, like every `opngw-` name). The control plane reaches it with the
+  tenant's console key. Tables 0145–0149: `stream_videos`, `stream_uploads`,
+  `stream_signing_keys`, `stream_jobs`, `stream_watermarks` and `stream_webhooks` (one per tenant;
+  the secret is sealed). The tenant transfer leaves them out for now.
+- **Upload URLs.** tus `Location`s and direct creator `uploadURL`s are
+  `<upload base>/<64 hex secret>` (the Stream host's `/upload/…`, else
+  `/api/v1/stream/upload/…` on the console origin), open to every origin (CORS), with only the
+  secret's SHA-256 stored. tus `PATCH` chunks become parts of a multipart upload of the object
+  storage (Cloudflare's chunk rules make them valid parts); a single-chunk upload is one `PUT`.
+  Uploads by URL are downloaded by the control plane (public addresses only, five redirects,
+  `[hosting.stream] allow_private_addresses` for labs).
+- **Configuration.** `[hosting.stream]`: `host` (+ `upstream`, the management API as the gateways
+  reach it) adds a platform route with caching for playback, upload URLs and the job API;
+  `transcoder_image`, `concurrent_jobs` (default 2), `job_url`. Without `host`, playback is under
+  `/api/v1/stream/play/` of the console origin; without `transcoder_image`, videos wait in
+  `queued`.
+- **Transcoding.** Runners take one-off containers through the new runner RPCs `ContainerJobs` /
+  `ContainerJobResult` (generic: image, environment, limits, timeout). The container gets only its
+  job URL and a job token (`OPNGW_JOB_URL`, `OPNGW_JOB_TOKEN`, `OPNGW_JOB_KIND`,
+  `OPNGW_JOB_INPUT`) and talks to the job API: `GET input`, `GET watermark`,
+  `PUT files/<path>` (streamed into the bucket; only the paths of its kind), `POST progress`,
+  `POST result`. The driver (`deploy/transcoder/driver.sh`) runs one ffmpeg pass with ffmpeg's
+  DASH muxer and `hls_playlist`, so `manifest/video.mpd`, `manifest/video.m3u8` and the rendition
+  playlists share fMP4 segments in `manifest/`; playback serves that directory, so relative URIs
+  keep the uid or token. `readyToStream` becomes true when the whole ladder is done (not after the
+  first rendition). Jobs whose runner disappears are queued again (three attempts).
+- **Tokens.** The tenant's managed key is created on first use and never listed. `pem` and `jwk`
+  are returned base64-encoded like Cloudflare's (PKCS#8 PEM; PKCS#1 PEMs are accepted as well).
+  `ip.geoip.country` rules use a `cf-ipcountry` header when one reaches the control plane; the
+  gateways do not set it yet, so such rules do not match.
+- **Bindings.** `stream` calls carry the environment's `opngw-stream-token`; `media` runs as a
+  `media` job (inputs up to 100 MB in `media/<job>/` of the Stream bucket, removed afterwards; 90 s
+  for the answer). Captions are uploaded WebVTT only (`generate` answers 400). Watermarks are
+  uploaded images (2 MiB), not URLs.
+- **Not yet:** `/cdn-cgi/media/` URL transformations on the gateways (the binding only),
+  thumbnails at another `time` than the stored one, live inputs, audio tracks, signed thumbnails
+  without a token through the `thumbnail` field.

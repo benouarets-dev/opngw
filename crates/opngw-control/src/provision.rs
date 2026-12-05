@@ -33,6 +33,7 @@ pub(crate) async fn resources(
     vector_indexes(manifest, &mut bindings);
     browsers(manifest, &mut bindings);
     image_bindings(state, manifest, &mut bindings)?;
+    stream_bindings(state, scope, manifest, present, audit, &mut bindings).await?;
     object_namespaces(scope, manifest, &mut bindings);
     variables.extend(postgres(state, scope, manifest, present, audit).await?);
     variables.extend(standalone(state, scope, manifest, present, audit, &mut bindings).await?);
@@ -533,6 +534,60 @@ fn image_bindings(
         bindings.push(crate::store::EnvironmentBinding {
             name: name.clone(),
             kind: "images".into(),
+            target: name.clone(),
+            address: Some(control.clone()),
+            workload: None,
+        });
+    }
+    Ok(())
+}
+
+/// The `stream` and `media` bindings of the manifest (ADR-0131 §7): routes to the control plane's
+/// bindings API. `stream` reaches the tenant's videos, so the proxy proves the environment with
+/// its Stream token (generated on first use); `media` reaches no stored data.
+async fn stream_bindings(
+    state: &AppState,
+    (_, application, environment): (Uuid, Uuid, &str),
+    manifest: &Manifest,
+    present: &BTreeSet<String>,
+    audit: &(dyn Fn(&'static str) -> crate::audit::AuditEntry + Sync),
+    bindings: &mut Vec<crate::store::EnvironmentBinding>,
+) -> Result<(), PrepareError> {
+    let wanted: Vec<(&String, &'static str)> = manifest
+        .resources
+        .iter()
+        .filter_map(|(name, spec)| match spec.kind {
+            ResourceKind::Stream => Some((name, "stream")),
+            ResourceKind::Media => Some((name, "media")),
+            _ => None,
+        })
+        .collect();
+    if wanted.is_empty() {
+        return Ok(());
+    }
+    let control = bindings_config(state)
+        .and_then(|c| c.control.clone())
+        .ok_or_else(|| {
+            PrepareError::Refused(
+                "stream and media bindings reach the control plane through the gateways; this installation has no bindings API ([hosting.bindings] control)".into(),
+            )
+        })?;
+    let secret = crate::api::stream_bindings::STREAM_SECRET;
+    if wanted.iter().any(|(_, kind)| *kind == "stream") && !present.contains(secret) {
+        let vault = state.vault.as_ref().ok_or(PrepareError::NoVault)?;
+        crate::hosting::store_secret(
+            state,
+            vault,
+            (application, environment, secret),
+            &crate::hosting::generate_value(Generate::Hex, 32),
+            audit("application.secret.generate"),
+        )
+        .await?;
+    }
+    for (name, kind) in wanted {
+        bindings.push(crate::store::EnvironmentBinding {
+            name: name.clone(),
+            kind: kind.into(),
             target: name.clone(),
             address: Some(control.clone()),
             workload: None,

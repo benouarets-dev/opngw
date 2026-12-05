@@ -241,6 +241,10 @@ pub trait StorageStore: Send + Sync + std::fmt::Debug {
     async fn public_buckets(&self) -> StoreResult<Vec<PublicBucketRouting>>;
     /// A bucket if it is public now (the gateways' read key is handed out only then).
     async fn public_bucket(&self, id: Uuid) -> StoreResult<Option<PublicBucketRouting>>;
+    /// Stream's tables (ADR-0131), which live next to the buckets they describe.
+    fn stream(&self) -> Option<super::stream::StreamDb> {
+        None
+    }
 }
 
 type DomainRow = (
@@ -364,6 +368,10 @@ fn version(raw: i64) -> StoreResult<u64> {
 
 #[async_trait]
 impl StorageStore for SqliteStore {
+    fn stream(&self) -> Option<super::stream::StreamDb> {
+        Some(super::stream::StreamDb::new(self.pool.clone()))
+    }
+
     async fn storage_buckets(
         &self,
         tenant: Uuid,
@@ -374,7 +382,7 @@ impl StorageStore for SqliteStore {
         let rows: Vec<BucketRow> = sqlx::query_as(
             "SELECT id, tenant_id, name, sealed_key, created_at FROM storage_buckets \
              WHERE tenant_id = ? AND instr(lower(name), lower(?)) > 0 \
-             ORDER BY name LIMIT ? OFFSET ?",
+             AND substr(name, 1, 6) != 'opngw-' ORDER BY name LIMIT ? OFFSET ?",
         )
         .bind(tenant.to_string())
         .bind(query)
@@ -384,7 +392,8 @@ impl StorageStore for SqliteStore {
         .await?;
         let total: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM storage_buckets \
-             WHERE tenant_id = ? AND instr(lower(name), lower(?)) > 0",
+             WHERE tenant_id = ? AND instr(lower(name), lower(?)) > 0 \
+             AND substr(name, 1, 6) != 'opngw-'",
         )
         .bind(tenant.to_string())
         .bind(query)

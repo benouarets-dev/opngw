@@ -269,6 +269,22 @@ fn login_settings(config: &ControlConfig) -> api::login::LoginSettings {
         .upstream
         .platform_routes
         .clone_from(&config.platform_routes);
+    // The Stream host (ADR-0131 §6): playback, upload URLs and the job API, cached.
+    if let Some(stream) = config.hosting.as_ref().and_then(|h| h.stream.as_ref())
+        && let Some(host) = &stream.host
+    {
+        settings
+            .upstream
+            .platform_routes
+            .push(crate::config::PlatformRoute {
+                host: host.clone(),
+                upstream: stream.upstream.clone(),
+                upstream_tls: false,
+                max_body_bytes: Some((crate::stream::MAX_CHUNK as u64) + (1 << 20)),
+                timeout_ms: Some(300_000),
+                cache: true,
+            });
+    }
     settings.upstream.public_buckets = config
         .hosting
         .as_ref()
@@ -402,6 +418,10 @@ fn spawn_jobs(
         tokio::spawn(crate::billing::run(Arc::clone(state), stop_rx.clone())),
         // Domains below `[domains] trusted_suffixes` (ADR-0115 §5).
         tokio::spawn(api::domain_trust::run(Arc::clone(state), stop_rx.clone())),
+        tokio::spawn(crate::stream::worker::run(
+            Arc::clone(state),
+            stop_rx.clone(),
+        )),
         tokio::spawn(crate::updates::run(
             Arc::clone(&state.updates),
             stop_rx.clone(),
@@ -726,7 +746,8 @@ async fn spawn_bindings_api(
         None,
         api::workflow_bindings::router(Arc::clone(state))
             .merge(api::email_bindings::router(Arc::clone(state)))
-            .merge(api::image_bindings::router(Arc::clone(state))),
+            .merge(api::image_bindings::router(Arc::clone(state)))
+            .merge(api::stream_bindings::router(Arc::clone(state))),
         stop_rx.clone(),
     ))))
 }

@@ -1116,8 +1116,12 @@ domain onboarding and verification).
     `kind: images` resource (same-host paths, allowed `origins`, `format=auto`, cached by the
     gateways); the `images` binding (`input().transform().draw().output()`, `info()`) in every
     SDK language, run on the control plane's bindings API
-  - [ ] Stream: direct and tus uploads, ffmpeg HLS/DASH on runners, signed URLs, `stream` and
-    `media` bindings
+  - [x] Stream: Cloudflare's REST API (also under `/client/v4/accounts/<tenant>/stream`), basic,
+    tus, direct creator and URL uploads into the tenant's Stream bucket, ffmpeg transcoder
+    containers on runners (HLS and DASH over shared fMP4 segments, thumbnail, MP4 downloads),
+    playback on the cached Stream host, RS256 signed URLs with signing keys and access rules, the
+    webhook, watermarks and captions, the `stream` and `media` bindings in every SDK language,
+    Wrangler `stream`/`media`, console pages (ADR-0131 addendum); `/cdn-cgi/media/` URLs open
   - [ ] Lossy WebP output and AVIF/HEIC input (native codecs)
 - [ ] AI with bring your own key (user decision 2026-12-05, done last in v0.2.0): an `ai` binding and an AI gateway that forward to the tenant's own provider keys (Mistral, OpenAI, Anthropic, …) sealed in the vault, with usage, caching and rate limits; Cloudflare's `ai` binding maps onto it. Own GPU inference is not planned (vector search is pgvector, M31)
 - [ ] Analytics Engine-like event storage, Turnstile-like challenges, Pub/Sub
