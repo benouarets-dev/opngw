@@ -31,7 +31,7 @@
 | [M20 – Enterprise SSO for applications](#m20--enterprise-sso-for-applications) | 🟡 in progress (6/7) |
 | [M21 – Usage & billing](#m21--usage--billing) | 🟡 in progress (5/7) |
 | [M22 – Managed DNS & Email Sending](#m22--managed-dns--email-sending) | 🟡 in progress (11/14) |
-| [M23 – Bindings & runtime](#m23--bindings--runtime) | 🟡 in progress (10/19) |
+| [M23 – Bindings & runtime](#m23--bindings--runtime) | 🟡 in progress (11/19) |
 | [M24 – KV & Queues](#m24--kv--queues) | 🟢 done (4/4) |
 | [M25 – Durable Objects & Workflows](#m25--durable-objects--workflows) | 🟢 done (6/6) |
 | [M26 – Email Routing](#m26--email-routing) | 🟡 in progress (4/6) |
@@ -968,8 +968,9 @@ through bindings, a common SDK and more load per node.
   given to `env.LOADER.get(id, …)`, isolated like other isolates
 - [ ] Pipelines (Wrangler `pipelines`, Basin-like; v0.2.0): streams written from Workers and
   HTTP, batched into buckets as Iceberg tables, queried with SQL
-- [ ] Tail Workers (Wrangler `tail_consumers`; v0.2.0): a Worker's `tail()` handler fed from the
-  runner's live logs and exceptions of the Workers that name it
+- [x] Tail Workers (Wrangler `tail_consumers`; v0.2.0): a Worker's `tail()` handler fed with the
+  trace events (logs, exceptions, outcome, the event in Cloudflare's shape) of the Workers that
+  name it, through a service binding per consumer (ADR-0134 §1)
 - [ ] Durable Object classes moved between applications (Wrangler `transferred_classes` from
   another Worker; v0.2.0): the objects follow into the target application's storage (renames
   within one application keep their storage already, ADR-0122 addendum)

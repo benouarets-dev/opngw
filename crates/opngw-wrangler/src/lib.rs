@@ -188,7 +188,7 @@ const ROADMAP: &str = "https://github.com/benouarets-dev/opngw/blob/main/ROADMAP
 
 /// Bindings without an opngw equivalent yet: what is planned (the ROADMAP item, all v0.2.0) and
 /// what to use until then.
-const UNSUPPORTED: [(&str, &str); 9] = [
+const UNSUPPORTED: [(&str, &str); 8] = [
     (
         "ai",
         "Workers AI comes as an ai binding with an AI gateway to the tenant's own provider keys (Mistral, OpenAI, Anthropic, …; no own GPU inference): ROADMAP M30, v0.2.0 (#m30--more-platform-products). Until then call the provider's HTTP API with a secret",
@@ -217,15 +217,12 @@ const UNSUPPORTED: [(&str, &str); 9] = [
         "media",
         "Media Transformations come with Images and Stream: ROADMAP M30, v0.2.0 (#m30--more-platform-products)",
     ),
-    (
-        "tail_consumers",
-        "tail Workers on opngw's live logs are planned: ROADMAP M23, v0.2.0 (#m23--bindings--runtime). Until then read logs with opngw logs",
-    ),
     ("unsafe", "unsafe bindings are Cloudflare internals"),
 ];
 
 /// Every other top-level key Wrangler knows (handled below).
-const HANDLED: [&str; 33] = [
+const HANDLED: [&str; 34] = [
+    "tail_consumers",
     "images",
     "vectorize",
     "browser",
@@ -1561,6 +1558,8 @@ fn translate_config(
         }
     }
 
+    let tails = tail_consumers(config, name.as_deref(), &mut resources, &mut taken, out);
+
     vector_store(&mut resources, &mut taken, out);
 
     for (resource, value) in runtime::analytics_resources(&provided) {
@@ -1644,6 +1643,10 @@ fn translate_config(
     worker_env.extend(provided_env.clone());
     if !json_vars.is_empty() {
         worker_env.insert("OPNGW_JSON_VARS".into(), json_vars.join(","));
+    }
+    if !tails.is_empty() {
+        worker_env.insert("OPNGW_TAIL_CONSUMERS".into(), tails.join(","));
+        worker_env.insert("OPNGW_SCRIPT_NAME".into(), name.clone());
     }
     let mut worker = serde_json::json!({
         "kind": "isolate",
@@ -1754,6 +1757,90 @@ fn translate_config(
         .map(|c| (c, dockerfile.clone()))
         .collect();
     Some((text, dockerfiles))
+}
+
+/// Most tail consumers of one Worker.
+const MAX_TAIL_CONSUMERS: usize = 8;
+
+/// Tail Workers (Wrangler's `tail_consumers`, ADR-0134): each consumer becomes a `kind: service`
+/// resource `tail-<service>` of the Worker that the runner keeps out of `env` and calls with the
+/// Worker's trace events after each invocation; the top level's and every environment's, once
+/// each. Returns the resources' names in order.
+fn tail_consumers(
+    config: &Map<String, Value>,
+    name: Option<&str>,
+    resources: &mut BTreeMap<String, Value>,
+    taken: &mut BTreeSet<String>,
+    out: &mut Out,
+) -> Vec<String> {
+    let mut levels = vec![(String::new(), config)];
+    for (env_name, section) in config
+        .get("env")
+        .and_then(Value::as_object)
+        .into_iter()
+        .flatten()
+    {
+        if let Some(section) = section.as_object() {
+            levels.push((format!("env.{env_name}."), section));
+        }
+    }
+    let mut seen = BTreeSet::new();
+    let mut tails = Vec::new();
+    for (at, level) in levels {
+        for (i, t) in level
+            .get("tail_consumers")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .enumerate()
+        {
+            let path = format!("{at}tail_consumers[{i}]");
+            let Some(service) = t
+                .get("service")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(label)
+            else {
+                out.error(path, "invalid_config", "a tail consumer needs service");
+                continue;
+            };
+            if name == Some(service.as_str()) {
+                out.error(
+                    path,
+                    "invalid_config",
+                    "a Worker cannot be its own tail consumer",
+                );
+                continue;
+            }
+            let environment = t.get("environment").and_then(Value::as_str).map(label);
+            if !seen.insert((service.clone(), environment.clone())) {
+                continue;
+            }
+            if tails.len() == MAX_TAIL_CONSUMERS {
+                out.error(
+                    path,
+                    "too_many",
+                    format!("at most {MAX_TAIL_CONSUMERS} tail consumers"),
+                );
+                break;
+            }
+            let base = format!("tail-{service}");
+            let mut resource_name = base.clone();
+            let mut n = 2;
+            while taken.contains(&resource_name) || resources.contains_key(&resource_name) {
+                resource_name = format!("{base}-{n}");
+                n += 1;
+            }
+            taken.insert(resource_name.clone());
+            let mut resource = serde_json::json!({ "kind": "service", "application": service, "component": COMPONENT });
+            if let Some(environment) = environment {
+                resource["environment"] = Value::from(environment);
+            }
+            resources.insert(resource_name.clone(), resource);
+            tails.push(resource_name);
+        }
+    }
+    tails
 }
 
 #[cfg(test)]

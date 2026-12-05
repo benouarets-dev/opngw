@@ -560,3 +560,37 @@ fn framework_builds_complete_the_configuration() {
     let t = translate(&files(&[("wrangler.jsonc", config)]));
     assert_eq!(codes(&t, Level::Error), vec!["invalid_config"]);
 }
+
+#[test]
+fn tail_consumers_become_service_resources_kept_out_of_env() {
+    let config = r#"{
+      "name": "shop", "main": "src/index.ts", "compatibility_date": "2026-01-01",
+      "tail_consumers": [{ "service": "Log_Sink" }, { "service": "audit", "environment": "staging" }],
+      "services": [{ "binding": "TAIL", "service": "other" }],
+      "env": { "staging": { "tail_consumers": [{ "service": "log_sink" }, { "service": "metrics" }] } }
+    }"#;
+    let t = translate(&files(&[("wrangler.jsonc", config)]));
+    let m = manifest(&t);
+    let target = |name: &str| m.resources[name].service.clone().unwrap();
+    assert_eq!(target("tail-log-sink").application, "log-sink");
+    assert_eq!(target("tail-log-sink").component, COMPONENT);
+    assert_eq!(target("tail-audit").environment.as_deref(), Some("staging"));
+    assert_eq!(target("tail-metrics").application, "metrics");
+    assert!(m.resources["tail-log-sink"].binding.is_none());
+    let worker = m.components.iter().find(|c| c.name == COMPONENT).unwrap();
+    assert_eq!(
+        worker.env["OPNGW_TAIL_CONSUMERS"],
+        "tail-log-sink,tail-audit,tail-metrics"
+    );
+    assert_eq!(worker.env["OPNGW_SCRIPT_NAME"], "shop");
+    assert!(!t.diagnostics.iter().any(|d| d.path.contains("tail")));
+
+    let own = r#"{ "name": "shop", "main": "i.js", "compatibility_date": "2026-01-01",
+      "tail_consumers": [{ "service": "shop" }, {}] }"#;
+    let t = translate(&files(&[("wrangler.json", own)]));
+    assert!(!t.ok);
+    assert_eq!(
+        codes(&t, Level::Error),
+        vec!["invalid_config", "invalid_config"]
+    );
+}

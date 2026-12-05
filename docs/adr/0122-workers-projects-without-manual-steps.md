@@ -408,6 +408,9 @@ user uploads (usually the upstream's CA), which a certificate issued by opngw's 
 stored in the project's PostgreSQL resource or in `vectorize` added for it (ADR-0126 §8).
 `browser` is no longer refused (2026-12-05): `browser = { binding }` becomes a `kind: browser`
 resource, headless Chromium on the runners (ADR-0130).
+`tail_consumers` is no longer refused (2026-12-05): each consumer becomes a `kind: service`
+resource `tail-<service>` kept out of `env`, and the runner sends the Worker's trace events to the
+consumer's `tail()` (ADR-0134 §1).
 
 | Wrangler key | Diagnostic points to | Owner |
 |---|---|---|
@@ -418,7 +421,6 @@ resource, headless Chromium on the runners (ADR-0130).
 | `dispatch_namespaces` | M23: Workers for Platforms | this repository |
 | `worker_loaders` | M23: Worker Loaders | this repository |
 | `pipelines` | M23: Pipelines into R2/Iceberg | this repository |
-| `tail_consumers` | M23: tail Workers on the live logs | this repository |
 | `transferred_classes` from another Worker | M23: moving a class's objects between applications | this repository |
 | `unsafe` | — (Cloudflare internals) | — |
 
