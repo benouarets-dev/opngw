@@ -39,7 +39,9 @@ RUN set -eux; \
     ./configure --without-raster --without-sfcgal --without-topology \
         --without-address-standardizer --without-phony-revision --without-gui \
         --with-protobuf; \
-    make -j"$(nproc)" with_llvm=no; \
+    # Serial: PostGIS's extension upgrade scripts race with each other under -j (they read
+    # rtpostgis.sql.tmp before it is written, seen on 4-core release runners).
+    make with_llvm=no; \
     make install with_llvm=no; \
     cd /; \
     runDeps="$(scanelf --needed --nobanner --format '%n#p' --recursive /usr/local \
