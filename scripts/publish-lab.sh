@@ -99,6 +99,8 @@ host() {
 
   # One publish at a time.
   exec 8>/srv/lab/.publish.lock
+  # (The waits for a build slot below close it: a waiter orphaned by a killed publish must not keep
+  # this lock.)
   flock -w 7200 8
 
   local sha_opngw sha_agent sha_console sha_platform sha_login sources
@@ -150,15 +152,15 @@ host() {
   if [[ $priority == 1 ]]; then
     # devbuild's priority slot (DEVBUILD_PRIORITY=1): only for urgent fixes.
     exec 9>/srv/build/.heavy.prio.lock
-    flock -w 7200 9
+    flock -w 7200 9 8>&-
   fi
   for slot in 1 2; do
     [[ $priority == 0 ]] || break
     exec 9>"/srv/build/.heavy.$slot.lock"
-    flock -n 9 && break
+    flock -n 9 8>&- && break
     exec 9>&-
   done
-  if [[ $priority == 0 ]] && ! { true >&9; } 2>/dev/null; then exec 9>/srv/build/.heavy.1.lock; flock -w 7200 9; fi
+  if [[ $priority == 0 ]] && ! { true >&9; } 2>/dev/null; then exec 9>/srv/build/.heavy.1.lock; flock -w 7200 9 8>&-; fi
 
   say "binaries (OPNGW_BUILD_VERSION=$version)"
   (cd "$lab/opngw" && OPNGW_BUILD_VERSION="$version" CARGO_TARGET_DIR="$work/target/opngw" \
