@@ -920,10 +920,12 @@ fn urls(manifest: &Manifest, environment: &str) -> Vec<String> {
         .iter()
         .flat_map(|c| &c.routes)
         .filter_map(|r| {
+            // The environment's own host (ADR-0137), then the preview's.
+            let host = manifest.environment_host(environment, &r.host);
             let host = match preview {
-                Some(n) => opngw_core::manifest::preview_host(&r.host, n)?,
-                None if r.host.starts_with("*.") => return None,
-                None => r.host.clone(),
+                Some(n) => opngw_core::manifest::preview_host(&host, n)?,
+                None if host.starts_with("*.") => return None,
+                None => host,
             };
             let prefix = if r.prefix == "/" {
                 ""

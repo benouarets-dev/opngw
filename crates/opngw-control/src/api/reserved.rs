@@ -185,7 +185,7 @@ pub async fn check_org(state: &AppState, org: Uuid, host: &str) -> ApiResult<()>
 /// them, so they fall under the same suffix) and the sign-in domains of directories it creates.
 #[must_use]
 pub fn manifest_hosts(manifest: &opngw_core::manifest::Manifest) -> Vec<String> {
-    manifest
+    let hosts: Vec<String> = manifest
         .components
         .iter()
         .flat_map(|c| c.routes.iter().map(|r| r.host.clone()))
@@ -195,7 +195,14 @@ pub fn manifest_hosts(manifest: &opngw_core::manifest::Manifest) -> Vec<String> 
                 .values()
                 .filter_map(|r| r.sign_in.as_ref().and_then(|s| s.domain.clone())),
         )
-        .collect()
+        .collect();
+    // The hosts the environments serve them as (ADR-0137).
+    let moved: Vec<String> = manifest
+        .environments
+        .iter()
+        .flat_map(|e| hosts.iter().filter_map(|h| e.host(h)))
+        .collect();
+    hosts.into_iter().chain(moved).collect()
 }
 
 /// [`check_tenant`] for the hosts of a manifest.

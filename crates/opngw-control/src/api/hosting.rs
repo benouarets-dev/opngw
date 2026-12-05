@@ -1281,6 +1281,11 @@ pub(super) async fn start_at(
             problems.join("\n"),
         )
     };
+    // The deployment keeps the manifest with the environment's own hosts (ADR-0137): routing,
+    // certificates and sign-in read them from it.
+    let rendered = opngw_core::manifest::render_environment(manifest_text, &input.environment)
+        .map_err(|problems| invalid(problems.iter().map(ToString::to_string).collect()))?;
+    let manifest_text = rendered.as_str();
     let manifest = opngw_core::manifest::parse(manifest_text)
         .map_err(|problems| invalid(problems.iter().map(ToString::to_string).collect()))?;
     if let Deployer::Person { authed, .. } = deployer {

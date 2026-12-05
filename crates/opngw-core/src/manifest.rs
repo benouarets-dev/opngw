@@ -2039,9 +2039,39 @@ pub struct Environment {
     pub pull_requests: bool,
     /// Settings that differ in this environment, by component.
     pub overrides: BTreeMap<String, Override>,
+    /// Domains served under another domain in this environment (ADR-0137): a route host or
+    /// sign-in domain equal to or under a key is served with that suffix replaced by the value,
+    /// e.g. `example.com: example.lab` turns `api.example.com` into `api.example.lab`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub hosts: BTreeMap<String, String>,
     /// Stop the sleeping components after an idle period (ADR-0085); `None`: always running.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scale_to_zero: Option<ScaleToZero>,
+}
+
+impl Environment {
+    /// The host `host` is served as in this environment (ADR-0137), when [`Environment::hosts`]
+    /// moves it: the longest key equal to it or a parent domain of it (`*.` included) is
+    /// replaced by its value. A host already under the value stays as it is, so mapping twice
+    /// changes nothing (`example.com: staging.example.com`).
+    #[must_use]
+    pub fn host(&self, host: &str) -> Option<String> {
+        let under = |host: &str, domain: &str| {
+            host == domain
+                || host
+                    .strip_suffix(domain)
+                    .is_some_and(|rest| rest.ends_with('.'))
+        };
+        let (from, to) = self
+            .hosts
+            .iter()
+            .filter(|(from, _)| under(host, from))
+            .max_by_key(|(from, _)| from.len())?;
+        if under(host, to) {
+            return None;
+        }
+        Some(format!("{}{to}", &host[..host.len() - from.len()]))
+    }
 }
 
 /// Scale to zero of an environment (ADR-0085).
@@ -2141,7 +2171,89 @@ pub fn preview_host(host: &str, number: u64) -> Option<String> {
     (first.len() <= 63).then_some(candidate)
 }
 
+/// The manifest as deployed to `environment` (ADR-0137): route hosts and sign-in domains that
+/// the environment's `hosts` move are rewritten in place, so the text keeps its comments and
+/// layout and every reader of the deployment sees the environment's own hosts. Text without
+/// such hosts comes back unchanged; rendering twice changes nothing more.
+///
+/// # Errors
+///
+/// The manifest's problems, or a host whose text cannot be found where the parser read it.
+pub fn render_environment(text: &str, environment: &str) -> Result<String, Vec<Diagnostic>> {
+    let manifest = parse(text)?;
+    let Some(env) = manifest
+        .environment(environment)
+        .filter(|e| !e.hosts.is_empty())
+    else {
+        return Ok(text.to_owned());
+    };
+    let problem = |message: String| {
+        vec![Diagnostic {
+            line: 0,
+            column: 0,
+            path: format!("environments.{}.hosts", env.name),
+            message,
+        }]
+    };
+    let raw: RawManifest = serde_saphyr::from_str(text).map_err(|e| problem(e.to_string()))?;
+    let mut hosts: Vec<&Spanned<String>> = raw
+        .components
+        .value
+        .values()
+        .flat_map(|c| c.value.routes.iter().map(|r| &r.value.host))
+        .collect();
+    hosts.extend(
+        raw.resources
+            .values()
+            .filter(|r| r.value.kind.value == ResourceKind::Oidc)
+            .filter_map(|r| r.value.domain.as_ref()),
+    );
+    // Byte ranges of the scalars to rewrite, from the end so earlier offsets stay valid.
+    let mut edits = BTreeMap::new();
+    for host in hosts {
+        let value = host.value.trim();
+        let Some(mapped) = normalize_host(value).and_then(|h| env.host(&h)) else {
+            continue;
+        };
+        let span = host.defined.span();
+        let (Some(start), Some(len)) = (span.byte_offset(), span.byte_len()) else {
+            return Err(problem(format!("no position for host {value}")));
+        };
+        let start = usize::try_from(start).unwrap_or(usize::MAX);
+        let len = usize::try_from(len).unwrap_or(0);
+        // The scalar, quotes included; without a usable length, the rest of its line.
+        let end = if len >= value.len() {
+            start.saturating_add(len)
+        } else {
+            text.get(start..)
+                .and_then(|rest| rest.find('\n'))
+                .map_or(text.len(), |n| start + n)
+        };
+        let found = text
+            .get(start..end.min(text.len()))
+            .and_then(|scalar| scalar.find(value))
+            .map(|at| start + at);
+        let Some(at) = found else {
+            return Err(problem(format!("host {value} not found at its position")));
+        };
+        edits.insert(at, (value.len(), mapped));
+    }
+    let mut out = text.to_owned();
+    for (at, (len, mapped)) in edits.into_iter().rev() {
+        out.replace_range(at..at + len, &mapped);
+    }
+    Ok(out)
+}
+
 impl Manifest {
+    /// The host `host` of the manifest is served as in `environment` (ADR-0137).
+    #[must_use]
+    pub fn environment_host(&self, environment: &str, host: &str) -> String {
+        self.environment(environment)
+            .and_then(|e| e.host(host))
+            .unwrap_or_else(|| host.to_owned())
+    }
+
     /// An environment by name; a preview environment (`<base>-pr-<n>`) takes the settings of the
     /// environment that has `pull_requests: true`.
     #[must_use]
@@ -2610,6 +2722,8 @@ struct RawEnvironment {
     #[serde(default)]
     components: BTreeMap<String, Spanned<RawOverride>>,
     scale_to_zero: Option<Spanned<RawScaleToZero>>,
+    #[serde(default)]
+    hosts: BTreeMap<String, Spanned<String>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -5671,6 +5785,7 @@ impl Check {
         }
     }
 
+    #[allow(clippy::too_many_lines)]
     fn environments(
         &mut self,
         raw: BTreeMap<String, Spanned<RawEnvironment>>,
@@ -5682,6 +5797,7 @@ impl Check {
                 branch: None,
                 pull_requests: false,
                 overrides: BTreeMap::new(),
+                hosts: BTreeMap::new(),
                 scale_to_zero: None,
             }];
         }
@@ -5766,15 +5882,49 @@ impl Check {
                     }
                     ScaleToZero { idle_seconds }
                 });
+                let hosts = self.environment_hosts(&path, environment.hosts);
                 Environment {
                     name,
                     branch: environment.branch.map(|b| b.value),
                     pull_requests: environment.pull_requests,
                     overrides,
+                    hosts,
                     scale_to_zero,
                 }
             })
             .collect()
+    }
+
+    /// `environments.<name>.hosts` (ADR-0137): domains (no wildcards) mapped to other domains.
+    fn environment_hosts(
+        &mut self,
+        path: &str,
+        raw: BTreeMap<String, Spanned<String>>,
+    ) -> BTreeMap<String, String> {
+        let domain = |value: &str| {
+            normalize_host(value.trim()).filter(|h| !h.starts_with("*.") && h.contains('.'))
+        };
+        let mut hosts = BTreeMap::new();
+        for (from, to) in raw {
+            let at = format!("{path}.hosts.{from}");
+            match (domain(&from), domain(&to.value)) {
+                (Some(from), Some(to)) if from != to => {
+                    hosts.insert(from, to);
+                }
+                (Some(_), Some(_)) => self.at(&to.referenced, at, "maps a domain to itself"),
+                (None, _) => self.at(
+                    &to.referenced,
+                    at,
+                    "the key must be a domain like example.com (no wildcard)",
+                ),
+                (_, None) => self.at(
+                    &to.referenced,
+                    at,
+                    "the value must be a domain like example.lab (no wildcard)",
+                ),
+            }
+        }
+        hosts
     }
 
     fn override_settings(

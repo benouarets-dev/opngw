@@ -1615,6 +1615,86 @@ fn previews_take_the_settings_of_the_pull_request_environment() {
 }
 
 #[test]
+fn environments_move_hosts_to_other_domains() {
+    let yaml = r#"version: 1
+name: shop
+resources:
+  auth: { kind: oidc, directory: Shop, domain: id.example.com, component: web }
+components:
+  web:
+    kind: application
+    image: shop:1
+    port: 3000
+    env:
+      URL: https://example.com # stays: env values are overridden explicitly
+    routes:
+      - host: example.com
+        access: { public: true }
+      - { host: "*.example.com", access: { public: true } }
+      - host: API.Example.COM
+        prefix: /v1
+        access: { public: true }
+      - host: other.org
+        access: { public: true }
+environments:
+  production: {}
+  lab:
+    branch: lab
+    hosts:
+      example.com: example.lab
+      api.example.com: api.lab
+"#;
+    let manifest = parse(yaml).unwrap_or_else(|e| panic!("{e:?}"));
+    let lab = manifest.environment("lab").unwrap();
+    assert_eq!(lab.host("example.com").as_deref(), Some("example.lab"));
+    assert_eq!(lab.host("*.example.com").as_deref(), Some("*.example.lab"));
+    // The longest key wins.
+    assert_eq!(
+        lab.host("v2.api.example.com").as_deref(),
+        Some("v2.api.lab")
+    );
+    assert_eq!(lab.host("notexample.com"), None);
+    assert_eq!(
+        manifest.environment_host("production", "example.com"),
+        "example.com"
+    );
+    let rendered = render_environment(yaml, "lab").unwrap();
+    assert!(rendered.contains("- host: example.lab\n"));
+    assert!(rendered.contains(r#"{ host: "*.example.lab", access"#));
+    assert!(rendered.contains("- host: api.lab\n"));
+    assert!(rendered.contains("- host: other.org"));
+    assert!(rendered.contains("domain: id.example.lab,"));
+    assert!(rendered.contains("URL: https://example.com # stays"));
+    // Rendering again and other environments change nothing.
+    assert_eq!(render_environment(&rendered, "lab").unwrap(), rendered);
+    assert_eq!(render_environment(yaml, "production").unwrap(), yaml);
+    let deployed = parse(&rendered).unwrap();
+    let hosts: Vec<&str> = deployed.components[0]
+        .routes
+        .iter()
+        .map(|r| r.host.as_str())
+        .collect();
+    assert_eq!(
+        hosts,
+        ["example.lab", "*.example.lab", "api.lab", "other.org"]
+    );
+    // A domain under its own key stays put the second time.
+    let staging = yaml.replace(
+        "example.com: example.lab",
+        "example.com: staging.example.com",
+    );
+    let once = render_environment(&staging, "lab").unwrap();
+    assert!(once.contains("- host: staging.example.com\n"));
+    assert_eq!(render_environment(&once, "lab").unwrap(), once);
+    let bad = yaml.replace("example.com: example.lab", "\"*.example.com\": example.lab");
+    assert!(
+        problems(&bad)
+            .iter()
+            .any(|p| p.contains("environments.lab.hosts"))
+    );
+}
+
+#[test]
 fn presets_generate_their_dockerfile() {
     for preset in [
         Preset::Nextjs,
