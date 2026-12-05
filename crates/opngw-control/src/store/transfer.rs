@@ -329,6 +329,14 @@ pub const EXCLUDED: &[(&str, &str)] = &[
         "runtime state of change streams, recreated from the live deployments (ADR-0128)",
     ),
     (
+        "database_webhooks",
+        "positions of database webhooks in this installation's streams (ADR-0128)",
+    ),
+    (
+        "database_webhook_deliveries",
+        "history of database webhook deliveries in this installation (ADR-0128)",
+    ),
+    (
         "application_deployments",
         "images live in this installation's registry",
     ),

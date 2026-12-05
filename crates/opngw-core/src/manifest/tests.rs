@@ -2346,6 +2346,7 @@ fn change_streams() {
         Some(ChangeStream {
             tables: vec!["public.orders".into(), "billing.invoices".into()],
             retention_seconds: 7200,
+            webhooks: Vec::new(),
         })
     );
     assert_eq!(
@@ -2417,6 +2418,88 @@ fn change_streams() {
         Some("a.b")
     );
     assert_eq!(change_table(ResourceKind::Postgres, ".x"), None);
+}
+
+#[test]
+fn database_webhooks() {
+    let with = |db: &str| {
+        format!(
+            "version: 1\nname: shop\ncomponents:\n  audit:\n    kind: workflow\n    image: audit\n  api:\n    kind: api\n    image: api\n    port: 8080\nresources:\n  events: {{ kind: queue }}\n  db:\n    kind: postgres\n{db}"
+        )
+    };
+    let manifest = parse(&with(
+        "    changes:\n      tables: [orders, users]\n      webhooks:\n        - { name: new-orders, tables: [orders], events: [INSERT, update], queue: events }\n        - { name: audit, workflow: audit }\n",
+    ))
+    .unwrap_or_else(|e| panic!("{e:?}"));
+    let webhooks = &manifest.resources["db"].changes.as_ref().unwrap().webhooks;
+    assert_eq!(
+        webhooks[0],
+        DatabaseWebhook {
+            name: "new-orders".into(),
+            tables: vec!["public.orders".into()],
+            events: vec!["insert".into(), "update".into()],
+            target: WebhookTarget::Queue("events".into()),
+        }
+    );
+    assert_eq!(webhooks[1].target, WebhookTarget::Workflow("audit".into()));
+    assert_eq!(webhooks[1].target.name(), "audit");
+    // The webhook counts as the workflow's trigger.
+    parse(&with(
+        "    changes:\n      webhooks: [{ name: a, workflow: audit }]\n",
+    ))
+    .unwrap_or_else(|e| panic!("{e:?}"));
+    for (db, expected) in [
+        (
+            "    changes:\n      webhooks: [{ name: a, queue: nope }]\n",
+            "nope is not a queue resource",
+        ),
+        (
+            "    changes:\n      webhooks: [{ name: a, workflow: api }]\n",
+            "api is not a workflow component",
+        ),
+        (
+            "    changes:\n      webhooks: [{ name: a }]\n",
+            "give either queue or workflow",
+        ),
+        (
+            "    changes:\n      webhooks: [{ name: a, queue: events, workflow: audit }]\n",
+            "give either queue or workflow",
+        ),
+        (
+            "    changes:\n      webhooks: [{ name: A, queue: events }]\n",
+            "lower-case letters",
+        ),
+        (
+            "    changes:\n      webhooks: [{ name: a, queue: events }, { name: a, queue: events }]\n",
+            "the name is taken",
+        ),
+        (
+            "    changes:\n      tables: [orders]\n      webhooks: [{ name: a, tables: [users], queue: events }]\n",
+            "public.users is not in changes.tables",
+        ),
+        (
+            "    changes:\n      webhooks: [{ name: a, events: [upsert], queue: events }]\n",
+            "insert, update, delete or truncate",
+        ),
+    ] {
+        let found = problems(&with(db));
+        assert!(
+            found.iter().any(|p| p.contains(expected)),
+            "{db}: {found:?}"
+        );
+    }
+    let sqlite = with("    changes: true\n").replace("kind: postgres\n    changes: true", "kind: sqlite\n    changes:\n      webhooks: [{ name: a, events: [truncate], queue: events }]");
+    assert!(
+        problems(&sqlite)
+            .iter()
+            .any(|p| p.contains("only PostgreSQL streams have truncate events"))
+    );
+    // No trigger at all is still refused.
+    assert!(
+        problems(&with(""))
+            .iter()
+            .any(|p| p.contains("declare a trigger"))
+    );
 }
 
 #[test]

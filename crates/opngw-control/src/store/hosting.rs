@@ -1344,6 +1344,8 @@ impl HostingStore for SqliteStore {
             "DELETE FROM object_hosts WHERE application_id = ? AND environment = ?",
             "DELETE FROM queue_deliveries WHERE application_id = ? AND environment = ?",
             "DELETE FROM database_change_streams WHERE application_id = ? AND environment = ?",
+            "DELETE FROM database_webhooks WHERE application_id = ? AND environment = ?",
+            "DELETE FROM database_webhook_deliveries WHERE application_id = ? AND environment = ?",
             "DELETE FROM application_postgres_restores WHERE application_id = ? \
              AND environment = ?",
         ] {

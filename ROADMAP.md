@@ -39,7 +39,7 @@
 | [M28 – Browser Run](#m28--browser-run) | 🟡 in progress (3/4) |
 | [M29 – Global network](#m29--global-network) | ⚪ not started (0/8) |
 | [M30 – More platform products](#m30--more-platform-products) | 🟡 in progress (0/3) |
-| [M31 – Database platform (Supabase-style)](#m31--database-platform-supabase-style) | 🟡 in progress (5/13) |
+| [M31 – Database platform (Supabase-style)](#m31--database-platform-supabase-style) | 🟡 in progress (6/13) |
 | [M32 – Vulnerability scanning & SBOM monitoring (v0.2.1)](#m32--vulnerability-scanning--sbom-monitoring-v021) | ⚪ not started (0/9) |
 | [M33 – Consoles, design system & developer sites](#m33--consoles-design-system--developer-sites) | 🟡 in progress (8/11) |
 | [Later](#later) | ⚪ not started (0/2) |
@@ -1136,7 +1136,11 @@ pg_graphql are not adopted.
   (ADR-0128)
   - [ ] Change events pushed to browsers over WebSockets with RLS checks per subscriber (needs
     the claims of ADR-0129 and Realtime's connections, M27)
-- [ ] Database webhooks into workflows or Queues
+- [x] Database webhooks into workflows or Queues: `changes.webhooks` with table and event
+  filters into a `kind: queue` resource (one JSON message per event, idempotent message ids) or a
+  `kind: workflow` component (one instance per event, id from the cursor); own cursor per
+  webhook, at least once and in order, retries 1 s–5 min, dropped after the retention, history
+  and `…/changes/{db}/webhooks/{w}/deliveries|retry` (ADR-0128 §6, migration 0151)
 - [ ] Bucket policies by user and path, signed URLs
 - [ ] Claims for RLS policies from opngw's user directories (`auth.uid()`-like helpers)
 - [ ] Read replicas in other regions

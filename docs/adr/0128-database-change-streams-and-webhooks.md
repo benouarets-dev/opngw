@@ -174,8 +174,9 @@ names:
 
 - The hosting loop (every 2 s) looks at every live deployment with `changes`. Per stream one
   task at a time, under a lease in the control plane's database (`database_change_streams`,
-  migration 0150: 30 s, renewed while it runs), so several control planes never read one stream
-  together.
+  migration 0150: 30 s, renewed while a pass keeps delivering), so several control planes never
+  read one stream together. SQLite streams are looked at every 2 s, PostgreSQL streams every 5 s
+  (a statement through the runner).
 - A pass: keep the capture current (§3, §4), read up to 500 events after the oldest webhook
   cursor, deliver them (§6), trim the source, record the state: `status` (`starting`,
   `active`, `reset`, `error`), the newest cursor seen (`head`), the events pending in the source
@@ -184,9 +185,9 @@ names:
   stream's `retention`; without webhooks events stay for the retention, for the API (§7). SQLite
   deletes from `opngw_changes`; PostgreSQL advances the slot. Events a webhook has not
   delivered when they leave the source are counted as `dropped` for it.
-- **Latency:** an event is read at the latest one pass (2 s) after its commit, plus the time the
-  previous pass of the stream took. A busy stream is read again at once while full reads come back
-  (up to 5 minutes, as a queue's delivery task).
+- **Latency:** an event is read at the latest one pass (2 s SQLite, 5 s PostgreSQL) after its
+  commit, plus the time the previous pass of the stream took. While webhooks still have events
+  after a read, the pass reads again at once (up to 5 minutes, as a queue's delivery task).
 
 ### 6. Database webhooks
 
@@ -203,7 +204,7 @@ changes:
 
 - At most 10 webhooks per resource; exactly one of `queue` and `workflow`; the tables of a
   webhook must be captured (`changes.tables`, when given, must list them).
-- **Each webhook has its own cursor** (`database_webhooks`, migration 0150): its deliveries
+- **Each webhook has its own cursor** (`database_webhooks`, migration 0151): its deliveries
   never wait for another webhook's target, and a webhook that failed does not receive again what
   it already got.
 - **Delivery to a queue:** one message per matching event, at most 100 per batch, JSON
@@ -223,7 +224,7 @@ changes:
   for as long as the events stay in the source (the retention); then they count as dropped.
   Consumers that cannot tolerate a duplicate use the event's `id` (ADR-0090's consumers already
   see at-least-once deliveries).
-- **History:** every batch is recorded (`database_webhook_deliveries`, migration 0150; the 100
+- **History:** every batch is recorded (`database_webhook_deliveries`, migration 0151; the 100
   newest per webhook: time, events, status `delivered` / `failed` / `dropped`, the first and last
   cursor, duration, error ≤ 4 KiB).
 - A webhook removed from the manifest loses its cursor and history with the next pass; one

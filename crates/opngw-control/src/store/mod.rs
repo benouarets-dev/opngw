@@ -10,6 +10,7 @@ mod billing;
 mod bindings;
 mod branches;
 mod browser;
+mod change_webhooks;
 mod changes;
 mod config;
 mod databases;
@@ -63,6 +64,10 @@ pub use bindings::{
     BindingRoute, BindingStore, BoundEnvironment, EnvironmentBinding, RunnerEnvironment,
 };
 pub use branches::{BranchStore, DatabaseBranch, status as branch_status};
+pub use change_webhooks::{
+    WEBHOOK_HISTORY as CHANGE_WEBHOOK_HISTORY, WebhookDelivery as ChangeWebhookDelivery,
+    WebhookState, WebhookStore,
+};
 pub use changes::{ChangeStore, ChangeStreamState, StreamKey as ChangeStreamKey};
 pub use databases::{
     AppDatabase, DatabaseNode, DatabaseState, DatabaseStore, DatabaseToken, HostedDatabase,

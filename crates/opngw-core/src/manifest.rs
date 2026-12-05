@@ -599,13 +599,56 @@ pub struct ChangeStream {
     pub tables: Vec<String>,
     /// How long an event stays in the source at most, in seconds.
     pub retention_seconds: u64,
+    /// Webhooks that deliver the stream's events (ADR-0128 §6).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub webhooks: Vec<DatabaseWebhook>,
 }
+
+/// A database webhook (ADR-0128 §6): the events of some tables and types, delivered to a queue
+/// or a workflow of the manifest.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DatabaseWebhook {
+    pub name: String,
+    /// Tables as the stream names them; empty: every captured table.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tables: Vec<String>,
+    /// `insert`, `update`, `delete`, `truncate`; empty: all.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub events: Vec<String>,
+    pub target: WebhookTarget,
+}
+
+/// Where a database webhook delivers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WebhookTarget {
+    /// A `kind: queue` resource: one message per event.
+    Queue(String),
+    /// A `kind: workflow` component: one instance per event.
+    Workflow(String),
+}
+
+impl WebhookTarget {
+    /// The queue or workflow's name.
+    #[must_use]
+    pub fn name(&self) -> &str {
+        match self {
+            Self::Queue(name) | Self::Workflow(name) => name,
+        }
+    }
+}
+
+/// Most webhooks per database resource.
+pub const CHANGES_MAX_WEBHOOKS: usize = 10;
+/// Event types a webhook filters on.
+pub const CHANGE_EVENTS: [&str; 4] = ["insert", "update", "delete", "truncate"];
 
 impl Default for ChangeStream {
     fn default() -> Self {
         Self {
             tables: Vec::new(),
             retention_seconds: CHANGES_RETENTION,
+            webhooks: Vec::new(),
         }
     }
 }
@@ -2265,6 +2308,17 @@ enum RawChanges {
 struct RawChangeSettings {
     tables: Option<Vec<Spanned<String>>>,
     retention: Option<Spanned<String>>,
+    webhooks: Option<Vec<Spanned<RawWebhook>>>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawWebhook {
+    name: Spanned<String>,
+    tables: Option<Vec<Spanned<String>>>,
+    events: Option<Vec<Spanned<String>>>,
+    queue: Option<Spanned<String>>,
+    workflow: Option<Spanned<String>>,
 }
 
 /// The sign-in fields of a resource, taken apart from the rest.
@@ -2569,6 +2623,7 @@ impl Check {
         let environments = self.environments(raw.environments, &components);
         self.sign_in_component(&mut resources, &components, &raw.components.referenced);
         self.queue_consumers(&resources, &components, &raw.components.referenced);
+        self.webhook_targets(&resources, &components, &raw.components.referenced);
         self.component_targets(&resources, &components, &raw.components.referenced);
         let mut variables = self.declared_variables(raw.variables);
         self.external_variables(&resources, &mut variables, &raw.components.referenced);
@@ -2930,9 +2985,20 @@ impl Check {
                 (name, spec)
             })
             .collect::<BTreeMap<_, _>>();
+        // A workflow binding or a database webhook (ADR-0128 §6) starts the workflow.
         self.bound_workflows = resources
             .values()
             .filter_map(|spec| spec.workflow.clone())
+            .chain(
+                resources
+                    .values()
+                    .filter_map(|spec| spec.changes.as_ref())
+                    .flat_map(|c| &c.webhooks)
+                    .filter_map(|w| match &w.target {
+                        WebhookTarget::Workflow(name) => Some(name.clone()),
+                        WebhookTarget::Queue(_) => None,
+                    }),
+            )
             .collect();
         self.vector_stores(resources, stores)
     }
@@ -3000,10 +3066,158 @@ impl Check {
             }
             tables.push(qualified);
         }
+        let webhooks = self.database_webhooks(
+            &path,
+            kind,
+            &tables,
+            (&raw.referenced, settings.webhooks.unwrap_or_default()),
+        );
         Some(ChangeStream {
             tables,
             retention_seconds,
+            webhooks,
         })
+    }
+
+    /// The webhooks of a change stream (ADR-0128 §6); their targets are checked against the
+    /// manifest's queues and workflows in [`Check::webhook_targets`].
+    fn database_webhooks(
+        &mut self,
+        path: &str,
+        kind: ResourceKind,
+        captured: &[String],
+        (at, raw): (&Location, Vec<Spanned<RawWebhook>>),
+    ) -> Vec<DatabaseWebhook> {
+        if raw.len() > CHANGES_MAX_WEBHOOKS {
+            self.at(
+                at,
+                format!("{path}.webhooks"),
+                format!("at most {CHANGES_MAX_WEBHOOKS} webhooks"),
+            );
+        }
+        let mut out: Vec<DatabaseWebhook> = Vec::new();
+        for (i, webhook) in raw.into_iter().enumerate() {
+            let path = format!("{path}.webhooks[{i}]");
+            let w = webhook.value;
+            let name = w.name.value;
+            let valid_name = !name.is_empty()
+                && name.len() <= 40
+                && name.starts_with(|c: char| c.is_ascii_lowercase())
+                && name
+                    .chars()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-');
+            if !valid_name {
+                self.at(
+                    &w.name.referenced,
+                    format!("{path}.name"),
+                    "use lower-case letters, digits and '-' (1–40, starting with a letter)",
+                );
+                continue;
+            }
+            if out.iter().any(|o| o.name == name) {
+                self.at(
+                    &w.name.referenced,
+                    format!("{path}.name"),
+                    "the name is taken",
+                );
+                continue;
+            }
+            let mut tables = Vec::new();
+            for (j, table) in w.tables.unwrap_or_default().into_iter().enumerate() {
+                match change_table(kind, &table.value) {
+                    Some(t) if !captured.is_empty() && !captured.contains(&t) => self.at(
+                        &table.referenced,
+                        format!("{path}.tables[{j}]"),
+                        format!("{t} is not in changes.tables"),
+                    ),
+                    Some(t) if !tables.contains(&t) => tables.push(t),
+                    Some(_) => {}
+                    None => self.at(
+                        &table.referenced,
+                        format!("{path}.tables[{j}]"),
+                        "not a table name",
+                    ),
+                }
+            }
+            let mut events = Vec::new();
+            for (j, event) in w.events.unwrap_or_default().into_iter().enumerate() {
+                let e = event.value.to_ascii_lowercase();
+                if !CHANGE_EVENTS.contains(&e.as_str()) {
+                    self.at(
+                        &event.referenced,
+                        format!("{path}.events[{j}]"),
+                        "insert, update, delete or truncate",
+                    );
+                } else if e == "truncate" && kind != ResourceKind::Postgres {
+                    self.at(
+                        &event.referenced,
+                        format!("{path}.events[{j}]"),
+                        "only PostgreSQL streams have truncate events",
+                    );
+                } else if !events.contains(&e) {
+                    events.push(e);
+                }
+            }
+            let target = match (w.queue, w.workflow) {
+                (Some(queue), None) => WebhookTarget::Queue(queue.value),
+                (None, Some(workflow)) => WebhookTarget::Workflow(workflow.value),
+                _ => {
+                    self.at(&webhook.referenced, path, "give either queue or workflow");
+                    continue;
+                }
+            };
+            out.push(DatabaseWebhook {
+                name,
+                tables,
+                events,
+                target,
+            });
+        }
+        out
+    }
+
+    /// Webhook targets name a queue resource or a workflow component of the manifest.
+    fn webhook_targets(
+        &mut self,
+        resources: &BTreeMap<String, ResourceSpec>,
+        components: &[Component],
+        at: &Location,
+    ) {
+        for (name, spec) in resources {
+            let Some(changes) = &spec.changes else {
+                continue;
+            };
+            for (i, webhook) in changes.webhooks.iter().enumerate() {
+                let path = format!("resources.{name}.changes.webhooks[{i}]");
+                match &webhook.target {
+                    WebhookTarget::Queue(queue)
+                        if !resources
+                            .get(queue)
+                            .is_some_and(|s| s.kind == ResourceKind::Queue) =>
+                    {
+                        self.at(
+                            at,
+                            format!("{path}.queue"),
+                            format!(
+                                "{queue} is not a queue resource (kind: queue) of this manifest"
+                            ),
+                        );
+                    }
+                    WebhookTarget::Workflow(workflow)
+                        if !components
+                            .iter()
+                            .any(|c| &c.name == workflow && c.kind == ComponentKind::Workflow) =>
+                    {
+                        self.at(
+                            at,
+                            format!("{path}.workflow"),
+                            format!("{workflow} is not a workflow component (kind: workflow) of this manifest"),
+                        );
+                    }
+                    _ => {}
+                }
+            }
+        }
     }
 
     /// The `extensions` of a resource (ADR-0126 §2): only on PostgreSQL resources opngw runs,

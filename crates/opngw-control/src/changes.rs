@@ -7,17 +7,18 @@
 
 pub mod postgres;
 pub mod sqlite;
+pub mod webhooks;
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use opngw_core::manifest::{ChangeStream, Manifest, ResourceKind};
+use opngw_core::manifest::{ChangeStream, DatabaseWebhook, Manifest, ResourceKind};
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
 use crate::api::AppState;
-use crate::store::{AppDeployment, ChangeStreamState};
+use crate::store::{AppDeployment, ChangeStreamState, ChangeWebhookDelivery, WebhookState};
 
 /// Largest event (ADR-0128 §2); a larger one loses `record` and `old_record`.
 pub const MAX_EVENT: usize = 64 << 10;
@@ -450,9 +451,26 @@ async fn sweep_environment(
             Ok(None) => Err("the database does not run".to_owned()),
             Err(e) => Err(e),
         };
+        if stopped.is_ok() {
+            let _ = state
+                .runners
+                .forget_webhooks((d.application_id, &d.environment, &s.resource), &[])
+                .await;
+        }
         if let Err(error) = stopped {
             tracing::debug!(application = %d.application_id, environment = d.environment, resource = s.resource, error, "cannot stop a change stream yet");
             keep.push(s.resource.clone());
+        }
+    }
+    // Webhooks removed from a stream lose their cursor and history.
+    for (resource, spec, _) in streams {
+        let names: Vec<String> = spec.webhooks.iter().map(|w| w.name.clone()).collect();
+        if let Err(e) = state
+            .runners
+            .forget_webhooks((d.application_id, &d.environment, resource), &names)
+            .await
+        {
+            tracing::warn!(error = %e, "cannot forget database webhooks");
         }
     }
     if changed
@@ -567,12 +585,249 @@ async fn pass(
     };
     let captures = captures(spec);
     let reset = source.prepare(state, &captures).await?;
-    let retention = i64::try_from(spec.retention_seconds.saturating_mul(1000)).unwrap_or(i64::MAX);
-    source
-        .trim(state, None, now_ms().saturating_sub(retention))
-        .await?;
+    if spec.webhooks.is_empty() {
+        let retention =
+            i64::try_from(spec.retention_seconds.saturating_mul(1000)).unwrap_or(i64::MAX);
+        source
+            .trim(state, None, now_ms().saturating_sub(retention))
+            .await?;
+    } else {
+        let newest = source
+            .read(state, (resource, None, 0), &captures)
+            .await?
+            .newest;
+        // Every webhook got what is up to the oldest cursor: the source keeps the rest.
+        if let Some(through) = deliver_webhooks(
+            state,
+            d,
+            (resource, spec, engine),
+            (&source, &captures),
+            newest,
+        )
+        .await?
+        {
+            source.trim(state, Some(through.as_str()), 0).await?;
+        }
+    }
     let batch = source.read(state, (resource, None, 0), &captures).await?;
     Ok(Some(Pass { reset, batch }))
+}
+
+/// How long a pass keeps delivering while full batches come back.
+const BURST: Duration = Duration::from_mins(5);
+
+/// Milliseconds of an event's `commit_timestamp`.
+fn event_ms(event: &Value) -> Option<i64> {
+    let at = time::OffsetDateTime::parse(
+        event["commit_timestamp"].as_str()?,
+        &time::format_description::well_known::Rfc3339,
+    )
+    .ok()?;
+    i64::try_from(at.unix_timestamp_nanos() / 1_000_000).ok()
+}
+
+fn later(a: Option<&str>, b: Option<&str>) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => a > b,
+        (Some(_), None) => true,
+        _ => false,
+    }
+}
+
+/// Delivers what the stream's webhooks have not yet got, for up to [`BURST`] while full batches
+/// come back, and returns the oldest webhook cursor (what the source may drop up to).
+#[allow(clippy::too_many_lines)] // one loop: read, deliver per webhook, record
+async fn deliver_webhooks(
+    state: &AppState,
+    d: &AppDeployment,
+    (resource, spec, engine): (&str, &ChangeStream, Engine),
+    (source, captures): (&Source, Captures<'_>),
+    newest: Option<String>,
+) -> Result<Option<String>, String> {
+    let stream = (d.application_id, d.environment.as_str(), resource);
+    let stored = state
+        .runners
+        .webhook_states(stream)
+        .await
+        .map_err(|e| e.to_string())?;
+    let mut states: Vec<(&DatabaseWebhook, WebhookState)> = Vec::new();
+    for webhook in &spec.webhooks {
+        let s = if let Some(s) = stored.iter().find(|s| s.webhook == webhook.name) {
+            s.clone()
+        } else {
+            // A new webhook starts at the stream's newest event.
+            let s = WebhookState::new(&webhook.name, newest.clone());
+            state
+                .runners
+                .save_webhook_state(stream, &s)
+                .await
+                .map_err(|e| e.to_string())?;
+            s
+        };
+        states.push((webhook, s));
+    }
+    let retention = i64::try_from(spec.retention_seconds.saturating_mul(1000)).unwrap_or(i64::MAX);
+    let started = Instant::now();
+    loop {
+        let now = crate::clock::now();
+        let due: Vec<usize> = (0..states.len())
+            .filter(|&i| states[i].1.next_attempt_at.is_none_or(|at| at <= now))
+            .collect();
+        if due.is_empty() {
+            break;
+        }
+        // From the oldest cursor of the due webhooks: None (from the start) is the oldest.
+        let after = due
+            .iter()
+            .map(|&i| states[i].1.cursor.clone())
+            .min_by(|a, b| match (a, b) {
+                (None, _) => std::cmp::Ordering::Less,
+                (_, None) => std::cmp::Ordering::Greater,
+                (Some(a), Some(b)) => a.cmp(b),
+            })
+            .flatten();
+        let batch = source
+            .read(state, (resource, after.as_deref(), READ_LIMIT), captures)
+            .await?;
+        let Some(last) = batch.last.clone() else {
+            break;
+        };
+        let cutoff = now_ms().saturating_sub(retention);
+        for &i in &due {
+            let (webhook, s) = &mut states[i];
+            let webhook: &DatabaseWebhook = webhook;
+            if !later(Some(&last), s.cursor.as_deref()) {
+                continue;
+            }
+            let fresh: Vec<&Value> = batch
+                .events
+                .iter()
+                .filter(|e| later(e["cursor"].as_str(), s.cursor.as_deref()))
+                .collect();
+            let matching: Vec<Value> = fresh
+                .iter()
+                .filter(|e| webhooks::matches(webhook, e))
+                .map(|e| (*e).clone())
+                .collect();
+            let first = matching
+                .first()
+                .and_then(|e| e["cursor"].as_str().map(str::to_owned));
+            let begun = crate::clock::now();
+            let timer = Instant::now();
+            let result = if matching.is_empty() {
+                Ok(())
+            } else {
+                webhooks::deliver(state, d, (resource, webhook), &matching).await
+            };
+            let record = |status: &str,
+                          events: usize,
+                          (first, last): (Option<String>, Option<String>),
+                          error: Option<String>| {
+                ChangeWebhookDelivery {
+                    id: 0,
+                    webhook: webhook.name.clone(),
+                    started_at: begun,
+                    duration_ms: u64::try_from(timer.elapsed().as_millis()).unwrap_or(u64::MAX),
+                    events: events as u64,
+                    status: status.to_owned(),
+                    first_cursor: first,
+                    last_cursor: last,
+                    error,
+                }
+            };
+            let mut deliveries = Vec::new();
+            match result {
+                Ok(()) => {
+                    if !matching.is_empty() {
+                        s.delivered += matching.len() as u64;
+                        s.last_delivery_at = Some(crate::clock::now());
+                        deliveries.push(record(
+                            "delivered",
+                            matching.len(),
+                            (
+                                first,
+                                matching
+                                    .last()
+                                    .and_then(|e| e["cursor"].as_str().map(str::to_owned)),
+                            ),
+                            None,
+                        ));
+                    }
+                    s.cursor = Some(last.clone());
+                    s.attempts = 0;
+                    s.next_attempt_at = None;
+                    s.last_error = None;
+                }
+                Err(error) => {
+                    let error: String = error.chars().take(MAX_ERROR).collect();
+                    s.attempts = s.attempts.saturating_add(1);
+                    s.next_attempt_at = Some(crate::clock::now() + webhooks::backoff(s.attempts));
+                    s.last_error = Some(error.clone());
+                    deliveries.push(record("failed", matching.len(), (first, None), Some(error)));
+                    // Events past the retention are not kept for a failing target.
+                    let expired: Vec<&Value> = fresh
+                        .iter()
+                        .copied()
+                        .take_while(|e| event_ms(e).is_some_and(|ms| ms < cutoff))
+                        .collect();
+                    if let Some(through) = expired.last().and_then(|e| e["cursor"].as_str()) {
+                        let dropped: Vec<&&Value> = expired
+                            .iter()
+                            .filter(|e| webhooks::matches(webhook, e))
+                            .collect();
+                        s.dropped += dropped.len() as u64;
+                        s.cursor = Some(through.to_owned());
+                        deliveries.push(record(
+                            "dropped",
+                            dropped.len(),
+                            (
+                                dropped
+                                    .first()
+                                    .and_then(|e| e["cursor"].as_str().map(str::to_owned)),
+                                Some(through.to_owned()),
+                            ),
+                            Some("older than the stream's retention".into()),
+                        ));
+                    }
+                }
+            }
+            for delivery in deliveries {
+                if let Err(e) = state
+                    .runners
+                    .record_webhook_delivery(stream, &delivery)
+                    .await
+                {
+                    tracing::warn!(error = %e, "cannot record a webhook delivery");
+                }
+            }
+            if let Err(e) = state.runners.save_webhook_state(stream, s).await {
+                tracing::warn!(error = %e, "cannot record a webhook");
+            }
+        }
+        if batch.last == batch.newest || started.elapsed() >= BURST {
+            break;
+        }
+        // Keep the lease while the burst goes on.
+        let until = crate::clock::now() + LEASE;
+        if !state
+            .runners
+            .claim_change_stream(stream, engine.as_str(), &OWNER, until)
+            .await
+            .unwrap_or(false)
+        {
+            break;
+        }
+    }
+    // The source keeps everything after the oldest cursor.
+    Ok(states
+        .iter()
+        .map(|(_, s)| s.cursor.clone())
+        .min_by(|a, b| match (a, b) {
+            (None, _) => std::cmp::Ordering::Less,
+            (_, None) => std::cmp::Ordering::Greater,
+            (Some(a), Some(b)) => a.cmp(b),
+        })
+        .flatten())
 }
 
 /// Why the API could not read a stream.
