@@ -31,7 +31,7 @@
 | [M20 – Enterprise SSO for applications](#m20--enterprise-sso-for-applications) | 🟡 in progress (6/7) |
 | [M21 – Usage & billing](#m21--usage--billing) | 🟡 in progress (5/7) |
 | [M22 – Managed DNS & Email Sending](#m22--managed-dns--email-sending) | 🟡 in progress (9/13) |
-| [M23 – Bindings & runtime](#m23--bindings--runtime) | 🟡 in progress (10/12) |
+| [M23 – Bindings & runtime](#m23--bindings--runtime) | 🟡 in progress (10/13) |
 | [M24 – KV & Queues](#m24--kv--queues) | 🟢 done (4/4) |
 | [M25 – Durable Objects & Workflows](#m25--durable-objects--workflows) | 🟢 done (6/6) |
 | [M26 – Email Routing](#m26--email-routing) | 🟡 in progress (4/6) |
@@ -912,6 +912,11 @@ through bindings, a common SDK and more load per node.
   components, wakes of sleeping environments, service bindings between applications, SDK
   helpers for `scheduled` and workflows, console pages; checked on a real Docker host with
   `scripts/e2e-devhost.sh` and the console against it)
+- [ ] Local development without Docker: `opngw dev` like `wrangler dev` (ADR-0124): isolates on
+  workerd with the runners' configuration (shared crate `opngw-workerd`), the pinned workerd
+  from npm with an offline cache, container components as processes with their presets' steps,
+  bindings from the Rust SDK dev runtime, Durable Objects in workerd and class hosts, a local
+  gateway on :8787, cron/queue triggers, captured email, live reload, `--remote`
 - [ ] **Outcome:** an application written for Workers runs on opngw with few changes, and a node
   carries many more idle and small applications
 
