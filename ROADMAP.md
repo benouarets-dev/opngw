@@ -24,7 +24,7 @@
 | [M13 – Edge delivery & programmability](#m13--edge-delivery--programmability) | 🟢 done (8/8) |
 | [M14 – Zero Trust access & DNS (optional)](#m14--zero-trust-access--dns-optional) | 🟢 done (3/3) |
 | [M15 – Infrastructure providers & internal DNS](#m15--infrastructure-providers--internal-dns) | 🟡 in progress (6/14) |
-| [M16 – Kubernetes](#m16--kubernetes) | ⚪ not started (0/5) |
+| ~~[M16 – Kubernetes](#m16--kubernetes)~~ | struck (user decision 2026-12-05) |
 | [M17 – User directory](#m17--user-directory) | 🟢 done (20/20) |
 | [M18 – Application hosting](#m18--application-hosting) | 🟡 in progress (12/25) |
 | [M19 – Data services](#m19--data-services) | 🟡 in progress (10/12) |
@@ -442,13 +442,16 @@ Builds on M6 (setup keys, images, edge); can follow right after it.
 
 ## M16 – Kubernetes
 
-Lower priority than binary and standalone Docker; builds on M6.
+Struck by user decision (2026-12-05): opngw does not ship a Kubernetes deployment; binaries and
+Docker are the supported installation paths.
 
-- [ ] Helm chart: control plane, gateways, optional edges; same images, join via setup keys (needs: Kubernetes cluster)
-- [ ] `LoadBalancer` services with PROXY protocol or `externalTrafficPolicy: Local` (needs: Kubernetes cluster)
-- [ ] PodDisruptionBudgets, anti-affinity, probes on the admin endpoints, secrets (needs: Kubernetes cluster)
-- [ ] cert-manager issuer for the internal ACME server (needs: Kubernetes cluster)
-- [ ] **Outcome:** the same setup as with Docker runs on Kubernetes behind its load balancer (needs: Kubernetes cluster)
+~~Lower priority than binary and standalone Docker; builds on M6.~~
+
+- [ ] ~~Helm chart: control plane, gateways, optional edges; same images, join via setup keys (needs: Kubernetes cluster)~~
+- [ ] ~~`LoadBalancer` services with PROXY protocol or `externalTrafficPolicy: Local` (needs: Kubernetes cluster)~~
+- [ ] ~~PodDisruptionBudgets, anti-affinity, probes on the admin endpoints, secrets (needs: Kubernetes cluster)~~
+- [ ] ~~cert-manager issuer for the internal ACME server (needs: Kubernetes cluster)~~
+- [ ] ~~**Outcome:** the same setup as with Docker runs on Kubernetes behind its load balancer (needs: Kubernetes cluster)~~
 
 ## M17 – User directory
 
@@ -484,7 +487,7 @@ after M9, ahead of M10–M16 (first application: Manduo).
 ## M18 – Application hosting
 
 Run applications on opngw, similar to Coolify or Dokploy (PLAN §6.9); builds on M15 (agent, internal
-DNS) and, for Kubernetes, M16.
+DNS).
 
 - [x] "Connect GitHub": GitHub App per installation, repository selection, signed push/PR webhooks,
   short-lived clone tokens (GitLab, Gitea/Forgejo and plain Git later)
