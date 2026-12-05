@@ -70,13 +70,75 @@ impl BrowserLimits {
         Ok(())
     }
 
-    /// The settings of a `browser` binding (runner.proto `Binding.settings`): the tenant and its
-    /// limits as JSON.
+    /// The settings of a `browser` binding (runner.proto `Binding.settings`): the tenant, its
+    /// limits and the environment's private networks (addendum E1) as JSON.
     #[must_use]
-    pub fn settings(&self, tenant: Uuid) -> String {
+    pub fn settings(&self, tenant: Uuid, allow_networks: &[String]) -> String {
         let mut value = serde_json::to_value(self).unwrap_or_default();
         value["tenant"] = serde_json::Value::String(tenant.to_string());
+        if !allow_networks.is_empty() {
+            value["allow_networks"] = serde_json::json!(allow_networks);
+        }
         value.to_string()
+    }
+}
+
+/// Private networks an environment's browsers may reach (ADR-0130 addendum E1): CIDRs, at
+/// most [`MAX_EGRESS_NETWORKS`]; everything else that is not public stays out of reach.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct BrowserEgress {
+    /// Networks such as `10.0.5.0/24` or `fd12:3456::/48`; IPv4 prefixes of at least /8, IPv6
+    /// of at least /16. Loopback, the runner's own and the control plane's addresses stay
+    /// refused whatever is listed.
+    pub allow_networks: Vec<String>,
+}
+
+/// Most networks of a [`BrowserEgress`].
+pub const MAX_EGRESS_NETWORKS: usize = 32;
+
+impl BrowserEgress {
+    /// Checks and normalizes the networks (`10.0.5.7/24` stays as given, a bare address gets
+    /// its full prefix).
+    ///
+    /// # Errors
+    ///
+    /// Returns a message for the first invalid network.
+    pub fn validate(&mut self) -> Result<(), String> {
+        if self.allow_networks.len() > MAX_EGRESS_NETWORKS {
+            return Err(format!(
+                "allow_networks takes at most {MAX_EGRESS_NETWORKS} networks"
+            ));
+        }
+        for network in &mut self.allow_networks {
+            let text = network.trim();
+            let (address, prefix) = match text.split_once('/') {
+                Some((a, p)) => (a, Some(p)),
+                None => (text, None),
+            };
+            let address: std::net::IpAddr = address
+                .parse()
+                .map_err(|_| format!("{text} is not a network in CIDR notation"))?;
+            let (min, max) = if address.is_ipv4() {
+                (8, 32)
+            } else {
+                (16, 128)
+            };
+            let prefix = match prefix {
+                Some(p) => p
+                    .parse::<u8>()
+                    .ok()
+                    .filter(|p| (min..=max).contains(p))
+                    .ok_or_else(|| {
+                        format!("{text}: the prefix must be between /{min} and /{max}")
+                    })?,
+                None => max,
+            };
+            *network = format!("{address}/{prefix}");
+        }
+        self.allow_networks.sort();
+        self.allow_networks.dedup();
+        Ok(())
     }
 }
 
@@ -103,9 +165,36 @@ mod tests {
         assert!(short.validate().is_err());
         let tenant = Uuid::nil();
         let settings: serde_json::Value =
-            serde_json::from_str(&limits.settings(tenant)).unwrap_or_default();
+            serde_json::from_str(&limits.settings(tenant, &[])).unwrap_or_default();
         assert_eq!(settings["tenant"], tenant.to_string());
         assert_eq!(settings["max_keep_alive_ms"], 600_000);
         assert!(serde_json::from_str::<BrowserLimits>(r#"{"max_concurrent_sessions":1}"#).is_err());
+        assert!(settings.get("allow_networks").is_none());
+        let settings: serde_json::Value =
+            serde_json::from_str(&limits.settings(tenant, &["10.0.5.0/24".into()]))
+                .unwrap_or_default();
+        assert_eq!(settings["allow_networks"][0], "10.0.5.0/24");
+    }
+
+    #[test]
+    fn egress_networks() {
+        let mut egress = BrowserEgress {
+            allow_networks: vec![
+                "10.0.5.0/24".into(),
+                " 192.168.1.7".into(),
+                "fd00::/16".into(),
+            ],
+        };
+        assert!(egress.validate().is_ok());
+        assert_eq!(
+            egress.allow_networks,
+            ["10.0.5.0/24", "192.168.1.7/32", "fd00::/16"]
+        );
+        for bad in ["0.0.0.0/0", "10.0.0.0/7", "::/0", "intranet", "10.0.0.0/33"] {
+            let mut egress = BrowserEgress {
+                allow_networks: vec![bad.into()],
+            };
+            assert!(egress.validate().is_err(), "{bad}");
+        }
     }
 }

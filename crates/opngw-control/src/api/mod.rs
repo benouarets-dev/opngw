@@ -18,6 +18,7 @@ mod wrangler;
 pub(crate) use config::republish;
 pub(crate) use hosting::redeploy_environment;
 mod browser;
+mod browser_live;
 mod bucket_domains;
 mod bucket_objects;
 mod cache;
@@ -445,10 +446,14 @@ async fn guard(State(state): State<AppStateRef>, request: Request, next: Next) -
         .headers()
         .get(header::UPGRADE)
         .is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"websocket"));
-    let safe = (matches!(
-        *request.method(),
-        Method::GET | Method::HEAD | Method::OPTIONS
-    ) && !websocket)
+    // A signed Live View URL carries its credential in the path, never an ambient one.
+    let signed_live =
+        request.method() == Method::GET && request.uri().path().contains("/browser/live/");
+    let safe = signed_live
+        || (matches!(
+            *request.method(),
+            Method::GET | Method::HEAD | Method::OPTIONS
+        ) && !websocket)
         || request
             .headers()
             .get(header::AUTHORIZATION)
@@ -654,7 +659,7 @@ async fn require_api_version(request: Request, next: Next) -> Response {
         firewall::lists, firewall::create_list, firewall::update_list, firewall::delete_list,
         firewall::waf, firewall::set_waf, firewall::security_events, simulate::simulate,
         discovery::list, discovery::schema, scripts::inventory, traffic::traffic,
-        retention::retention, retention::set_retention, browser::limits, browser::set_limits,
+        retention::retention, retention::set_retention, browser::limits, browser::set_limits, browser::egress, browser::set_egress, browser_live::sessions, browser_live::close, browser_live::live, browser_live::live_signed, browser_live::live_url,
         exports::list, exports::create,
         exports::update, exports::delete, live::live, live::live_ws,
         registry::info, registry::repositories, registry::tags, registry::delete_manifest,
@@ -1181,6 +1186,27 @@ fn firewall_routes() -> Router<AppStateRef> {
             "/tenants/{tenant}/browser/limits",
             get(browser::limits).put(browser::set_limits),
         )
+        .route(
+            "/tenants/{tenant}/applications/{id}/environments/{environment}/browser/egress",
+            get(browser::egress).put(browser::set_egress),
+        )
+        .route(
+            "/tenants/{tenant}/applications/{id}/environments/{environment}/browser/sessions",
+            get(browser_live::sessions),
+        )
+        .route(
+            "/tenants/{tenant}/applications/{id}/environments/{environment}/browser/sessions/{session}",
+            axum::routing::delete(browser_live::close),
+        )
+        .route(
+            "/tenants/{tenant}/applications/{id}/environments/{environment}/browser/sessions/{session}/live",
+            get(browser_live::live),
+        )
+        .route(
+            "/tenants/{tenant}/applications/{id}/environments/{environment}/browser/sessions/{session}/live_url",
+            axum::routing::post(browser_live::live_url),
+        )
+        .route("/browser/live/{token}", get(browser_live::live_signed))
         .route("/tenants/{tenant}/live", get(live::live))
         .route("/tenants/{tenant}/live/ws", get(live::live_ws))
         .route(

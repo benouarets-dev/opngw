@@ -59,3 +59,58 @@ pub(super) async fn set(
     tx.commit().await?;
     Ok(())
 }
+
+/// Private networks an environment's browsers may reach (ADR-0130 addendum E1; none without a
+/// row).
+pub(super) async fn egress(
+    pool: &SqlitePool,
+    application: Uuid,
+    environment: &str,
+) -> StoreResult<Vec<String>> {
+    let row: Option<(String,)> = sqlx::query_as(
+        "SELECT allow_networks FROM environment_browser_egress WHERE application_id = ? \
+         AND environment = ?",
+    )
+    .bind(application.to_string())
+    .bind(environment)
+    .fetch_optional(pool)
+    .await?;
+    Ok(row
+        .and_then(|(json,)| serde_json::from_str(&json).ok())
+        .unwrap_or_default())
+}
+
+/// Stores an environment's private networks (an empty list removes the row).
+pub(super) async fn set_egress(
+    pool: &SqlitePool,
+    (application, environment): (Uuid, &str),
+    networks: &[String],
+    audit: AuditEntry,
+) -> StoreResult<()> {
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    if networks.is_empty() {
+        sqlx::query(
+            "DELETE FROM environment_browser_egress WHERE application_id = ? AND environment = ?",
+        )
+        .bind(application.to_string())
+        .bind(environment)
+        .execute(&mut *tx)
+        .await?;
+    } else {
+        sqlx::query(
+            "INSERT INTO environment_browser_egress (application_id, environment, \
+             allow_networks, updated_at) VALUES (?, ?, ?, ?) ON CONFLICT (application_id, \
+             environment) DO UPDATE SET allow_networks = excluded.allow_networks, \
+             updated_at = excluded.updated_at",
+        )
+        .bind(application.to_string())
+        .bind(environment)
+        .bind(serde_json::to_string(networks).unwrap_or_else(|_| "[]".into()))
+        .bind(clock::format(clock::now()))
+        .execute(&mut *tx)
+        .await?;
+    }
+    append_audit(&mut tx, audit).await?;
+    tx.commit().await?;
+    Ok(())
+}

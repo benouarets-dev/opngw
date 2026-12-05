@@ -237,6 +237,10 @@ async fn harness_inner(
         }
         None => opngw_control::updates::Updates::new(None, store.clone()),
     });
+    let runner_hub = Arc::<opngw_control::runner::RunnerHub>::default();
+    runner_hub
+        .browsers
+        .configure("http://console.test", &Signer::ephemeral());
     let state = |surface: Surface| {
         Arc::new(AppState {
             config: store.clone(),
@@ -279,7 +283,7 @@ async fn harness_inner(
                 }
             }),
             runners: store.clone(),
-            runner_hub: Arc::default(),
+            runner_hub: Arc::clone(&runner_hub),
             storage: store.clone(),
             storage_hub: Arc::default(),
             databases: store.clone(),
@@ -8834,4 +8838,231 @@ async fn browser_limits_per_tenant() {
     assert_eq!(status, StatusCode::OK);
     let (_, stored) = call(&h.app, "GET", &path, Some(&h.admin), None).await;
     assert_eq!(stored, wanted);
+}
+
+/// ADR-0130 addendum L2: an environment's browser sessions as runners report them, closing one,
+/// and the Live View endpoints' refusals of plain requests.
+#[tokio::test]
+async fn browser_sessions_and_live_view_access() {
+    let h = harness(true).await;
+    let shop = "version: 1\nname: shop\ncomponents:\n  api:\n    kind: api\n    preset: fastapi\n";
+    let (_, created) = call(
+        &h.app,
+        "POST",
+        &format!("/api/v1/tenants/{}/applications", h.tenant),
+        Some(&h.admin),
+        Some(json!({ "manifest": shop })),
+    )
+    .await;
+    let app = created["id"].as_str().unwrap().to_owned();
+    let base = format!(
+        "/api/v1/tenants/{}/applications/{app}/environments/production/browser/sessions",
+        h.tenant
+    );
+    let (status, empty) = call(&h.app, "GET", &base, Some(&h.admin), None).await;
+    assert_eq!(status, StatusCode::OK, "{empty}");
+    assert_eq!(empty["sessions"], json!([]));
+    assert_eq!(empty["history"], json!([]));
+    assert_eq!(empty["limits"]["max_concurrent_sessions"], 10);
+    let node = Uuid::new_v4();
+    h.state.runner_hub.browsers.report(
+        node,
+        opngw_proto::runner::BrowserSessionsReport {
+            sessions: vec![opngw_proto::runner::BrowserSessionInfo {
+                tenant: h.tenant.to_string(),
+                environment: format!("{app}/production"),
+                session_id: "s1".into(),
+                start_time: 1,
+                viewers: 1,
+                targets: vec![opngw_proto::runner::BrowserTarget {
+                    target_id: "T1".into(),
+                    r#type: "page".into(),
+                    url: "https://example.com/".into(),
+                    title: "Example".into(),
+                }],
+                ..Default::default()
+            }],
+            history: vec![opngw_proto::runner::BrowserHistoryEntry {
+                environment: format!("{app}/production"),
+                session_id: "s0".into(),
+                start_time: 1,
+                end_time: 2,
+                close_reason: 2,
+                close_reason_text: "BrowserIdle".into(),
+                ..Default::default()
+            }],
+        },
+    );
+    let (_, listed) = call(&h.app, "GET", &base, Some(&h.admin), None).await;
+    assert_eq!(listed["sessions"][0]["sessionId"], "s1");
+    assert_eq!(listed["sessions"][0]["viewers"], 1);
+    assert!(listed["sessions"][0].get("connectionId").is_none());
+    assert_eq!(listed["sessions"][0]["targets"][0]["targetId"], "T1");
+    assert_eq!(listed["history"][0]["closeReasonText"], "BrowserIdle");
+    // The runner has no command stream: closing is unavailable, an unknown session 404.
+    let (status, _) = call(
+        &h.app,
+        "DELETE",
+        &format!("{base}/s1"),
+        Some(&h.admin),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    let (status, _) = call(
+        &h.app,
+        "DELETE",
+        &format!("{base}/nope"),
+        Some(&h.admin),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    // Plain (non-WebSocket) requests get HTTP statuses.
+    let (status, _) = call(&h.app, "GET", &format!("{base}/s1/live"), None, None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (status, _) = call(
+        &h.app,
+        "GET",
+        &format!("{base}/nope/live"),
+        Some(&h.admin),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _) = call(
+        &h.app,
+        "GET",
+        "/api/v1/browser/live/forged.token",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (url, _) = h
+        .state
+        .runner_hub
+        .browsers
+        .sign(
+            opngw_control::browser_live::Grant {
+                tenant: h.tenant.to_string(),
+                environment: format!("{app}/production"),
+                session: "s1".into(),
+                target: String::new(),
+                mode: "view".into(),
+                expires: 0,
+                nonce: String::new(),
+            },
+            0,
+        )
+        .unwrap();
+    assert!(url.starts_with("http://console.test/browser/live/"));
+    let token = url.rsplit('/').next().unwrap();
+    let (status, body) = call(
+        &h.app,
+        "GET",
+        &format!("/api/v1/browser/live/{token}"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "a valid token still needs a WebSocket: {body}"
+    );
+    let (status, minted) = call(
+        &h.app,
+        "POST",
+        &format!("{base}/s1/live_url"),
+        Some(&h.admin),
+        Some(json!({ "mode": "interactive", "target": "T1" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{minted}");
+    assert!(
+        minted["webSocketPath"]
+            .as_str()
+            .unwrap()
+            .starts_with("/api/v1/browser/live/")
+    );
+    assert_eq!(minted["liveViewUrl"], minted["devtoolsFrontendUrl"]);
+    let (status, _) = call(
+        &h.app,
+        "POST",
+        &format!("{base}/nope/live_url"),
+        Some(&h.admin),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+/// ADR-0130 addendum E1: browsers reach public addresses only; operators open private networks
+/// per environment.
+#[tokio::test]
+async fn browser_egress_per_environment() {
+    let h = harness(true).await;
+    let shop = "version: 1\nname: shop\ncomponents:\n  api:\n    kind: api\n    preset: fastapi\n";
+    let (status, created) = call(
+        &h.app,
+        "POST",
+        &format!("/api/v1/tenants/{}/applications", h.tenant),
+        Some(&h.admin),
+        Some(json!({ "manifest": shop })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let path = format!(
+        "/api/v1/tenants/{}/applications/{}/environments/production/browser/egress",
+        h.tenant,
+        created["id"].as_str().unwrap()
+    );
+    let (status, none) = call(&h.app, "GET", &path, Some(&h.admin), None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(none, json!({ "allow_networks": [] }));
+    let (status, _) = call(
+        &h.app,
+        "PUT",
+        &path,
+        Some(&h.admin),
+        Some(json!({ "allow_networks": ["0.0.0.0/0"] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (editor, editor_session) = member(&h, "egress@example.com").await;
+    call(
+        &h.app,
+        "PUT",
+        &format!("/api/v1/tenants/{}/members/{editor}", h.tenant),
+        Some(&h.admin),
+        Some(json!({ "role": "admin" })),
+    )
+    .await;
+    let (status, _) = call(
+        &h.app,
+        "PUT",
+        &path,
+        Some(&editor_session),
+        Some(json!({ "allow_networks": ["10.0.5.0/24"] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, stored) = call(
+        &h.app,
+        "PUT",
+        &path,
+        Some(&h.admin),
+        Some(json!({ "allow_networks": ["10.0.5.0/24", "192.168.7.1"] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{stored}");
+    let (_, read) = call(&h.app, "GET", &path, Some(&h.admin), None).await;
+    assert_eq!(
+        read,
+        json!({ "allow_networks": ["10.0.5.0/24", "192.168.7.1/32"] })
+    );
+    let other = path.replace(&h.tenant.to_string(), &Uuid::new_v4().to_string());
+    let (status, _) = call(&h.app, "GET", &other, Some(&h.admin), None).await;
+    assert_ne!(status, StatusCode::OK);
 }

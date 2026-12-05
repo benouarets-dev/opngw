@@ -153,6 +153,7 @@ pub async fn state(config: &ControlConfig) -> Result<States, StartError> {
     let oidc = crate::sso::oidc::Client::default();
     // One hub each for both surfaces: the tenant API wakes the nodes the sync API serves.
     let runner_hub = Arc::<crate::runner::RunnerHub>::default();
+    runner_hub.browsers.configure(&config.origin(), &signer);
     let storage_hub = Arc::<crate::storage::StorageHub>::default();
     let database_hub = Arc::<crate::databases::DatabaseHub>::default();
     let registry = config

@@ -17,6 +17,10 @@ use opngw_proto::runner::{
     QueueSentResponse, RunnerReport, RunnerReportResponse, SecretsRequest, SecretsResponse,
     SignedAssignment, WatchRequest,
 };
+use opngw_proto::runner::{
+    BrowserCommand, BrowserCommandsRequest, BrowserSessionsReport, BrowserSessionsResponse,
+    LiveViewMessage, LiveViewUrlRequest, LiveViewUrlResponse,
+};
 use tokio::sync::{mpsc, watch};
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Request, Response, Status};
@@ -56,6 +60,8 @@ pub struct RunnerHub {
     pub queues: crate::queues::Signals,
     /// Output of running builds (ADR-0102).
     pub build_output: crate::build_output::BuildOutputs,
+    /// Browser sessions and Live View tunnels (ADR-0130 addendum L1).
+    pub browsers: crate::browser_live::BrowserLive,
 }
 
 impl Default for RunnerHub {
@@ -68,6 +74,7 @@ impl Default for RunnerHub {
             kick: tokio::sync::Notify::new(),
             queues: crate::queues::Signals::default(),
             build_output: crate::build_output::BuildOutputs::default(),
+            browsers: crate::browser_live::BrowserLive::default(),
         }
     }
 }
@@ -1244,6 +1251,126 @@ impl Runner for RunnerService {
     type BindingsStream = ReceiverStream<Result<BindingSet, Status>>;
     type QueriesStream = ReceiverStream<Result<Query, Status>>;
     type InvocationsStream = ReceiverStream<Result<Invocation, Status>>;
+    type BrowserCommandsStream = ReceiverStream<Result<BrowserCommand, Status>>;
+    type LiveViewStream = ReceiverStream<Result<LiveViewMessage, Status>>;
+
+    async fn browser_sessions(
+        &self,
+        request: Request<BrowserSessionsReport>,
+    ) -> Result<Response<BrowserSessionsResponse>, Status> {
+        let node = self.authenticate(&request).await?;
+        self.hub.browsers.report(node.id, request.into_inner());
+        Ok(Response::new(BrowserSessionsResponse {}))
+    }
+
+    async fn browser_commands(
+        &self,
+        request: Request<BrowserCommandsRequest>,
+    ) -> Result<Response<Self::BrowserCommandsStream>, Status> {
+        let node = self.authenticate(&request).await?;
+        let (tx, mut rx) = mpsc::channel::<BrowserCommand>(16);
+        let (out_tx, out_rx) = mpsc::channel::<Result<BrowserCommand, Status>>(16);
+        let generation = self.hub.browsers.register(node.id, tx);
+        let hub = Arc::clone(&self.hub);
+        tokio::spawn(async move {
+            while let Some(command) = rx.recv().await {
+                if out_tx.send(Ok(command)).await.is_err() {
+                    break;
+                }
+            }
+            hub.browsers.unregister(node.id, generation);
+        });
+        Ok(Response::new(ReceiverStream::new(out_rx)))
+    }
+
+    async fn live_view(
+        &self,
+        request: Request<tonic::Streaming<LiveViewMessage>>,
+    ) -> Result<Response<Self::LiveViewStream>, Status> {
+        let node = self.authenticate(&request).await?;
+        let mut incoming = request.into_inner();
+        let first = incoming
+            .message()
+            .await?
+            .ok_or_else(|| Status::invalid_argument("the tunnel is not named"))?;
+        let (to_runner, mut rx) = mpsc::channel::<LiveViewMessage>(16);
+        let (from_tx, from_runner) = mpsc::channel::<LiveViewMessage>(16);
+        self.hub
+            .browsers
+            .opened(
+                node.id,
+                &first.tunnel,
+                crate::browser_live::Tunnel {
+                    to_runner,
+                    from_runner,
+                },
+            )
+            .ok_or_else(|| Status::not_found("no viewer waits for this tunnel"))?;
+        let (out_tx, out_rx) = mpsc::channel::<Result<LiveViewMessage, Status>>(16);
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    message = rx.recv() => match message {
+                        Some(m) => if out_tx.send(Ok(m)).await.is_err() { break },
+                        None => break,
+                    },
+                    message = incoming.message() => match message {
+                        Ok(Some(m)) => if from_tx.send(m).await.is_err() { break },
+                        _ => break,
+                    },
+                }
+            }
+        });
+        Ok(Response::new(ReceiverStream::new(out_rx)))
+    }
+
+    async fn live_view_url(
+        &self,
+        request: Request<LiveViewUrlRequest>,
+    ) -> Result<Response<LiveViewUrlResponse>, Status> {
+        let node = self.authenticate(&request).await?;
+        let request = request.into_inner();
+        if request.mode != "view" && request.mode != "interactive" {
+            return Err(Status::invalid_argument("mode is view or interactive"));
+        }
+        // A runner signs only for sessions it runs (it reports a new one at once).
+        let mut reported = false;
+        for _ in 0..30 {
+            reported = self.hub.browsers.reported_by(
+                node.id,
+                &request.tenant,
+                &request.environment,
+                &request.session_id,
+            );
+            if reported {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        if !reported {
+            return Err(Status::not_found("no such session on this runner"));
+        }
+        let (live_view_url, expires_at) = self
+            .hub
+            .browsers
+            .sign(
+                crate::browser_live::Grant {
+                    tenant: request.tenant,
+                    environment: request.environment,
+                    session: request.session_id,
+                    target: request.target_id,
+                    mode: request.mode,
+                    expires: 0,
+                    nonce: String::new(),
+                },
+                request.expires_in_ms,
+            )
+            .map_err(Status::failed_precondition)?;
+        Ok(Response::new(LiveViewUrlResponse {
+            live_view_url,
+            expires_at,
+        }))
+    }
 
     async fn queries(
         &self,

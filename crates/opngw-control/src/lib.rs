@@ -10,6 +10,7 @@ pub mod billing;
 pub mod bootstrap;
 pub mod branches;
 pub mod browser;
+pub mod browser_live;
 pub mod bucket_objects;
 pub mod build_output;
 pub mod ca;

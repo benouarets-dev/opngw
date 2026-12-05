@@ -61,6 +61,106 @@ service Runner {
   // answers UNIMPLEMENTED and the runner stops sending; BuildResult still carries the end of the
   // log. Any error or `stop` ends the live output of that build, never the build.
   rpc BuildOutput(BuildOutputChunk) returns (BuildOutputResponse);
+  // Browser Run Live View (ADR-0130 addendum L1): the runner's open browser sessions and its
+  // recent history, complete on every change and every 10 seconds. The control plane keeps the
+  // last report in memory and forgets it 30 seconds after it stops coming. Optional: a control
+  // plane without it answers UNIMPLEMENTED and the runner stops reporting.
+  rpc BrowserSessions(BrowserSessionsReport) returns (BrowserSessionsResponse);
+  // What the control plane asks of the runner's browsers: open a Live View tunnel or close a
+  // session. The runner keeps the stream open.
+  rpc BrowserCommands(BrowserCommandsRequest) returns (stream BrowserCommand);
+  // A Live View tunnel the runner opens for one viewer, asked for by a BrowserCommand: its first
+  // message names the tunnel, then text frames of ADR-0130 L3 travel both ways unchanged. A
+  // message with `close_code` ends it.
+  rpc LiveView(stream LiveViewMessage) returns (stream LiveViewMessage);
+  // A signed Live View URL for a session of a binding (getLiveView, liveViewUrl): the runner has
+  // checked that the session belongs to the binding's tenant and environment; the control plane
+  // signs with the installation's key.
+  rpc LiveViewUrl(LiveViewUrlRequest) returns (LiveViewUrlResponse);
+}
+
+message BrowserSessionsReport {
+  repeated BrowserSessionInfo sessions = 1;
+  // Closed sessions, newest first (at most 100 per tenant).
+  repeated BrowserHistoryEntry history = 2;
+}
+
+message BrowserSessionInfo {
+  string tenant = 1;
+  // `<application id>/<environment>`, the environment whose binding opened it.
+  string environment = 2;
+  string session_id = 3;
+  // Unix milliseconds.
+  uint64 start_time = 4;
+  // The newest CDP connection; empty while none is open.
+  string connection_id = 5;
+  uint64 connection_start_time = 6;
+  // Live View viewers connected now.
+  uint32 viewers = 7;
+  // Its page targets.
+  repeated BrowserTarget targets = 8;
+}
+
+message BrowserTarget {
+  string target_id = 1;
+  string type = 2;
+  string url = 3;
+  string title = 4;
+}
+
+message BrowserHistoryEntry {
+  string tenant = 1;
+  string environment = 2;
+  string session_id = 3;
+  uint64 start_time = 4;
+  uint64 end_time = 5;
+  // Cloudflare's close reasons: 1 NormalClosure, 2 BrowserIdle, 3 BrowserCrashed,
+  // 4 SessionEvicted.
+  uint32 close_reason = 6;
+  string close_reason_text = 7;
+}
+
+message BrowserSessionsResponse {}
+
+message BrowserCommandsRequest {}
+
+message BrowserCommand {
+  // Open a Live View tunnel: its id (the runner names it in its first LiveViewMessage).
+  string tunnel = 1;
+  string tenant = 2;
+  string session_id = 3;
+  // The target to show first; empty: the session's first page.
+  string target_id = 4;
+  // "view" or "interactive".
+  string mode = 5;
+  // Instead of a tunnel: close the session (NormalClosure).
+  bool close_session = 6;
+}
+
+message LiveViewMessage {
+  string tunnel = 1;
+  // A text frame of ADR-0130 L3.
+  string text = 2;
+  // Non-zero ends the tunnel with this WebSocket close code (4404 the session or target is
+  // gone, 1000 it ended, 1008 a protocol violation, 1011 the runner failed).
+  uint32 close_code = 3;
+  string close_reason = 4;
+}
+
+message LiveViewUrlRequest {
+  string tenant = 1;
+  string environment = 2;
+  string session_id = 3;
+  string target_id = 4;
+  string mode = 5;
+  // How long the URL may be used to connect, ms (default 300 000, at most 3 600 000).
+  uint64 expires_in_ms = 6;
+}
+
+message LiveViewUrlResponse {
+  string live_view_url = 1;
+  // Unix milliseconds.
+  uint64 expires_at = 2;
 }
 
 message ObjectBackupsRequest {

@@ -160,7 +160,9 @@ impl BindingStore for SqliteStore {
                 if let std::collections::hash_map::Entry::Vacant(entry) = limits.entry(tenant) {
                     entry.insert(super::browser::get(&self.pool, tenant).await?);
                 }
-                target = limits[&tenant].settings(tenant);
+                let networks =
+                    super::browser::egress(&self.pool, application, &environment).await?;
+                target = limits[&tenant].settings(tenant, &networks);
             }
             let binding = EnvironmentBinding {
                 name,

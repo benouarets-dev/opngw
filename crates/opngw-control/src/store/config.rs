@@ -167,6 +167,20 @@ pub trait ConfigStore: Send + Sync + std::fmt::Debug {
         limits: &crate::browser::BrowserLimits,
         audit: AuditEntry,
     ) -> StoreResult<()>;
+    /// Private networks an environment's browsers may reach (ADR-0130 addendum E1).
+    async fn browser_egress(
+        &self,
+        application: Uuid,
+        environment: &str,
+    ) -> StoreResult<Vec<String>>;
+    /// Stores an environment's private browser networks (empty: none).
+    async fn set_browser_egress(
+        &self,
+        application: Uuid,
+        environment: &str,
+        networks: &[String],
+        audit: AuditEntry,
+    ) -> StoreResult<()>;
     /// Deletes expired data of every tenant, recording each deletion in the audit log.
     async fn apply_retention(&self, now: OffsetDateTime) -> StoreResult<Vec<RetentionRun>>;
     /// Newest traffic log entries of a tenant.
@@ -1740,6 +1754,24 @@ impl ConfigStore for SqliteStore {
         audit: AuditEntry,
     ) -> StoreResult<()> {
         super::browser::set(&self.pool, tenant, limits, audit).await
+    }
+
+    async fn browser_egress(
+        &self,
+        application: Uuid,
+        environment: &str,
+    ) -> StoreResult<Vec<String>> {
+        super::browser::egress(&self.pool, application, environment).await
+    }
+
+    async fn set_browser_egress(
+        &self,
+        application: Uuid,
+        environment: &str,
+        networks: &[String],
+        audit: AuditEntry,
+    ) -> StoreResult<()> {
+        super::browser::set_egress(&self.pool, (application, environment), networks, audit).await
     }
 
     async fn apply_retention(&self, now: OffsetDateTime) -> StoreResult<Vec<RetentionRun>> {

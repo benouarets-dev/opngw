@@ -239,6 +239,10 @@ pub const EXCLUDED: &[(&str, &str)] = &[
         "deployed again from the imported draft (deploying checks host conflicts)",
     ),
     (
+        "environment_browser_egress",
+        "private networks belong to the source installation; its operators open them again (ADR-0130)",
+    ),
+    (
         "storage_bucket_domains",
         "custom domains of buckets are proven again in the target installation (ADR-0127)",
     ),

@@ -309,3 +309,120 @@ The console gets a "Browser sessions" page per environment (sessions, history, l
 the Live View panel); the web component lives in the `@opngw/ui` registry and the iOS app
 renders frames in an image view and sends touch events. Both follow L3; nothing needs a native
 video module.
+
+## Addendum 2026-12-05: egress of the browsers
+
+**Context.** §2 left private addresses reachable from a session: a page (or an automation fed
+an attacker's URL) could read the cloud metadata service at 169.254.169.254, the runner's LAN,
+the control plane or services on the runner itself. The agent had no egress policy for any
+workload to reuse (container workloads use their environment's networks, isolates workerd's
+`internet` outbound), so the browsers get their own.
+
+### E1. Public internet only, through a filter in the agent
+
+- **The network** `opngw-browsers` is an *internal* bridge (`Internal: true`, ICC off): no route
+  out of it at all. It is labelled `com.opngw.browser` and not managed, so the reconcile loop
+  leaves it alone; one from an older agent without `Internal` is removed and created again at
+  start (no browser is attached then: orphans go first).
+- **The filter** is an HTTP proxy of the runner's agent on the network's gateway address (a
+  free port). Chromium starts with `--proxy-server=http://<gateway>:<port>` and
+  `--proxy-bypass-list=<-loopback>`, so every request, loopback included, goes through it:
+  `CONNECT host:port` for TLS and WebSockets, absolute-form requests for plain HTTP (sent on with
+  `Connection: close`). UDP (WebRTC, QUIC) has no way out of the internal network.
+- **Every address is checked after the proxy resolved the name itself**, and the connection
+  goes to that checked address (no DNS rebinding). Refused: everything outside the public
+  internet — RFC 1918, loopback, link-local (169.254.0.0/16 with the metadata services),
+  CGNAT 100.64.0.0/10, 0.0.0.0/8, the IETF, documentation and benchmarking ranges, multicast,
+  240.0.0.0/4 and broadcast; for IPv6 everything outside 2000::/3 (so ULA fc00::/7, link-local
+  fe80::/10, loopback, multicast, NAT64 64:ff9b::/96) plus documentation and 2001::/23, and
+  6to4 or IPv4-mapped addresses by their embedded IPv4 address. Always refused, whatever is
+  allowed: **the runner's own addresses** (any address the host can bind, which covers its
+  public address and every bridge gateway) and **the control plane's** (its endpoint's host,
+  resolved at each check). A name with any refused address is refused as a whole.
+- A refusal answers `403` with a plain-text reason (plain HTTP shows it as the page; TLS fails
+  with `net::ERR_TUNNEL_CONNECTION_FAILED`, a quick action with 422 code 2002) and is logged
+  with the browser's address and the target.
+- Without the filter (the network or the proxy could not be set up) no session starts: acquire
+  and quick actions answer 503.
+- `Internal` is enforced by Docker's own iptables rules. A Docker Engine run with
+  `"iptables": false` (the lab's second daemon) installs none, so its operator must not forward
+  or masquerade the bridge's subnet; Chromium still sends everything through the filter, which is
+  what stops pages, but a process in the container would not be held back by the network.
+
+### E2. Private networks per environment, opt-in by operators
+
+- `GET/PUT /api/v1/tenants/{t}/applications/{a}/environments/{e}/browser/egress` with
+  `{"allow_networks": ["10.0.5.0/24", "fd12:3456::/48"]}`: at most 32 networks in CIDR
+  notation, IPv4 prefixes of at least /8 and IPv6 of at least /16 (no "allow everything"); a
+  bare address means /32 or /128. Reading needs the configuration permission, setting it the
+  installation's operators (platform admins), like the limits of §4: the networks are theirs,
+  a tenant cannot open the runner's LAN to itself. Audited `environment.browser_egress.update`;
+  stored in `environment_browser_egress` (migration 0141), not carried in tenant transfers
+  (the target installation's networks differ).
+- The binding's settings carry them as `allow_networks`; the agent applies them per session by
+  the browser's address. Loopback, the runner's own and the control plane's addresses stay
+  refused even when listed.
+
+**Consequences.** §2's "Filtering private addresses … is not done in this step" and the
+consequence "Not covered: … egress filtering of private addresses" no longer apply. Tests: the
+address classes and the proxy (agent unit tests), and a real Chromium that cannot load
+169.254.169.254, 10.0.0.1, 192.168.1.1 or its own DevTools port through loopback
+(`OPNGW_TEST_BROWSER=1`).
+
+## Addendum 2026-12-05: Live View as built
+
+Settles what L1–L3 left open, as implemented (opngw control plane, opngw-agent).
+
+- **runner.proto** (backward compatible, all new): `BrowserSessions(BrowserSessionsReport)`
+  (unary, the complete report: sessions with tenant, environment `<application>/<environment>`,
+  start, connection, viewers and page targets, plus the history entries with their environment;
+  sent on every change, checked every 2 s, at least every 10 s; the control plane forgets a
+  runner's report 30 s after the last one instead of tying it to a stream),
+  `BrowserCommands` (server stream: `BrowserCommand` opens a tunnel or, with `close_session`,
+  closes a session), `LiveView` (bidirectional; the runner's first `LiveViewMessage` names the
+  tunnel, then L3 text frames both ways; `close_code` ends it) and `LiveViewUrl` (the runner asks
+  for a signed URL of a session it reported). An older control plane answers `UNIMPLEMENTED` and
+  the agent stops asking for 5 minutes; an older agent never calls them (the sessions list stays
+  empty).
+- **Permissions.** opngw has no `apps:read`/`apps:deploy` scopes; L2's names map to the tenant
+  permissions the console and tokens already carry: `view` and the sessions list need
+  `config:read` (ConfigRead), `interactive` and closing a session need `config:deploy`
+  (ConfigDeploy), like deployments.
+- **Signed URLs.** The HMAC key is derived from the installation's Ed25519 signing key (the
+  signature of a fixed label; deterministic, so URLs survive a restart). The token is
+  `base64url(JSON {t, e, s, g, m, x, n}).base64url(HMAC-SHA256)`; the URL is
+  `<console origin>/browser/live/<token>` and the WebSocket `…/api/v1/browser/live/<token>`, which
+  the API's CSRF guard lets through without an `Origin` (the credential is in the path). A
+  runner gets a URL only for a session its own report lists (it reports a new session at once;
+  the control plane waits up to 3 s for it). The binding's call is
+  `GET …/v1/devtools/browser/<id>/live_view?target_id&mode&expires_in_ms` →
+  `{liveViewUrl, devtoolsFrontendUrl, expiresAt}`.
+- **Audit.** `browser.live_view.interactive` when an interactive tunnel opens (user, session,
+  target, start; actor none and `signed_url: true` for a signed URL) and
+  `browser.live_view.interactive.end` with `duration_ms`; `browser.session.close` for
+  `DELETE …/sessions/{id}` (answers `{"status": "closing"}`, 503 when the runner's command stream
+  is not connected).
+- **The runner's view.** A CDP connection of its own to the session's browser endpoint, flat
+  sessions: `Target.setDiscoverTargets`, `Target.attachToTarget`, `Page.enable`,
+  `Page.startScreencast` (jpeg, 1280×800 and quality 60 until `configure`); frames are acked to
+  Chromium while fewer than two wait for the viewer's (cumulative) ack; a frame over 1 MiB lowers
+  the quality by 20 (not below 20). `page` comes after `hello`, on loading changes and on
+  navigation (`canGoBack`/`canGoForward` from `Page.getNavigationHistory`); `targets` on every
+  page target change. When the shown target closes, the view moves to another page, or sends
+  `closed` `TargetClosed` and closes 4404. When the session ends, `closed` with its reason, then
+  1000. `navigate` and `newTarget` take http(s) URLs only (`about:blank` for an empty tab). The
+  5th viewer gets `error` `rate_limited` and 1008; more than 120 input messages in a second,
+  `rate_limited` and 1008; a frame that is not JSON, 1008; an unknown `type` or invalid fields,
+  `error` `invalid` (the stream stays open).
+- **Pings.** The control plane pings every 20 s and closes a viewer silent for 60 s with 1008.
+- **The console and WebSockets.** The console is a backend-for-frontend (ADR-0009): the browser
+  never carries the console's session to the API, and Next.js cannot pass a WebSocket on. So
+  the console's Live View panel asks the control plane server-side for a signed URL of the
+  signed-in user, `POST …/browser/sessions/{id}/live_url` (`{target?, mode?, expires_in_ms?}` →
+  `{liveViewUrl, devtoolsFrontendUrl, webSocketPath, expiresAt}`; `view` config:read,
+  `interactive` config:deploy and audited `browser.live_view.url`), and the browser opens
+  `wss://<console host>/api/v1/browser/live/<token>`. The proxy in front of the console passes
+  WebSocket upgrades of `/api/v1/*` to the control plane (Caddy:
+  `@ws { path /api/v1/*; header Upgrade websocket }` → `reverse_proxy <control>`), which also
+  serves the app's bearer-authenticated `…/sessions/{id}/live`; plain requests keep going to the
+  console's `/api/v1` passthrough.
