@@ -182,3 +182,88 @@ the SDK reference and the Wrangler table.
 - Limits hold per runner, not per installation, until M29.
 - Not covered: Live View, recordings, `json` (M30), `crawl`, guardrails, the account-level REST
   API, egress filtering of private addresses (§2), other browsers than Chromium.
+
+## Addendum 2026-12-05: Live View for debugging (web and native)
+
+**Context.** A person debugging an automation wants to watch a running session and, when needed,
+drive it: Cloudflare's Live View (`getLiveView(sessionId, {targetId, mode})`, a
+`devtoolsFrontendUrl` that expires after five minutes). opngw shows it in the console (web
+component of `@opngw/ui`) and in the iOS app, which renders plain WebSocket messages only (no
+video or WebSocket-to-native module, so no native rebuild).
+
+### L1. Transport
+
+- **Sessions reach the control plane.** The runner reports its open sessions per environment
+  (`Runner/BrowserSessions`, runner.proto: environment, session id, start time, connection
+  state, targets with id/type/url/title) on every change and every 10 s; the control plane keeps
+  them in memory per runner (no table) and drops a runner's report when its stream ends.
+- **Live View tunnel.** The control plane never dials a runner. When a viewer connects, it asks
+  the runner on its existing command stream to open `Runner/LiveView`, a bidirectional gRPC
+  stream the runner initiates (`LiveViewOpen {tunnel id, session id, target id, mode}` first,
+  then `LiveViewMessage {text}` both ways). The runner speaks CDP to the session's Chromium
+  (its own connection, beside the application's) and translates to the protocol of L3; the
+  control plane relays the text frames to the viewer's WebSocket unchanged.
+- **One tunnel per viewer**, at most 4 viewers per session; a viewer counts as no connection for
+  `keep_alive` (watching does not keep a session alive) unless it is interactive.
+
+### L2. Access
+
+- **Console and app:** `GET /api/v1/tenants/{t}/applications/{a}/environments/{e}/browser/sessions`
+  (sessions with targets, the history and the tenant's limits), `DELETE …/sessions/{id}` (close,
+  audited `browser.session.close`), and the WebSocket
+  `GET …/browser/sessions/{id}/live?target=<id>&mode=view|interactive` with the user's session or
+  token. `view` needs read access to the environment (`apps:read`), `interactive` needs
+  `apps:deploy` on it and is audited (`browser.live_view.interactive`: user, session, target,
+  start; `…end` with duration).
+- **Signed URL (Cloudflare's shape):** the binding's `getLiveView(sessionId, {targetId, mode})`
+  and the SDKs' `liveViewUrl(sessionId, {targetId, mode})` answer `{"liveViewUrl",
+  "devtoolsFrontendUrl", "expiresAt"}` (both URLs equal: the console's
+  `/browser/live/<token>` page); with `targets: true`, `acquire` and session info carry
+  `liveViewUrl` per target. The token is an HMAC (the installation's key) over tenant,
+  environment, session, target, mode and expiry (5 minutes to connect, `liveViewUrlExpiresInMs`
+  up to 1 hour); the page connects to `wss://<control>/api/v1/browser/live/<token>`, which needs
+  no sign-in. Interactive tokens are audited with the binding's environment as actor. Treat the
+  URL as a credential.
+- `unsupported_in_opngw` no longer applies to Live View in the SDKs and the isolate binding.
+
+### L3. Wire protocol (JSON text frames, one object per frame)
+
+Server → viewer:
+
+| `type` | Fields |
+|---|---|
+| `hello` | `protocol` (1), `sessionId`, `mode` (`view`/`interactive`), `targetId`, `targets` |
+| `frame` | `seq` (from 1), `data` (base64 JPEG), `metadata`: `deviceWidth`, `deviceHeight` (CSS px of the page), `pageScaleFactor`, `offsetTop`, `scrollOffsetX`, `scrollOffsetY`, `timestamp` (s) |
+| `page` | `targetId`, `url`, `title`, `loading`, `canGoBack`, `canGoForward` |
+| `targets` | `targets`: `[{targetId, type, url, title, attached}]` |
+| `closed` | `reason` (`NormalClosure`, `BrowserIdle`, `BrowserCrashed`, `SessionEvicted`, `TargetClosed`, `Expired`) |
+| `error` | `code` (`read_only`, `invalid`, `target_not_found`, `rate_limited`), `message`; the stream stays open |
+
+Viewer → server:
+
+| `type` | Fields | Mode |
+|---|---|---|
+| `ack` | `seq`: the frame shown; the server sends the next frame only after it (`Page.screencastFrameAck`), so a slow viewer gets fewer frames, never a backlog | both |
+| `configure` | `maxWidth`, `maxHeight` (device px of the view), `quality` (1–100, default 60), `everyNthFrame` (default 1) | both |
+| `selectTarget` | `targetId` | both |
+| `mouse` | `event` (`mousePressed`, `mouseReleased`, `mouseMoved`, `mouseWheel`), `x`, `y` (CSS px of the page: view coordinates divided by the view's scale to `deviceWidth`), `button` (`none`, `left`, `middle`, `right`), `buttons`, `clickCount`, `deltaX`, `deltaY`, `modifiers` (Alt 1, Ctrl 2, Meta 4, Shift 8) | interactive |
+| `touch` | `event` (`touchStart`, `touchMove`, `touchEnd`, `touchCancel`), `points`: `[{x, y, id, radiusX, radiusY, force}]`, `modifiers` | interactive |
+| `key` | `event` (`keyDown`, `keyUp`, `char`), `key`, `code`, `text`, `keyCode`, `modifiers` | interactive |
+| `insertText` | `text` (IME, paste) | interactive |
+| `resize` | `width`, `height`, `deviceScaleFactor`, `mobile` (`Emulation.setDeviceMetricsOverride`) | interactive |
+| `navigate` | `url` (http or https) | interactive |
+| `back`, `forward`, `reload`, `stop` | — | interactive |
+| `newTarget`, `closeTarget` | `url` / `targetId` | interactive |
+
+- Input maps 1:1 to `Input.dispatchMouseEvent`, `Input.dispatchTouchEvent`,
+  `Input.dispatchKeyEvent`, `Input.insertText`; at most 120 input messages per second per viewer.
+- Frames are `Page.startScreencast` with `format: jpeg`; at most 2 frames in flight; a frame over
+  1 MiB lowers the quality. The server pings every 20 s; a viewer silent for 60 s is closed.
+- In `view` mode every interactive message answers `error` `read_only`.
+
+### L4. Clients
+
+The console gets a "Browser sessions" page per environment (sessions, history, limits, close,
+the Live View panel); the web component lives in the `@opngw/ui` registry and the iOS app
+renders frames in an image view and sends touch events. Both follow L3; nothing needs a native
+video module.
