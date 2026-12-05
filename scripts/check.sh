@@ -32,6 +32,14 @@ for dir in crates/opngw-control/migrations/*/; do
   [ -z "$dupes" ] || { echo "duplicate migration numbers in $dir: $dupes" >&2; exit 1; }
 done
 
+step "Migrations: SQLite and PostgreSQL pairs"
+# Every migration is a pair with the same file name in sqlite/ and postgres/ (ADR-0150 §5).
+mig=crates/opngw-control/migrations
+if [ -d "$mig/postgres" ]; then
+  unpaired=$( (cd "$mig/sqlite" && ls *.sql; cd ../postgres && ls *.sql) | sort | uniq -u)
+  [ -z "$unpaired" ] || { echo "migrations without their SQLite/PostgreSQL twin (ADR-0150 §5): $unpaired" >&2; exit 1; }
+fi
+
 step "Rust: formatting"
 cargo fmt --all --check
 cargo fmt --manifest-path fuzz/Cargo.toml --check

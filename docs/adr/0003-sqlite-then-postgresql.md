@@ -16,3 +16,6 @@ Until M5, `opngw-control` uses SQLite only (WAL mode). From M6, PostgreSQL is ad
 
 - No SQL in business logic.
 - From M6, tests run against both backends.
+
+Implemented in M6 by ADR-0150 (PostgreSQL engine), ADR-0151 (highly available control plane), ADR-0152
+(migration tool) and ADR-0153 (sync API with several instances).
