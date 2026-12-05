@@ -853,7 +853,13 @@ This milestone adds a mail submission service; the existing SMTP client alone is
   entry, then verified; a domain used for sending and routing shares one verification.
 - [ ] **Outcome:** an application can send authenticated mail through opngw using the binding, the
   SDK/API or private SMTP submission, with bounces and complaints handled, while an existing
-  Exchange or other mail setup continues unchanged.
+  Exchange or other mail setup continues unchanged (the check with a real domain and a real
+  Exchange setup is skipped by user decision 2026-12-05; verified against the reference zone in
+  tests and Mailpit/a local MX in the lab).
+  - [ ] Own outbound MTA (relay) instead of an external provider: queue with retries/backoff, MX
+    lookup, STARTTLS, MTA-STS/DANE where possible, DKIM, DSN/ARF processing into suppressions and
+    events, per-tenant limits, egress IP selection (user decision 2026-12-05); real Internet
+    delivery needs: dedicated egress IPs with reverse DNS
 
 ## M23 – Bindings & runtime
 
