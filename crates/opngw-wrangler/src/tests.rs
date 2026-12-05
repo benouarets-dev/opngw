@@ -146,8 +146,9 @@ fn unsupported_keys_fail_with_precise_messages() {
       "site": { "bucket": "./public" },
       "durable_objects": { "bindings": [{ "name": "O", "class_name": "C", "script_name": "other" }] },
       "routes": ["example.com/*/x"],
-      "services": [{ "binding": "S", "service": "s", "entrypoint": "Admin" }],
-      "kv_namespaces": [{ "binding": "S", "id": "q" }]
+      "services": [{ "binding": "S", "service": "s", "entrypoint": "default" }],
+      "kv_namespaces": [{ "binding": "S", "id": "q" }],
+      "migrations": [{ "tag": "v2", "transferred_classes": [{ "from": "A", "from_script": "other", "to": "B" }] }]
     }"#;
     let t = translate(&files(&[("wrangler.json", config)]));
     assert!(!t.ok);
@@ -159,13 +160,18 @@ fn unsupported_keys_fail_with_precise_messages() {
         "workers_sites",
         "cross_script_object",
         "route_pattern",
-        "named_entrypoint",
+        "invalid_config",
+        "durable_object_migration",
     ] {
         assert!(errors.contains(&code), "{code} missing in {errors:?}");
     }
     let ai = t.diagnostics.iter().find(|d| d.path == "ai").unwrap();
     assert_eq!(ai.docs, format!("{DOCS}#unsupported_binding"));
-    assert!(t.errors().contains("ai: opngw has no Workers AI"));
+    assert!(t.errors().contains("ai: Workers AI comes as an ai binding"));
+    assert!(
+        t.errors()
+            .contains(&format!("({ROADMAP}#m30--more-platform-products)"))
+    );
 }
 
 #[test]
@@ -303,6 +309,151 @@ fn images_pass_through_and_cf_config_is_refused() {
     let m = manifest(&t);
     assert_eq!(m.components[0].env["OPNGW_IMAGES_BINDING"], "IMAGES");
     assert_eq!(codes(&t, Level::Warning), vec!["images_passthrough"]);
-    let t = translate(&files(&[("cloudflare.config.ts", "export default {}")]));
-    assert_eq!(codes(&t, Level::Error), vec!["cloudflare_config_ts"]);
+}
+
+/// ADR-0122 addendum: a cf CLI project is translated from the configuration its build wrote.
+#[test]
+fn cloudflare_config_ts_is_translated_after_the_build() {
+    use base64::Engine as _;
+    let t = translate(&files(&[
+        (
+            "cloudflare.config.ts",
+            "export default defineConfig({ worker: defineWorker({}) })",
+        ),
+        (
+            "package.json",
+            r#"{"name": "Next_App", "dependencies": {"vinext": "1"}}"#,
+        ),
+    ]));
+    assert!(t.deferred);
+    let m = manifest(&t);
+    assert_eq!(m.name, "next-app");
+    let opngw_core::manifest::Source::Build(build) = &m.components[0].source else {
+        panic!("built");
+    };
+    assert_eq!(build.args["WRANGLER_CONFIG"], CF_CONFIG);
+    assert_eq!(codes(&t, Level::Info), vec!["cloudflare_config_ts"]);
+    let dockerfile = &t.dockerfiles.as_ref().unwrap()[COMPONENT];
+    assert!(dockerfile.contains("--print-config"), "{dockerfile}");
+
+    // What the build printed (BuildKit's prefixes, chunks out of order) …
+    let config = r#"{"name":"next-app","main":"index.js","compatibility_date":"2026-12-01","compatibility_flags":["nodejs_compat"],"assets":{"directory":"../client","binding":"ASSETS"},"images":{"binding":"IMAGES"},"version_metadata":{"binding":"CF_VERSION_METADATA"}}"#;
+    let encoded = base64::engine::general_purpose::STANDARD.encode(config);
+    let (a, b) = encoded.split_at(40);
+    let digest = sha256_hex(config);
+    let log = format!(
+        "#14 0.312 opngw:config 2/2 {b}\n#14 0.311 opngw:config 1/2 {a}\n#14 0.313 opngw:config-sha256 {digest}\n#15 DONE\n"
+    );
+    let printed = built_config(&log).unwrap();
+    assert_eq!(printed, config);
+    assert!(built_config(&log.replace("1/2", "1/3")).is_err());
+    assert!(built_config(&log.replace(&digest, "00")).is_err());
+    assert!(built_config("#1 done").is_err());
+    // … is the deployment's configuration, under the application's name.
+    let t = translate_built(&files(&[]), &printed, Some("my-app"));
+    let m = manifest(&t);
+    assert_eq!(m.name, "my-app");
+    assert_eq!(
+        m.components[0].env["OPNGW_VERSION_METADATA"],
+        "CF_VERSION_METADATA"
+    );
+    assert_eq!(m.components[0].env["OPNGW_IMAGES_BINDING"], "IMAGES");
+}
+
+/// ADR-0122 addendum: bindings the runner provides, named entrypoints and renamed classes.
+#[test]
+fn runtime_bindings_entrypoints_and_renamed_classes() {
+    let config = r#"{
+      "name": "shop", "main": "i.js", "compatibility_date": "2026-01-01",
+      "version_metadata": { "binding": "CF_VERSION_METADATA" },
+      "ratelimits": [{ "name": "LIMITER", "namespace_id": "1001", "simple": { "limit": 100, "period": 60 } }],
+      "secrets_store_secrets": [{ "binding": "API", "store_id": "s", "secret_name": "stripe-key" }],
+      "analytics_engine_datasets": [{ "binding": "EVENTS", "dataset": "events" }],
+      "mtls_certificates": [{ "binding": "CERT", "certificate_id": "c-1" }],
+      "services": [{ "binding": "ADMIN", "service": "billing", "entrypoint": "AdminApi" }],
+      "durable_objects": { "bindings": [{ "name": "ROOMS", "class_name": "Room" }] },
+      "migrations": [
+        { "tag": "v1", "new_sqlite_classes": ["ChatRoom"] },
+        { "tag": "v2", "renamed_classes": [{ "from": "ChatRoom", "to": "Lobby" }] },
+        { "tag": "v3", "transferred_classes": [{ "from": "Lobby", "from_script": "shop", "to": "Room" }] }
+      ]
+    }"#;
+    let t = translate(&files(&[("wrangler.json", config)]));
+    let m = manifest(&t);
+    let worker = &m.components[0];
+    assert_eq!(worker.env["OPNGW_VERSION_METADATA"], "CF_VERSION_METADATA");
+    assert_eq!(
+        serde_json::from_str::<Value>(&worker.env["OPNGW_RATELIMITS"]).unwrap(),
+        serde_json::json!({ "LIMITER": { "limit": 100, "period": 60, "namespace": "1001" } })
+    );
+    assert_eq!(worker.env["OPNGW_SECRETS_STORE"], "API");
+    assert_eq!(worker.env["OPNGW_MTLS"], "CERT");
+    let secret = |name: &str| worker.secrets.get(name).cloned();
+    assert_eq!(secret("API").as_deref(), Some("stripe-key"));
+    assert_eq!(
+        secret("OPNGW_MTLS_CERT_CERT").as_deref(),
+        Some("CERT_MTLS_CERT")
+    );
+    assert_eq!(
+        secret("OPNGW_MTLS_CERT_KEY").as_deref(),
+        Some("CERT_MTLS_KEY")
+    );
+    assert!(m.secrets.contains_key("stripe-key"));
+    assert_eq!(
+        m.resources["analytics-events"].binding.as_deref(),
+        Some("__analytics_EVENTS")
+    );
+    assert!(worker.env["OPNGW_ANALYTICS"].contains("\"dataset\":\"events\""));
+    let admin = m.resources["admin"].service.as_ref().unwrap();
+    assert_eq!(admin.entrypoint.as_deref(), Some("AdminApi"));
+    let rooms = m.resources["rooms"].durable_object.as_ref().unwrap();
+    assert_eq!(
+        (rooms.class_name.as_str(), rooms.key_class()),
+        ("Room", "ChatRoom")
+    );
+
+    for (config, path) in [
+        (
+            r#""ratelimits": [{ "name": "L", "simple": { "limit": 1, "period": 30 } }]"#,
+            "ratelimits[0].simple.period",
+        ),
+        (
+            r#""secrets_store_secrets": [{ "binding": "S", "secret_name": "a b" }]"#,
+            "secrets_store_secrets[0].secret_name",
+        ),
+        (
+            r#""version_metadata": { "binding": "OPNGW_V" }"#,
+            "version_metadata.binding",
+        ),
+        (
+            r#""vars": { "V": "x" }, "version_metadata": { "binding": "V" }"#,
+            "version_metadata",
+        ),
+    ] {
+        let text = format!(
+            r#"{{ "name": "n", "main": "i.js", "compatibility_date": "2026-01-01", {config} }}"#
+        );
+        let t = translate(&files(&[("wrangler.json", &text)]));
+        assert!(!t.ok, "{config}");
+        assert!(
+            t.diagnostics.iter().any(|d| d.path == path),
+            "{config}: {:?}",
+            t.diagnostics
+        );
+    }
+}
+
+/// A configuration Wrangler resolved (a framework's redirected one) lists every key; empty
+/// ones are as if they were not there.
+#[test]
+fn resolved_configurations_with_empty_keys() {
+    let config = r#"{"name": "app", "main": "index.js", "compatibility_date": "2026-01-01",
+        "dispatch_namespaces": [], "vectorize": [], "ai": null, "unsafe": {}, "wasm_modules": {},
+        "site": null, "tail_consumers": [], "configPath": "/app/wrangler.jsonc", "kv_namespaces": []}"#;
+    let t = translate(&files(&[("wrangler.json", config)]));
+    assert!(t.ok, "{}", t.errors());
+    assert_eq!(codes(&t, Level::Warning), vec!["unknown_key"]);
+    let t = translate_built(&files(&[]), config, None);
+    assert!(t.ok, "{}", t.errors());
+    assert!(codes(&t, Level::Warning).is_empty(), "{:?}", t.diagnostics);
 }

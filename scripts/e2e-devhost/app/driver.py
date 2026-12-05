@@ -1698,7 +1698,8 @@ def matrix_sleep():
 
 # ------------------------------------------------------------------ Workers projects (ADR-0122)
 
-WORKERS_FILES = ["wrangler.json", "wrangler.jsonc", "wrangler.toml", "package.json", ".dev.vars.example"]
+WORKERS_FILES = ["wrangler.json", "wrangler.jsonc", "wrangler.toml", "package.json", ".dev.vars.example",
+                 "cloudflare.config.ts"]
 
 # What each project must answer through the gateway, beyond 200 on its first path:
 # path -> a text the body contains ("" for any body).
@@ -1714,7 +1715,9 @@ WORKERS_CHECKS = {
     "durable-chat-template": {"/": ""},
     # create-cloudflare's own expectations (its e2e test-config.ts, verifyDeploy).
     "fw-analog": {"/": "The fullstack Angular meta-framework"},
-    "fw-angular": {"/": "Congratulations! Your app is running."},
+    # C3's template allows only `localhost` (AngularAppEngine allowedHosts); @angular/ssr answers
+    # 400 for any other host, on Cloudflare's workers.dev as here (ADR-0122 addendum A2).
+    "fw-angular": {"/": "is not allowed"},
     "fw-astro": {"/": "Hello, Astronaut!"},
     "fw-docusaurus": {"/": "Dinosaurs are cool"},
     "fw-gatsby": {"/": "Gatsby!"},
@@ -1733,6 +1736,10 @@ WORKERS_CHECKS = {
 }
 
 
+# Answers that are not 200, as Cloudflare gives them for the unchanged project.
+WORKERS_STATUS = {"fw-angular": 400}
+
+
 def workers_host(name):
     return f"{name[:60].strip('-')}.{DOMAIN}"
 
@@ -1745,8 +1752,13 @@ def workers_translate(name):
         if os.path.exists(path):
             with open(path, encoding="utf-8") as fh:
                 files[f] = fh.read()
-    t = tenant_api(state, "POST", f"/tenants/{state['tenant']}/applications/translate?api-version=1",
-                   {"files": files, "host": workers_host(name)})
+    body = {"files": files, "host": workers_host(name)}
+    # The build's output of a cf CLI project (cloudflare.config.ts), once it was built.
+    built = f"/state/workers/{name}/build.log"
+    if os.path.exists(built):
+        with open(built, encoding="utf-8", errors="replace") as fh:
+            body["build_output"] = fh.read()[-(1 << 20):]
+    t = tenant_api(state, "POST", f"/tenants/{state['tenant']}/applications/translate?api-version=1", body)
     out = f"/state/workers/{name}"
     os.makedirs(out, exist_ok=True)
     problems = [d for d in t["diagnostics"] if d["level"] == "error"]
@@ -1757,7 +1769,8 @@ def workers_translate(name):
             fh.write(t["dockerfiles"]["worker"])
         with open(f"{out}/components", "w", encoding="utf-8") as fh:
             fh.write("\n".join(sorted(t["dockerfiles"])) + "\n")
-    return {"ok": t["ok"], "project": name, "source": t["source"], "framework": (t["framework"] or {}).get("id"),
+    return {"ok": t["ok"], "project": name, "source": t["source"], "deferred": t.get("deferred", False),
+            "framework": (t["framework"] or {}).get("id"),
             "errors": problems, "warnings": [d["code"] + " " + d["path"] for d in t["diagnostics"] if d["level"] == "warning"]}
 
 
@@ -1807,7 +1820,7 @@ def workers_deploy(name):
                 break
             retries += 1
             time.sleep(3)
-        passed = status == 200 and len(body) > 0 and text in body
+        passed = status == WORKERS_STATUS.get(name, 200) and len(body) > 0 and text in body
         ok = ok and passed
         result["checks"][path] = {"status": status, "ok": passed, "ms": round(elapsed * 1000),
                                   **({"retries": retries} if retries else {}),

@@ -1705,6 +1705,7 @@ fn triggers_workflows_and_service_bindings() {
             application: "billing".into(),
             component: "api".into(),
             environment: None,
+            entrypoint: None,
         })
     );
     assert!(manifest.resource_variables().contains("payments-url"));
@@ -1980,6 +1981,7 @@ fn durable_object_namespaces() {
         Some(DurableObjectClass {
             class_name: "ChatRoom".into(),
             component: "chat".into(),
+            storage_class: None,
         })
     );
     // A container component with an HTTP port hosts classes in its class host (ADR-0121).
@@ -2266,6 +2268,59 @@ fn dev_commands_and_local_steps() {
     );
     assert!(wrangler_pack().contains("OPNGW_PACK_OUT"));
     assert!(Preset::Python.local(None, None).is_none());
+}
+
+/// ADR-0122: a renamed class keeps its storage (`storage_class`), and a service binding names
+/// an entrypoint class.
+#[test]
+fn renamed_classes_and_entrypoints() {
+    let manifest = parse("version: 1\nname: chat\ncomponents:\n  chat:\n    kind: isolate\n    image: chat\n    isolate: { compatibility_date: 2026-11-01 }\nresources:\n  rooms: { kind: durable_object, class_name: Room, component: chat, storage_class: ChatRoom, binding: ROOMS }\n  admin: { kind: service, application: billing, component: api, entrypoint: AdminApi, binding: ADMIN }\n")
+        .unwrap_or_else(|e| panic!("{e:?}"));
+    let rooms = manifest.resources["rooms"].durable_object.as_ref().unwrap();
+    assert_eq!(rooms.key_class(), "ChatRoom");
+    let key = |class: &str| format!("app-production-{class}");
+    let described = manifest
+        .bindings_description(&BTreeMap::new(), Some(&key as &dyn Fn(&str) -> String))
+        .unwrap();
+    assert!(
+        described.contains("\"unique_key\":\"app-production-ChatRoom\""),
+        "{described}"
+    );
+    assert_eq!(
+        manifest.resources["admin"]
+            .service
+            .as_ref()
+            .unwrap()
+            .entrypoint
+            .as_deref(),
+        Some("AdminApi")
+    );
+    for (resources, expected) in [
+        (
+            "  rooms: { kind: durable_object, class_name: Room, component: chat, storage_class: 1x }\n",
+            "a class name",
+        ),
+        (
+            "  q: { kind: queue, storage_class: Room }\n",
+            "only Durable Object namespaces",
+        ),
+        (
+            "  admin: { kind: service, application: billing, component: api, entrypoint: default }\n",
+            "an entrypoint is",
+        ),
+        (
+            "  q: { kind: queue, entrypoint: Admin }\n",
+            "only service resources",
+        ),
+    ] {
+        let found = problems(&format!(
+            "version: 1\nname: chat\ncomponents:\n  chat:\n    kind: isolate\n    image: chat\n    isolate: {{ compatibility_date: 2026-11-01 }}\nresources:\n{resources}"
+        ));
+        assert!(
+            found.iter().any(|p| p.contains(expected)),
+            "{resources}: {found:?}"
+        );
+    }
 }
 
 /// ADR-0126 §2: extensions of PostgreSQL resources opngw runs, from the allow-list, created by the

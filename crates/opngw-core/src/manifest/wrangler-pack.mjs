@@ -4,6 +4,12 @@
 // Inputs (build arguments of the generated Dockerfile): WRANGLER_CONFIG (the file),
 // WRANGLER_MAIN, WRANGLER_ASSETS (the `assets` block as JSON), WRANGLER_D1 (JSON list of
 // {binding, dir, table}), OPNGW_ENVIRONMENT and WRANGLER_ENVS (comma list).
+// A cf CLI project (WRANGLER_CONFIG cloudflare.config.ts) is evaluated by its own build (the
+// Cloudflare Vite plugin writes the Wrangler configuration and the redirect to it): the
+// configuration Wrangler used goes to <out>/opngw/wrangler.json and, by the next step
+// (`--print-config`), in chunks into the build output (`opngw:config i/n <base64>`,
+// `opngw:config-sha256 <hex>`), from which the control plane translates the deployment's
+// bindings (ADR-0122 addendum 2026-12-05).
 import { execFileSync } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
@@ -23,6 +29,23 @@ const json = (name, fallback) => {
   }
 };
 
+// `--print-config` (the Dockerfile's step after the pack, with a build log of its own): prints
+// <out>/opngw/wrangler.json, if the pack wrote one, in chunks and exits.
+if (process.argv.includes("--print-config")) {
+  const file = path.join(process.env.OPNGW_PACK_OUT || "/out", "opngw", "wrangler.json");
+  if (fs.existsSync(file)) {
+    const text = fs.readFileSync(file, "utf8");
+    const encoded = Buffer.from(text, "utf8").toString("base64");
+    const CHUNK = 512;
+    const count = Math.ceil(encoded.length / CHUNK);
+    for (let i = 0; i < count; i++) {
+      console.log(`opngw:config ${i + 1}/${count} ${encoded.slice(i * CHUNK, (i + 1) * CHUNK)}`);
+    }
+    console.log(`opngw:config-sha256 ${crypto.createHash("sha256").update(text).digest("hex")}`);
+  }
+  process.exit(0);
+}
+
 const app = process.cwd();
 // OPNGW_PACK_OUT: `opngw dev` packs into its state directory (ADR-0124); the image build into /out.
 const OUT = process.env.OPNGW_PACK_OUT || "/out";
@@ -41,6 +64,13 @@ if (fs.existsSync(redirect)) {
   redirected = JSON.parse(fs.readFileSync(file, "utf8"));
   redirectedDir = path.dirname(file);
   console.log(`opngw: using the redirected configuration ${path.relative(app, file)}`);
+}
+const deferred = (process.env.WRANGLER_CONFIG ?? "") === "cloudflare.config.ts";
+if (deferred && !redirected) {
+  fail(
+    "cloudflare_config_ts",
+    "the build wrote no Wrangler configuration for cloudflare.config.ts: opngw evaluates it through the project's build with the Cloudflare Vite plugin (vite build writes .wrangler/deploy/config.json); a project without Vite needs a wrangler.jsonc",
+  );
 }
 
 // Wrangler: the project's own, else a pinned major from npm.
@@ -148,11 +178,15 @@ if (assetsBlock && assetsBlock.directory) {
   console.log(`opngw: packed ${count} assets`);
 }
 
-// D1 migrations, applied by the runner's entry module before the first request (§5).
-const d1 = json("WRANGLER_D1", []);
+// D1 migrations, applied by the runner's entry module before the first request (§5). A cf CLI
+// project's databases come from the configuration its build wrote.
+const d1 = deferred
+  ? (redirected.d1_databases ?? []).map((db) => ({ binding: db.binding, dir: db.migrations_dir, table: db.migrations_table }))
+  : json("WRANGLER_D1", []);
 const migrations = [];
 for (const db of d1) {
-  const dir = path.resolve(app, db.dir ?? "migrations");
+  const near = deferred ? path.resolve(redirectedDir, db.dir ?? "migrations") : null;
+  const dir = near && fs.existsSync(near) ? near : path.resolve(app, db.dir ?? "migrations");
   if (!fs.existsSync(dir)) continue;
   const names = fs.readdirSync(dir).filter((n) => n.endsWith(".sql")).sort();
   migrations.push({
@@ -162,4 +196,7 @@ for (const db of d1) {
   });
 }
 if (migrations.length > 0) fs.writeFileSync(path.join(OUT_OPNGW, "d1.json"), JSON.stringify(migrations));
+// The configuration a cf CLI project's build wrote, for the control plane's translation
+// (printed by `--print-config`).
+if (deferred) fs.writeFileSync(path.join(OUT_OPNGW, "wrangler.json"), JSON.stringify(redirected));
 fs.writeFileSync(path.join(OUT_OPNGW, "packed"), "opngw ADR-0122\n");

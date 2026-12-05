@@ -845,7 +845,7 @@ async fn object_namespace(
     b: &crate::store::EnvironmentBinding,
     binding: &mut Binding,
 ) -> Result<(), String> {
-    let mut parts = b.target.splitn(3, '/');
+    let mut parts = b.target.splitn(4, '/');
     parts
         .next()
         .unwrap_or_default()
@@ -858,8 +858,12 @@ async fn object_namespace(
         .next()
         .unwrap_or_default()
         .clone_into(&mut binding.runtime);
-    binding.unique_key =
-        crate::hosting::object_unique_key(application, environment, &binding.class_name);
+    // A renamed class keeps the storage of the class it was (ADR-0122).
+    let key_class = parts
+        .next()
+        .filter(|c| !c.is_empty())
+        .unwrap_or(&binding.class_name);
+    binding.unique_key = crate::hosting::object_unique_key(application, environment, key_class);
     binding.caller = format!("{application}/{environment}");
     if let Some((hosting, _)) = &bindings.secrets {
         binding.token = bindings
@@ -932,7 +936,10 @@ async fn credentials(
     }
     if binding.kind == "service" {
         // The target component (the proxy sends it as host) and who calls (ADR-0087).
-        binding.component = b.target.rsplit('/').next().unwrap_or_default().to_owned();
+        let (target, entrypoint) = b.target.split_once('#').unwrap_or((&b.target, ""));
+        binding.component = target.rsplit('/').next().unwrap_or_default().to_owned();
+        // A named entrypoint (ADR-0122), sent by the proxy as `x-opngw-entrypoint`.
+        entrypoint.clone_into(&mut binding.entrypoint);
         binding.caller = format!("{application}/{environment}");
     }
     if binding.kind == crate::provision::OBJECT_BINDING {

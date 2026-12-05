@@ -316,3 +316,102 @@ Errors refuse the translation; warnings and infos are shown. Codes (each with a 
   clamp; images with `/opngw` need that agent release.
 - Each Cloudflare product without an opngw equivalent is a named error; closing one is a
   binding of its own (e.g. `send_email` with ADR-0108's binding).
+
+## Addendum (2026-12-05): cf CLI projects, the framework matrix and the runtime gaps
+
+Phase 2 of the decision (session "workers2"). What changed, and what is still refused with the
+ROADMAP item that closes it.
+
+### A1. `cloudflare.config.ts`: evaluated by the project's build
+
+A cf CLI project (new vinext projects, `cf init`) has `cloudflare.config.ts` and no Wrangler file.
+It is TypeScript that imports `cf/config`, may be a function of the mode and may await helpers
+(vinext's cache adapters), so only its own toolchain can evaluate it — Wrangler and vinext do it
+by importing the module through the Cloudflare Vite plugin. opngw does the same, in the build:
+
+- The translator returns a **provisional** translation (`Translation.deferred`, info
+  `cloudflare_config_ts`): one isolate component `worker` with preset `wrangler` and
+  `WRANGLER_CONFIG=cloudflare.config.ts`, the application's name from `package.json`, no
+  resources.
+- The build runs the framework's build (the Vite plugin writes the Wrangler configuration and
+  `.wrangler/deploy/config.json`), then `wrangler deploy --dry-run` as for every project.
+  `opngw-pack.mjs` fails with `cloudflare_config_ts` when the build wrote no configuration (a cf
+  project without Vite needs a `wrangler.jsonc` until `cf build`'s output is stable), and keeps
+  the configuration Wrangler used as `/opngw/wrangler.json`. The next Dockerfile step
+  (`--print-config`, never cached: `ARG OPNGW_BUILD` is the deployment) prints it into the build
+  output as `opngw:config i/n <base64>` lines and `opngw:config-sha256 <hex>`.
+- The control plane, when all builds succeeded and before anything is provisioned
+  (`hosting::built`), reads those lines from the build's stored output
+  (`opngw_wrangler::built_config`: complete, digest checked), translates the configuration
+  (`translate_built`, the application's name kept, the provisional route's host as the host),
+  stores the result as the deployment's manifest (`set_deployment_manifest`) and continues with
+  it; components the configuration adds (workflows) run the same image. A configuration opngw
+  cannot run fails the deployment with the translator's errors, as a Wrangler file would.
+- `POST …/applications/translate` takes `build_output` (the build's output, at most 1 MiB) and
+  then answers the final translation; the e2e step and the CLI build locally and call it.
+
+The build output is the channel because it already travels from every runner to the control
+plane (`BuildReport.log`, 64 KiB tail); a field of its own would need the agent to read the
+pushed image back. The configuration is the user's own code's output and goes through the same
+translator, so nothing is trusted that a Wrangler file would not be.
+
+### A2. Frameworks
+
+- **Nuxt** is created under pnpm (`C3_PM=pnpm` in `create.sh`), as C3's e2e runs it: under npm
+  `nuxt init` fails ("Cannot read properties of null (reading 'edgesOut')") and C3 waited at its
+  next prompt.
+- **Angular**: C3's template constructs `AngularAppEngine({ allowedHosts: ['localhost'] })`.
+  `@angular/ssr` (22.x) checks the request URL's hostname and the `Host` and `X-Forwarded-Host`
+  headers against that list and answers 400 otherwise. Workers on Cloudflare see their own host
+  (`<name>.<subdomain>.workers.dev` or the route's domain) in both, as isolates on opngw see the
+  route's host, so the template answers 400 on Cloudflare as well; C3's comment ("Cloudflare
+  will ensure that localhost is not the host") covers `wrangler dev` only, and C3's e2e checks
+  deploys only where it has an account. opngw does not rewrite the URL or `Host` a Worker sees
+  (that would differ from Cloudflare); the application lists its hosts (`security.allowedHosts`
+  in `angular.json`). The e2e step records this as the template's own failure.
+
+### A3. Runtime gaps closed
+
+| Gap | How |
+|---|---|
+| R2 multipart uploads | `createMultipartUpload`, `resumeMultipartUpload`, `uploadPart`, `complete`, `abort` through the bindings RPC (`…/buckets/{name}/uploads/{key}`) as the storage node's S3 multipart calls |
+| D1 `dump()` | rejects with `D1_DUMP_ERROR`, exactly as on Cloudflare, where it worked only for the retired alpha databases (workerd's `d1-api.ts`: "dump() is no longer callable") |
+| Service binding RPC, named entrypoints | `services[].entrypoint` becomes `resources.<r>.entrypoint`; the proxy sends `x-opngw-entrypoint` from the binding (never from the caller) with `x-opngw-caller`; the target's entry module answers `POST /.opngw/v1/rpc` (`x-opngw-rpc: 1`) by calling the method of the `WorkerEntrypoint` class (named export, else the default export) and sends every other request to that entrypoint's `fetch`. Values are the tagged JSON of ADR-0121 §4 (no functions, `RpcTarget` stubs or streams); exceptions keep name and message. Public requests never carry `x-opngw-` headers (the gateways drop them) |
+| Cache API | `caches.default` and `caches.open()` in the isolate host: one cache per environment (the `cacheApiOutbound` service's props), workerd's cache protocol, Miniflare's (http-cache-semantics as a shared cache) rules for what is stored and for how long, `Range`, `If-None-Match`, `If-Modified-Since`, `cf.cacheKey`; in memory, least recently used out (4 MiB per entry, 16 MiB per environment, 32 MiB per host). workerd's own `CacheDirectory` needs `--experimental` and is not used |
+| `version_metadata` | `{ id, tag, timestamp }`: the deployment's id and creation time (`OPNGW_VERSION_ID`, `OPNGW_VERSION_TIMESTAMP` set by the control plane), tag empty |
+| `ratelimits` | `limit({ key })` → `{ success }`, a fixed window of `simple.period` (10 or 60 s) per namespace and key, counted in the isolate, as Cloudflare counts per location |
+| `secrets_store_secrets` | the application secret named `secret_name` (asked for by the deployment as `secrets.required` are); `await env.X.get()` answers it |
+| `analytics_engine_datasets` | each dataset is a SQLite resource (`analytics-<dataset>`); `writeDataPoint` appends a row with Analytics Engine's columns (`timestamp`, `index1`, `blob1…20`, `double1…20`, `_sample_interval`) after the response (`waitUntil`), so the dataset is queried with SQL as Cloudflare's SQL API queries it — in the database editor and through the API |
+| `mtls_certificates` | the binding fetches through a workerd network service that presents the certificate: the application secrets `<BINDING>_MTLS_CERT` and `<BINDING>_MTLS_KEY` (PEM), the counterpart of `wrangler mtls-certificate upload`; a certificate from opngw's tenant CA (M4) works the same way for upstreams behind opngw's `access.mtls` |
+| Durable Object `renamed_classes` | the namespace's unique key — its objects' ids and directory in ADR-0121's layout — is made of the class the storage was created for (`resources.<r>.storage_class`), followed through every rename in order; a `transferred_classes` entry from the Worker itself is a rename |
+
+Why these were the cheap ones: each is local to the runner or an existing resource kind
+(SQLite, secrets, buckets, service bindings) and needs no new service. Analytics Engine maps onto
+SQLite rather than the platform's metrics because opngw has no per-application custom metrics
+store yet (M18 "request metrics per application" is open), and a table keeps Cloudflare's query
+model; mTLS certificates map onto secrets because Cloudflare's binding presents a certificate the
+user uploads (usually the upstream's CA), which a certificate issued by opngw's PKI cannot replace.
+
+### A4. Still refused, and where it lands (all v0.2.0)
+
+| Wrangler key | Diagnostic points to | Owner |
+|---|---|---|
+| `ai` | M30: an `ai` binding with an AI gateway to the tenant's own provider keys (bring your own key, no own GPU inference) | opngw-fd |
+| `vectorize` | M31: a Vectorize-compatible binding on pgvector | this repository |
+| `browser` | M28 Browser Run | opngw-fd |
+| `media` | M30 Images and Stream | opngw-fd |
+| `vpc_services` | M29 tunnels and backbone | opngw-fd |
+| `containers` | M23: Cloudflare Containers (container instances behind Durable Objects on ADR-0121's class hosts) | this repository |
+| `dispatch_namespaces` | M23: Workers for Platforms | this repository |
+| `worker_loaders` | M23: Worker Loaders | this repository |
+| `pipelines` | M23: Pipelines into R2/Iceberg | this repository |
+| `tail_consumers` | M23: tail Workers on the live logs | this repository |
+| `transferred_classes` from another Worker | M23: moving a class's objects between applications | this repository |
+| `unsafe` | — (Cloudflare internals) | — |
+
+The message of each `unsupported_binding` names the ROADMAP item with a link. §8's catalog
+changes: `cloudflare_config_ts` is an info (an error only from the pack, A1);
+`named_entrypoint` remains only for `durable_objects.bindings[].environment`;
+`durable_object_migration` only for transfers from another Worker; `unsupported_binding` no longer
+lists `analytics_engine_datasets`, `mtls_certificates`, `secrets_store_secrets`, `ratelimits` and
+`version_metadata`.

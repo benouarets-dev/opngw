@@ -1742,6 +1742,62 @@ pub fn pulled_image(
     format!("{pull_registry}/{path}@{digest}")
 }
 
+/// The manifest of a cf CLI project (`cloudflare.config.ts`, ADR-0122 addendum 2026-12-05):
+/// its build evaluated the configuration and printed what Wrangler used; that is translated now,
+/// before anything is provisioned. `None` for every other manifest.
+fn cf_config_manifest(
+    manifest: &Manifest,
+    builds: &[crate::store::AppBuild],
+) -> Result<Option<(String, Manifest)>, String> {
+    let Some(worker) = manifest.components.iter().find(|c| {
+        c.name == opngw_wrangler::COMPONENT
+            && matches!(&c.source, opngw_core::manifest::Source::Build(b)
+                if b.args.get("WRANGLER_CONFIG").is_some_and(|f| f == opngw_wrangler::CF_CONFIG))
+    }) else {
+        return Ok(None);
+    };
+    let log = builds
+        .iter()
+        .find(|b| b.component == worker.name)
+        .and_then(|b| b.log.as_deref())
+        .unwrap_or_default();
+    let built =
+        opngw_wrangler::built_config(log).map_err(|e| format!("cloudflare.config.ts: {e}"))?;
+    let input = opngw_wrangler::Input {
+        files: BTreeMap::new(),
+        host: worker.routes.first().map(|r| r.host.clone()),
+    };
+    let t = opngw_wrangler::translate_built(&input, &built, Some(&manifest.name));
+    match t.manifest {
+        Some(text) if t.ok => {
+            let translated = opngw_core::manifest::parse(&text).map_err(|_| {
+                "cloudflare.config.ts: the translated manifest is invalid".to_owned()
+            })?;
+            Ok(Some((text, translated)))
+        }
+        _ => Err(format!(
+            "cloudflare.config.ts cannot run on opngw as it is:\n{}",
+            t.errors()
+        )),
+    }
+}
+
+/// A Workers project's version metadata binding (ADR-0122, `OPNGW_VERSION_METADATA` of the
+/// translation): the deployment's id and creation time as Cloudflare's version id and timestamp.
+fn version_metadata(d: &AppDeployment, releases: &mut [Workload]) {
+    for w in releases {
+        if w.env.contains_key("OPNGW_VERSION_METADATA") {
+            w.env
+                .insert("OPNGW_VERSION_ID".to_owned(), d.id.to_string());
+            let at = d
+                .created_at
+                .format(&time::format_description::well_known::Rfc3339)
+                .unwrap_or_default();
+            w.env.insert("OPNGW_VERSION_TIMESTAMP".to_owned(), at);
+        }
+    }
+}
+
 /// All builds succeeded: fill in the images, build the workloads, continue with the rollout.
 async fn built(
     state: &AppState,
@@ -1767,6 +1823,25 @@ async fn built(
     }
     let manifest = opngw_core::manifest::parse(&d.manifest)
         .map_err(|_| "the deployed manifest is not valid for this opngw".to_owned())?;
+    let manifest = match cf_config_manifest(&manifest, builds)? {
+        Some((text, translated)) => {
+            // The components the configuration adds (workflows) run the same image.
+            if let Some(image) = images.get(opngw_wrangler::COMPONENT).cloned() {
+                for c in &translated.components {
+                    images
+                        .entry(c.name.clone())
+                        .or_insert_with(|| image.clone());
+                }
+            }
+            state
+                .hosting
+                .set_deployment_manifest(d.id, &text)
+                .await
+                .map_err(|e| e.to_string())?;
+            translated
+        }
+        None => manifest,
+    };
     let subject = format!("application:{}", d.application_id);
     let tenant = d.tenant_id;
     let audit = |action: &'static str| {
@@ -1808,6 +1883,8 @@ async fn built(
         &variables,
     )
     .map_err(|problems| problems.join("; "))?;
+    let mut releases = releases;
+    version_metadata(d, &mut releases);
     let mut services = services;
     apply_replicas(state, d.application_id, &d.environment, &mut services).await?;
     crate::provision::postgres_restores(state, d.application_id, &d.environment, &mut services)

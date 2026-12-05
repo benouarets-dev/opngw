@@ -23,7 +23,8 @@ const MAX_BYTES: usize = 1 << 20;
 #[derive(Deserialize, ToSchema)]
 pub struct TranslateInput {
     /// File contents by path relative to the project directory; read are `wrangler.json`,
-    /// `wrangler.jsonc`, `wrangler.toml`, `package.json` and `.dev.vars.example`.
+    /// `wrangler.jsonc`, `wrangler.toml`, `package.json`, `.dev.vars.example` and
+    /// `cloudflare.config.ts`.
     #[serde(default)]
     pub files: Option<BTreeMap<String, String>>,
     /// `https://github.com/<owner>/<repo>` (instead of `files`).
@@ -41,6 +42,11 @@ pub struct TranslateInput {
     /// The route's host when the configuration has no routes (the stand-in for `workers.dev`).
     #[serde(default)]
     pub host: Option<String>,
+    /// The output of the project's build with the generated Dockerfile (at most 1 MiB, its end
+    /// is enough): a cf CLI project (`cloudflare.config.ts`) is then translated from the
+    /// configuration the build wrote (ADR-0122 addendum 2026-12-05), as deployments do.
+    #[serde(default)]
+    pub build_output: Option<String>,
 }
 
 impl std::fmt::Debug for TranslateInput {
@@ -90,6 +96,9 @@ pub struct TranslationView {
     /// Dockerfile per built component; null with errors.
     pub dockerfiles: Option<BTreeMap<String, String>>,
     pub diagnostics: Vec<DiagnosticView>,
+    /// A cf CLI project without `build_output`: the manifest is provisional; deployments
+    /// translate the configuration its build writes.
+    pub deferred: bool,
 }
 
 impl From<opngw_wrangler::Translation> for TranslationView {
@@ -101,6 +110,7 @@ impl From<opngw_wrangler::Translation> for TranslationView {
             manifest: t.manifest,
             dockerfiles: t.dockerfiles,
             diagnostics: t.diagnostics.into_iter().map(diagnostic_view).collect(),
+            deferred: t.deferred,
         }
     }
 }
@@ -221,8 +231,40 @@ pub async fn translate(
             return Err(ApiError::bad_request("give either files or repository"));
         }
     };
-    let translation = opngw_wrangler::translate(&opngw_wrangler::Input { files, host });
+    let input_files = opngw_wrangler::Input { files, host };
+    let translation = opngw_wrangler::translate(&input_files);
+    let translation = with_build_output(translation, &input_files, input.build_output)?;
     Ok(Json(translation.into()))
+}
+
+/// A cf CLI project's translation once its build ran (ADR-0122 addendum 2026-12-05): the
+/// configuration the build printed, translated; every other translation as it is.
+fn with_build_output(
+    translation: opngw_wrangler::Translation,
+    input_files: &opngw_wrangler::Input,
+    output: Option<String>,
+) -> ApiResult<opngw_wrangler::Translation> {
+    match output {
+        Some(output) if translation.deferred && translation.ok => {
+            if output.len() > MAX_BYTES {
+                return Err(ApiError::bad_request("build_output: at most 1 MiB"));
+            }
+            let name = translation
+                .manifest
+                .as_deref()
+                .and_then(|m| opngw_core::manifest::parse(m).ok())
+                .map(|m| m.name);
+            let built = opngw_wrangler::built_config(&output).map_err(|e| {
+                ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, "wrangler_unsupported", e)
+            })?;
+            Ok(opngw_wrangler::translate_built(
+                input_files,
+                &built,
+                name.as_deref(),
+            ))
+        }
+        _ => Ok(translation),
+    }
 }
 
 fn valid_host(host: &str) -> bool {

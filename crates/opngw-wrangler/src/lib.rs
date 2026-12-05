@@ -9,6 +9,7 @@ use serde_json::{Map, Value};
 
 mod frameworks;
 mod jsonc;
+mod runtime;
 
 pub use frameworks::{Framework, detect as detect_framework};
 
@@ -86,6 +87,11 @@ pub struct Translation {
     /// Dockerfile per built component (`None` with errors).
     pub dockerfiles: Option<BTreeMap<String, String>>,
     pub diagnostics: Vec<Diagnostic>,
+    /// A cf CLI project (`cloudflare.config.ts` only): the build evaluates the configuration,
+    /// and the manifest is provisional (one component that builds) until [`translate_built`]
+    /// translates the configuration the build wrote.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub deferred: bool,
 }
 
 impl Translation {
@@ -177,62 +183,63 @@ const BUILD_KEYS: [&str; 14] = [
     "build",
 ];
 
-/// Bindings without an opngw equivalent, with what to use instead.
-const UNSUPPORTED: [(&str, &str); 16] = [
+/// Where opngw's ROADMAP plans what is not there yet (ADR-0122 addendum 2026-12-05).
+const ROADMAP: &str = "https://github.com/benouarets-dev/opngw/blob/main/ROADMAP.md";
+
+/// Bindings without an opngw equivalent yet: what is planned (the ROADMAP item, all v0.2.0) and
+/// what to use until then.
+const UNSUPPORTED: [(&str, &str); 11] = [
     (
         "ai",
-        "opngw has no Workers AI; call a model provider's HTTP API with a secret",
+        "Workers AI comes as an ai binding with an AI gateway to the tenant's own provider keys (Mistral, OpenAI, Anthropic, …; no own GPU inference): ROADMAP M30, v0.2.0 (#m30--more-platform-products). Until then call the provider's HTTP API with a secret",
     ),
     (
         "vectorize",
-        "opngw has no vector index; use PostgreSQL with pgvector (hyperdrive binding)",
+        "a Vectorize-compatible binding on PostgreSQL with pgvector is planned: ROADMAP M31, v0.2.0 (#m31--database-platform-supabase-style). Until then use pgvector through a hyperdrive binding",
     ),
-    ("browser", "opngw has no Browser Rendering"),
     (
-        "analytics_engine_datasets",
-        "opngw has no Analytics Engine; write to SQLite or a queue",
+        "browser",
+        "Browser Rendering comes with Browser Run: ROADMAP M28, v0.2.0 (#m28--browser-run)",
     ),
     (
         "dispatch_namespaces",
-        "opngw has no Workers for Platforms dispatch namespaces",
+        "Workers for Platforms (dispatch namespaces) is planned: ROADMAP M23, v0.2.0 (#m23--bindings--runtime)",
     ),
     (
-        "mtls_certificates",
-        "opngw has no mTLS certificate binding; use a route with mtls access instead",
-    ),
-    ("pipelines", "opngw has no Pipelines; use a queue"),
-    (
-        "secrets_store_secrets",
-        "opngw has no Secrets Store binding; use secrets.required",
-    ),
-    (
-        "ratelimits",
-        "opngw has no rate limiting binding; set rate limits on the route",
+        "pipelines",
+        "Pipelines (streams into R2 as Iceberg tables) are planned: ROADMAP M23, v0.2.0 (#m23--bindings--runtime). Until then send to a queue",
     ),
     (
         "containers",
-        "Cloudflare Containers are not translated; describe the container in opngw.yaml",
+        "Cloudflare Containers (container instances behind Durable Objects, on ADR-0121's class hosts) are planned: ROADMAP M23, v0.2.0 (#m23--bindings--runtime). Until then describe the container as a component in opngw.yaml",
     ),
     (
-        "version_metadata",
-        "opngw has no version metadata binding yet",
+        "worker_loaders",
+        "Worker Loaders (Workers loaded at run time) are planned: ROADMAP M23, v0.2.0 (#m23--bindings--runtime)",
     ),
-    ("worker_loaders", "opngw has no Worker Loader binding"),
     (
         "vpc_services",
-        "opngw has no VPC services; use a service binding to an opngw application",
+        "VPC services come with opngw's tunnels and backbone: ROADMAP M29, v0.2.0 (#m29--global-network). Until then use a service binding to an opngw application",
     ),
-    ("media", "opngw has no Media Transformations binding"),
+    (
+        "media",
+        "Media Transformations come with Images and Stream: ROADMAP M30, v0.2.0 (#m30--more-platform-products)",
+    ),
     (
         "tail_consumers",
-        "tail Workers are not supported; read logs with opngw logs",
+        "tail Workers on opngw's live logs are planned: ROADMAP M23, v0.2.0 (#m23--bindings--runtime). Until then read logs with opngw logs",
     ),
     ("unsafe", "unsafe bindings are Cloudflare internals"),
 ];
 
 /// Every other top-level key Wrangler knows (handled below).
-const HANDLED: [&str; 26] = [
+const HANDLED: [&str; 31] = [
     "images",
+    "version_metadata",
+    "ratelimits",
+    "secrets_store_secrets",
+    "analytics_engine_datasets",
+    "mtls_certificates",
     "send_email",
     "name",
     "compatibility_date",
@@ -259,6 +266,28 @@ const HANDLED: [&str; 26] = [
     "wasm_modules",
     "text_blobs",
 ];
+
+/// Whether a value says nothing: null, an empty list, object or text.
+fn is_empty(value: &Value) -> bool {
+    match value {
+        Value::Null => true,
+        Value::Array(a) => a.is_empty(),
+        Value::Object(o) => o.is_empty(),
+        Value::String(s) => s.is_empty(),
+        _ => false,
+    }
+}
+
+/// A message with its `(#anchor)` as a link into the ROADMAP.
+fn roadmap_link(message: &str) -> String {
+    match message.split_once(" (#") {
+        Some((head, rest)) => match rest.split_once(')') {
+            Some((anchor, tail)) => format!("{head} ({ROADMAP}#{anchor}){tail}"),
+            None => message.to_owned(),
+        },
+        None => message.to_owned(),
+    }
+}
 
 /// A DNS label from any name: lower case, `[^a-z0-9-]` → `-`, starting with a letter.
 fn label(name: &str) -> String {
@@ -448,10 +477,6 @@ fn bindings(
     }
     for (i, s) in list("services") {
         let path = format!("{at}services[{i}]");
-        if s.contains_key("entrypoint") {
-            out.error(format!("{path}.entrypoint"), "named_entrypoint", "service bindings reach the target's default fetch handler; named entrypoints are not supported");
-            continue;
-        }
         let Some(service) = text(&s, "service") else {
             out.error(path, "invalid_config", "a service binding needs service");
             continue;
@@ -459,6 +484,21 @@ fn bindings(
         let mut resource = serde_json::json!({ "kind": "service", "application": label(&service), "component": COMPONENT });
         if let Some(env) = text(&s, "environment") {
             resource["environment"] = Value::from(label(&env));
+        }
+        // A named entrypoint: a WorkerEntrypoint class of the target (requests and RPC).
+        match s.get("entrypoint").map(Value::as_str) {
+            None => {}
+            Some(Some(e)) if is_identifier(e) && !e.contains('$') && e != "default" => {
+                resource["entrypoint"] = Value::from(e);
+            }
+            Some(_) => {
+                out.error(
+                    format!("{path}.entrypoint"),
+                    "invalid_config",
+                    "an entrypoint is the name of a class the target exports",
+                );
+                continue;
+            }
         }
         let name = text(&s, "binding");
         let resource_name = name.clone().unwrap_or_default();
@@ -636,6 +676,64 @@ fn send_email(level: &Map<String, Value>, at: &str, out: &mut Out) -> Vec<Bindin
     found
 }
 
+/// The classes whose storage another class keeps (Wrangler's `migrations`, in order): the new
+/// class name → the class its storage was made for. A `transferred_classes` entry from this
+/// Worker itself is a rename; from another Worker it moves storage between applications, which
+/// opngw cannot do.
+fn storage_classes(
+    config: &Map<String, Value>,
+    worker: Option<&str>,
+    out: &mut Out,
+) -> BTreeMap<String, String> {
+    let mut storage: BTreeMap<String, String> = BTreeMap::new();
+    for (i, m) in config
+        .get("migrations")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .enumerate()
+    {
+        for key in ["renamed_classes", "transferred_classes"] {
+            for (j, r) in m
+                .get(key)
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .enumerate()
+            {
+                let path = format!("migrations[{i}].{key}[{j}]");
+                let field = |f: &str| r.get(f).and_then(Value::as_str);
+                let (Some(from), Some(to)) = (field("from"), field("to")) else {
+                    out.error(path, "invalid_config", "a migration names from and to");
+                    continue;
+                };
+                if !is_identifier(from) || !is_identifier(to) {
+                    out.error(path, "invalid_config", "from and to are class names");
+                    continue;
+                }
+                if key == "transferred_classes" {
+                    let script = field("from_script").map(label);
+                    if script.as_deref() != worker {
+                        out.error(
+                            format!("{path}.from_script"),
+                            "durable_object_migration",
+                            format!(
+                                "moving a class's objects from another Worker ({}) is not supported: on opngw they belong to that application's storage; ROADMAP M23, v0.2.0 ({ROADMAP}#m23--bindings--runtime)",
+                                field("from_script").unwrap_or("none")
+                            ),
+                        );
+                        continue;
+                    }
+                }
+                let root = storage.remove(from).unwrap_or_else(|| from.to_owned());
+                storage.insert(to.to_owned(), root);
+            }
+        }
+    }
+    storage.retain(|to, root| to != root);
+    storage
+}
+
 /// A route pattern as host and path prefix.
 fn route(pattern: &str) -> Result<(String, String), String> {
     let pattern = pattern
@@ -725,12 +823,7 @@ pub fn translate(input: &Input) -> Translation {
     let framework = frameworks::detect(input.files.get("package.json").map(String::as_str));
     let Some(source) = config_file(|f| input.files.contains_key(f)) else {
         if input.files.contains_key("cloudflare.config.ts") {
-            out.error(
-                "",
-                "cloudflare_config_ts",
-                "cloudflare.config.ts (the cf CLI's TypeScript configuration) is not translated yet; add a wrangler.jsonc next to it",
-            );
-            return finish(None, framework, out, None);
+            return deferred(input, framework, out);
         }
         out.error(
             "",
@@ -754,6 +847,138 @@ pub fn translate(input: &Input) -> Translation {
     finish(Some(source), framework, out, built)
 }
 
+/// The configuration file of a cf CLI project.
+pub const CF_CONFIG: &str = "cloudflare.config.ts";
+
+/// The provisional translation of a cf CLI project (`cloudflare.config.ts`, ADR-0122 addendum
+/// 2026-12-05): TypeScript that only its own build can evaluate (it imports `cf/config`, may be a
+/// function of the mode and await helpers). The manifest has the one component that builds
+/// (`WRANGLER_CONFIG=cloudflare.config.ts`); the build's Wrangler configuration is translated by
+/// [`translate_built`] before the deployment provisions anything.
+fn deferred(input: &Input, framework: Option<Framework>, mut out: Out) -> Translation {
+    out.info(
+        CF_CONFIG,
+        "cloudflare_config_ts",
+        "cloudflare.config.ts is evaluated by the project's build (the Cloudflare Vite plugin writes the Wrangler configuration); the bindings are translated from what the build wrote",
+    );
+    let name = input
+        .files
+        .get("package.json")
+        .and_then(|p| serde_json::from_str::<Value>(p).ok())
+        .and_then(|p| p.get("name").and_then(Value::as_str).map(label))
+        .unwrap_or_else(|| COMPONENT.to_owned());
+    let config = serde_json::json!({
+        "name": name,
+        "compatibility_date": WORKERD_DATE,
+        "main": "index.js",
+    });
+    let Value::Object(config) = config else {
+        unreachable!("an object")
+    };
+    let built = translate_config(&config, CF_CONFIG, input, framework.as_ref(), &mut out);
+    // What the provisional configuration made up says nothing about the project.
+    out.diagnostics
+        .retain(|d| d.code == "cloudflare_config_ts" || d.level == Level::Error);
+    let mut t = finish(Some(CF_CONFIG), framework, out, built);
+    t.deferred = true;
+    t
+}
+
+/// Translates the Wrangler configuration a cf CLI project's build wrote (`built`, JSON, from the
+/// build output's `opngw:config` lines, see [`built_config`]), with the project's other files;
+/// `name` keeps the application's name (the provisional translation's).
+#[must_use]
+pub fn translate_built(input: &Input, built: &str, name: Option<&str>) -> Translation {
+    let mut files = input.files.clone();
+    files.retain(|k, _| !CONFIG_FILES.contains(&k.as_str()) && k != CF_CONFIG);
+    let built = match (name, serde_json::from_str::<Value>(built)) {
+        (Some(name), Ok(Value::Object(mut config))) => {
+            config.insert("name".into(), Value::from(name));
+            Value::Object(config).to_string()
+        }
+        _ => built.to_owned(),
+    };
+    files.insert("wrangler.json".to_owned(), built);
+    let mut t = translate(&Input {
+        files,
+        host: input.host.clone(),
+    });
+    // The build wrote the configuration with every key Wrangler resolves; keys opngw does not
+    // know there are Wrangler's, not the project's typos.
+    t.diagnostics.retain(|d| d.code != "unknown_key");
+    for d in &mut t.diagnostics {
+        if !d.path.is_empty() {
+            d.path = format!("{CF_CONFIG} (built): {}", d.path);
+        }
+    }
+    t.source = Some(CF_CONFIG.to_owned());
+    t
+}
+
+/// The configuration a cf CLI project's build printed (`opngw:config i/n <base64>` lines and
+/// `opngw:config-sha256 <hex>`, in the build's prefixed output), checked against its digest.
+///
+/// # Errors
+///
+/// A message when the output has no complete, matching configuration.
+pub fn built_config(log: &str) -> Result<String, String> {
+    use base64::Engine as _;
+    let mut chunks: BTreeMap<usize, String> = BTreeMap::new();
+    let mut total = None;
+    let mut digest = None;
+    for line in log.lines() {
+        if let Some(at) = line.find("opngw:config-sha256 ") {
+            digest = Some(line[at + "opngw:config-sha256 ".len()..].trim().to_owned());
+        } else if let Some(at) = line.find("opngw:config ") {
+            let rest = &line[at + "opngw:config ".len()..];
+            let Some((position, data)) = rest.split_once(' ') else {
+                continue;
+            };
+            let Some((i, n)) = position.split_once('/') else {
+                continue;
+            };
+            let (Ok(i), Ok(n)) = (i.parse::<usize>(), n.parse::<usize>()) else {
+                continue;
+            };
+            total = Some(n);
+            chunks.insert(i, data.trim().to_owned());
+        }
+    }
+    let (Some(total), Some(digest)) = (total, digest) else {
+        return Err(
+            "the build output has no configuration of cloudflare.config.ts (opngw:config lines)"
+                .into(),
+        );
+    };
+    if chunks.len() != total || (1..=total).any(|i| !chunks.contains_key(&i)) {
+        return Err(format!(
+            "the build output has {} of {total} parts of the configuration",
+            chunks.len()
+        ));
+    }
+    let encoded: String = chunks.into_values().collect();
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(encoded)
+        .map_err(|e| format!("the configuration in the build output is not base64: {e}"))?;
+    let text = String::from_utf8(bytes).map_err(|_| "the configuration is not UTF-8".to_owned())?;
+    if sha256_hex(&text) != digest {
+        return Err("the configuration in the build output does not match its digest".into());
+    }
+    Ok(text)
+}
+
+/// SHA-256 of `text` in lowercase hex.
+fn sha256_hex(text: &str) -> String {
+    use std::fmt::Write as _;
+    ring::digest::digest(&ring::digest::SHA256, text.as_bytes())
+        .as_ref()
+        .iter()
+        .fold(String::new(), |mut out, b| {
+            let _ = write!(out, "{b:02x}");
+            out
+        })
+}
+
 fn finish(
     source: Option<&str>,
     framework: Option<Framework>,
@@ -773,6 +998,7 @@ fn finish(
         manifest,
         dockerfiles,
         diagnostics: out.diagnostics,
+        deferred: false,
     }
 }
 
@@ -785,6 +1011,14 @@ fn translate_config(
     out: &mut Out,
 ) -> Option<(String, BTreeMap<String, String>)> {
     // Keys: classify every top-level key.
+    // A key without a value (null, [], {}, "") is as if it were not there: the configurations
+    // Wrangler resolves (a framework's redirected one, a cf CLI project's) list every key.
+    let config: Map<String, Value> = config
+        .iter()
+        .filter(|(_, v)| !is_empty(v))
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    let config = &config;
     for key in config.keys() {
         let key = key.as_str();
         if key == "send_email" && !EMAIL_BINDING {
@@ -794,7 +1028,7 @@ fn translate_config(
                 "the email sending binding is not available",
             );
         } else if let Some((_, instead)) = UNSUPPORTED.iter().find(|(k, _)| *k == key) {
-            out.error(key, "unsupported_binding", *instead);
+            out.error(key, "unsupported_binding", roadmap_link(instead));
         } else if NO_EFFECT.contains(&key) {
             out.info(key, "no_effect", "has no effect on opngw");
         } else if !HANDLED.contains(&key) && !BUILD_KEYS.contains(&key) {
@@ -828,19 +1062,8 @@ fn translate_config(
             out.info("limits.subrequests", "no_effect", "has no effect on opngw");
         }
     }
-    if let Some(migrations) = config.get("migrations").and_then(Value::as_array) {
-        for (i, m) in migrations.iter().enumerate() {
-            for key in ["renamed_classes", "transferred_classes"] {
-                if m.get(key)
-                    .and_then(Value::as_array)
-                    .is_some_and(|a| !a.is_empty())
-                {
-                    out.error(format!("migrations[{i}].{key}"), "durable_object_migration", "Durable Object storage cannot follow a renamed or transferred class yet (ADR-0091); the class would start empty");
-                }
-            }
-        }
-    }
     let name = config.get("name").and_then(Value::as_str).map(label);
+    let storage = storage_classes(config, name.as_deref(), out);
     if name.is_none() {
         out.error("name", "invalid_config", "the Worker needs a name");
     }
@@ -1089,6 +1312,47 @@ fn translate_config(
         }
         environments.insert(label(env_name), entry);
     }
+    // A renamed class keeps its storage (Wrangler's renamed_classes, ADR-0122).
+    for b in &mut all {
+        if kind_of(b) == "durable_object"
+            && let Some(class) = b.resource.get("class_name").and_then(Value::as_str)
+            && let Some(old) = storage.get(class)
+        {
+            b.resource
+                .insert("storage_class".into(), Value::from(old.clone()));
+        }
+    }
+    // Bindings the runner provides itself (version metadata, rate limits, Secrets Store,
+    // Analytics Engine, mTLS certificates).
+    let mut provided = runtime::runtime_bindings(config, "", out);
+    for (env_name, section) in envs.into_iter().flatten() {
+        if let Some(section) = section.as_object() {
+            provided.union(runtime::runtime_bindings(
+                section,
+                &format!("env.{env_name}."),
+                out,
+            ));
+        }
+    }
+    for (name, path) in provided.names() {
+        if all.iter().any(|b| b.name == name) || env.contains_key(&name) {
+            out.error(
+                path,
+                "binding_conflict",
+                format!("{name} is another binding or a variable as well"),
+            );
+        }
+    }
+    let mut provided_seen = BTreeSet::new();
+    for (name, path) in provided.names() {
+        if !provided_seen.insert(name.clone()) {
+            out.error(
+                path,
+                "binding_conflict",
+                format!("binding name {name} is used twice"),
+            );
+        }
+    }
     // Two bindings of one name.
     let mut seen = BTreeSet::new();
     for b in &all {
@@ -1208,6 +1472,17 @@ fn translate_config(
         }
     }
 
+    for (resource, value) in runtime::analytics_resources(&provided) {
+        let mut name = resource.clone();
+        let mut n = 2;
+        while taken.contains(&name) {
+            name = format!("{resource}-{n}");
+            n += 1;
+        }
+        taken.insert(name.clone());
+        resources.insert(name, value);
+    }
+
     // Build arguments of the wrangler preset (ADR-0122 §4).
     let mut args: BTreeMap<String, String> = BTreeMap::new();
     args.insert("WRANGLER_CONFIG".into(), source.to_owned());
@@ -1257,7 +1532,21 @@ fn translate_config(
     if let Some(command) = framework.and_then(|f| f.build) {
         build["command"] = command.into();
     }
+    let (provided_env, provided_secrets) = provided.env();
+    for (secret, description) in provided.secrets(source) {
+        if secrets.contains_key(&secret) {
+            out.error(
+                "",
+                "binding_conflict",
+                format!("secret {secret} is asked for twice"),
+            );
+            return None;
+        }
+        secrets.insert(secret, serde_json::json!({ "description": description }));
+    }
+    secret_refs.extend(provided_secrets);
     let mut worker_env = env.clone();
+    worker_env.extend(provided_env.clone());
     if !json_vars.is_empty() {
         worker_env.insert("OPNGW_JSON_VARS".into(), json_vars.join(","));
     }
@@ -1296,6 +1585,7 @@ fn translate_config(
     components.insert(COMPONENT.to_owned(), worker);
     for (component, class, _) in &workflows {
         let mut wf_env = env.clone();
+        wf_env.extend(provided_env.clone());
         wf_env.insert("OPNGW_WORKFLOW_CLASS".into(), class.clone());
         let mut wf = serde_json::json!({
             "kind": "workflow",

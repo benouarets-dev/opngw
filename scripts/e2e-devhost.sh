@@ -65,8 +65,8 @@
 # Nothing heavy is built on this machine: the sources are staged here (git archives, small) and
 # built on the Docker host with devbuild (~/.local/bin/devbuild: /srv/build/<E2E_BUILD_NAME>,
 # behind one of its heavy-build slots), natively for the host (Debian 13, hence the distroless
-# Debian 13 runtime images); the images are built there from the binaries behind the slot
-# /srv/build/.heavy.1.lock (scripts/e2e-devhost/node/Dockerfile). The binaries are built from
+# Debian 13 runtime images); the images are built there from the binaries in a free heavy-build
+# slot (scripts/e2e-devhost/slot.sh; scripts/e2e-devhost/node/Dockerfile). The binaries are built from
 # committed sources (E2E_OPNGW_REF, E2E_AGENT_REF; other sessions' uncommitted changes stay out);
 # this script, install.sh, the compose file and the test applications come from the checkout. The
 # workerd image is built on the host from the agent's Dockerfile (it downloads the pinned release
@@ -223,12 +223,16 @@ step_prepare() {
   # Cargo.toml (the checkout's version names the images unless a release is given).
   COPYFILE_DISABLE=1 tar --no-xattrs --no-mac-metadata -C "$ROOT" -cf - install.sh docker-compose.yml deploy Cargo.toml \
     | remote "tar --no-same-owner -xf - -C '$dir'"
+  # The heavy-build slot helper of steps images and workers.
+  remote "mkdir -p '$dir/.e2e'"
+  COPYFILE_DISABLE=1 tar --no-xattrs -C "$ROOT/scripts/e2e-devhost" -cf - slot.sh \
+    | remote "tar --no-same-owner -xf - -C '$dir/.e2e'"
 }
 
 step_images() {
   # Built on the host from what step build left there, one build at a time with other agents'.
   say "images $registry/{control,gateway,agent,workerd}:local and the test applications (on $host)"
-  remote "$heavy flock -w 7200 /srv/build/.heavy.1.lock bash -c '
+  remote "$heavy sh '$dir/.e2e/slot.sh' bash -c '
     set -e; cd $remote_src
     rm -rf ctx workerd && mkdir ctx workerd
     cp e2e/node/Dockerfile $remote_bin/opngw-control $remote_bin/opngw-gateway $remote_bin/opngw-agent ctx/
@@ -344,6 +348,15 @@ c3_args() { # framework
   esac
 }
 
+# The package manager C3 runs under, as C3's e2e runs each framework (Nuxt's creation fails
+# under npm: "Cannot read properties of null (reading 'edgesOut')").
+c3_pm() { # framework
+  case "$1" in
+    nuxt) echo pnpm ;;
+    *) echo npm ;;
+  esac
+}
+
 # Host-side heavy work stays off cores 0-1 (the dev UI servers): a systemd scope for the
 # processes, --cpuset-cpus for the containers whose CPU time lands in dockerd's cgroup.
 heavy="systemd-run --scope -q -p AllowedCPUs=2-11 -p CPUWeight=50 -p IOWeight=50"
@@ -375,25 +388,37 @@ step_workers() {
       *) remote "[ -d '$w/$p' ] || cp -R '$dir/.e2e/workers/templates/$p' '$w/$p'" ;;
     esac
     if [ -n "$create" ]; then
-      remote "[ -d '$w/$p' ] || $heavy flock /srv/build/.heavy.1.lock docker run --rm --cpuset-cpus 2-11 -v '$w:/w' \\
+      remote "[ -d '$w/$p' ] || $heavy sh '$dir/.e2e/slot.sh' docker run --rm --cpuset-cpus 2-11 -v '$w:/w' \\
         -v '$dir/.e2e/workers/create.sh:/create.sh:ro' -w /w -e CI=1 -e C3_VERSION=$c3_version \\
-        -e ANSWER=$( [ "$p" = fw-gatsby ] && echo n ) \\
+        -e ANSWER=$( [ "$p" = fw-gatsby ] && echo n ) -e C3_PM=$(c3_pm "${p#fw-}") \\
         node:24-bookworm sh /create.sh $p $create" >"$results/workers/$p-create.log" 2>&1 \
         || { echo "{\"project\":\"$p\",\"ok\":false,\"stage\":\"create\"}" >"$results/workers/$p.json"; failed=1; continue; }
     fi
+    remote "rm -f '$dir/.e2e/driver/workers/$p/build.log'"
     driver workers-translate "$p" | tail -n 1 >"$results/workers/$p.translate" \
       || { echo "{\"project\":\"$p\",\"ok\":false,\"stage\":\"translate\"}" >"$results/workers/$p.json"; failed=1; continue; }
     if ! jq -e .ok "$results/workers/$p.translate" >/dev/null; then
       jq -c '{project, ok: false, stage: "translate", errors}' "$results/workers/$p.translate" >"$results/workers/$p.json"
       failed=1; continue
     fi
-    if ! remote "set -eo pipefail; cd '$dir'; $heavy flock /srv/build/.heavy.1.lock docker build --progress=plain --cpuset-cpus 2-11 \
+    if ! remote "set -eo pipefail; cd '$dir'; $heavy sh '$dir/.e2e/slot.sh' docker build --progress=plain --cpuset-cpus 2-11 \
         -f '$dir/.e2e/driver/workers/$p/Dockerfile' --build-arg OPNGW_ENVIRONMENT=production \
         -t localhost:5000/e2e/w-$p:1 '$w/$p' 2>&1 | grep -v '^#[0-9]* .*echo .Ly8g'
       docker --config '$dir/.e2e/docker' push -q localhost:5000/e2e/w-$p:1 >/dev/null" \
         >"$results/workers/$p-build.log" 2>&1; then
       echo "{\"project\":\"$p\",\"ok\":false,\"stage\":\"build\"}" >"$results/workers/$p.json"
       grep -E 'opngw: |ERR|rror' "$results/workers/$p-build.log" | tail -n 15 >&2; failed=1; continue
+    fi
+    # A cf CLI project (cloudflare.config.ts): translated again from the configuration its build
+    # wrote, as a deployment does (ADR-0122 addendum 2026-12-05).
+    if jq -e .deferred "$results/workers/$p.translate" >/dev/null; then
+      grep -a 'opngw:config' "$results/workers/$p-build.log" | remote "cat > '$dir/.e2e/driver/workers/$p/build.log'"
+      driver workers-translate "$p" | tail -n 1 >"$results/workers/$p.translate" \
+        || { echo "{\"project\":\"$p\",\"ok\":false,\"stage\":\"translate-built\"}" >"$results/workers/$p.json"; failed=1; continue; }
+      if ! jq -e .ok "$results/workers/$p.translate" >/dev/null; then
+        jq -c '{project, ok: false, stage: "translate-built", errors}' "$results/workers/$p.translate" >"$results/workers/$p.json"
+        failed=1; continue
+      fi
     fi
     remote "echo '$(pushed "w-$p")' > '$dir/.e2e/driver/workers/$p/image'"
     driver workers-deploy "$p" | tail -n 1 | jq -c --argjson s "$(( $(date +%s) - started ))" '. + {seconds: $s}' \

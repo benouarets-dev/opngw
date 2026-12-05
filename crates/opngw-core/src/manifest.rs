@@ -254,12 +254,33 @@ impl Preset {
 }
 
 /// Variables the Wrangler translator sets for the runner (ADR-0122 §5): the `WorkflowEntrypoint`
-/// class of a workflow component, the variables that are JSON values and the Images binding.
-pub const TRANSLATED_VARIABLES: [&str; 3] = [
+/// class of a workflow component, the variables that are JSON values, the Images, version
+/// metadata, rate limiting, Secrets Store, Analytics Engine and mTLS certificate bindings.
+pub const TRANSLATED_VARIABLES: [&str; 8] = [
     "OPNGW_WORKFLOW_CLASS",
     "OPNGW_JSON_VARS",
     "OPNGW_IMAGES_BINDING",
+    "OPNGW_VERSION_METADATA",
+    "OPNGW_RATELIMITS",
+    "OPNGW_SECRETS_STORE",
+    "OPNGW_ANALYTICS",
+    "OPNGW_MTLS",
 ];
+
+/// Whether `key` is a variable the Wrangler translation sets: one of [`TRANSLATED_VARIABLES`],
+/// or the secret certificate and key of an mTLS binding, `OPNGW_MTLS_<BINDING>_CERT` and
+/// `OPNGW_MTLS_<BINDING>_KEY` (ADR-0122).
+#[must_use]
+pub fn translated_variable(key: &str) -> bool {
+    TRANSLATED_VARIABLES.contains(&key)
+        || key
+            .strip_prefix("OPNGW_MTLS_")
+            .and_then(|rest| {
+                rest.strip_suffix("_CERT")
+                    .or_else(|| rest.strip_suffix("_KEY"))
+            })
+            .is_some_and(|binding| !binding.is_empty())
+}
 
 /// Installs a Workers project's dependencies from its lock file (ADR-0122 §4): npm retries with
 /// `--legacy-peer-deps` (templates with peer conflicts that npm 10 refuses), Bun lock files use
@@ -301,6 +322,8 @@ fn wrangler_dockerfile(build: Option<&str>) -> String {
          if [ -n \"$OPNGW_ENVIRONMENT\" ]; then export CLOUDFLARE_ENV=\"$OPNGW_ENVIRONMENT\"; fi;; esac \
          && {build}\n\
          RUN echo '{pack}' | base64 -d > /opngw-pack.mjs && node /opngw-pack.mjs\n\
+         ARG OPNGW_BUILD=\"\"\n\
+         RUN node /opngw-pack.mjs --print-config\n\
          FROM scratch\nCOPY --from=build /out/worker /worker\nCOPY --from=build /out/opngw /opngw\n"
     )
 }
@@ -781,6 +804,19 @@ pub struct DurableObjectClass {
     /// The component that defines it: an isolate (workerd) or a container component with an
     /// HTTP port (its class host, ADR-0121).
     pub component: String,
+    /// The class whose storage the namespace keeps when the class was renamed (ADR-0122,
+    /// Wrangler's `renamed_classes`): the namespace's unique key, and with it its objects' ids
+    /// and their directory, is made of this name instead of `class_name`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub storage_class: Option<String>,
+}
+
+impl DurableObjectClass {
+    /// The class name the namespace's unique key is made of.
+    #[must_use]
+    pub fn key_class(&self) -> &str {
+        self.storage_class.as_deref().unwrap_or(&self.class_name)
+    }
 }
 
 /// Where the objects of a namespace live (ADR-0121 §1).
@@ -898,6 +934,11 @@ pub struct ServiceTarget {
     /// Its environment; `None`: the caller's environment name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub environment: Option<String>,
+    /// A named entrypoint of an isolate component: the `WorkerEntrypoint` class the binding's
+    /// requests and RPC calls reach instead of the default export (ADR-0122, Wrangler's
+    /// `services[].entrypoint`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entrypoint: Option<String>,
 }
 
 /// Values a service binding provides as variables: `${<resource>-url}` = `http://<resource>`.
@@ -1278,7 +1319,7 @@ impl Manifest {
                         "runtime": self.object_runtime(spec).map(ObjectRuntime::as_str),
                         "unique_key": unique_key
                             .zip(spec.durable_object.as_ref())
-                            .map(|(key, o)| key(&o.class_name)),
+                            .map(|(key, o)| key(o.key_class())),
                     }),
                     ResourceKind::Bucket => serde_json::json!({ "kind": "bucket" }),
                     ResourceKind::Sqlite => serde_json::json!({ "kind": "sqlite" }),
@@ -2099,6 +2140,8 @@ struct RawResource {
     retention: Option<Spanned<String>>,
     workflow: Option<Spanned<String>>,
     class_name: Option<Spanned<String>>,
+    storage_class: Option<Spanned<String>>,
+    entrypoint: Option<Spanned<String>>,
     branch: Option<Spanned<BranchMode>>,
     binding: Option<Spanned<String>>,
     destination_address: Option<Spanned<String>>,
@@ -2586,10 +2629,14 @@ impl Check {
                 let durable_object = self.durable_object(
                     &name,
                     kind,
-                    (resource.value.class_name, object_component),
+                    [
+                        resource.value.class_name,
+                        object_component,
+                        resource.value.storage_class,
+                    ],
                     &resource.referenced,
                 );
-                let service = self.service_target(
+                let mut service = self.service_target(
                     &name,
                     (kind, provider_at),
                     [
@@ -2599,6 +2646,23 @@ impl Check {
                     ],
                     &resource.referenced,
                 );
+                if let Some(entrypoint) = resource.value.entrypoint {
+                    let path = format!("resources.{name}.entrypoint");
+                    if kind != ResourceKind::Service {
+                        self.at(&entrypoint.referenced, path, "only service resources (kind: service) have it");
+                    } else if !is_class_name(&entrypoint.value)
+                        || entrypoint.value.len() > 128
+                        || entrypoint.value == "default"
+                    {
+                        self.at(
+                            &entrypoint.referenced,
+                            path,
+                            "an entrypoint is the name of an exported class (a JavaScript identifier of at most 128 characters)",
+                        );
+                    } else if let Some(service) = service.as_mut() {
+                        service.entrypoint = Some(entrypoint.value);
+                    }
+                }
                 let raw = RawSignIn {
                     directory: resource.value.directory,
                     domain: resource.value.domain,
@@ -2934,11 +2998,18 @@ impl Check {
         &mut self,
         name: &str,
         kind: ResourceKind,
-        (class_name, component): (Option<Spanned<String>>, Option<Spanned<String>>),
+        [class_name, component, storage_class]: [Option<Spanned<String>>; 3],
         at: &Location,
     ) -> Option<DurableObjectClass> {
         let path = |field: &str| format!("resources.{name}.{field}");
         if kind != ResourceKind::DurableObject {
+            if let Some(storage_class) = storage_class {
+                self.at(
+                    &storage_class.referenced,
+                    path("storage_class"),
+                    "only Durable Object namespaces (kind: durable_object) have it",
+                );
+            }
             if let Some(class_name) = class_name {
                 self.at(
                     &class_name.referenced,
@@ -2983,9 +3054,22 @@ impl Check {
                 None
             }
         };
+        let storage_class = match storage_class {
+            Some(c) if is_class_name(&c.value) => Some(c.value),
+            Some(c) => {
+                self.at(
+                    &c.referenced,
+                    path("storage_class"),
+                    format!("a class name (letters, digits, _ and $, not starting with a digit; at most {MAX_CLASS_NAME})"),
+                );
+                None
+            }
+            None => None,
+        };
         Some(DurableObjectClass {
             class_name: class_name?,
             component: component?,
+            storage_class,
         })
     }
 
@@ -3192,6 +3276,7 @@ impl Check {
             application: application?,
             component: component?,
             environment,
+            entrypoint: None,
         })
     }
 
@@ -4788,9 +4873,7 @@ impl Check {
                 format!("{path}.{key}"),
                 "variable names use letters, digits and '_' and do not start with a digit",
             );
-        } else if key.to_ascii_uppercase().starts_with("OPNGW_")
-            && !TRANSLATED_VARIABLES.contains(&key)
-        {
+        } else if key.to_ascii_uppercase().starts_with("OPNGW_") && !translated_variable(key) {
             self.at(
                 at,
                 format!("{path}.{key}"),

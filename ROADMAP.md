@@ -31,7 +31,7 @@
 | [M20 – Enterprise SSO for applications](#m20--enterprise-sso-for-applications) | 🟡 in progress (6/7) |
 | [M21 – Usage & billing](#m21--usage--billing) | 🟡 in progress (5/7) |
 | [M22 – Managed DNS & Email Sending](#m22--managed-dns--email-sending) | 🟡 in progress (10/14) |
-| [M23 – Bindings & runtime](#m23--bindings--runtime) | 🟡 in progress (10/13) |
+| [M23 – Bindings & runtime](#m23--bindings--runtime) | 🟡 in progress (10/19) |
 | [M24 – KV & Queues](#m24--kv--queues) | 🟢 done (4/4) |
 | [M25 – Durable Objects & Workflows](#m25--durable-objects--workflows) | 🟢 done (6/6) |
 | [M26 – Email Routing](#m26--email-routing) | 🟡 in progress (4/6) |
@@ -938,6 +938,20 @@ through bindings, a common SDK and more load per node.
   from npm with an offline cache, container components as processes with their presets' steps,
   bindings from the Rust SDK dev runtime, Durable Objects in workerd and class hosts, a local
   gateway on :8787, cron/queue triggers, captured email, live reload, `--remote`
+- [ ] Cloudflare Containers (Wrangler `containers`, ADR-0122 addendum; v0.2.0): container
+  instances behind Durable Objects (`getContainer`, `Container` class with ports, sleep after
+  idle, instance types) on ADR-0121's class hosts
+- [ ] Workers for Platforms (Wrangler `dispatch_namespaces`; v0.2.0): dispatch namespaces of
+  tenant-uploaded Workers, a dispatch Worker that routes to them, outbound Workers and limits
+- [ ] Worker Loaders (Wrangler `worker_loaders`; v0.2.0): Workers loaded at run time from code
+  given to `env.LOADER.get(id, …)`, isolated like other isolates
+- [ ] Pipelines (Wrangler `pipelines`, Basin-like; v0.2.0): streams written from Workers and
+  HTTP, batched into buckets as Iceberg tables, queried with SQL
+- [ ] Tail Workers (Wrangler `tail_consumers`; v0.2.0): a Worker's `tail()` handler fed from the
+  runner's live logs and exceptions of the Workers that name it
+- [ ] Durable Object classes moved between applications (Wrangler `transferred_classes` from
+  another Worker; v0.2.0): the objects follow into the target application's storage (renames
+  within one application keep their storage already, ADR-0122 addendum)
 - [ ] **Outcome:** an application written for Workers runs on opngw with few changes, and a node
   carries many more idle and small applications
 
@@ -1072,6 +1086,8 @@ pg_graphql are not adopted.
 - [x] pgvector: vector columns and HNSW/IVFFlat indexes, typed in Strata (opngw's vector search):
   pgvector 0.8.7 in opngw's PostgreSQL image, Strata's `vectorIndex` (HNSW default, IVFFlat) and
   distance functions in TypeScript and Go (ADR-0126)
+  - [ ] A Vectorize-compatible binding on pgvector (Wrangler `vectorize`: `insert`, `upsert`,
+    `query` with filters, `getByIds`, `deleteByIds`, metadata indexes; ADR-0122 addendum)
 - [x] Extensions allow-list (PostGIS, pg_trgm, …) through the manifest: `extensions: [...]` on
   PostgreSQL resources run by opngw, 24 extensions created by the superuser at every start;
   opngw's own `postgres:<major>-alpine` image with pgvector and PostGIS per release (ADR-0126)

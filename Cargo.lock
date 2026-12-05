@@ -2953,7 +2953,9 @@ dependencies = [
 name = "opngw-wrangler"
 version = "0.1.12"
 dependencies = [
+ "base64 0.22.1",
  "opngw-core",
+ "ring",
  "serde",
  "serde-saphyr",
  "serde_json",

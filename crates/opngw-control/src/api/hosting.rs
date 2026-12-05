@@ -1501,6 +1501,10 @@ async fn builds(
                     .map_or(environment, |(base, _)| base);
                 spec.args
                     .insert("OPNGW_ENVIRONMENT".to_owned(), target.to_owned());
+                // Never cached: the step that prints the configuration a cf CLI project's build
+                // wrote (ADR-0122 addendum 2026-12-05).
+                spec.args
+                    .insert("OPNGW_BUILD".to_owned(), deployment.to_string());
             }
             spec
         });

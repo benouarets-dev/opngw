@@ -612,12 +612,21 @@ fn object_namespaces(
         bindings.push(crate::store::EnvironmentBinding {
             name: name.clone(),
             kind: OBJECT_BINDING.into(),
-            target: format!(
-                "{}/{}/{}",
-                object.component,
-                object.class_name,
-                runtime.as_str()
-            ),
+            // A renamed class adds the class its storage keeps (ADR-0122).
+            target: match &object.storage_class {
+                Some(storage) => format!(
+                    "{}/{}/{}/{storage}",
+                    object.component,
+                    object.class_name,
+                    runtime.as_str()
+                ),
+                None => format!(
+                    "{}/{}/{}",
+                    object.component,
+                    object.class_name,
+                    runtime.as_str()
+                ),
+            },
             address: None,
             workload: (runtime == opngw_core::manifest::ObjectRuntime::Isolate)
                 .then(|| crate::hosting::workload_id(application, environment, &object.component)),
@@ -1581,7 +1590,16 @@ async fn services(
         bindings.push(crate::store::EnvironmentBinding {
             name: resource.clone(),
             kind: "service".into(),
-            target: format!("{}/{environment_name}/{}", other.id, component.name),
+            // A named entrypoint follows a `#` (ADR-0122).
+            target: match &target.entrypoint {
+                Some(entrypoint) => {
+                    format!(
+                        "{}/{environment_name}/{}#{entrypoint}",
+                        other.id, component.name
+                    )
+                }
+                None => format!("{}/{environment_name}/{}", other.id, component.name),
+            },
             address: None,
             workload: Some(crate::hosting::workload_id(
                 other.id,

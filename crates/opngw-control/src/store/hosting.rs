@@ -298,6 +298,9 @@ pub trait HostingStore: Send + Sync + std::fmt::Debug {
         error: Option<&str>,
         log: &str,
     ) -> StoreResult<bool>;
+    /// Replaces a building deployment's manifest: a cf CLI project's, translated from the
+    /// configuration its build wrote (ADR-0122 addendum 2026-12-05).
+    async fn set_deployment_manifest(&self, id: Uuid, manifest: &str) -> StoreResult<bool>;
     /// Gives a building deployment its images and workloads and moves it to `pending`.
     async fn set_deployment_workloads(
         &self,
@@ -862,6 +865,19 @@ impl HostingStore for SqliteStore {
         .bind(clock::format(clock::now()))
         .bind(id.to_string())
         .bind(node.to_string())
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    async fn set_deployment_manifest(&self, id: Uuid, manifest: &str) -> StoreResult<bool> {
+        let result = sqlx::query(
+            "UPDATE application_deployments SET manifest = ?, updated_at = ? \
+             WHERE id = ? AND status = 'building'",
+        )
+        .bind(manifest)
+        .bind(clock::format(clock::now()))
+        .bind(id.to_string())
         .execute(&self.pool)
         .await?;
         Ok(result.rows_affected() > 0)
