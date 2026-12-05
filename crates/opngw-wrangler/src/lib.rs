@@ -544,6 +544,17 @@ fn bindings(
             out,
         );
     }
+    // Images (opngw ADR-0131 §8): a kind: images resource, which also turns on /cdn-cgi/image/
+    // URL transformations on the application's hosts.
+    if let Some(images) = level.get("images").and_then(Value::as_object) {
+        add(
+            text(images, "binding"),
+            format!("{at}images"),
+            serde_json::json!({ "kind": "images" }),
+            "images".to_owned(),
+            out,
+        );
+    }
     for (i, d) in list("hyperdrive") {
         let name = text(&d, "binding");
         let resource_name = name.clone().unwrap_or_default();
@@ -1170,29 +1181,6 @@ fn translate_config(
     }
     let compat = compatibility(config, out);
     let main = config.get("main").and_then(Value::as_str);
-    // Images: the runner's pass-through binding (no transformations, ADR-0122 §9).
-    let images_binding = match config
-        .get("images")
-        .map(|i| i.get("binding").and_then(Value::as_str))
-    {
-        None => None,
-        Some(Some(b)) if is_identifier(b) => {
-            out.warn(
-                "images",
-                "images_passthrough",
-                "opngw has no image transformations: env.IMAGES answers info() and passes images through output() unchanged (Next.js image optimization serves the originals)",
-            );
-            Some(b.to_owned())
-        }
-        Some(_) => {
-            out.error(
-                "images.binding",
-                "invalid_config",
-                "a binding name is a JavaScript identifier",
-            );
-            None
-        }
-    };
     if main.is_some_and(|m| {
         std::path::Path::new(m)
             .extension()
@@ -1656,9 +1644,6 @@ fn translate_config(
     worker_env.extend(provided_env.clone());
     if !json_vars.is_empty() {
         worker_env.insert("OPNGW_JSON_VARS".into(), json_vars.join(","));
-    }
-    if let Some(images) = &images_binding {
-        worker_env.insert("OPNGW_IMAGES_BINDING".into(), images.clone());
     }
     let mut worker = serde_json::json!({
         "kind": "isolate",

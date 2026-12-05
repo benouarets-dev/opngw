@@ -112,7 +112,7 @@ is several applications (each connected with its `path`), as it is several Worke
 | `workflows[]` (`name`, `binding`, `class_name`) | a component `kind: workflow` (`isolate:` as `worker`, same bundle, `OPNGW_WORKFLOW_CLASS=<class_name>`, `workflow.api: true`) and a resource `kind: workflow`, `binding` |
 | `services[]` (`binding`, `service`, `environment`) | resource `kind: service`, `application: <service>`, `component: worker`, `environment` |
 | `send_email[]` (`name`, `destination_address`, `allowed_destination_addresses`, `allowed_sender_addresses`) | resource `kind: email` (ADR-0108 addendum 2026-12-05) named after `name`, `binding: <name>`, the address fields one to one; both destination fields together is `binding_conflict`, an address that is not `local@domain` (senders: also a bare domain) or more than 100 per list is `invalid_config` (addendum 2026-12-05: mapped once opngw-core had `kind: email`) |
-| `images` (`binding`) | the runner's pass-through Images binding (`OPNGW_IMAGES_BINDING`; addendum 2026-12-05): `info()` reads format and size from the header, `input().transform().output()` returns the image unchanged; warning `images_passthrough` (Next.js/OpenNext and vinext bind it for image optimization) |
+| `images` (`binding`) | a `kind: images` resource named `images` with the binding's name (ADR-0131 §8): real transformations through the bindings RPC and `/cdn-cgi/image/` on the application's hosts; until 2026-12-05 a pass-through binding (`OPNGW_IMAGES_BINDING`, warning `images_passthrough`) |
 | `hyperdrive[]` (`binding`) | resource `kind: postgres` (an instance of the environment), `binding`: workerd's own `hyperdrive` binding through the proxy's pool (ADR-0121 §11) |
 | `assets` (`directory`, `binding`, `html_handling`, `not_found_handling`, `run_worker_first`) | built into the image (§4) and served by the runner (§5) |
 | `[env.<name>]` | environment `<name>` (no branch: deployed by the CLI or the API); its `vars` become `environments[].overrides.worker.env`; `routes` and `triggers` of the top level apply (opngw's routes are per component); bindings are the union by binding name (§3 rule below); the build passes `--env <name>` |
@@ -239,7 +239,6 @@ Errors refuse the translation; warnings and infos are shown. Codes (each with a 
 |---|---|---|
 | `no_wrangler_config` | error | no `opngw.yaml` and no Wrangler file |
 | `cloudflare_config_ts` | error | only `cloudflare.config.ts` (the `cf` CLI's TypeScript configuration, new vinext projects): not evaluated yet |
-| `images_passthrough` | warning | `images`: no transformations |
 | `invalid_config` | error | the file does not parse (line and column) |
 | `missing_compatibility_date` | error | no `compatibility_date` |
 | `unknown_compatibility_flag`, `experimental_compatibility_flag` | error | §6 |

@@ -307,8 +307,11 @@ fn images_pass_through_and_cf_config_is_refused() {
             "images": {"binding": "IMAGES"}}"#,
     )]));
     let m = manifest(&t);
-    assert_eq!(m.components[0].env["OPNGW_IMAGES_BINDING"], "IMAGES");
-    assert_eq!(codes(&t, Level::Warning), vec!["images_passthrough"]);
+    let images = &m.resources["images"];
+    assert_eq!(images.kind, opngw_core::manifest::ResourceKind::Images);
+    assert_eq!(images.binding.as_deref(), Some("IMAGES"));
+    assert!(!m.components[0].env.contains_key("OPNGW_IMAGES_BINDING"));
+    assert_eq!(codes(&t, Level::Warning), Vec::<&str>::new());
 }
 
 /// ADR-0122 addendum: a cf CLI project is translated from the configuration its build wrote.
@@ -358,7 +361,7 @@ fn cloudflare_config_ts_is_translated_after_the_build() {
         m.components[0].env["OPNGW_VERSION_METADATA"],
         "CF_VERSION_METADATA"
     );
-    assert_eq!(m.components[0].env["OPNGW_IMAGES_BINDING"], "IMAGES");
+    assert_eq!(m.resources["images"].binding.as_deref(), Some("IMAGES"));
 }
 
 /// ADR-0122 addendum: bindings the runner provides, named entrypoints and renamed classes.
