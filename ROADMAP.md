@@ -36,7 +36,7 @@
 | [M25 – Durable Objects & Workflows](#m25--durable-objects--workflows) | 🟢 done (6/6) |
 | [M26 – Email Routing](#m26--email-routing) | 🟡 in progress (4/6) |
 | [M27 – Realtime & TURN](#m27--realtime--turn) | ⚪ not started (0/4) |
-| [M28 – Browser Run](#m28--browser-run) | 🟡 in progress (3/4) |
+| [M28 – Browser Run](#m28--browser-run) | 🟢 done (4/4) |
 | [M29 – Global network](#m29--global-network) | ⚪ not started (0/8) |
 | [M30 – More platform products](#m30--more-platform-products) | 🟡 in progress (0/3) |
 | [M31 – Database platform (Supabase-style)](#m31--database-platform-supabase-style) | 🟡 in progress (7/13) |
@@ -1064,7 +1064,7 @@ domain onboarding and verification).
   (ADR-0130)
 - [x] The `browser` binding: CDP WebSocket for Puppeteer and Playwright, REST quick actions
   (screenshot, PDF, content, scrape), limits per tenant
-- [ ] Live View for debugging (web + native): watch and drive a session from the console and the
+- [x] Live View for debugging (web + native): watch and drive a session from the console and the
   app, signed Live View URLs like Cloudflare's (ADR-0130 addendum)
 - [x] **Outcome:** rendering, PDFs and automation from an application without its own browser
   fleet
