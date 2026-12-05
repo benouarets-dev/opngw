@@ -98,6 +98,7 @@ struct Harness {
     email: Arc<Email>,
     relay: Arc<RawRecorder>,
     invoker: Arc<FakeInvoker>,
+    zone: Arc<Zone>,
 }
 
 fn user(email: &str) -> User {
@@ -194,6 +195,7 @@ async fn harness() -> Harness {
     let dns = Arc::new(StaticDns::default());
     let relay = Arc::new(RawRecorder::default());
     let invoker = Arc::new(FakeInvoker::default());
+    let zone = Arc::new(Zone::default());
     let settings = config();
     let email = Arc::new(
         Email::new(
@@ -206,7 +208,8 @@ async fn harness() -> Harness {
         .with_routing(
             Routing::new(settings.routing.unwrap(), store.clone(), dns.clone())
                 .with_invoker(invoker.clone()),
-        ),
+        )
+        .with_record_api(zone.clone()),
     );
     let apps = Arc::new(
         opngw_control::apps::Apps::new(
@@ -290,6 +293,7 @@ async fn harness() -> Harness {
         email,
         relay,
         invoker,
+        zone,
     }
 }
 
@@ -1666,4 +1670,275 @@ async fn reports_at_the_return_path_become_events_and_suppressions() {
     .await;
     assert_eq!(metrics["totals"][0]["bounced"], 1, "{metrics}");
     assert_eq!(metrics["totals"][0]["bounce_rate"], 1.0);
+}
+
+/// A provider for automatic DNS that keeps records in memory.
+#[derive(Default)]
+struct Zone {
+    records: Mutex<Vec<(String, opngw_control::dns::ExternalRecord)>>,
+}
+
+impl Zone {
+    fn add(&self, name: &str, kind: &str, content: &str) {
+        self.records.lock().unwrap().push((
+            name.to_owned(),
+            opngw_control::dns::ExternalRecord {
+                id: Some(format!("foreign-{name}-{kind}")),
+                kind: kind.to_owned(),
+                content: content.to_owned(),
+                comment: None,
+            },
+        ));
+    }
+
+    fn snapshot(&self) -> Vec<(String, String, String)> {
+        self.records
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(n, r)| (n.clone(), r.kind.clone(), r.content.clone()))
+            .collect()
+    }
+}
+
+#[async_trait::async_trait]
+impl opngw_control::email::autodns::RecordApi for Zone {
+    async fn records_at(
+        &self,
+        name: &str,
+    ) -> Result<Vec<opngw_control::dns::ExternalRecord>, String> {
+        Ok(self
+            .records
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(n, _)| n == name)
+            .map(|(_, r)| r.clone())
+            .collect())
+    }
+    async fn create(
+        &self,
+        record: &opngw_control::email::autodns::Desired,
+        operation: Uuid,
+    ) -> Result<(String, String), String> {
+        let mut records = self.records.lock().unwrap();
+        let id = format!("r{}", records.len());
+        records.push((
+            record.name.clone(),
+            opngw_control::dns::ExternalRecord {
+                id: Some(id.clone()),
+                kind: record.kind.clone(),
+                content: record.content.clone(),
+                comment: Some(format!("opngw-managed:{operation}")),
+            },
+        ));
+        Ok(("zone".into(), id))
+    }
+    async fn update(
+        &self,
+        _: &opngw_control::email::autodns::Desired,
+        _: &str,
+        _: Uuid,
+        _: &str,
+        _: &str,
+    ) -> Result<(), opngw_control::dns::ManagedMutationError> {
+        Ok(())
+    }
+    async fn delete(
+        &self,
+        _: &opngw_control::email::autodns::Desired,
+        _: Uuid,
+        _: &str,
+        _: &str,
+    ) -> Result<(), opngw_control::dns::ManagedMutationError> {
+        Err(opngw_control::dns::ManagedMutationError::Conflict)
+    }
+}
+
+/// The step `id` of an onboarding: its status and code.
+fn onboarding_step(view: &Value, id: &str) -> (String, String) {
+    let step = view["steps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["id"] == id)
+        .unwrap();
+    (
+        step["status"].as_str().unwrap().to_owned(),
+        step["code"].as_str().unwrap_or_default().to_owned(),
+    )
+}
+
+/// Makes the onboarding's records visible to lookups, as DNS would once they propagated.
+fn propagate(dns: &StaticDns, view: &Value) {
+    let mut mx = std::collections::BTreeMap::<String, Vec<String>>::new();
+    for record in view["records"].as_array().unwrap() {
+        let name = record["name"].as_str().unwrap();
+        let value = record["value"].as_str().unwrap();
+        match record["type"].as_str().unwrap() {
+            "TXT" if record["purpose"] != "dmarc" => dns.set(name, &[value]),
+            "MX" => mx
+                .entry(name.to_owned())
+                .or_default()
+                .push(format!("{} {value}", record["priority"])),
+            _ => {}
+        }
+    }
+    for (name, hosts) in mx {
+        let hosts: Vec<&str> = hosts.iter().map(String::as_str).collect();
+        dns.set(&format!("mx:{name}"), &hosts);
+    }
+}
+
+/// Domain onboarding as one flow (ADR-0133): a domain next to Microsoft 365 gets its sending
+/// records through the DNS provider, routing on a subdomain instead of the apex, one
+/// verification for both; re-runs change nothing twice; manual DNS shows the records.
+#[tokio::test]
+async fn onboarding_runs_sending_and_routing_in_one_flow() {
+    let h = harness().await;
+    let t = h.tenant;
+    microsoft_365_zone(&h.dns);
+    // The zone at the DNS provider: Microsoft 365's records stay untouched.
+    h.zone.add(
+        "contoso.example",
+        "MX",
+        "contoso-example.mail.protection.outlook.com",
+    );
+    h.zone.add(
+        "contoso.example",
+        "TXT",
+        "v=spf1 include:spf.protection.outlook.com -all",
+    );
+    let foreign = h.zone.snapshot();
+    let provider = Uuid::now_v7();
+    let path = format!("/api/v1/tenants/{t}/email/onboarding");
+    let body = json!({
+        "name": "contoso.example",
+        "purpose": "both",
+        "dns": "auto",
+        "provider_id": provider,
+    });
+
+    // Added; sending records created; routing at the apex is refused, not proposed.
+    let (status, view) = call(&h, "POST", &path, Some(body.clone())).await;
+    assert_eq!(status, StatusCode::CREATED, "{view}");
+    assert_eq!(view["status"], "action_required", "{view}");
+    assert_eq!(onboarding_step(&view, "dns").0, "done", "{view}");
+    assert_eq!(
+        onboarding_step(&view, "routing"),
+        ("action_required".to_owned(), "foreign_mx".to_owned())
+    );
+    assert_eq!(view["dns"]["mode"], "automatic");
+    assert!(
+        view["records"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|r| r["purpose"] != "routing_mx"),
+        "{view}"
+    );
+    let after_first = h.zone.snapshot();
+    assert_eq!(&after_first[..foreign.len()], &foreign[..]);
+    assert!(
+        after_first
+            .iter()
+            .any(|(n, k, _)| n.contains("._domainkey.contoso.example") && k == "TXT")
+    );
+
+    // Routing on a subdomain: its MX records are planned and created; sending ones not again.
+    let mut body = body;
+    body["routing_subdomain"] = json!("in");
+    let (status, view) = call(&h, "POST", &path, Some(body.clone())).await;
+    assert_eq!(status, StatusCode::OK, "{view}");
+    assert_eq!(view["routing_subdomain"], "in");
+    assert!(
+        view["records"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["purpose"] == "routing_mx" && r["name"] == "in.contoso.example"),
+        "{view}"
+    );
+    assert_eq!(view["status"], "pending", "{view}");
+    assert_eq!(
+        onboarding_step(&view, "verification"),
+        ("pending".to_owned(), "not_checked".to_owned())
+    );
+    let after_second = h.zone.snapshot();
+    assert_eq!(after_second.len(), after_first.len() + 1);
+
+    // The same request again changes nothing.
+    let (status, again) = call(&h, "POST", &path, Some(body)).await;
+    assert_eq!(status, StatusCode::OK, "{again}");
+    assert_eq!(h.zone.snapshot(), after_second);
+    assert!(
+        again["dns"]["changes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|c| c["action"] == "managed"),
+        "{again}"
+    );
+
+    // Manual DNS while opngw tracks records is refused.
+    let (status, refused) = call(
+        &h,
+        "POST",
+        &path,
+        Some(json!({ "name": "contoso.example", "dns": "manual" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+    assert_eq!(refused["error"], "dns_records_tracked");
+
+    // One verification: sending verified, routing turned on at the subdomain and checked.
+    propagate(&h.dns, &again);
+    let (status, view) = call(&h, "POST", &format!("{path}/contoso.example/verify"), None).await;
+    assert_eq!(status, StatusCode::OK, "{view}");
+    assert_eq!(view["status"], "active", "{view}");
+    assert_eq!(view["sending"]["status"], "verified");
+    assert_eq!(view["routing"]["enabled"], true);
+    assert_eq!(view["routing"]["address_domain"], "in.contoso.example");
+    assert_eq!(view["routing"]["status"], "active");
+    assert_eq!(view["next"], Value::Null);
+    let (_, read) = call(&h, "GET", &format!("{path}/contoso.example"), None).await;
+    assert_eq!(read["status"], "active", "{read}");
+    // Microsoft 365 still receives the apex's mail.
+    assert_eq!(&h.zone.snapshot()[..foreign.len()], &foreign[..]);
+
+    // Routing only, manual DNS: the records are shown, sending stays off.
+    let (status, view) = call(
+        &h,
+        "POST",
+        &path,
+        Some(json!({ "name": "fabrikam.example", "purpose": "routing" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{view}");
+    assert_eq!(view["dns"]["mode"], "manual");
+    assert_eq!(
+        onboarding_step(&view, "dns"),
+        (
+            "action_required".to_owned(),
+            "dns_records_missing".to_owned()
+        )
+    );
+    assert_eq!(onboarding_step(&view, "sending").0, "skipped");
+    assert_eq!(view["sending"]["enabled"], false);
+    propagate(&h.dns, &view);
+    let (_, view) = call(&h, "POST", &format!("{path}/fabrikam.example/verify"), None).await;
+    assert_eq!(view["status"], "active", "{view}");
+    assert_eq!(view["routing"]["address_domain"], "fabrikam.example");
+    assert_eq!(view["sending"]["enabled"], false);
+
+    // Automatic DNS without a provider to choose.
+    let (status, refused) = call(
+        &h,
+        "POST",
+        &path,
+        Some(json!({ "name": "new.example", "dns": "auto" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{refused}");
+    assert_eq!(refused["error"], "dns_provider_required");
 }

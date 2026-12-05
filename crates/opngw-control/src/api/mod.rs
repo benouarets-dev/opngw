@@ -36,6 +36,7 @@ pub mod email_bindings;
 mod email_delivery;
 mod email_dns;
 mod email_mta;
+mod email_onboarding;
 mod email_routing;
 mod email_sending;
 mod exports;
@@ -609,6 +610,7 @@ async fn require_api_version(request: Request, next: Next) -> Response {
         email_delivery::create_webhook, email_delivery::delete_webhook,
         email_delivery::test_webhook, email_delivery::unsubscribe_state,
         email_delivery::unsubscribe, email_dns::preview, email_dns::apply, email_dns::rollback,
+        email_onboarding::onboard, email_onboarding::onboarding, email_onboarding::verify,
         email_mta::delivery,
         billing::settings, billing::set_settings, billing::set_provider, billing::remove_provider,
         billing::plans, billing::create_plan, billing::update_plan, billing::delete_plan,
@@ -1300,6 +1302,7 @@ pub fn router(state: AppStateRef) -> Router {
         .merge(email_delivery::routes())
         .merge(email_sending::routes())
         .merge(email_dns::routes())
+        .merge(email_onboarding::routes())
         .merge(billing::routes())
         .merge(email_routing::routes())
         .merge(editor::routes())

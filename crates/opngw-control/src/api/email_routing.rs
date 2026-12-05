@@ -87,7 +87,7 @@ pub(super) fn public_routes() -> Router<AppStateRef> {
     )
 }
 
-fn services(state: &AppStateRef) -> ApiResult<(&Email, &Routing)> {
+pub(super) fn services(state: &AppStateRef) -> ApiResult<(&Email, &Routing)> {
     state
         .email
         .as_deref()
@@ -192,7 +192,7 @@ pub(crate) fn routing_records(
     records
 }
 
-fn takeover_warning(name: &str, foreign: &[String]) -> String {
+pub(super) fn takeover_warning(name: &str, foreign: &[String]) -> String {
     format!(
         "{name} receives mail through {} today. Pointing its MX records at opngw replaces that \
          provider for every address of {name}: mail to addresses without a rule here is rejected. \
@@ -201,7 +201,7 @@ fn takeover_warning(name: &str, foreign: &[String]) -> String {
     )
 }
 
-async fn domain_view(
+pub(super) async fn domain_view(
     email: &Email,
     routing: &Routing,
     d: &EmailDomain,
@@ -308,7 +308,7 @@ pub async fn domain(
 }
 
 /// The labels in front of the sending domain, checked.
-fn routing_subdomain(email: &Email, domain: &str, input: &str) -> ApiResult<String> {
+pub(super) fn routing_subdomain(email: &Email, domain: &str, input: &str) -> ApiResult<String> {
     let sub = input.trim().trim_end_matches('.').to_ascii_lowercase();
     let sub = sub
         .strip_suffix(&format!(".{domain}"))
@@ -340,7 +340,6 @@ fn routing_subdomain(email: &Email, domain: &str, input: &str) -> ApiResult<Stri
     responses((status = 200, body = RoutingDomainView),
         (status = 409, description = "another tenant routes the name, or another provider receives its mail"),
         (status = 422, description = "the domain is not a verified sending domain")))]
-#[allow(clippy::too_many_lines)]
 pub async fn put_domain(
     State(state): State<AppStateRef>,
     authed: Authed,
@@ -351,6 +350,23 @@ pub async fn put_domain(
     authed.require(Permission::ConfigWrite, scope)?;
     let (email, routing) = services(&state)?;
     let d = sending_domain(email, tenant, &domain).await?;
+    Ok(Json(
+        put_routing(email, routing, &authed, (org, tenant), &d, &input).await?,
+    ))
+}
+
+/// Stores the routing of the sending domain `d` (see [`put_domain`]): refuses an unverified
+/// domain, another provider's MX records without `takeover_apex` and a name another domain or
+/// tenant routes.
+#[allow(clippy::too_many_lines)]
+pub(super) async fn put_routing(
+    email: &Email,
+    routing: &Routing,
+    authed: &Authed,
+    (org, tenant): (Uuid, Uuid),
+    d: &EmailDomain,
+    input: &RoutingDomainInput,
+) -> ApiResult<RoutingDomainView> {
     if input.enabled && !d.verified {
         return Err(unprocessable(
             "domain_not_verified",
@@ -419,7 +435,7 @@ pub async fn put_domain(
         updated_at: now,
     };
     let entry = audit(
-        &authed,
+        authed,
         org,
         tenant,
         "email.routing.domain.update",
@@ -448,7 +464,7 @@ pub async fn put_domain(
             ),
             other => other.into(),
         })?;
-    let mut view = domain_view(email, routing, &d, Some(routed)).await?;
+    let mut view = domain_view(email, routing, d, Some(routed)).await?;
     if takeover && view.warning.is_none() && input.enabled {
         let foreign = routing::foreign_mx(&*routing.mx, &routing.config, &view.address_domain)
             .await
@@ -457,7 +473,7 @@ pub async fn put_domain(
             view.warning = Some(takeover_warning(&view.address_domain, &foreign));
         }
     }
-    Ok(Json(view))
+    Ok(view)
 }
 
 /// Looks up the domain's MX records: `active` once every planned mail host is there and no other.
@@ -474,6 +490,20 @@ pub async fn verify_domain(
     authed.require(Permission::ConfigWrite, scope)?;
     let (email, routing) = services(&state)?;
     let d = sending_domain(email, tenant, &domain).await?;
+    Ok(Json(
+        check_routing(email, routing, &authed, (org, tenant), &d).await?,
+    ))
+}
+
+/// Looks up the MX records of the routing of `d` and stores the check; `422
+/// routing_not_enabled` without routing.
+pub(super) async fn check_routing(
+    email: &Email,
+    routing: &Routing,
+    authed: &Authed,
+    (org, tenant): (Uuid, Uuid),
+    d: &EmailDomain,
+) -> ApiResult<RoutingDomainView> {
     let Some(mut found) = routing.store.routing_domain_of(d.id).await? else {
         return Err(unprocessable(
             "routing_not_enabled",
@@ -486,7 +516,7 @@ pub async fn verify_domain(
     let check = serde_json::to_value(&records).map_err(|e| ApiError::internal(&e))?;
     let now = clock::now();
     let entry = audit(
-        &authed,
+        authed,
         org,
         tenant,
         "email.routing.domain.verify",
@@ -501,7 +531,7 @@ pub async fn verify_domain(
     found.mx_ok = ok;
     found.last_check = Some(check);
     found.checked_at = Some(now);
-    Ok(Json(domain_view(email, routing, &d, Some(found)).await?))
+    domain_view(email, routing, d, Some(found)).await
 }
 
 // -------------------------------------------------------------------------------------- rules

@@ -45,6 +45,9 @@ pub struct EmailDomain {
     pub enabled: bool,
     /// Suppressed recipients are dropped and the rest is sent, instead of failing the send.
     pub drop_suppressed_recipients: bool,
+    /// What the tenant asked for when it onboarded the domain in one flow (ADR-0133, JSON);
+    /// `None` for domains added without it.
+    pub onboarding: Option<serde_json::Value>,
 }
 
 impl std::fmt::Debug for EmailDomain {
@@ -234,6 +237,13 @@ pub trait EmailStore:
         drop_suppressed_recipients: Option<bool>,
         audit: AuditEntry,
     ) -> StoreResult<()>;
+    /// Stores what the tenant asked for in the onboarding flow (ADR-0133); `NotFound`.
+    async fn set_email_onboarding(
+        &self,
+        id: Uuid,
+        onboarding: &serde_json::Value,
+        audit: AuditEntry,
+    ) -> StoreResult<()>;
 
     async fn email_keys(
         &self,
@@ -313,6 +323,7 @@ struct DomainRow {
     dns_records: Option<String>,
     enabled: bool,
     drop_suppressed_recipients: bool,
+    onboarding: Option<String>,
 }
 
 impl DomainRow {
@@ -352,6 +363,11 @@ impl DomainRow {
                 .map_err(|e| StoreError::Corrupt(e.to_string()))?,
             enabled: self.enabled,
             drop_suppressed_recipients: self.drop_suppressed_recipients,
+            onboarding: self
+                .onboarding
+                .map(|text| serde_json::from_str(&text))
+                .transpose()
+                .map_err(|e| StoreError::Corrupt(e.to_string()))?,
         })
     }
 }
@@ -360,7 +376,7 @@ macro_rules! domain_columns {
     () => {
         "id, tenant_id, domain, zone, selector, public_key, sealed_key, status, \
     last_check, survey, checked_at, verified_at, created_at, dns_mode, dns_provider_id, \
-    dns_records, enabled, drop_suppressed_recipients"
+    dns_records, enabled, drop_suppressed_recipients, onboarding"
     };
 }
 
@@ -517,7 +533,8 @@ impl EmailStore for SqliteStore {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         sqlx::query(
             "INSERT INTO email_domains (id, tenant_id, domain, zone, selector, public_key, \
-             sealed_key, status, survey, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)",
+             sealed_key, status, survey, created_at, enabled, onboarding) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?)",
         )
         .bind(domain.id.to_string())
         .bind(domain.tenant_id.to_string())
@@ -528,6 +545,8 @@ impl EmailStore for SqliteStore {
         .bind(&domain.sealed_key)
         .bind(domain.survey.as_ref().map(json).transpose()?)
         .bind(clock::format(domain.created_at))
+        .bind(domain.enabled)
+        .bind(domain.onboarding.as_ref().map(json).transpose()?)
         .execute(&mut *tx)
         .await
         .map_err(map_conflict)?;
@@ -585,6 +604,26 @@ impl EmailStore for SqliteStore {
         .bind(id.to_string())
         .execute(&mut *tx)
         .await?;
+        if result.rows_affected() == 0 {
+            return Err(StoreError::NotFound);
+        }
+        append_audit(&mut tx, audit).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn set_email_onboarding(
+        &self,
+        id: Uuid,
+        onboarding: &serde_json::Value,
+        audit: AuditEntry,
+    ) -> StoreResult<()> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let result = sqlx::query("UPDATE email_domains SET onboarding = ? WHERE id = ?")
+            .bind(json(onboarding)?)
+            .bind(id.to_string())
+            .execute(&mut *tx)
+            .await?;
         if result.rows_affected() == 0 {
             return Err(StoreError::NotFound);
         }

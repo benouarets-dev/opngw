@@ -69,7 +69,7 @@ pub(super) fn routes() -> Router<AppStateRef> {
         .route("/tenants/{tenant}/email/messages/{id}", get(message))
 }
 
-fn service(state: &AppStateRef) -> ApiResult<&Email> {
+pub(super) fn service(state: &AppStateRef) -> ApiResult<&Email> {
     state
         .email
         .as_deref()
@@ -143,7 +143,10 @@ pub struct EmailDomainInput {
 }
 
 /// The domain and zone of an input.
-fn domain_and_zone(email: &Email, input: &EmailDomainInput) -> ApiResult<(String, String)> {
+pub(super) fn domain_and_zone(
+    email: &Email,
+    input: &EmailDomainInput,
+) -> ApiResult<(String, String)> {
     let (zone, subdomain) = match (&input.zone, &input.domain) {
         (Some(zone), None) => (domain_name(zone)?, input.subdomain.as_deref().unwrap_or("")),
         (None, Some(domain)) if input.subdomain.is_none() => {
@@ -176,7 +179,7 @@ fn domain_and_zone(email: &Email, input: &EmailDomainInput) -> ApiResult<(String
     Ok((domain, zone))
 }
 
-fn survey_of(d: &EmailDomain) -> Option<Survey> {
+pub(super) fn survey_of(d: &EmailDomain) -> Option<Survey> {
     d.survey
         .clone()
         .and_then(|value| serde_json::from_value(value).ok())
@@ -265,7 +268,7 @@ pub(super) async fn with_routing(
     Ok(view)
 }
 
-fn domain_name(input: &str) -> ApiResult<String> {
+pub(super) fn domain_name(input: &str) -> ApiResult<String> {
     crate::domains::normalize(input).ok_or_else(|| ApiError::bad_request("not a valid domain name"))
 }
 
@@ -316,7 +319,35 @@ pub async fn add_domain(
     authed.require(Permission::ConfigWrite, scope)?;
     let email = service(&state)?;
     let (name, zone) = domain_and_zone(email, &input)?;
-    super::reserved::check_tenant(&state, tenant, [name.as_str()]).await?;
+    if email.store.email_domain(tenant, &name).await?.is_some() {
+        return Err(StoreError::Conflict.into());
+    }
+    let domain = create_domain(
+        &state,
+        email,
+        &authed,
+        (org, tenant),
+        (name, zone),
+        true,
+        None,
+    )
+    .await?;
+    Ok((StatusCode::CREATED, Json(domain_view(email, domain))))
+}
+
+/// Creates a sending domain: checks the reserved names and the tenant's limit, generates the
+/// DKIM key (sealed in the vault), surveys the zone and stores the domain, `pending`.
+/// `Conflict` when the tenant has it already.
+pub(super) async fn create_domain(
+    state: &AppStateRef,
+    email: &Email,
+    authed: &Authed,
+    (org, tenant): (Uuid, Uuid),
+    (name, zone): (String, String),
+    enabled: bool,
+    onboarding: Option<serde_json::Value>,
+) -> ApiResult<EmailDomain> {
+    super::reserved::check_tenant(state, tenant, [name.as_str()]).await?;
     let (_, count) = email.store.email_domains(tenant, 0, 1).await?;
     if count >= MAX_DOMAINS {
         return Err(ApiError::new(
@@ -324,9 +355,6 @@ pub async fn add_domain(
             "rejected",
             format!("a tenant has at most {MAX_DOMAINS} sending domains"),
         ));
-    }
-    if email.store.email_domain(tenant, &name).await?.is_some() {
-        return Err(StoreError::Conflict.into());
     }
     let key = tokio::task::spawn_blocking(email::dkim::generate)
         .await
@@ -355,11 +383,12 @@ pub async fn add_domain(
         dns_mode: "manual".into(),
         dns_provider_id: None,
         dns_records: None,
-        enabled: true,
+        enabled,
         drop_suppressed_recipients: false,
+        onboarding,
     };
     let entry = audit(
-        &authed,
+        authed,
         org,
         tenant,
         "email.domain.create",
@@ -367,10 +396,14 @@ pub async fn add_domain(
     )
     .after(serde_json::json!({ "selector": domain.selector, "zone": domain.zone }));
     email.store.create_email_domain(&domain, entry).await?;
-    Ok((StatusCode::CREATED, Json(domain_view(email, domain))))
+    Ok(domain)
 }
 
-async fn find_domain(email: &Email, tenant: Uuid, domain: &str) -> ApiResult<EmailDomain> {
+pub(super) async fn find_domain(
+    email: &Email,
+    tenant: Uuid,
+    domain: &str,
+) -> ApiResult<EmailDomain> {
     let name = domain_name(domain)?;
     email
         .store
@@ -462,7 +495,21 @@ pub async fn verify_domain(
     let (org, scope) = tenant_scope(&state, &authed, tenant).await?;
     authed.require(Permission::ConfigWrite, scope)?;
     let email = service(&state)?;
-    let mut found = find_domain(email, tenant, &domain).await?;
+    let found = find_domain(email, tenant, &domain).await?;
+    let found = check_domain(email, &authed, (org, tenant), found).await?;
+    Ok(Json(
+        with_routing(email, &found, domain_view(email, found.clone())).await?,
+    ))
+}
+
+/// Surveys the zone and looks up every record of the sending plan; stores the check (sending
+/// waits for every required record) and returns the domain as checked.
+pub(super) async fn check_domain(
+    email: &Email,
+    authed: &Authed,
+    (org, tenant): (Uuid, Uuid),
+    mut found: EmailDomain,
+) -> ApiResult<EmailDomain> {
     let survey = email.survey(&found.zone, &found.domain).await;
     let mut records = plan::plan(
         &email.settings(),
@@ -477,7 +524,7 @@ pub async fn verify_domain(
     let survey = serde_json::to_value(&survey).map_err(|e| ApiError::internal(&e))?;
     let now = clock::now();
     let entry = audit(
-        &authed,
+        authed,
         org,
         tenant,
         "email.domain.verify",
@@ -498,9 +545,7 @@ pub async fn verify_domain(
     found.last_check = Some(check);
     found.survey = Some(survey);
     found.checked_at = Some(now);
-    Ok(Json(
-        with_routing(email, &found, domain_view(email, found.clone())).await?,
-    ))
+    Ok(found)
 }
 
 /// Removes a sending domain and its DKIM key; waiting messages from it fail. Its DNS records

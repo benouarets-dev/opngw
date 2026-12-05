@@ -30,7 +30,7 @@
 | [M19 – Data services](#m19--data-services) | 🟡 in progress (10/12) |
 | [M20 – Enterprise SSO for applications](#m20--enterprise-sso-for-applications) | 🟡 in progress (6/7) |
 | [M21 – Usage & billing](#m21--usage--billing) | 🟡 in progress (5/7) |
-| [M22 – Managed DNS & Email Sending](#m22--managed-dns--email-sending) | 🟡 in progress (10/14) |
+| [M22 – Managed DNS & Email Sending](#m22--managed-dns--email-sending) | 🟡 in progress (11/14) |
 | [M23 – Bindings & runtime](#m23--bindings--runtime) | 🟡 in progress (10/19) |
 | [M24 – KV & Queues](#m24--kv--queues) | 🟢 done (4/4) |
 | [M25 – Durable Objects & Workflows](#m25--durable-objects--workflows) | 🟢 done (6/6) |
@@ -887,9 +887,14 @@ This milestone adds a mail submission service; the existing SMTP client alone is
   50 recipients; suppressions with ids, `account`/`sending_domain` scopes, notes, `read_only`,
   `PATCH` and bulk import; per-domain `enabled` and `drop_suppressed_recipients`; bounce notices
   to the sender; ADR-0108's shapes as deprecated aliases until 0.3.0)
-- [ ] Domain onboarding as one flow, like Cloudflare's: add the domain, the DNS plan (DKIM, SPF,
+- [x] Domain onboarding as one flow, like Cloudflare's: add the domain, the DNS plan (DKIM, SPF,
   DMARC, return path) is applied automatically through a configured provider or shown for manual
   entry, then verified; a domain used for sending and routing shares one verification.
+  (ADR-0133: `POST …/email/onboarding {name, purpose: sending|routing|both, dns: auto|manual,
+  provider_id?, routing_subdomain?, takeover_apex?, verify?}`, `GET …/onboarding/{domain}`,
+  `POST …/onboarding/{domain}/verify`; steps with codes, the whole plan and the tenant's DNS
+  providers for a console wizard; idempotent re-runs; routing on a subdomain next to Microsoft 365;
+  CLI `opngw email domains enable|verify|status`; the console wizard is a separate step)
 - [ ] **Outcome:** an application can send authenticated mail through opngw using the binding, the
   SDK/API or private SMTP submission, with bounces and complaints handled, while an existing
   Exchange or other mail setup continues unchanged (the check with a real domain and a real
