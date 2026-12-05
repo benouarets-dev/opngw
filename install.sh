@@ -1243,6 +1243,9 @@ if docker compose exec -T control cat /shared/sync-ca.pem >"${CONFIG_DIR}/sync-c
   chmod 644 "${CONFIG_DIR}/sync-ca.pem"
 fi
 
+# opngw-control logs the setup token once, when it creates it (first start without users); it
+# stays valid across restarts and updates until the first admin exists, but only its hash is
+# stored, so a recreated container cannot log it again (`setup-token --rotate` prints a new one).
 SETUP_TOKEN="$(docker compose logs control 2>/dev/null | grep -oE 'setup_token=[^[:space:]"]+|"setup_token":"[^"]+"' | tail -n 1 || true)"
 
 echo ""
@@ -1288,8 +1291,10 @@ if [[ -n "$SETUP_TOKEN" ]]; then
   echo " First-time setup token (open ${PLATFORM_ORIGIN}/setup):"
   echo "   ${SETUP_TOKEN}"
 else
-  echo " First-time setup token (if not already initialized):"
+  echo " First-time setup token (if not already initialized; open ${PLATFORM_ORIGIN}/setup):"
   echo "   docker compose logs control | grep setup_token"
+  echo "   or print a fresh one (the previous one stops working):"
+  echo "   docker compose exec control opngw-control setup-token --rotate"
 fi
 echo ""
 echo " Expanding with external gateway or edge nodes:"

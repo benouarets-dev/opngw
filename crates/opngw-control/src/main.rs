@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use clap::Parser;
+use clap::{Parser, Subcommand};
 use opngw_control::config::ControlConfig;
 use opngw_control::server;
 use tracing_subscriber::EnvFilter;
@@ -16,6 +16,7 @@ struct Args {
     #[arg(
         short,
         long,
+        global = true,
         env = "OPNGW_CONTROL_CONFIG",
         default_value = "/etc/opngw/control.toml"
     )]
@@ -27,14 +28,39 @@ struct Args {
     #[arg(long, value_name = "FILE", conflicts_with = "check")]
     backup: Option<PathBuf>,
     /// Human-readable logs instead of JSON.
-    #[arg(long)]
+    #[arg(long, global = true)]
     pretty: bool,
+    #[command(subcommand)]
+    command: Option<Command>,
+}
+
+/// Maintenance commands on the host; without one, `opngw-control` serves.
+#[derive(Debug, Subcommand)]
+enum Command {
+    /// The one-time setup token of an installation without users: tells whether one is pending
+    /// (only its hash is stored, so it cannot be shown again); `--rotate` prints a fresh one and
+    /// the previous one stops working, also in the running control plane.
+    SetupToken {
+        /// Replace the pending token and print the new one.
+        #[arg(long)]
+        rotate: bool,
+    },
 }
 
 fn main() -> ExitCode {
     let args = Args::parse();
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
-    let logs = tracing_subscriber::fmt().with_env_filter(filter);
+    // A command's logs go to stderr: stdout carries only its result (the setup token).
+    let to_stderr = args.command.is_some();
+    let logs = tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_writer(move || -> Box<dyn std::io::Write> {
+            if to_stderr {
+                Box::new(std::io::stderr())
+            } else {
+                Box::new(std::io::stdout())
+            }
+        });
     if args.pretty {
         logs.init();
     } else {
@@ -61,6 +87,9 @@ fn main() -> ExitCode {
         return ExitCode::FAILURE;
     };
     runtime.block_on(async {
+        if let Some(Command::SetupToken { rotate }) = args.command {
+            return setup_token(&config, rotate).await;
+        }
         if let Some(dest) = args.backup {
             let result: Result<(), String> = async {
                 let store = opngw_control::store::SqliteStore::open(&config.database.url)
@@ -106,6 +135,67 @@ fn main() -> ExitCode {
             }
         }
     })
+}
+
+/// `opngw-control setup-token [--rotate]`: the plaintext goes to stdout only, never to the log.
+async fn setup_token(config: &ControlConfig, rotate: bool) -> ExitCode {
+    use opngw_control::store::Store;
+    let store = match opngw_control::store::SqliteStore::open(&config.database.url).await {
+        Ok(store) => store,
+        Err(err) => {
+            tracing::error!(error = %err, "cannot open the database");
+            return ExitCode::FAILURE;
+        }
+    };
+    let users = match store.user_count().await {
+        Ok(users) => users,
+        Err(err) => {
+            tracing::error!(error = %err, "cannot read the database");
+            return ExitCode::FAILURE;
+        }
+    };
+    if users != 0 {
+        eprintln!("the installation is set up: there is no setup token any more");
+        return if rotate {
+            ExitCode::FAILURE
+        } else {
+            ExitCode::SUCCESS
+        };
+    }
+    if !rotate {
+        return match store.setup_token().await {
+            Ok(Some((_, created_at))) => {
+                eprintln!(
+                    "a setup token is pending (created {}); `opngw-control setup-token --rotate` \
+                     prints a fresh one",
+                    opngw_control::clock::format(created_at)
+                );
+                ExitCode::SUCCESS
+            }
+            Ok(None) => {
+                eprintln!(
+                    "no setup token yet: opngw-control creates one on its first start, or run \
+                     `opngw-control setup-token --rotate`"
+                );
+                ExitCode::SUCCESS
+            }
+            Err(err) => {
+                tracing::error!(error = %err, "cannot read the database");
+                ExitCode::FAILURE
+            }
+        };
+    }
+    match server::rotate_setup_token(&store).await {
+        Ok(secret) => {
+            tracing::warn!("setup token rotated; the previous one no longer works");
+            println!("{secret}");
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            tracing::error!(error = %err, "cannot rotate the setup token");
+            ExitCode::FAILURE
+        }
+    }
 }
 
 /// Completes on Ctrl-C or SIGTERM.

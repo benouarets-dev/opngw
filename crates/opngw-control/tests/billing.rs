@@ -282,7 +282,6 @@ async fn harness() -> Harness {
                 .build()
                 .unwrap(),
             ceremonies: Ceremonies::default(),
-            setup_token: Mutex::new(None),
             origin: ORIGIN.into(),
             tenant_origin: ORIGIN.into(),
             surface,

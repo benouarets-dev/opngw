@@ -2,7 +2,7 @@
 
 use std::convert::Infallible;
 use std::future::Future;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use axum::Router;
 use hyper::body::Incoming;
@@ -129,17 +129,22 @@ pub async fn state(config: &ControlConfig) -> Result<States, StartError> {
         Arc::new(SyncHub::new(store.latest_snapshot().await?).with_rollout(config.rollout.clone()));
     let rp_id = rp_id(config)?;
 
-    let setup_token = if store.user_count().await? == 0 {
-        let token = Token::generate();
-        // Printed once: whoever can read the server log may set up the installation.
-        tracing::warn!(
-            setup_token = %token.secret,
-            "no users yet – open the platform console and complete the setup with this one-time token"
-        );
-        Some(token.secret)
-    } else {
-        None
-    };
+    match ensure_setup_token(store.as_ref()).await? {
+        SetupToken::Created(secret) => {
+            // Logged once, when it is created: whoever can read the server log may set up the
+            // installation. Only its hash is stored, so later starts cannot print it again.
+            tracing::warn!(
+                setup_token = %secret,
+                "no users yet – open the platform console and complete the setup with this one-time token"
+            );
+        }
+        SetupToken::Pending(created_at) => tracing::warn!(
+            created_at = %crate::clock::format(created_at),
+            "no users yet – complete the setup with the setup token logged when it was created, \
+             or print a fresh one with `opngw-control setup-token --rotate`"
+        ),
+        SetupToken::NotNeeded => {}
+    }
     let vault = vault(config)?;
     let acme_wake = Arc::new(tokio::sync::Notify::new());
     let mail = mailer(config)?;
@@ -168,7 +173,7 @@ pub async fn state(config: &ControlConfig) -> Result<States, StartError> {
         config.updates.clone(),
         store.clone(),
     ));
-    let make = |surface: Surface, origin: String, webauthn, setup_token| {
+    let make = |surface: Surface, origin: String, webauthn| {
         Arc::new(AppState {
             config: store.clone(),
             pki: store.clone(),
@@ -221,7 +226,6 @@ pub async fn state(config: &ControlConfig) -> Result<States, StartError> {
             store: store.clone(),
             webauthn,
             ceremonies: Ceremonies::default(),
-            setup_token: Mutex::new(setup_token),
             origin,
             tenant_origin: config.origin(),
             surface,
@@ -237,16 +241,57 @@ pub async fn state(config: &ControlConfig) -> Result<States, StartError> {
             Surface::Tenant,
             config.origin(),
             webauthn(&rp_id, &config.public_origin)?,
-            None,
         ),
         // The installation is set up in the platform console only.
         platform: make(
             Surface::Platform,
             config.platform_origin(),
             webauthn(&rp_id, &config.platform.public_origin)?,
-            setup_token,
         ),
     })
+}
+
+/// The setup token after a start of `opngw-control`.
+#[derive(Debug)]
+pub enum SetupToken {
+    /// The installation has users; no setup is possible.
+    NotNeeded,
+    /// A new token (the plaintext, shown exactly once).
+    Created(String),
+    /// The token created at this time is still valid (only its hash is stored).
+    Pending(time::OffsetDateTime),
+}
+
+/// Creates the one-time setup token of an installation without users, unless one is pending:
+/// the token survives restarts (automatic updates restart the control plane) until the first
+/// user exists, and only its SHA-256 is stored.
+///
+/// # Errors
+///
+/// Returns an error if the database cannot be read or written.
+pub async fn ensure_setup_token(store: &dyn Store) -> Result<SetupToken, crate::store::StoreError> {
+    if store.user_count().await? != 0 {
+        return Ok(SetupToken::NotNeeded);
+    }
+    if let Some((_, created_at)) = store.setup_token().await? {
+        return Ok(SetupToken::Pending(created_at));
+    }
+    let token = Token::generate();
+    store.replace_setup_token(&token.hash).await?;
+    Ok(SetupToken::Created(token.secret))
+}
+
+/// Replaces the pending setup token by a new one and returns its plaintext
+/// (`opngw-control setup-token --rotate`); the old token stops working at once, also in a
+/// running control plane.
+///
+/// # Errors
+///
+/// Returns an error if the installation already has users or the database cannot be written.
+pub async fn rotate_setup_token(store: &dyn Store) -> Result<String, crate::store::StoreError> {
+    let token = Token::generate();
+    store.replace_setup_token(&token.hash).await?;
+    Ok(token.secret)
 }
 
 fn login_settings(config: &ControlConfig) -> api::login::LoginSettings {

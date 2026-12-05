@@ -310,8 +310,14 @@ pub enum AuditScope {
 pub trait Store: ReservedDomainStore + GithubTrustStore + Send + Sync + std::fmt::Debug {
     /// Number of users; zero means the installation still needs setup.
     async fn user_count(&self) -> StoreResult<i64>;
-    /// Creates first user, organization, tenant and passkey atomically.
+    /// Creates first user, organization, tenant and passkey atomically, and deletes the setup
+    /// token.
     async fn bootstrap(&self, data: &Bootstrap) -> StoreResult<()>;
+    /// SHA-256 of the pending setup token and when it was created; `None` before the first start
+    /// and once the setup is done.
+    async fn setup_token(&self) -> StoreResult<Option<(Vec<u8>, OffsetDateTime)>>;
+    /// Replaces the pending setup token by the hash of a new one; refused once a user exists.
+    async fn replace_setup_token(&self, hash: &[u8]) -> StoreResult<()>;
 
     /// Finds a user by (normalized) e-mail.
     async fn user_by_email(&self, email: &str) -> StoreResult<Option<User>>;

@@ -3,6 +3,7 @@
 #   export OPNGW_SETUP_KEY=$(openssl rand -hex 32)
 #   docker compose up -d
 #   docker compose logs control | grep setup_token     # one-time token for the first admin
+#   docker compose exec control opngw-control setup-token --rotate   # a fresh one, if the log is gone
 #
 # Platform console: http://localhost:3001 (setup, nodes, organizations)
 # Tenant console:   http://localhost:3000

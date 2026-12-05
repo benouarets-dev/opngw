@@ -570,6 +570,39 @@ impl Store for SqliteStore {
                 "tenant": data.tenant.slug,
             }));
         append_audit(&mut tx, entry).await?;
+        // The token has served its purpose: no setup is possible any more.
+        sqlx::query("DELETE FROM setup_token")
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn setup_token(&self) -> StoreResult<Option<(Vec<u8>, OffsetDateTime)>> {
+        let row: Option<(Vec<u8>, String)> =
+            sqlx::query_as("SELECT token_hash, created_at FROM setup_token WHERE id = 1")
+                .fetch_optional(&self.pool)
+                .await?;
+        row.map(|(hash, at)| Ok((hash, ts(&at)?))).transpose()
+    }
+
+    async fn replace_setup_token(&self, hash: &[u8]) -> StoreResult<()> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let users: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM users")
+            .fetch_one(&mut *tx)
+            .await?;
+        if users != 0 {
+            return Err(StoreError::Rejected("setup has already been completed"));
+        }
+        sqlx::query(
+            "INSERT INTO setup_token (id, token_hash, created_at) VALUES (1, ?, ?) \
+             ON CONFLICT (id) DO UPDATE SET token_hash = excluded.token_hash, \
+             created_at = excluded.created_at",
+        )
+        .bind(hash)
+        .bind(clock::format(clock::now()))
+        .execute(&mut *tx)
+        .await?;
         tx.commit().await?;
         Ok(())
     }
@@ -1701,6 +1734,57 @@ mod tests {
             s.bootstrap(&again).await,
             Err(StoreError::Rejected(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn setup_token_survives_restarts_until_the_setup() {
+        use crate::server::{SetupToken, ensure_setup_token, rotate_setup_token};
+        let dir = std::env::temp_dir().join(format!("opngw-setup-token-{}", Uuid::now_v7()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let url = format!("sqlite://{}", dir.join("control.db").display());
+
+        // First start: a new token, only its hash at rest.
+        let first = SqliteStore::open(&url).await.unwrap();
+        let SetupToken::Created(secret) = ensure_setup_token(&first).await.unwrap() else {
+            panic!("the first start creates a token");
+        };
+        let (hash, _) = first.setup_token().await.unwrap().unwrap();
+        assert_eq!(hash, crate::auth::hash_token(&secret));
+        let stored: Vec<Vec<u8>> = sqlx::query_scalar("SELECT token_hash FROM setup_token")
+            .fetch_all(&first.pool)
+            .await
+            .unwrap();
+        assert!(stored.iter().all(|h| h.as_slice() != secret.as_bytes()));
+        drop(first);
+
+        // Restart: the same token stays valid and is not created again.
+        let again = SqliteStore::open(&url).await.unwrap();
+        assert!(matches!(
+            ensure_setup_token(&again).await.unwrap(),
+            SetupToken::Pending(_)
+        ));
+        assert_eq!(again.setup_token().await.unwrap().unwrap().0, hash);
+
+        // Rotation replaces it: the old token no longer matches.
+        let rotated = rotate_setup_token(&again).await.unwrap();
+        assert_ne!(rotated, secret);
+        let (new_hash, _) = again.setup_token().await.unwrap().unwrap();
+        assert_eq!(new_hash, crate::auth::hash_token(&rotated));
+        assert_ne!(new_hash, hash);
+
+        // The setup deletes it; no token can be created or rotated afterwards.
+        bootstrap(&again).await;
+        assert!(again.setup_token().await.unwrap().is_none());
+        assert!(matches!(
+            ensure_setup_token(&again).await.unwrap(),
+            SetupToken::NotNeeded
+        ));
+        assert!(matches!(
+            rotate_setup_token(&again).await,
+            Err(StoreError::Rejected(_))
+        ));
+        drop(again);
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     fn bootstrap_data_like(d: &Bootstrap) -> Bootstrap {

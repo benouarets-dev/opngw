@@ -207,6 +207,13 @@ async fn harness_inner(
     };
     let (org_id, tenant_id) = (org.id, tenant.id);
     let mut admin_session = String::new();
+    if !setup_done {
+        // Only its hash is stored.
+        store
+            .replace_setup_token(&opngw_control::auth::hash_token("setup-secret"))
+            .await
+            .unwrap();
+    }
     if setup_done {
         store
             .bootstrap(&Bootstrap {
@@ -336,9 +343,6 @@ async fn harness_inner(
                 .build()
                 .unwrap(),
             ceremonies: Ceremonies::default(),
-            setup_token: Mutex::new(
-                (!setup_done && surface == Surface::Platform).then(|| "setup-secret".to_owned()),
-            ),
             origin: ORIGIN.into(),
             tenant_origin: ORIGIN.into(),
             surface,
@@ -455,13 +459,38 @@ async fn setup_requires_the_token() {
 
     let mut ok = start;
     ok["token"] = json!("setup-secret");
-    let (status, body) = call(&h.app, "POST", "/api/v1/setup/start", None, Some(ok)).await;
+    let (status, body) = call(
+        &h.app,
+        "POST",
+        "/api/v1/setup/start",
+        None,
+        Some(ok.clone()),
+    )
+    .await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert!(
         body["options"]["publicKey"]["challenge"].is_string(),
         "{body}"
     );
     assert_eq!(body["options"]["publicKey"]["rp"]["id"], "localhost");
+
+    // `opngw-control setup-token --rotate` on the host: the running control plane accepts the
+    // new token at once and the old one no longer.
+    let rotated = opngw_control::server::rotate_setup_token(h.store.as_ref())
+        .await
+        .unwrap();
+    let (status, _) = call(
+        &h.app,
+        "POST",
+        "/api/v1/setup/start",
+        None,
+        Some(ok.clone()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    ok["token"] = json!(rotated);
+    let (status, body) = call(&h.app, "POST", "/api/v1/setup/start", None, Some(ok)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
 }
 
 #[tokio::test]

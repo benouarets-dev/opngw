@@ -160,7 +160,9 @@ installer). `--channel beta` offers prereleases as well, `--version v0.1.11` ins
 release.
 
 The consoles are then at `app.<domain>` (tenants) and `admin.<domain>` (operators); the installer
-prints the one-time setup token for the first administrator. The installer fetches the latest
+prints the one-time setup token for the first administrator (it stays valid across restarts and
+updates until that administrator exists; `docker compose exec control opngw-control setup-token
+--rotate` prints a fresh one). The installer fetches the latest
 release and pulls its images (`ghcr.io/benouarets-dev/opngw/…`, amd64 and arm64); `--build`
 builds them from source instead, which needs several GB of memory. `./install.sh --help` lists
 every option,

@@ -86,7 +86,7 @@ pub(crate) use pki::{
     ROOT_CA, TENANT_CA, authority, create_authorities, revocation, revocation_urls,
 };
 
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use axum::Router;
 use axum::extract::{DefaultBodyLimit, FromRequestParts, Request, State};
@@ -203,8 +203,6 @@ pub struct AppState {
     pub webauthn: Webauthn,
     /// Pending WebAuthn ceremonies.
     pub ceremonies: Ceremonies,
-    /// One-time setup token while the installation has no users.
-    pub setup_token: Mutex<Option<String>>,
     /// Origin of the console this surface serves (CSRF check, SSO callback).
     pub origin: String,
     /// Origin of the tenant console (invitation links point there).

@@ -36,7 +36,8 @@ pub struct SetupStatus {
 /// Start of the initial setup.
 #[derive(Deserialize, ToSchema)]
 pub struct SetupStart {
-    /// One-time setup token printed by `opngw-control` on first start.
+    /// One-time setup token logged by `opngw-control` when it was created (first start) or
+    /// printed by `opngw-control setup-token --rotate`.
     pub token: String,
     /// E-mail of the first user (super admin).
     pub email: String,
@@ -347,12 +348,14 @@ pub async fn setup_start(
     State(state): State<AppStateRef>,
     Json(body): Json<SetupStart>,
 ) -> ApiResult<Json<CeremonyStarted>> {
+    // Only the token's hash is stored (it survives restarts); a timing difference of the
+    // comparison can only reveal a prefix of the hash.
+    let presented = auth::hash_token(body.token.trim());
     let valid = state
-        .setup_token
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .as_deref()
-        .is_some_and(|t| auth::secrets_equal(t, body.token.trim()));
+        .store
+        .setup_token()
+        .await?
+        .is_some_and(|(hash, _)| hash == presented);
     if !valid || state.store.user_count().await? != 0 {
         return Err(ApiError::new(
             StatusCode::FORBIDDEN,
@@ -433,12 +436,8 @@ pub async fn setup_finish(
             created_at: now,
         },
     };
+    // Also deletes the setup token.
     state.store.bootstrap(&data).await?;
-    state
-        .setup_token
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .take();
     tracing::info!(user = %data.user.id, "initial setup completed");
     let headers = start_session(&state, user_id, true).await?;
     Ok((headers, Json(me_view(&state, user_id).await?)).into_response())
