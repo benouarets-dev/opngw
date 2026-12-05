@@ -14642,3 +14642,201 @@ async fn public_buckets_serve_objects_through_the_gateway() {
         "private buckets hand out no read key"
     );
 }
+
+/// ADR-0134 §2: a Durable Object class moved from another application keeps that application's
+/// unique key; the first deployment waits until the source no longer runs the class and has a
+/// backup taken after that, then carries the import until the runner reports it.
+#[tokio::test]
+#[allow(clippy::too_many_lines)] // one scenario
+async fn durable_object_classes_move_between_applications() {
+    use opngw_proto::runner::{ObjectBackupReport, ObjectBackupsRequest, ObjectRestoreReport};
+
+    let dir = temp_dir("object-transfers");
+    let control = control(&dir).await;
+    let (app, session) = (&control.app, control.session.as_str());
+    let (_stop, stop_rx) = watch::channel(false);
+    tokio::spawn(opngw_control::hosting::run(
+        Arc::clone(&control.state),
+        stop_rx,
+    ));
+    let mut runner = FakeRunner::join_as(&dir, &control, "0.1.6").await;
+    let base = format!("/api/tenants/{}/applications", control.tenant);
+    let image = format!("ghcr.io/acme/chat@sha256:{}", "c".repeat(64));
+    let manifest = |name: &str, resources: &str| {
+        format!(
+            "version: 1\nname: {name}\ncomponents:\n  chat:\n    kind: isolate\n    image: {image}\n    isolate: {{ main: index.js, compatibility_date: 2026-11-01 }}\n{resources}"
+        )
+    };
+    let create = async |text: String| {
+        let (status, created) = call(
+            app,
+            session,
+            "POST",
+            &format!("{base}?api-version=1"),
+            Some(json!({ "manifest": text })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{created}");
+        created["id"].as_str().unwrap().to_owned()
+    };
+    let deploy = async |id: &str| {
+        call(
+            app,
+            session,
+            "POST",
+            &format!("{base}/{id}/deployments?api-version=1"),
+            Some(json!({ "environment": "production" })),
+        )
+        .await
+    };
+    let old = create(manifest(
+        "old-chat",
+        "resources:\n  rooms: { kind: durable_object, class_name: ChatRoom, component: chat }\n",
+    ))
+    .await;
+    let (status, first) = deploy(&old).await;
+    assert_eq!(status, StatusCode::CREATED, "{first}");
+    let services = runner.next().await;
+    runner.report_at(&services, "healthy", "127.0.0.1:9").await;
+    deployment_status(
+        &control,
+        &format!(
+            "{base}/{old}/deployments/{}?api-version=1",
+            first["id"].as_str().unwrap()
+        ),
+        "succeeded",
+    )
+    .await;
+
+    let chat = create(manifest(
+        "chat",
+        "resources:\n  rooms: { kind: durable_object, class_name: Room, component: chat, application: old-chat, storage_class: ChatRoom }\n",
+    ))
+    .await;
+    // The source still runs the class.
+    let (status, refused) = deploy(&chat).await;
+    assert_ne!(status, StatusCode::CREATED);
+    assert!(
+        refused.to_string().contains("still runs class ChatRoom"),
+        "{refused}"
+    );
+
+    // The source without the class: a backup of it is requested first.
+    let (status, updated) = call(
+        app,
+        session,
+        "PUT",
+        &format!("{base}/{old}?api-version=1"),
+        Some(json!({ "manifest": manifest("old-chat", "") })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{updated}");
+    let (status, second) = deploy(&old).await;
+    assert_eq!(status, StatusCode::CREATED, "{second}");
+    let services = runner.next().await;
+    runner.report_at(&services, "healthy", "127.0.0.1:9").await;
+    deployment_status(
+        &control,
+        &format!(
+            "{base}/{old}/deployments/{}?api-version=1",
+            second["id"].as_str().unwrap()
+        ),
+        "succeeded",
+    )
+    .await;
+    let (status, waiting) = deploy(&chat).await;
+    assert_ne!(status, StatusCode::CREATED);
+    assert!(
+        waiting.to_string().contains("waiting for a backup"),
+        "{waiting}"
+    );
+    let backups = async |runner: &mut FakeRunner,
+                         reports: Vec<ObjectBackupReport>,
+                         restores: Vec<ObjectRestoreReport>| {
+        runner
+            .client
+            .object_backups(bearer(
+                ObjectBackupsRequest { reports, restores },
+                &runner.token,
+            ))
+            .await
+            .unwrap()
+            .into_inner()
+            .due
+    };
+    let due = backups(&mut runner, Vec::new(), Vec::new()).await;
+    let asked = due.iter().find(|d| d.application == old).unwrap();
+    assert_ne!(asked.request, "");
+    let taken = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis()
+        + 60_000;
+    backups(
+        &mut runner,
+        vec![ObjectBackupReport {
+            application: old.clone(),
+            environment: "production".into(),
+            request: asked.request.clone(),
+            backup: taken.to_string(),
+            files: 2,
+            bytes: 8192,
+            uploaded_bytes: 8192,
+            error: String::new(),
+            removed: Vec::new(),
+        }],
+        Vec::new(),
+    )
+    .await;
+
+    // Now the import is carried, under the source's key.
+    let (status, third) = deploy(&chat).await;
+    assert_eq!(status, StatusCode::CREATED, "{third}");
+    let services = runner.next().await;
+    let key = format!("{old}-production-ChatRoom");
+    let host = services
+        .iter()
+        .find(|w| w.application == chat && w.component == "chat")
+        .unwrap();
+    let imports: serde_json::Value =
+        serde_json::from_str(&host.env["OPNGW_OBJECTS_IMPORT"]).unwrap();
+    assert_eq!(imports[0]["key"], key.as_str());
+    assert_eq!(imports[0]["backup"], taken.to_string().as_str());
+    assert_eq!(
+        imports[0]["source"],
+        format!("{}/{old}/production", control.tenant).as_str()
+    );
+    assert!(host.env["OPNGW_BINDINGS"].contains(&format!("\"unique_key\":\"{key}\"")));
+    runner.report_at(&services, "healthy", "127.0.0.1:9").await;
+    deployment_status(
+        &control,
+        &format!(
+            "{base}/{chat}/deployments/{}?api-version=1",
+            third["id"].as_str().unwrap()
+        ),
+        "succeeded",
+    )
+    .await;
+    // Applied: later deployments no longer carry it.
+    backups(
+        &mut runner,
+        Vec::new(),
+        vec![ObjectRestoreReport {
+            application: chat.clone(),
+            environment: "production".into(),
+            id: imports[0]["id"].as_str().unwrap().to_owned(),
+            error: String::new(),
+            files: 2,
+        }],
+    )
+    .await;
+    let (status, fourth) = deploy(&chat).await;
+    assert_eq!(status, StatusCode::CREATED, "{fourth}");
+    let services = runner.next().await;
+    let host = services
+        .iter()
+        .find(|w| w.application == chat && w.component == "chat")
+        .unwrap();
+    assert!(!host.env.contains_key("OPNGW_OBJECTS_IMPORT"));
+    assert!(host.env["OPNGW_BINDINGS"].contains(&format!("\"unique_key\":\"{key}\"")));
+}

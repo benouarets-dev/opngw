@@ -1299,6 +1299,16 @@ pub(super) async fn start_at(
     let tenant = app.tenant_id;
     let subject = format!("application:{}", app.id);
     let entry = |action: &'static str| deployer.audit(tenant, action, subject.clone());
+    // Classes moved from other applications keep those applications' keys (ADR-0134 §2).
+    let mut manifest = manifest;
+    crate::provision::resolve_object_transfers(
+        state,
+        app.tenant_id,
+        &input.environment,
+        &mut manifest,
+    )
+    .await
+    .map_err(|e| invalid(vec![e]))?;
     let variables = crate::hosting::prepare(
         state,
         (app.tenant_id, app.id),
@@ -1391,6 +1401,15 @@ pub(super) async fn start_at(
     crate::provision::object_restores(state, app.id, &input.environment, &mut services)
         .await
         .map_err(|e| ApiError::internal(&e))?;
+    crate::provision::object_transfers(
+        state,
+        (app.tenant_id, app.id),
+        &input.environment,
+        &manifest,
+        &mut services,
+    )
+    .await
+    .map_err(|e| invalid(vec![e]))?;
     let deployment = AppDeployment {
         id,
         tenant_id: app.tenant_id,

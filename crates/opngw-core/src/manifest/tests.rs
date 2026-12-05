@@ -1995,6 +1995,8 @@ fn durable_object_namespaces() {
             class_name: "ChatRoom".into(),
             component: "chat".into(),
             storage_class: None,
+            application: None,
+            storage_key: None,
         })
     );
     // A container component with an HTTP port hosts classes in its class host (ADR-0121).
@@ -2775,4 +2777,22 @@ fn images_resources() {
             "{resources}: {found:?}"
         );
     }
+}
+
+/// ADR-0134 §2: a namespace that took over another application's class names the application;
+/// its unique key is the one the control plane resolves.
+#[test]
+fn moved_classes_name_their_application() {
+    let manifest = parse("version: 1\nname: chat\ncomponents:\n  chat:\n    kind: isolate\n    image: chat\n    isolate: { compatibility_date: 2026-11-01 }\nresources:\n  rooms: { kind: durable_object, class_name: Room, component: chat, application: lobby, storage_class: ChatRoom }\n")
+        .unwrap_or_else(|e| panic!("{e:?}"));
+    let mut rooms = manifest.resources["rooms"].durable_object.clone().unwrap();
+    assert_eq!(rooms.application.as_deref(), Some("lobby"));
+    let key = |class: &str| format!("app-production-{class}");
+    assert_eq!(rooms.unique_key(&key), "app-production-ChatRoom");
+    rooms.storage_key = Some("lobby-production-ChatRoom".into());
+    assert_eq!(rooms.unique_key(&key), "lobby-production-ChatRoom");
+    let bad = parse(
+        "version: 1\nname: chat\ncomponents:\n  chat:\n    kind: isolate\n    image: chat\n    isolate: { compatibility_date: 2026-11-01 }\nresources:\n  rooms: { kind: durable_object, class_name: Room, component: chat, application: Not_A_Label }\n",
+    );
+    assert!(bad.is_err());
 }

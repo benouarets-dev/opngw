@@ -60,7 +60,41 @@ runner.
 
 ### 2. Durable Object classes moved between applications
 
-See below (added with the implementation).
+An object's id is derived from its namespace's unique key (ADR-0121: `idFromName` is a keyed
+hash), and its files live in `<unique key>/` of its environment's directory. A class that moves
+therefore keeps its unique key — as a rename does (`storage_class`, ADR-0122) — and its files are
+copied into the target environment under that key.
+
+- **Manifest.** A `kind: durable_object` resource may name `application`: the application of the
+  same tenant whose storage the namespace takes over, with `storage_class` its class there
+  (default `class_name`). The namespace's unique key is then
+  `<that application's id>-<environment>-<storage class>`, in the same environment name.
+- **Translation.** A `transferred_classes` entry whose `from_script` is another Worker becomes
+  `application: <from_script>` and `storage_class: <from>` on the class `to` (renames before or
+  after follow it as before); `durable_object_migration` is no longer an error.
+- **Deployment.** The control plane resolves the application by name (`resources.<r>:
+  the tenant has no application …` otherwise) and keeps one row per moved namespace in
+  `object_transfers` (migration 0155: application, environment, unique key, source application,
+  backup, state, error). The first deployment that carries a transfer:
+  - refuses while the source's live deployment still defines the class (`… still runs class …;
+    deploy it without the class first`): two hosts must never write one object;
+  - uses the source environment's newest Durable Object backup taken after that live deployment
+    (so after the class stopped running there); without one it requests a backup of the source
+    (ADR-0092 §3, within 15 s) and fails with `waiting for a backup of …; deploy again`;
+  - a source environment that never had Durable Objects has nothing to move: the transfer is
+    recorded as applied without a copy.
+- **Runner.** Deployments put pending transfers on the object host's workloads as
+  `OPNGW_OBJECTS_IMPORT=[{"id", "source": "<tenant>/<application>/<environment>", "backup",
+  "key"}]`. Before the host starts, once per id (`.opngw-imported` in the environment's
+  directory), the runner fetches only the files of `<key>/` from the source's backup manifest
+  (checking each SHA-256), refuses when the namespace already holds objects here, moves the
+  namespace in and hands it to workerd, as a restore does (ADR-0092 §4). The outcome goes back as
+  a restore report with the transfer's id; the control plane records it on `object_transfers`
+  (applied, or failed: the deployment fails, and the next deployment tries again).
+- **Limits.** The copy is the backup, so writes the source made after it are not moved; the
+  source keeps its files (its backups' retention removes them from the bucket, the operator
+  removes the directory); a class moved back and forth keeps its first key; moving between
+  tenants is not supported.
 
 ## Consequences
 
@@ -68,5 +102,8 @@ See below (added with the implementation).
   shapes, including the scheduled, queue and email invocations the runner makes.
 - Tail delivery adds one service call per invocation and consumer; it runs after the response,
   inside the isolate host, and never delays the producer.
-- No control plane, proto or SDK change: the translation, the runner's isolate config, the entry
-  module and the runner's invocation header carry the feature (opngw-agent 0.1.6).
+- Tail Workers need no control plane, proto or SDK change: the translation, the runner's isolate
+  config, the entry module and the runner's invocation header carry the feature (opngw-agent
+  0.1.6).
+- Moving a class needs the runner's import (opngw-agent 0.1.6); an older runner ignores
+  `OPNGW_OBJECTS_IMPORT` and the deployment waits for its report until it times out.

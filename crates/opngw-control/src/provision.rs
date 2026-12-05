@@ -665,15 +665,22 @@ fn object_namespaces(
         bindings.push(crate::store::EnvironmentBinding {
             name: name.clone(),
             kind: OBJECT_BINDING.into(),
-            // A renamed class adds the class its storage keeps (ADR-0122).
-            target: match &object.storage_class {
-                Some(storage) => format!(
+            // A renamed class adds the class its storage keeps (ADR-0122); a class moved from
+            // another application its whole unique key after `=` (ADR-0134 §2).
+            target: match (&object.storage_key, &object.storage_class) {
+                (Some(key), _) => format!(
+                    "{}/{}/{}/={key}",
+                    object.component,
+                    object.class_name,
+                    runtime.as_str()
+                ),
+                (None, Some(storage)) => format!(
                     "{}/{}/{}/{storage}",
                     object.component,
                     object.class_name,
                     runtime.as_str()
                 ),
-                None => format!(
+                (None, None) => format!(
                     "{}/{}/{}",
                     object.component,
                     object.class_name,
@@ -1560,6 +1567,212 @@ pub(crate) async fn object_restores(
         workload
             .env
             .insert(OBJECTS_RESTORE_VARIABLE.to_owned(), value.clone());
+    }
+    Ok(())
+}
+
+/// The variable that carries the Durable Object namespaces an environment takes over from other
+/// applications to the isolates of its object host (ADR-0134 §2): `[{"id", "source", "backup",
+/// "key"}]`, `source` the source environment's directory (`<tenant>/<application>/<environment>`).
+pub const OBJECTS_IMPORT_VARIABLE: &str = "OPNGW_OBJECTS_IMPORT";
+
+/// Resolves the unique keys of Durable Object classes that took over another application's
+/// storage (`resources.<r>.application`, ADR-0134 §2): `<its id>-<environment>-<storage class>`.
+///
+/// # Errors
+///
+/// The tenant has no application of that name, or a store failure.
+pub(crate) async fn resolve_object_transfers(
+    state: &AppState,
+    tenant: Uuid,
+    environment: &str,
+    manifest: &mut Manifest,
+) -> Result<(), String> {
+    for (name, spec) in &mut manifest.resources {
+        let Some(object) = spec.durable_object.as_mut() else {
+            continue;
+        };
+        let Some(source) = object.application.clone() else {
+            continue;
+        };
+        let found = state
+            .applications
+            .applications(tenant, &source, 0, 200)
+            .await
+            .map_err(|e| e.to_string())?
+            .0
+            .into_iter()
+            .find(|a| a.name == source)
+            .ok_or_else(|| {
+                format!("resources.{name}.application: the tenant has no application {source:?}")
+            })?;
+        object.storage_key = Some(crate::hosting::object_unique_key(
+            found.id,
+            environment,
+            object.key_class(),
+        ));
+    }
+    Ok(())
+}
+
+/// Hands the Durable Object namespaces an environment takes over from other applications to the
+/// isolates of its object host (ADR-0134 §2), once each: a pending transfer is carried by every
+/// deployment until the runner reports it; a new one is recorded with the source environment's
+/// newest backup taken after the source's live deployment, which must no longer define the
+/// class. Without such a backup one is requested and the deployment fails until it exists.
+///
+/// # Errors
+///
+/// The source still runs the class, no backup yet, or a store failure.
+#[allow(clippy::too_many_lines)] // one decision per namespace, in order
+pub(crate) async fn object_transfers(
+    state: &AppState,
+    (tenant, application): (Uuid, Uuid),
+    environment: &str,
+    manifest: &Manifest,
+    services: &mut [opngw_core::workload::Workload],
+) -> Result<(), String> {
+    use crate::store::{ObjectRestoreState, ObjectTransfer};
+    if !services.iter().any(in_object_host) {
+        return Ok(());
+    }
+    let existing = state
+        .runners
+        .object_transfers(application, environment)
+        .await
+        .map_err(|e| e.to_string())?;
+    let mut carried: Vec<ObjectTransfer> = Vec::new();
+    for (name, spec) in &manifest.resources {
+        let Some(object) = &spec.durable_object else {
+            continue;
+        };
+        let (Some(source_name), Some(key)) = (&object.application, &object.storage_key) else {
+            continue;
+        };
+        let Some(source) = key.get(..36).and_then(|id| id.parse::<Uuid>().ok()) else {
+            continue;
+        };
+        if source == application {
+            // Its own storage: nothing moves.
+            continue;
+        }
+        match existing.iter().find(|t| &t.unique_key == key) {
+            Some(t) if t.state == ObjectRestoreState::Applied => continue,
+            Some(t) if t.state == ObjectRestoreState::Pending => {
+                carried.push(t.clone());
+                continue;
+            }
+            _ => {}
+        }
+        let live = state
+            .hosting
+            .live_app_deployment(source, environment)
+            .await
+            .map_err(|e| e.to_string())?;
+        if let Some(live) = &live {
+            let runs = opngw_core::manifest::parse(&live.manifest).is_ok_and(|m| {
+                m.resources.values().any(|r| {
+                    r.durable_object.as_ref().is_some_and(|o| {
+                        o.application.is_none()
+                            && crate::hosting::object_unique_key(source, environment, o.key_class())
+                                == *key
+                    })
+                })
+            });
+            if runs {
+                return Err(format!(
+                    "resources.{name}: {source_name} still runs class {} in {environment}; deploy it                      without the class first, then deploy this application again",
+                    object.key_class()
+                ));
+            }
+        }
+        let now = crate::clock::now();
+        let storage = state
+            .runners
+            .object_storage_info(source, environment)
+            .await
+            .map_err(|e| e.to_string())?;
+        if storage.is_none() {
+            // The source never had Durable Objects there: nothing to copy.
+            let transfer = ObjectTransfer {
+                id: Uuid::now_v7(),
+                unique_key: key.clone(),
+                source,
+                backup: 0,
+                state: ObjectRestoreState::Applied,
+                error: None,
+            };
+            state
+                .runners
+                .request_object_transfer((application, environment), &transfer, now)
+                .await
+                .map_err(|e| e.to_string())?;
+            continue;
+        }
+        let after_ms = live.as_ref().map_or(0, |l| {
+            i64::try_from(l.created_at.unix_timestamp_nanos() / 1_000_000).unwrap_or(0)
+        });
+        let backup = state
+            .runners
+            .object_backups((source, environment), None, 1)
+            .await
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .find(|b| b.id > after_ms);
+        let Some(backup) = backup else {
+            let request = Uuid::now_v7();
+            let entry = crate::audit::AuditEntry::new(
+                None,
+                "application.objects.backup",
+                format!("application:{source}"),
+            )
+            .tenant(tenant)
+            .after(serde_json::json!({ "environment": environment, "request": request, "for": format!("application:{application}") }));
+            state
+                .runners
+                .request_object_backup((source, environment), (request, now), entry)
+                .await
+                .map_err(|e| e.to_string())?;
+            return Err(format!(
+                "resources.{name}: waiting for a backup of the Durable Objects of {source_name} in                  {environment} (requested; it is taken within a minute): deploy again then"
+            ));
+        };
+        let transfer = ObjectTransfer {
+            id: Uuid::now_v7(),
+            unique_key: key.clone(),
+            source,
+            backup: backup.id,
+            state: ObjectRestoreState::Pending,
+            error: None,
+        };
+        state
+            .runners
+            .request_object_transfer((application, environment), &transfer, now)
+            .await
+            .map_err(|e| e.to_string())?;
+        carried.push(transfer);
+    }
+    if carried.is_empty() {
+        return Ok(());
+    }
+    let value = serde_json::Value::from(
+        carried
+            .iter()
+            .map(|t| {
+                serde_json::json!({
+                    "id": t.id.to_string(),
+                    "source": format!("{tenant}/{}/{environment}", t.source),
+                    "backup": t.backup.to_string(),
+                    "key": t.unique_key,
+                })
+            })
+            .collect::<Vec<_>>(),
+    )
+    .to_string();
+    for workload in services.iter_mut().filter(|w| in_object_host(w)) {
+        workload
+            .env
+            .insert(OBJECTS_IMPORT_VARIABLE.to_owned(), value.clone());
     }
     Ok(())
 }

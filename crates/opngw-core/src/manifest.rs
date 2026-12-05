@@ -918,6 +918,15 @@ pub struct DurableObjectClass {
     /// and their directory, is made of this name instead of `class_name`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub storage_class: Option<String>,
+    /// The application of the same tenant whose storage of the class the namespace took over
+    /// (ADR-0134 §2, Wrangler's `transferred_classes` from another Worker): the unique key is
+    /// made of that application's id instead of this one's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub application: Option<String>,
+    /// The unique key the control plane resolved for [`Self::application`] at deployment;
+    /// never in a manifest file.
+    #[serde(skip)]
+    pub storage_key: Option<String>,
 }
 
 impl DurableObjectClass {
@@ -925,6 +934,15 @@ impl DurableObjectClass {
     #[must_use]
     pub fn key_class(&self) -> &str {
         self.storage_class.as_deref().unwrap_or(&self.class_name)
+    }
+
+    /// The namespace's unique key: the resolved key of a moved class, else `key` of
+    /// [`Self::key_class`].
+    #[must_use]
+    pub fn unique_key(&self, key: &dyn Fn(&str) -> String) -> String {
+        self.storage_key
+            .clone()
+            .unwrap_or_else(|| key(self.key_class()))
     }
 }
 
@@ -1511,7 +1529,7 @@ impl Manifest {
                         "runtime": self.object_runtime(spec).map(ObjectRuntime::as_str),
                         "unique_key": unique_key
                             .zip(spec.durable_object.as_ref())
-                            .map(|(key, o)| key(o.key_class())),
+                            .map(|(key, o)| o.unique_key(key)),
                     }),
                     ResourceKind::Bucket => serde_json::json!({ "kind": "bucket" }),
                     ResourceKind::Sqlite => serde_json::json!({ "kind": "sqlite" }),
@@ -2855,6 +2873,12 @@ impl Check {
                     ResourceKind::DurableObject => (None, resource.value.component, None),
                     _ => (None, None, resource.value.component),
                 };
+                // A Durable Object namespace names `application` when it took over another
+                // application's storage (ADR-0134 §2).
+                let (service_application, object_application) = match kind {
+                    ResourceKind::DurableObject => (None, resource.value.application),
+                    _ => (resource.value.application, None),
+                };
                 let durable_object = self.durable_object(
                     &name,
                     kind,
@@ -2862,6 +2886,7 @@ impl Check {
                         resource.value.class_name,
                         object_component,
                         resource.value.storage_class,
+                        object_application,
                     ],
                     &resource.referenced,
                 );
@@ -2869,7 +2894,7 @@ impl Check {
                     &name,
                     (kind, provider_at),
                     [
-                        resource.value.application,
+                        service_application,
                         service_component,
                         resource.value.environment,
                     ],
@@ -3516,7 +3541,7 @@ impl Check {
         &mut self,
         name: &str,
         kind: ResourceKind,
-        [class_name, component, storage_class]: [Option<Spanned<String>>; 3],
+        [class_name, component, storage_class, application]: [Option<Spanned<String>>; 4],
         at: &Location,
     ) -> Option<DurableObjectClass> {
         let path = |field: &str| format!("resources.{name}.{field}");
@@ -3584,10 +3609,20 @@ impl Check {
             }
             None => None,
         };
+        let application = match application {
+            Some(a) if is_label(&a.value) => Some(a.value),
+            Some(a) => {
+                self.at(&a.referenced, path("application"), LABEL);
+                None
+            }
+            None => None,
+        };
         Some(DurableObjectClass {
             class_name: class_name?,
             component: component?,
             storage_class,
+            application,
+            storage_key: None,
         })
     }
 

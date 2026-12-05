@@ -83,6 +83,19 @@ impl ObjectRestoreState {
     }
 }
 
+/// A Durable Object namespace an environment takes over from another application's storage
+/// (ADR-0134 §2), copied from `backup` of the source's environment of the same name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ObjectTransfer {
+    pub id: Uuid,
+    pub unique_key: String,
+    pub source: Uuid,
+    /// The source environment's backup (unix ms); 0 when there was nothing to copy.
+    pub backup: i64,
+    pub state: ObjectRestoreState,
+    pub error: Option<String>,
+}
+
 /// An environment whose backup is due on its runner.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ObjectBackupDue {
@@ -168,6 +181,28 @@ pub trait ObjectBackupStore: Send + Sync + std::fmt::Debug {
     async fn record_object_restore(
         &self,
         (node, application, environment): (Uuid, Uuid, &str),
+        id: Uuid,
+        error: Option<&str>,
+        now: OffsetDateTime,
+    ) -> StoreResult<bool>;
+    /// The namespaces an environment took or takes over from other applications (ADR-0134 §2).
+    async fn object_transfers(
+        &self,
+        application: Uuid,
+        environment: &str,
+    ) -> StoreResult<Vec<ObjectTransfer>>;
+    /// Records a transfer, replacing an earlier one of the same namespace (a failed one).
+    async fn request_object_transfer(
+        &self,
+        (application, environment): (Uuid, &str),
+        transfer: &ObjectTransfer,
+        now: OffsetDateTime,
+    ) -> StoreResult<()>;
+    /// Records what a runner reported for the transfer `id`: applied (`error` `None`) or failed;
+    /// ignored for an applied one. Whether it changed anything.
+    async fn record_object_transfer(
+        &self,
+        (application, environment): (Uuid, &str),
         id: Uuid,
         error: Option<&str>,
         now: OffsetDateTime,
@@ -474,6 +509,93 @@ impl ObjectBackupStore for SqliteStore {
         .bind(id.to_string())
         .bind(state.as_str())
         .bind(error)
+        .execute(&self.pool)
+        .await?
+        .rows_affected();
+        Ok(n > 0)
+    }
+
+    async fn object_transfers(
+        &self,
+        application: Uuid,
+        environment: &str,
+    ) -> StoreResult<Vec<ObjectTransfer>> {
+        let rows: Vec<(String, String, String, i64, String, Option<String>)> = sqlx::query_as(
+            "SELECT id, unique_key, source_application_id, backup_ms, state, error \
+             FROM object_transfers WHERE application_id = ? AND environment = ? \
+             ORDER BY unique_key",
+        )
+        .bind(application.to_string())
+        .bind(environment)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.into_iter()
+            .map(|(id, unique_key, source, backup, state, error)| {
+                Ok(ObjectTransfer {
+                    id: uuid(&id)?,
+                    unique_key,
+                    source: uuid(&source)?,
+                    backup,
+                    state: ObjectRestoreState::parse(Some(&state)),
+                    error,
+                })
+            })
+            .collect()
+    }
+
+    async fn request_object_transfer(
+        &self,
+        (application, environment): (Uuid, &str),
+        transfer: &ObjectTransfer,
+        now: OffsetDateTime,
+    ) -> StoreResult<()> {
+        let finished = (transfer.state != ObjectRestoreState::Pending).then(|| clock::format(now));
+        sqlx::query(
+            "INSERT INTO object_transfers (id, application_id, environment, unique_key, \
+             source_application_id, backup_ms, state, error, requested_at, finished_at) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
+             ON CONFLICT (application_id, environment, unique_key) DO UPDATE SET \
+             id = excluded.id, source_application_id = excluded.source_application_id, \
+             backup_ms = excluded.backup_ms, state = excluded.state, error = excluded.error, \
+             requested_at = excluded.requested_at, finished_at = excluded.finished_at",
+        )
+        .bind(transfer.id.to_string())
+        .bind(application.to_string())
+        .bind(environment)
+        .bind(&transfer.unique_key)
+        .bind(transfer.source.to_string())
+        .bind(transfer.backup)
+        .bind(transfer.state.as_str())
+        .bind(transfer.error.as_deref())
+        .bind(clock::format(now))
+        .bind(finished)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    async fn record_object_transfer(
+        &self,
+        (application, environment): (Uuid, &str),
+        id: Uuid,
+        error: Option<&str>,
+        now: OffsetDateTime,
+    ) -> StoreResult<bool> {
+        let state = if error.is_some() {
+            ObjectRestoreState::Failed
+        } else {
+            ObjectRestoreState::Applied
+        };
+        let n = sqlx::query(
+            "UPDATE object_transfers SET state = ?, error = ?, finished_at = ? \
+             WHERE id = ? AND application_id = ? AND environment = ? AND state <> 'applied'",
+        )
+        .bind(state.as_str())
+        .bind(error)
+        .bind(clock::format(now))
+        .bind(id.to_string())
+        .bind(application.to_string())
+        .bind(environment)
         .execute(&self.pool)
         .await?
         .rows_affected();

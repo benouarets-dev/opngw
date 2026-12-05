@@ -762,15 +762,15 @@ fn send_email(level: &Map<String, Value>, at: &str, out: &mut Out) -> Vec<Bindin
 }
 
 /// The classes whose storage another class keeps (Wrangler's `migrations`, in order): the new
-/// class name → the class its storage was made for. A `transferred_classes` entry from this
-/// Worker itself is a rename; from another Worker it moves storage between applications, which
-/// opngw cannot do.
+/// class name → the class its storage was made for and, for a class moved from another Worker
+/// (`transferred_classes` with another `from_script`, ADR-0134 §2), that Worker's application. A
+/// `transferred_classes` entry from this Worker itself is a rename.
 fn storage_classes(
     config: &Map<String, Value>,
     worker: Option<&str>,
     out: &mut Out,
-) -> BTreeMap<String, String> {
-    let mut storage: BTreeMap<String, String> = BTreeMap::new();
+) -> BTreeMap<String, (String, Option<String>)> {
+    let mut storage: BTreeMap<String, (String, Option<String>)> = BTreeMap::new();
     for (i, m) in config
         .get("migrations")
         .and_then(Value::as_array)
@@ -796,26 +796,28 @@ fn storage_classes(
                     out.error(path, "invalid_config", "from and to are class names");
                     continue;
                 }
-                if key == "transferred_classes" {
-                    let script = field("from_script").map(label);
-                    if script.as_deref() != worker {
+                let script = field("from_script").map(label);
+                if key == "transferred_classes" && script.as_deref() != worker {
+                    let Some(script) = script else {
                         out.error(
                             format!("{path}.from_script"),
-                            "durable_object_migration",
-                            format!(
-                                "moving a class's objects from another Worker ({}) is not supported: on opngw they belong to that application's storage; ROADMAP M23, v0.2.0 ({ROADMAP}#m23--bindings--runtime)",
-                                field("from_script").unwrap_or("none")
-                            ),
+                            "invalid_config",
+                            "a transfer names the Worker the class comes from",
                         );
                         continue;
-                    }
+                    };
+                    // The class's objects come from that application's storage (ADR-0134 §2).
+                    storage.insert(to.to_owned(), (from.to_owned(), Some(script)));
+                    continue;
                 }
-                let root = storage.remove(from).unwrap_or_else(|| from.to_owned());
+                let root = storage
+                    .remove(from)
+                    .unwrap_or_else(|| (from.to_owned(), None));
                 storage.insert(to.to_owned(), root);
             }
         }
     }
-    storage.retain(|to, root| to != root);
+    storage.retain(|to, (root, application)| to != root || application.is_some());
     storage
 }
 
@@ -1399,10 +1401,14 @@ fn translate_config(
     for b in &mut all {
         if kind_of(b) == "durable_object"
             && let Some(class) = b.resource.get("class_name").and_then(Value::as_str)
-            && let Some(old) = storage.get(class)
+            && let Some((old, application)) = storage.get(class)
         {
             b.resource
                 .insert("storage_class".into(), Value::from(old.clone()));
+            if let Some(application) = application {
+                b.resource
+                    .insert("application".into(), Value::from(application.clone()));
+            }
         }
     }
     // Bindings the runner provides itself (version metadata, rate limits, Secrets Store,

@@ -93,7 +93,7 @@ pub use github_oidc::{
 };
 pub use object_backups::{
     ObjectBackup, ObjectBackupDue, ObjectBackupOutcome, ObjectBackupStore, ObjectRestore,
-    ObjectRestoreState, ObjectStorage,
+    ObjectRestoreState, ObjectStorage, ObjectTransfer,
 };
 pub use object_hosts::{ObjectHost, ObjectHostStore};
 pub use postgres_instances::{PostgresInstance, PostgresInstanceStore};

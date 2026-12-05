@@ -1598,6 +1598,37 @@ async fn previous(state: &AppState, d: &AppDeployment) -> Result<Vec<Workload>, 
 /// (ADR-0092 addendum): the deployment fails then instead of waiting for its timeout, and the
 /// environment goes back to its live version with the data it had.
 async fn failed_restore(state: &AppState, d: &AppDeployment) -> Result<Option<String>, String> {
+    // A class moved from another application whose copy failed (ADR-0134 §2).
+    let imports: Vec<Uuid> = d
+        .services
+        .iter()
+        .find_map(|w| w.env.get(crate::provision::OBJECTS_IMPORT_VARIABLE))
+        .and_then(|v| serde_json::from_str::<Vec<serde_json::Value>>(v).ok())
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|v| v.get("id")?.as_str()?.parse().ok())
+        .collect();
+    if !imports.is_empty() {
+        let failed = state
+            .runners
+            .object_transfers(d.application_id, &d.environment)
+            .await
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .find(|t| {
+                imports.contains(&t.id) && t.state == crate::store::ObjectRestoreState::Failed
+            });
+        if let Some(t) = failed {
+            let error = t.error.unwrap_or_default();
+            let error = error
+                .strip_prefix("restore of Durable Objects: ")
+                .unwrap_or(&error);
+            return Ok(Some(format!(
+                "moving the Durable Objects of {} failed on the runner: {error}",
+                t.unique_key
+            )));
+        }
+    }
     let Some(carried) = d
         .services
         .iter()
@@ -1842,6 +1873,7 @@ fn version_metadata(d: &AppDeployment, releases: &mut [Workload]) {
 }
 
 /// All builds succeeded: fill in the images, build the workloads, continue with the rollout.
+#[allow(clippy::too_many_lines)] // one step after the other, as the deployment API's
 async fn built(
     state: &AppState,
     d: &AppDeployment,
@@ -1885,6 +1917,10 @@ async fn built(
         }
         None => manifest,
     };
+    // Classes moved from other applications keep those applications' keys (ADR-0134 §2).
+    let mut manifest = manifest;
+    crate::provision::resolve_object_transfers(state, d.tenant_id, &d.environment, &mut manifest)
+        .await?;
     let subject = format!("application:{}", d.application_id);
     let tenant = d.tenant_id;
     let audit = |action: &'static str| {
@@ -1934,6 +1970,14 @@ async fn built(
         .await?;
     crate::provision::object_restores(state, d.application_id, &d.environment, &mut services)
         .await?;
+    crate::provision::object_transfers(
+        state,
+        (d.tenant_id, d.application_id),
+        &d.environment,
+        &manifest,
+        &mut services,
+    )
+    .await?;
     state
         .hosting
         .set_deployment_workloads(d.id, &images, &releases, &services)

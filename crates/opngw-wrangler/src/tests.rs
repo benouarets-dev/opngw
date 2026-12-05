@@ -161,7 +161,6 @@ fn unsupported_keys_fail_with_precise_messages() {
         "cross_script_object",
         "route_pattern",
         "invalid_config",
-        "durable_object_migration",
     ] {
         assert!(errors.contains(&code), "{code} missing in {errors:?}");
     }
@@ -616,4 +615,31 @@ fn worker_loaders_are_runtime_bindings() {
         codes(&t, Level::Error),
         vec!["invalid_config", "binding_conflict"]
     );
+}
+
+#[test]
+fn classes_moved_from_another_worker_take_its_storage() {
+    let config = r#"{
+      "name": "chat", "main": "src/index.ts", "compatibility_date": "2026-01-01",
+      "durable_objects": { "bindings": [{ "name": "ROOMS", "class_name": "Room" }, { "name": "OWN", "class_name": "Own" }] },
+      "migrations": [
+        { "tag": "v1", "transferred_classes": [{ "from": "ChatRoom", "from_script": "Old_Chat", "to": "Lobby" }] },
+        { "tag": "v2", "renamed_classes": [{ "from": "Lobby", "to": "Room" }] },
+        { "tag": "v3", "transferred_classes": [{ "from": "Mine", "from_script": "chat", "to": "Own" }] }
+      ]
+    }"#;
+    let t = translate(&files(&[("wrangler.jsonc", config)]));
+    let m = manifest(&t);
+    let rooms = m.resources["rooms"].durable_object.as_ref().unwrap();
+    assert_eq!(rooms.class_name, "Room");
+    assert_eq!(rooms.storage_class.as_deref(), Some("ChatRoom"));
+    assert_eq!(rooms.application.as_deref(), Some("old-chat"));
+    let own = m.resources["own"].durable_object.as_ref().unwrap();
+    assert_eq!(own.storage_class.as_deref(), Some("Mine"));
+    assert!(own.application.is_none());
+
+    let missing = r#"{ "name": "x", "main": "i.js", "compatibility_date": "2026-01-01",
+      "migrations": [{ "tag": "v1", "transferred_classes": [{ "from": "A", "to": "B" }] }] }"#;
+    let t = translate(&files(&[("wrangler.json", missing)]));
+    assert_eq!(codes(&t, Level::Error), vec!["invalid_config"]);
 }

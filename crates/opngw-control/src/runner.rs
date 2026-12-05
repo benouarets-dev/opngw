@@ -700,6 +700,21 @@ impl RunnerService {
                     tracing::error!(error = %err, "cannot record an object restore");
                     Status::internal("internal error")
                 })?;
+            // Not the environment's restore: a class moved from another application (ADR-0134 §2).
+            let changed = changed
+                || self
+                    .runners
+                    .record_object_transfer(
+                        (application, &restore.environment),
+                        id,
+                        error.as_deref(),
+                        now,
+                    )
+                    .await
+                    .map_err(|err| {
+                        tracing::error!(error = %err, "cannot record an object transfer");
+                        Status::internal("internal error")
+                    })?;
             if !changed {
                 continue;
             }
@@ -866,12 +881,17 @@ async fn object_namespace(
         .next()
         .unwrap_or_default()
         .clone_into(&mut binding.runtime);
-    // A renamed class keeps the storage of the class it was (ADR-0122).
-    let key_class = parts
-        .next()
-        .filter(|c| !c.is_empty())
-        .unwrap_or(&binding.class_name);
-    binding.unique_key = crate::hosting::object_unique_key(application, environment, key_class);
+    // A renamed class keeps the storage of the class it was (ADR-0122); a class moved from
+    // another application carries that application's whole key after `=` (ADR-0134 §2).
+    let storage = parts.next().filter(|c| !c.is_empty());
+    binding.unique_key = match storage.and_then(|s| s.strip_prefix('=')) {
+        Some(key) => key.to_owned(),
+        None => crate::hosting::object_unique_key(
+            application,
+            environment,
+            storage.unwrap_or(&binding.class_name),
+        ),
+    };
     binding.caller = format!("{application}/{environment}");
     if let Some((hosting, _)) = &bindings.secrets {
         binding.token = bindings
