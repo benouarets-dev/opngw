@@ -473,7 +473,8 @@ if [[ ( "$UPDATE" == "true" || -n "$INSTALL_VERSION" ) && -z "${OPNGW_FETCHED:-}
   git -C "$ROOT_DIR" fetch -q --depth 1 origin "$OPNGW_REF"
   git -C "$ROOT_DIR" checkout -q FETCH_HEAD
   [[ "$OPNGW_REF" == "main" ]] || export OPNGW_RELEASE="$OPNGW_REF"
-  OPNGW_FETCHED=1 exec bash "${ROOT_DIR}/install.sh" "$@"
+  # The options were consumed above: the fetched installer gets the original ones.
+  OPNGW_FETCHED=1 exec bash "${ROOT_DIR}/install.sh" ${args[@]+"${args[@]}"}
 fi
 
 require_cmd() {
