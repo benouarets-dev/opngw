@@ -73,9 +73,10 @@ pub struct ServerOrder {
     pub created_at: OffsetDateTime,
 }
 
-/// EAB keys, accounts and orders of the internal ACME server.
+/// EAB keys, accounts and orders of the internal ACME server; with the platform directory's
+/// records (ADR-0114).
 #[async_trait]
-pub trait AcmeServerStore: Send + Sync + std::fmt::Debug {
+pub trait AcmeServerStore: super::PlatformAcmeStore + Send + Sync + std::fmt::Debug {
     /// Binding keys of a tenant.
     async fn eab_keys(&self, tenant: Uuid) -> StoreResult<Vec<EabKey>>;
     /// One binding key.

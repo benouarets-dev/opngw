@@ -2765,6 +2765,7 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
+ "instant-acme",
  "opngw-control",
  "opngw-core",
  "opngw-database",

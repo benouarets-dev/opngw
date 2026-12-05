@@ -24,6 +24,7 @@ bytes.workspace = true
 http-body-util.workspace = true
 hyper.workspace = true
 hyper-util.workspace = true
+instant-acme.workspace = true
 opngw-identity.workspace = true
 opngw-database.workspace = true
 opngw-proto.workspace = true

@@ -25,6 +25,7 @@ mod nodes;
 mod object_backups;
 mod object_hosts;
 mod pki;
+mod platform_acme;
 mod postgres_instances;
 mod postgres_jobs;
 mod postgres_upgrades;
@@ -142,6 +143,7 @@ pub use hosting::{
 };
 pub use infrastructure::InfrastructureStore;
 pub use pki::{PkiStore, StoredCa, StoredCert};
+pub use platform_acme::{PlatformAccount, PlatformAcmeStore, PlatformAuthorization, PlatformOrder};
 pub use sqlite::SqliteStore;
 pub use sso::{BindTarget, SsoStore};
 pub use updates::UpdateStore;

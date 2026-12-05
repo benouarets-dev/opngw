@@ -82,6 +82,8 @@ pub async fn run(config: &ControlConfig, state: &AppState) -> Result<(), String>
 /// The sync API certificate issued from the infrastructure CA; swapped on renewal.
 #[derive(Debug)]
 pub struct SyncCert {
+    /// What the certificate is for (logs and audit).
+    purpose: &'static str,
     key: ArcSwap<CertifiedKey>,
     not_after: ArcSwap<OffsetDateTime>,
 }
@@ -96,13 +98,14 @@ impl ResolvesServerCert for SyncCert {
 async fn issue(
     state: &AppState,
     sync: &SyncServerConfig,
+    purpose: &str,
 ) -> Result<(CertifiedKey, OffsetDateTime), String> {
     let ca = crate::ca::load(state.pki.as_ref(), state.vault.as_deref(), "infra")
         .await
         .map_err(|e| e.to_string())?;
     let leaf = LeafRequest {
         profile: Profile::Server,
-        common_name: "opngw sync API".into(),
+        common_name: format!("opngw {purpose}"),
         subject_alt_names: sync.names.clone(),
         validity_days: SYNC_CERT_DAYS,
         key: KeySource::Generate(KeyAlgorithm::EcdsaP256),
@@ -128,7 +131,7 @@ async fn issue(
         "certificate.issue",
         format!("certificate:{}", issued.serial),
     )
-    .after(serde_json::json!({ "purpose": "sync API", "names": sync.names }));
+    .after(serde_json::json!({ "purpose": purpose, "names": sync.names }));
     state
         .pki
         .add_certificate(&record, Some(entry))
@@ -158,7 +161,7 @@ async fn issue(
             .take(issued.chain.len().saturating_sub(1))
             .cloned(),
     );
-    tracing::info!(serial = %issued.serial, names = ?sync.names, "sync API certificate issued");
+    tracing::info!(serial = %issued.serial, names = ?sync.names, purpose, "listener certificate issued");
     Ok((CertifiedKey::new(chain, key), issued.not_after))
 }
 
@@ -169,8 +172,23 @@ impl SyncCert {
     ///
     /// Returns an error if the CAs are not set up or issuing fails.
     pub async fn new(state: &AppState, sync: &SyncServerConfig) -> Result<Arc<Self>, String> {
-        let (key, not_after) = issue(state, sync).await?;
+        Self::with_purpose(state, sync, "sync API").await
+    }
+
+    /// Issues the first certificate of another control plane listener (`sync.names`, and
+    /// `sync.ca_out` if set), e.g. the platform ACME directory's (ADR-0114).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the CAs are not set up or issuing fails.
+    pub async fn with_purpose(
+        state: &AppState,
+        sync: &SyncServerConfig,
+        purpose: &'static str,
+    ) -> Result<Arc<Self>, String> {
+        let (key, not_after) = issue(state, sync, purpose).await?;
         Ok(Arc::new(Self {
+            purpose,
             key: ArcSwap::from_pointee(key),
             not_after: ArcSwap::from_pointee(not_after),
         }))
@@ -191,12 +209,14 @@ impl SyncCert {
             if **self.not_after.load() - crate::clock::now() > SYNC_CERT_RENEW {
                 continue;
             }
-            match issue(&state, &sync).await {
+            match issue(&state, &sync, self.purpose).await {
                 Ok((key, not_after)) => {
                     self.key.store(Arc::new(key));
                     self.not_after.store(Arc::new(not_after));
                 }
-                Err(err) => tracing::error!(error = %err, "cannot renew the sync API certificate"),
+                Err(err) => {
+                    tracing::error!(error = %err, purpose = self.purpose, "cannot renew a listener certificate");
+                }
             }
         }
     }

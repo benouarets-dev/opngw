@@ -1405,6 +1405,367 @@ async fn acme_tls_alpn_and_dns01_wildcards() {
     let _ = stop.send(true);
 }
 
+// ----------------------------------------------------------------------------- ACME (own directory)
+
+/// TXT records of the fake DNS server, by lower-case name without the trailing dot.
+type TxtRecords = Arc<Mutex<std::collections::HashMap<String, Vec<String>>>>;
+
+/// A minimal UDP DNS server: every name has the A record 127.0.0.1 and no AAAA record; TXT
+/// records come from `txt`. Enough for HTTP-01 and DNS-01 validation of the platform directory.
+async fn fake_dns(txt: TxtRecords) -> SocketAddr {
+    let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let address = socket.local_addr().unwrap();
+    tokio::spawn(async move {
+        let mut buf = [0u8; 1500];
+        loop {
+            let Ok((len, peer)) = socket.recv_from(&mut buf).await else {
+                return;
+            };
+            let query = &buf[..len];
+            if len < 12 {
+                continue;
+            }
+            // Question: labels up to the root label, then type and class.
+            let mut pos = 12;
+            let mut labels = Vec::new();
+            while pos < len && query[pos] != 0 {
+                let n = usize::from(query[pos]);
+                if pos + 1 + n > len {
+                    break;
+                }
+                labels.push(String::from_utf8_lossy(&query[pos + 1..=pos + n]).to_lowercase());
+                pos += 1 + n;
+            }
+            let end = pos + 5;
+            if end > len {
+                continue;
+            }
+            let qtype = u16::from_be_bytes([query[pos + 1], query[pos + 2]]);
+            let name = labels.join(".");
+            let answers: Vec<Vec<u8>> = match qtype {
+                1 => vec![vec![127, 0, 0, 1]],
+                16 => txt
+                    .lock()
+                    .unwrap()
+                    .get(&name)
+                    .cloned()
+                    .unwrap_or_default()
+                    .iter()
+                    .map(|value| {
+                        let mut rdata = vec![u8::try_from(value.len()).unwrap()];
+                        rdata.extend(value.as_bytes());
+                        rdata
+                    })
+                    .collect(),
+                _ => Vec::new(),
+            };
+            let mut response = Vec::new();
+            response.extend(&query[..2]);
+            response.extend([0x81, 0x80, 0, 1]);
+            response.extend(u16::try_from(answers.len()).unwrap().to_be_bytes());
+            response.extend([0, 0, 0, 0]);
+            response.extend(&query[12..end]);
+            for rdata in answers {
+                response.extend([0xc0, 0x0c]);
+                response.extend(qtype.to_be_bytes());
+                response.extend([0, 1, 0, 0, 0, 0]);
+                response.extend(u16::try_from(rdata.len()).unwrap().to_be_bytes());
+                response.extend(rdata);
+            }
+            let _ = socket.send_to(&response, peer).await;
+        }
+    });
+    address
+}
+
+/// Webhook DNS provider that writes into the fake DNS server's TXT records.
+async fn txt_hook(txt: TxtRecords, calls: Arc<Mutex<Vec<String>>>) {
+    use axum::extract::Json as AxumJson;
+    use axum::http::HeaderMap;
+    let app = axum::Router::new().route(
+        "/hook/acme/{action}",
+        axum::routing::post(
+            move |axum::extract::Path(action): axum::extract::Path<String>,
+                  headers: HeaderMap,
+                  AxumJson(body): AxumJson<Value>| {
+                let (txt, calls) = (Arc::clone(&txt), Arc::clone(&calls));
+                async move {
+                    if headers.get("authorization").and_then(|v| v.to_str().ok())
+                        != Some("Bearer hook-secret")
+                    {
+                        return StatusCode::UNAUTHORIZED;
+                    }
+                    let fqdn = body["fqdn"].as_str().unwrap().to_owned();
+                    let name = fqdn.trim_end_matches('.').to_lowercase();
+                    let mut records = txt.lock().unwrap();
+                    if action == "present" {
+                        let value = body["value"].as_str().unwrap().to_owned();
+                        records.entry(name).or_default().push(value);
+                    } else {
+                        records.remove(&name);
+                    }
+                    calls.lock().unwrap().push(format!("{action} {fqdn}"));
+                    StatusCode::OK
+                }
+            },
+        ),
+    );
+    let listener = TcpListener::bind(("127.0.0.1", hook_port())).await.unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+}
+
+/// ADR-0114: the control plane's own ACME client orders certificates from the installation's
+/// platform ACME directory exactly like from Let's Encrypt – only `directory` and `ca_bundle`
+/// differ. HTTP-01 is validated through the gateway's HTTP listener, DNS-01 (wildcard) through a
+/// fake DNS server fed by the tenant's webhook DNS provider; the chains lead to the installation's
+/// root, which is all the client trusts. Then: domain policy and revocation over ACME.
+#[tokio::test]
+async fn platform_acme_directory_issues_through_the_same_client() {
+    use instant_acme::{Account, Identifier, NewAccount, NewOrder, RevocationRequest};
+
+    const HTTP_HOST: &str = "shop.opngw.test";
+    const WILD_HOST: &str = "shop.wild.opngw.test";
+    let dir = temp_dir("acme-platform");
+    let control = control(&dir).await;
+    let (app, session) = (&control.app, control.session.as_str());
+    let (status, _) = call(app, session, "POST", "/api/v1/pki/setup", None).await;
+    assert_eq!(status, StatusCode::CREATED);
+    let (_, node) = call(
+        app,
+        session,
+        "POST",
+        "/api/v1/nodes",
+        Some(json!({ "name": "gw-acme-platform", "role": "gateway" })),
+    )
+    .await;
+    let gw = gateway_with(
+        &dir,
+        &control,
+        node["signing_key"].as_str().unwrap(),
+        node["token"].as_str().unwrap(),
+        r#"http_address = "127.0.0.1:0""#,
+    )
+    .await;
+
+    // The installation's root is the only trust anchor of the client (`ca_bundle`).
+    let roots = control.state.pki.authorities().await.unwrap();
+    let root = CertificateDer::from(
+        roots
+            .iter()
+            .find(|c| c.id == "root")
+            .unwrap()
+            .cert_der
+            .clone(),
+    );
+    let root_pem = dir.join("installation-root.pem");
+    std::fs::write(&root_pem, opngw_pki::export::pem(&root)).unwrap();
+
+    let txt: TxtRecords = Arc::default();
+    let resolver = fake_dns(Arc::clone(&txt)).await;
+    let hook_calls = Arc::new(Mutex::new(Vec::new()));
+    txt_hook(Arc::clone(&txt), Arc::clone(&hook_calls)).await;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (stop, stop_rx) = watch::channel(false);
+    let directory_config = opngw_control::config::AcmeDirectoryConfig {
+        address: listener.local_addr().unwrap(),
+        names: vec!["localhost".into()],
+        domains: vec!["opngw.test".into()],
+        resolver: Some(resolver),
+        http_port: gw.http.unwrap().port(),
+        validity_days: 30,
+        orders_per_hour: 300,
+        accounts_per_hour: 50,
+    };
+    opngw_control::acme_server::platform::serve(
+        Arc::clone(&control.state),
+        directory_config,
+        listener,
+        stop_rx.clone(),
+    )
+    .await
+    .unwrap();
+    let directory = format!("https://localhost:{port}/acme/platform/directory");
+
+    let base = format!("/api/v1/tenants/{}", control.tenant);
+    let target = upstream("shop").await;
+    let (_, api_obj) = call(
+        app,
+        session,
+        "POST",
+        &format!("{base}/apis"),
+        Some(json!({ "name": "shop" })),
+    )
+    .await;
+    let (_, pool) = call(
+        app,
+        session,
+        "POST",
+        &format!("{base}/pools"),
+        Some(json!({ "name": "shop", "targets": [target.to_string()] })),
+    )
+    .await;
+    for host in [HTTP_HOST, WILD_HOST] {
+        let route = json!({ "api_id": api_obj["id"], "host": host, "prefix": "/", "pool_id": pool["id"], "access": { "public": true } });
+        let (status, body) =
+            call(app, session, "POST", &format!("{base}/routes"), Some(route)).await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+    }
+    call(app, session, "POST", &format!("{base}/deployments"), None).await;
+    let provider = json!({ "name": "hook", "kind": "webhook", "url": format!("{}acme", hook_prefix()), "secret": "hook-secret", "propagation_seconds": 0 });
+    let (status, hook) = call(
+        app,
+        session,
+        "POST",
+        &format!("{base}/dns-providers"),
+        Some(provider),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{hook}");
+    let certs_path = format!("{base}/public-certificates");
+    let (status, body) = call(
+        app,
+        session,
+        "POST",
+        &certs_path,
+        Some(json!({ "hosts": [HTTP_HOST] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    let (status, body) = call(app, session, "POST", &certs_path, Some(json!({ "hosts": ["*.wild.opngw.test"], "challenge": "dns-01", "dns_provider_id": hook["id"] }))).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+
+    // The production client, unchanged; only directory and ca_bundle point at the installation.
+    let acme = opngw_control::config::AcmeConfig {
+        directory: url::Url::parse(&directory).unwrap(),
+        contact: vec![],
+        accept_terms: true,
+        ca_bundle: Some(root_pem.clone()),
+        dns_webhooks: vec![hook_prefix()],
+        cloudflare_api: String::new(),
+    };
+    tokio::spawn(opngw_control::acme::run(
+        Arc::clone(&control.state),
+        acme,
+        stop_rx,
+    ));
+    let deadline = Instant::now() + Duration::from_secs(90);
+    loop {
+        let (_, list) = call(app, session, "GET", &certs_path, None).await;
+        let certs = list.as_array().unwrap();
+        if let Some(failed) = certs.iter().find(|c| c["status"] == "failed") {
+            panic!("ACME order failed: {failed}");
+        }
+        if certs.iter().all(|c| c["status"] == "valid") {
+            break;
+        }
+        assert!(Instant::now() < deadline, "certificates not issued: {list}");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    assert_eq!(
+        hook_calls.lock().unwrap().clone(),
+        [
+            "present _acme-challenge.wild.opngw.test.",
+            "cleanup _acme-challenge.wild.opngw.test."
+        ]
+    );
+
+    // Leaf ← listener CA ← installation root; the gateway serves both, verified against the root.
+    let stored = control.state.acme.public_certs().await.unwrap();
+    let (_, root_cert) = x509_parser::parse_x509_certificate(&root).unwrap();
+    let mut leaves = Vec::new();
+    for (sni, wanted) in [
+        (HTTP_HOST, HTTP_HOST),
+        (WILD_HOST, "*.wild.opngw.test"),
+        ("other.wild.opngw.test", "*.wild.opngw.test"),
+    ] {
+        let cert = stored.iter().find(|c| c.hosts == [wanted]).unwrap();
+        let chain = CertificateDer::pem_slice_iter(cert.chain_pem.as_deref().unwrap().as_bytes())
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(chain.len(), 2, "leaf and listener CA");
+        let (_, ca) = x509_parser::parse_x509_certificate(&chain[1]).unwrap();
+        assert_eq!(ca.issuer(), root_cert.subject());
+        assert!(ca.subject().to_string().contains("listener"));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let leaf = loop {
+            if let Some((leaf, _)) = tls_leaf(&gw, sni, &root).await {
+                break leaf;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "gateway does not serve {wanted} for {sni}"
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        };
+        assert_eq!(leaf, chain[0], "{sni}");
+        leaves.push(leaf);
+    }
+    assert!(txt.lock().unwrap().is_empty(), "DNS-01 record removed");
+
+    // Only names below the configured domains; other accounts cannot revoke.
+    let new_account = NewAccount {
+        contact: &[],
+        terms_of_service_agreed: true,
+        only_return_existing: false,
+    };
+    let (other, _) = Account::builder_with_root(&root_pem)
+        .unwrap()
+        .create(&new_account, directory.clone(), None)
+        .await
+        .unwrap();
+    let foreign = [Identifier::Dns("shop.example.com".into())];
+    assert!(other.new_order(&NewOrder::new(&foreign)).await.is_err());
+    let revoke = RevocationRequest {
+        certificate: &leaves[0],
+        reason: None,
+    };
+    assert!(other.revoke(&revoke).await.is_err());
+
+    // The ordering account (the control plane's, sealed at rest) revokes; OCSP/CRL see it.
+    let sealed = control
+        .state
+        .acme
+        .acme_account(&directory)
+        .await
+        .unwrap()
+        .unwrap();
+    let plain = control
+        .state
+        .vault
+        .as_ref()
+        .unwrap()
+        .open(&format!("acme-account:{directory}"), &sealed)
+        .unwrap();
+    let owner = Account::builder_with_root(&root_pem)
+        .unwrap()
+        .from_credentials(serde_json::from_slice(&plain).unwrap())
+        .await
+        .unwrap();
+    owner.revoke(&revoke).await.unwrap();
+    let (_, leaf) = x509_parser::parse_x509_certificate(&leaves[0]).unwrap();
+    let serial = leaf
+        .tbs_certificate
+        .raw_serial()
+        .iter()
+        .fold(String::new(), |mut s, b| {
+            use std::fmt::Write;
+            let _ = write!(s, "{b:02x}");
+            s
+        });
+    let record = control
+        .state
+        .pki
+        .certificate(&serial)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(record.revoked_at.is_some());
+    assert!(owner.revoke(&revoke).await.is_err(), "already revoked");
+    let _ = stop.send(true);
+}
+
 /// HTTPS introspection endpoint of a mock IdP, with its own CA. Accepts `good-token` for client
 /// `gw-client` / `s3cret`; counts the calls.
 async fn mock_introspection(dir: &Path, calls: Arc<Mutex<usize>>) -> SocketAddr {

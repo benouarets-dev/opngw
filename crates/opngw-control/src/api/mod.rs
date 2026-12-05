@@ -68,7 +68,9 @@ mod transfer;
 mod updates;
 mod versions;
 
-pub(crate) use pki::{TENANT_CA, authority, create_authorities, revocation, revocation_urls};
+pub(crate) use pki::{
+    ROOT_CA, TENANT_CA, authority, create_authorities, revocation, revocation_urls,
+};
 
 use std::sync::{Arc, Mutex};
 

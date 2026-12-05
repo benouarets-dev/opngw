@@ -61,6 +61,9 @@ pub struct ControlConfig {
     pub pki: Option<PkiConfig>,
     /// ACME client for public listener certificates (requires `[pki]` for sealing keys).
     pub acme: Option<AcmeConfig>,
+    /// Platform ACME directory (ADR-0114): issues certificates from the installation's own PKI
+    /// after real HTTP-01/DNS-01 validation, for installations without a public CA; needs `[pki]`.
+    pub acme_directory: Option<AcmeDirectoryConfig>,
     /// Staged rollout of new configuration versions by region (ADR-0027).
     pub rollout: Option<crate::sync::RolloutPolicy>,
     /// Setup keys declared in the file (unattended clusters, provisioning; ADR-0026).
@@ -433,6 +436,80 @@ impl AcmeConfig {
     }
 }
 
+/// Platform ACME directory (RFC 8555, ADR-0114) on its own TLS listener.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AcmeDirectoryConfig {
+    /// Socket address of the TLS listener (its certificate comes from the infrastructure CA).
+    pub address: SocketAddr,
+    /// Host names (or addresses) of the listener's certificate; clients use one of them. The
+    /// directory's URLs name the host the client connected to, if it is one of these.
+    pub names: Vec<String>,
+    /// Domains certificates may be ordered for: the names themselves and every name below them.
+    pub domains: Vec<String>,
+    /// DNS server (`ip:port`) for validation (A/AAAA for HTTP-01, TXT for DNS-01). Default: the
+    /// system resolver.
+    pub resolver: Option<SocketAddr>,
+    /// Port HTTP-01 validation connects to (only changed for tests).
+    #[serde(default = "default_http01_port")]
+    pub http_port: u16,
+    /// Validity of issued certificates in days (1 to 90).
+    #[serde(default = "default_directory_validity")]
+    pub validity_days: i64,
+    /// New orders per account and hour.
+    #[serde(default = "default_orders_per_hour")]
+    pub orders_per_hour: u32,
+    /// New accounts per hour (all clients together).
+    #[serde(default = "default_accounts_per_hour")]
+    pub accounts_per_hour: u32,
+}
+
+const fn default_http01_port() -> u16 {
+    80
+}
+
+const fn default_directory_validity() -> i64 {
+    30
+}
+
+const fn default_orders_per_hour() -> u32 {
+    300
+}
+
+const fn default_accounts_per_hour() -> u32 {
+    50
+}
+
+impl AcmeDirectoryConfig {
+    /// Allowed domains, normalized (lower case, without a trailing dot).
+    #[must_use]
+    pub fn normalized_domains(&self) -> Vec<String> {
+        self.domains
+            .iter()
+            .filter_map(|d| opngw_core::config::normalize_host(d.trim_end_matches('.')))
+            .collect()
+    }
+
+    fn check(&self) -> Result<(), &'static str> {
+        if self.names.is_empty() || self.names.iter().any(|n| n.trim().is_empty()) {
+            return Err("acme_directory.names needs at least one host name");
+        }
+        if self.domains.is_empty() || self.normalized_domains().len() != self.domains.len() {
+            return Err("acme_directory.domains needs at least one valid domain");
+        }
+        if self.domains.iter().any(|d| d.starts_with("*.")) {
+            return Err("acme_directory.domains takes domains, not wildcards");
+        }
+        if !(1..=90).contains(&self.validity_days) {
+            return Err("acme_directory.validity_days must be between 1 and 90");
+        }
+        if self.orders_per_hour == 0 || self.accounts_per_hour == 0 {
+            return Err("acme_directory rate limits must be positive");
+        }
+        Ok(())
+    }
+}
+
 /// Own PKI (ADR-0012).
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -745,6 +822,14 @@ impl ControlConfig {
                 return invalid("setup_key.region must be 1–63 characters a-z, 0-9 and '-'");
             }
         }
+        if let Some(directory) = &self.acme_directory {
+            if self.pki.is_none() {
+                return invalid("[acme_directory] requires [pki] (it issues from the own PKI)");
+            }
+            if let Err(message) = directory.check() {
+                return invalid(message);
+            }
+        }
         if let Some(acme) = &self.acme {
             if self.pki.is_none() {
                 return invalid("[acme] requires [pki] (account and certificate keys are sealed)");
@@ -871,6 +956,31 @@ mod tests {
         assert_eq!(config.email.unwrap().return_path, "opngw-bounce");
         let remote = email.replace("127.0.0.1", "relay.example.com");
         assert!(ControlConfig::from_toml(&format!("{base}{pki}{remote}")).is_err());
+    }
+
+    #[test]
+    fn acme_directory_needs_pki_names_and_domains() {
+        // As written by install.sh --internal-acme.
+        let base = "public_origin = \"http://localhost:3000\"\nsigning_key = \"k.pk8\"\n[listener]\naddress = \"127.0.0.1:8080\"\n[database]\nurl = \"sqlite::memory:\"\n";
+        let pki = "[pki]\nmaster_key = \"m.key\"\n";
+        let acme = "[acme]\ndirectory = \"https://control:8446/acme/platform/directory\"\ncontact = []\naccept_terms = true\nca_bundle = \"/shared/sync-ca.pem\"\n";
+        let directory = "[acme_directory]\naddress = \"0.0.0.0:8446\"\nnames = [\"control\", \"control.opngw.lab\"]\ndomains = [\"opngw.lab\", \"App.Lab.\"]\nresolver = \"10.0.0.10:53\"\n";
+        let config = ControlConfig::from_toml(&format!("{base}{pki}{acme}{directory}")).unwrap();
+        let parsed = config.acme_directory.unwrap();
+        assert_eq!(parsed.normalized_domains(), ["opngw.lab", "app.lab"]);
+        assert_eq!((parsed.http_port, parsed.validity_days), (80, 30));
+        assert!(ControlConfig::from_toml(&format!("{base}{directory}")).is_err());
+        for bad in [
+            directory.replace("names = [\"control\", \"control.opngw.lab\"]", "names = []"),
+            directory.replace("\"opngw.lab\", \"App.Lab.\"", "\"*.opngw.lab\""),
+            directory.replace("\"opngw.lab\", \"App.Lab.\"", ""),
+            format!("{directory}validity_days = 365\n"),
+        ] {
+            assert!(
+                ControlConfig::from_toml(&format!("{base}{pki}{bad}")).is_err(),
+                "{bad}"
+            );
+        }
     }
 
     #[test]

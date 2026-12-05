@@ -36,6 +36,8 @@ use crate::audit::AuditEntry;
 use crate::clock;
 use crate::store::{Identifier, ServerAccount, ServerOrder, StoredCert};
 
+pub mod platform;
+
 /// Validity of issued certificates; clients renew at about two thirds.
 const VALIDITY_DAYS: i64 = 30;
 /// Lifetime of an unfinished order.
@@ -296,15 +298,8 @@ impl Verified {
     }
 }
 
-/// Checks content type, signature, nonce and URL of a request to `{base}{path}`.
-async fn verify(
-    state: &AppState,
-    tenant: Uuid,
-    path: &str,
-    headers: &HeaderMap,
-    body: &[u8],
-) -> AcmeResult<Verified> {
-    let base = base(state, tenant)?;
+/// Parses a flattened JWS posted to `url`: content type, protected header, `alg` and `url`.
+fn parse_jws(url: &str, headers: &HeaderMap, body: &[u8]) -> AcmeResult<(Jws, Value, String)> {
     if headers
         .get(header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
@@ -320,12 +315,42 @@ async fn verify(
         .map_err(|_| Problem::malformed("invalid protected header"))?;
     let alg = protected["alg"]
         .as_str()
-        .ok_or_else(|| Problem::malformed("missing alg"))?;
-    if protected["url"].as_str() != Some(format!("{base}{path}").as_str()) {
+        .ok_or_else(|| Problem::malformed("missing alg"))?
+        .to_owned();
+    if protected["url"].as_str() != Some(url) {
         return Err(Problem::unauthorized(
             "url in the protected header does not match the request",
         ));
     }
+    Ok((jws, protected, alg))
+}
+
+/// Verifies the signature with `jwk`, then consumes the nonce; returns the payload.
+fn check_jws(jws: &Jws, protected: &Value, alg: &str, jwk: &Value) -> AcmeResult<Vec<u8>> {
+    let message = format!("{}.{}", jws.protected, jws.payload);
+    verify_signature(alg, jwk, message.as_bytes(), &b64(&jws.signature)?)?;
+    // Checked after the signature, so that only signed requests consume nonces.
+    let nonce = protected["nonce"].as_str().unwrap_or_default();
+    if !consume_nonce(nonce) {
+        return Err(Problem::new(
+            StatusCode::BAD_REQUEST,
+            "badNonce",
+            "invalid or reused nonce",
+        ));
+    }
+    b64(&jws.payload)
+}
+
+/// Checks content type, signature, nonce and URL of a request to `{base}{path}`.
+async fn verify(
+    state: &AppState,
+    tenant: Uuid,
+    path: &str,
+    headers: &HeaderMap,
+    body: &[u8],
+) -> AcmeResult<Verified> {
+    let base = base(state, tenant)?;
+    let (jws, protected, alg) = parse_jws(&format!("{base}{path}"), headers, body)?;
     let (account, jwk) = match (protected.get("jwk"), protected["kid"].as_str()) {
         (Some(jwk), None) => (None, thumbprint(jwk)?.1),
         (None, Some(kid)) => {
@@ -356,19 +381,9 @@ async fn verify(
         }
         _ => return Err(Problem::malformed("exactly one of jwk and kid is required")),
     };
-    let message = format!("{}.{}", jws.protected, jws.payload);
-    verify_signature(alg, &jwk, message.as_bytes(), &b64(&jws.signature)?)?;
-    // Checked after the signature, so that only signed requests consume nonces.
-    let nonce = protected["nonce"].as_str().unwrap_or_default();
-    if !consume_nonce(nonce) {
-        return Err(Problem::new(
-            StatusCode::BAD_REQUEST,
-            "badNonce",
-            "invalid or reused nonce",
-        ));
-    }
+    let payload = check_jws(&jws, &protected, &alg, &jwk)?;
     Ok(Verified {
-        payload: b64(&jws.payload)?,
+        payload,
         jwk: account.is_none().then_some(jwk),
         account,
     })

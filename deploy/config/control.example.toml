@@ -99,6 +99,19 @@ master_key = "data/pki-master.key"
 # # URL prefixes tenants' webhook DNS providers (DNS-01) may call; empty = webhooks disabled.
 # dns_webhooks = ["https://dns-hook.example.com/acme/"]
 
+# Own ACME directory (ADR-0114) for installations without a public CA: issues from the
+# installation's PKI after real HTTP-01/DNS-01 validation, on its own TLS listener
+# (https://<name>:8446/acme/platform/directory; clients trust the root CA). Point [acme] at it
+# with ca_bundle = the root CA (e.g. sync.ca_out). Requires [pki].
+# [acme_directory]
+# address = "0.0.0.0:8446"
+# names = ["control", "control.example.lan"]
+# domains = ["example.lan"]                 # names at or below these
+# resolver = "10.0.0.10:53"                 # default: the system resolver
+# validity_days = 30
+# orders_per_hour = 300                     # per account
+# accounts_per_hour = 50
+
 # Staged rollout (ADR-0027): new versions reach the nodes of these regions first and the others
 # once every connected canary node activated them and the bake time passed.
 # [rollout]

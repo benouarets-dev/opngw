@@ -61,6 +61,8 @@ pub trait PkiStore: Send + Sync + std::fmt::Debug {
     async fn authorities(&self) -> StoreResult<Vec<StoredCa>>;
     /// Stores the whole CA hierarchy once (rejected if one exists).
     async fn create_authorities(&self, cas: &[StoredCa], audit: AuditEntry) -> StoreResult<()>;
+    /// Adds one intermediate to an existing hierarchy (rejected if the id exists).
+    async fn add_authority(&self, ca: &StoredCa, audit: AuditEntry) -> StoreResult<()>;
     /// Removes the sealed key of a CA (taken offline) and stores the CRL served meanwhile.
     async fn take_ca_offline(&self, id: &str, crl_der: &[u8], audit: AuditEntry)
     -> StoreResult<()>;
@@ -88,6 +90,13 @@ pub trait PkiStore: Send + Sync + std::fmt::Debug {
     async fn revoke_certificate(
         &self,
         tenant: Uuid,
+        serial: &str,
+        audit: AuditEntry,
+    ) -> StoreResult<()>;
+    /// Revokes a certificate without tenant issued by `ca_id` (platform ACME directory).
+    async fn revoke_platform_certificate(
+        &self,
+        ca_id: &str,
         serial: &str,
         audit: AuditEntry,
     ) -> StoreResult<()>;
@@ -195,6 +204,24 @@ impl PkiStore for SqliteStore {
             .await
             .map_err(map_conflict)?;
         }
+        append_audit(&mut tx, audit).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn add_authority(&self, ca: &StoredCa, audit: AuditEntry) -> StoreResult<()> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        sqlx::query(
+            "INSERT INTO certificate_authorities (id, parent_id, cert_der, sealed_key, created_at) VALUES (?, ?, ?, ?, ?)",
+        )
+        .bind(&ca.id)
+        .bind(&ca.parent_id)
+        .bind(&ca.cert_der)
+        .bind(&ca.sealed_key)
+        .bind(clock::format(clock::now()))
+        .execute(&mut *tx)
+        .await
+        .map_err(map_conflict)?;
         append_audit(&mut tx, audit).await?;
         tx.commit().await?;
         Ok(())
@@ -310,6 +337,31 @@ impl PkiStore for SqliteStore {
             .execute(&mut *tx)
             .await?
             .rows_affected();
+        if n == 0 {
+            return Err(StoreError::NotFound);
+        }
+        append_audit(&mut tx, audit).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn revoke_platform_certificate(
+        &self,
+        ca_id: &str,
+        serial: &str,
+        audit: AuditEntry,
+    ) -> StoreResult<()> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let n = sqlx::query(
+            "UPDATE certificates SET revoked_at = ? WHERE serial = ? AND ca_id = ? \
+             AND tenant_id IS NULL AND revoked_at IS NULL",
+        )
+        .bind(clock::format(clock::now()))
+        .bind(serial)
+        .bind(ca_id)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
         if n == 0 {
             return Err(StoreError::NotFound);
         }
