@@ -27,6 +27,7 @@ use crate::gateway::{
     self, Api, ApiKey, Deployment, Directory, Draft, Introspection, Node, PendingChanges, Pool,
     Route, SignedSnapshot, SnapshotInput, TenantRouting,
 };
+use crate::node_status::{NodeView, Targets};
 
 // ----------------------------------------------------------------------------- DTOs
 
@@ -1021,11 +1022,38 @@ pub async fn rollout(
 
 // ----------------------------------------------------------------------------- nodes (platform)
 
-/// Registered nodes with their rollout status.
-#[utoipa::path(get, path = "/api/v1/nodes", tag = "configuration", responses((status = 200, body = Vec<Node>)))]
-pub async fn nodes(State(state): State<AppStateRef>, authed: Authed) -> ApiResult<Json<Vec<Node>>> {
+/// Registered nodes with their sync status by role.
+///
+/// Gateways and edges are compared with the configuration snapshot of their region, runners with
+/// their assignment, database and storage nodes with the state delivered on their watch stream;
+/// `offline` after three minutes without contact.
+#[utoipa::path(get, path = "/api/v1/nodes", tag = "configuration",
+    responses((status = 200, body = Vec<NodeView>)))]
+pub async fn nodes(
+    State(state): State<AppStateRef>,
+    authed: Authed,
+) -> ApiResult<Json<Vec<NodeView>>> {
     authed.require(Permission::PlatformManage, Scope::Platform)?;
-    Ok(Json(state.config.nodes().await?))
+    let nodes = state.config.nodes().await?;
+    let targets = Targets {
+        snapshot: state.hub.stable_version(),
+        canary_snapshot: state.hub.version(),
+        canaries: nodes
+            .iter()
+            .filter(|n| n.role.is_data_plane() && state.hub.is_canary(n.region.as_deref()))
+            .map(|n| n.id)
+            .collect(),
+        assignments: state.runners.assignment_versions().await?,
+        database: state.databases.database_version().await?,
+        storage: state.storage.storage_version().await?,
+    };
+    let now = clock::now();
+    Ok(Json(
+        nodes
+            .into_iter()
+            .map(|node| NodeView::new(node, &targets, now))
+            .collect(),
+    ))
 }
 
 /// Registers a node and returns its token once (nodes can also join with a setup key).

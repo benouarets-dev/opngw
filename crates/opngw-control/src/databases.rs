@@ -14,6 +14,7 @@ use uuid::Uuid;
 
 use crate::auth::hash_token;
 use crate::gateway::Node;
+use crate::node_status::Heartbeat;
 use crate::store::{ConfigStore, DatabaseNode, DatabaseStore};
 
 /// Without a change notification the version is still read this often, so a change made by
@@ -325,7 +326,13 @@ impl Database for DatabaseService {
         tokio::spawn(async move {
             // A node that knows nothing gets the state even at version 0.
             let mut sent = (request.known_version > 0).then_some(request.known_version);
+            if let Some(known) = sent {
+                // What the node already holds counts as delivered.
+                let _ = nodes.node_synced(node.id, known).await;
+            }
+            let mut heartbeat = Heartbeat::new(node.id);
             loop {
+                heartbeat.beat(nodes.as_ref()).await;
                 // A removed node stops receiving databases on its open stream.
                 let mut node = node.clone();
                 match nodes.node(node.id).await {
@@ -348,9 +355,13 @@ impl Database for DatabaseService {
                         .await
                         {
                             Ok(state) => {
-                                sent = Some(state.version);
+                                let version = state.version;
                                 if tx.send(Ok(state)).await.is_err() {
                                     return;
+                                }
+                                sent = Some(version);
+                                if let Err(err) = nodes.node_synced(node.id, version).await {
+                                    tracing::warn!(error = %err, "cannot record the delivered database state");
                                 }
                             }
                             Err(status) => {

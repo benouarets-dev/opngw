@@ -28,6 +28,7 @@ use uuid::Uuid;
 
 use crate::auth::hash_token;
 use crate::gateway::Node;
+use crate::node_status::Heartbeat;
 use crate::store::{ConfigStore, ContainerState, HostingStore, RunnerStore, StoreError};
 use crate::sync::Signer;
 
@@ -1806,12 +1807,15 @@ impl Runner for RunnerService {
             .await;
         tracing::info!(node = %node.name, known_version = request.known_version, "runner watching");
         let runners = Arc::clone(&self.runners);
+        let nodes = Arc::clone(&self.nodes);
         let signer = Arc::clone(&self.signer);
         let mut changed = self.hub.changed.subscribe();
         let (tx, rx) = mpsc::channel(2);
         tokio::spawn(async move {
+            let mut heartbeat = Heartbeat::new(node.id);
             let mut sent = request.known_version;
             loop {
+                heartbeat.beat(nodes.as_ref()).await;
                 match signed(
                     runners.as_ref(),
                     &signer,

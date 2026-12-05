@@ -165,7 +165,9 @@ host() {
   say "binaries (OPNGW_BUILD_VERSION=$version)"
   (cd "$lab/opngw" && OPNGW_BUILD_VERSION="$version" CARGO_TARGET_DIR="$work/target/opngw" \
     cargo build -q --release --locked -p opngw-control -p opngw-gateway -p opngw-edge)
-  (cd "$lab/agent" && CARGO_TARGET_DIR="$work/target/agent" cargo build -q --release -p opngw-agent)
+  # The agent reports the lab version too: the control plane enables features by it.
+  (cd "$lab/agent" && OPNGW_BUILD_VERSION="$version" CARGO_TARGET_DIR="$work/target/agent" \
+    cargo build -q --release -p opngw-agent)
 
   say "web apps"
   local app

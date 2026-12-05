@@ -30,6 +30,7 @@ use tonic::{Request, Response, Status};
 
 use crate::auth::hash_token;
 use crate::gateway::{Node, SignedSnapshot, SnapshotInput};
+use crate::node_status::{HEARTBEAT, Heartbeat};
 use crate::store::{AcmeStore, ConfigStore, PkiStore, StoredCert};
 use opngw_core::auth::IdentityKey;
 
@@ -456,6 +457,13 @@ impl SyncHub {
         self.canary_tx.borrow().as_ref().map_or(0, |s| s.version)
     }
 
+    /// Version of the snapshot outside the canary regions (equal to [`Self::version`] unless a
+    /// staged rollout is under way).
+    #[must_use]
+    pub fn stable_version(&self) -> u64 {
+        self.tx.borrow().as_ref().map_or(0, |s| s.version)
+    }
+
     fn subscribe(&self, canary: bool) -> watch::Receiver<Option<Arc<SignedSnapshot>>> {
         if canary {
             self.canary_tx.subscribe()
@@ -863,6 +871,7 @@ impl Sync for SyncService {
         let (tx, rx) = mpsc::channel(4);
         tokio::spawn(async move {
             let _guard = guard;
+            let mut heartbeat = Heartbeat::new(node.id);
             let mut sent = request.known_version;
             // What the node runs, if the hub still has it: the base for the next delta.
             let mut base = request
@@ -870,6 +879,7 @@ impl Sync for SyncService {
                 .then(|| hub.recent(request.known_version))
                 .flatten();
             loop {
+                heartbeat.beat(store.as_ref()).await;
                 let current = updates.borrow_and_update().clone();
                 if let Some(snapshot) = current.filter(|s| s.version > sent) {
                     // A removed node must not receive further configuration (by id: a rotated
@@ -897,6 +907,7 @@ impl Sync for SyncService {
                 }
                 tokio::select! {
                     changed = updates.changed() => if changed.is_err() { return },
+                    () = tokio::time::sleep(HEARTBEAT) => {}
                     () = tx.closed() => return,
                 }
             }

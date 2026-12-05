@@ -1758,12 +1758,14 @@ pub struct Node {
     /// Registration time.
     #[serde(with = "time::serde::rfc3339")]
     pub created_at: OffsetDateTime,
-    /// Last contact with the sync API.
+    /// Last contact: a call or, while a sync or watch stream is open, at least every minute.
     #[serde(with = "time::serde::rfc3339::option")]
     pub last_seen_at: Option<OffsetDateTime>,
     /// Reported software version.
     pub software_version: Option<String>,
-    /// Last reported configuration version.
+    /// Last reported version: of the configuration snapshot (gateways and edges), of the
+    /// assignment (runners), or of the state delivered on the watch stream (database and storage
+    /// nodes, which have no report call).
     pub reported_version: Option<i64>,
     /// Whether that version was activated (`false` = rejected, see `report_error`).
     pub report_ok: Option<bool>,

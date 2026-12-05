@@ -44,6 +44,8 @@ pub trait RunnerStore:
 {
     /// The version and the workloads assigned to a runner, by id.
     async fn assignment(&self, node: Uuid) -> StoreResult<(u64, Vec<Workload>)>;
+    /// The assignment version of every runner, by id (the target of the node list's status).
+    async fn assignment_versions(&self) -> StoreResult<Vec<(Uuid, u64)>>;
     /// Replaces the workloads of one application environment on a runner and increases the
     /// runner's version; an empty list removes them. Returns the new version.
     async fn assign(
@@ -204,6 +206,16 @@ impl RunnerStore for SqliteStore {
         }
         tx.commit().await?;
         Ok(next)
+    }
+
+    async fn assignment_versions(&self) -> StoreResult<Vec<(Uuid, u64)>> {
+        let rows: Vec<(String, i64)> =
+            sqlx::query_as("SELECT id, assignment_version FROM nodes WHERE role = 'runner'")
+                .fetch_all(&self.pool)
+                .await?;
+        rows.into_iter()
+            .map(|(id, v)| Ok((uuid(&id)?, version(v)?)))
+            .collect()
     }
 
     async fn assigned_workload(&self, node: Uuid, id: &str) -> StoreResult<Option<Workload>> {

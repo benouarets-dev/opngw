@@ -392,7 +392,7 @@ async fn validate_and_finish(
     Ok(())
 }
 
-/// Waits until every recently seen node reports `version` (or later), at most
+/// Waits until every recently seen gateway and edge reports `version` (or later), at most
 /// [`PROPAGATION_TIMEOUT`]; the CA retries validation briefly anyway.
 async fn await_nodes(state: &AppState, version: u64) {
     let deadline = tokio::time::Instant::now() + PROPAGATION_TIMEOUT;
@@ -402,6 +402,8 @@ async fn await_nodes(state: &AppState, version: u64) {
         let pending = state.config.nodes().await.map_or(1, |nodes| {
             nodes
                 .iter()
+                // Other roles report versions of their own state, not of the snapshot.
+                .filter(|n| n.role.is_data_plane())
                 .filter(|n| n.last_seen_at.is_some_and(|seen| now - seen < LIVE_WINDOW))
                 .filter(|n| n.reported_version.is_none_or(|v| v < target))
                 .count()

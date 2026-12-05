@@ -328,6 +328,11 @@ pub trait ConfigStore: Send + Sync + std::fmt::Debug {
     async fn node_by_token(&self, token_hash: &[u8]) -> StoreResult<Option<Node>>;
     /// Records contact and software version.
     async fn node_seen(&self, id: Uuid, software_version: &str) -> StoreResult<()>;
+    /// Records contact on an open stream (liveness, see [`crate::node_status::Heartbeat`]).
+    async fn node_alive(&self, id: Uuid) -> StoreResult<()>;
+    /// Records the state version delivered on the watch stream of a node that has no report
+    /// call (database and storage nodes): their `reported_version`, activated.
+    async fn node_synced(&self, id: Uuid, version: u64) -> StoreResult<()>;
     /// Records an ACK (`ok`) or NACK of a version.
     async fn node_report(
         &self,
@@ -2218,6 +2223,28 @@ impl ConfigStore for SqliteStore {
 
     async fn node_by_token(&self, token_hash: &[u8]) -> StoreResult<Option<Node>> {
         super::nodes::by_token(&self.pool, token_hash).await
+    }
+
+    async fn node_alive(&self, id: Uuid) -> StoreResult<()> {
+        sqlx::query("UPDATE nodes SET last_seen_at = ? WHERE id = ?")
+            .bind(clock::format(clock::now()))
+            .bind(id.to_string())
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    async fn node_synced(&self, id: Uuid, version: u64) -> StoreResult<()> {
+        sqlx::query(
+            "UPDATE nodes SET last_seen_at = ?, reported_version = ?, report_ok = 1, \
+             report_error = NULL WHERE id = ?",
+        )
+        .bind(clock::format(clock::now()))
+        .bind(i64::try_from(version).unwrap_or(i64::MAX))
+        .bind(id.to_string())
+        .execute(&self.pool)
+        .await?;
+        Ok(())
     }
 
     async fn node_seen(&self, id: Uuid, software_version: &str) -> StoreResult<()> {

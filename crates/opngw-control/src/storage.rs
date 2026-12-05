@@ -18,6 +18,7 @@ use uuid::Uuid;
 
 use crate::auth::hash_token;
 use crate::gateway::Node;
+use crate::node_status::Heartbeat;
 use crate::store::{ConfigStore, StorageStore};
 
 /// Without a change notification the version is still read this often, so a change made by
@@ -563,7 +564,9 @@ impl Storage for StorageService {
             // Every new stream starts with the state: settings that are not versioned (quotas)
             // may have changed while the node was away.
             let mut sent: Option<u64> = None;
+            let mut heartbeat = Heartbeat::new(node.id);
             loop {
+                heartbeat.beat(nodes.as_ref()).await;
                 // A removed node stops receiving secrets on its open stream.
                 match nodes.node(node.id).await {
                     Ok(Some(current)) if current.approved => {}
@@ -577,9 +580,13 @@ impl Storage for StorageService {
                     Ok(version) if sent.is_none_or(|sent| version > sent) => {
                         match opened(store.as_ref(), &vault, quota).await {
                             Ok(state) => {
-                                sent = Some(state.version);
+                                let version = state.version;
                                 if tx.send(Ok(state)).await.is_err() {
                                     return;
+                                }
+                                sent = Some(version);
+                                if let Err(err) = nodes.node_synced(node.id, version).await {
+                                    tracing::warn!(error = %err, "cannot record the delivered storage state");
                                 }
                             }
                             Err(status) => {
