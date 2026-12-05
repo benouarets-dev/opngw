@@ -279,6 +279,8 @@ services:
       OPNGW_STATE_DIR: /var/lib/opngw-database
       # Plain HTTP inside the `opngw` network only; never published on the host.
       OPNGW_LISTEN: 0.0.0.0:9100
+      # Where other database nodes pull read replicas from (ADR-0125); in this network only.
+      OPNGW_ADVERTISE_URL: http://database:9100
     volumes:
       - shared:/shared:ro
       - database-data:/var/lib/opngw-database

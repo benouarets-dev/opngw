@@ -653,8 +653,8 @@ def platform_session(state):
     return session_cookie(headers)
 
 
-def platform_api(cookie, method, path, expect=(200, 201, 202, 204)):
-    status, _, payload = call(method, "http://127.0.0.1:8081/api/v1" + path, None, PLATFORM_ORIGIN, cookie)
+def platform_api(cookie, method, path, expect=(200, 201, 202, 204), body=None):
+    status, _, payload = call(method, "http://127.0.0.1:8081/api/v1" + path, body, PLATFORM_ORIGIN, cookie)
     if status not in expect:
         raise SystemExit(f"{method} {path}: {status} {payload}")
     return payload
@@ -774,6 +774,153 @@ def objects_restore_fails():
                     and restore.get("state") == "failed" and bool(restore.get("error"))
                     and result["a"] == result["a_before"])
     return result
+
+
+def replicas_key():
+    """A one-use setup key for a second database node (ADR-0125); prints only the secret."""
+    state = load_state()
+    cookie = platform_session(state)
+    created = platform_api(cookie, "POST", "/setup-keys",
+                           body={"name": "e2e-database-2", "role": "database", "ttl_hours": 1, "max_uses": 1})
+    return created["secret"]
+
+
+def db_query(node, database, token, body, session=None):
+    """The query API of a database node in the installation's network."""
+    headers = {"authorization": f"Bearer {token}", "content-type": "application/json"}
+    if session:
+        headers["x-opngw-session"] = session
+    req = urllib.request.Request(f"http://{node}:9100/v1/databases/{database}/query",
+                                 data=json.dumps(body).encode(), method="POST", headers=headers)
+    try:
+        with urllib.request.urlopen(req, timeout=60) as resp:
+            return resp.status, json.loads(resp.read())
+    except urllib.error.HTTPError as err:
+        return err.code, err.read().decode(errors="replace")
+    except OSError as err:
+        return 0, str(err)
+
+
+def db_get(node, path, token):
+    req = urllib.request.Request(f"http://{node}:9100{path}", headers={"authorization": f"Bearer {token}"})
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            return resp.status, json.loads(resp.read())
+    except urllib.error.HTTPError as err:
+        return err.code, err.read().decode(errors="replace")
+    except OSError as err:
+        return 0, str(err)
+
+
+def replicas():
+    """SQLite read replicas (ADR-0125): `database` keeps the primary, the second node `database2`
+    a replica; a write on the primary, a session read at its bookmark on the replica, a write
+    forwarded by the replica's node, and the replica's lag."""
+    state = load_state()
+    cookie = platform_session(state)
+    result = {}
+    deadline, second = time.time() + 120, None
+    while time.time() < deadline:
+        nodes = platform_api(cookie, "GET", "/nodes")
+        second = next((n for n in nodes if n["role"] == "database" and n["name"].startswith("database-2")
+                       and n["approved"] and n.get("software_version")), None)
+        if second:
+            break
+        time.sleep(2)
+    if not second:
+        return {"ok": False, "error": "the second database node did not join"}
+    result["second_node"] = {"id": second["id"], "version": second["software_version"]}
+    base = f"/tenants/{state['tenant']}/databases"
+    db = tenant_api(state, "POST", base, {"name": f"replicas-{int(time.time())}",
+                                          "read_replication": {"mode": "auto"}})
+    state["replicas_database"] = db["id"]
+    save_state(state)
+    token = tenant_api(state, "POST", f"{base}/{db['id']}/tokens", {"name": "e2e"})["token_secret"]
+    result["database"] = db["id"]
+    result["mode"] = db["read_replication"]["mode"]
+
+    # The primary has the database once the node received the state.
+    deadline, status, written = time.time() + 60, 0, None
+    while time.time() < deadline:
+        status, written = db_query("database", db["id"], token, {"batch": [
+            {"sql": "CREATE TABLE IF NOT EXISTS notes (id INTEGER PRIMARY KEY, body TEXT)"},
+            {"sql": "INSERT INTO notes (body) VALUES (?1)", "params": ["written on the primary"]},
+        ]})
+        if status == 200:
+            break
+        time.sleep(1)
+    if status != 200:
+        return {"ok": False, "error": f"write on the primary: {status} {written}", **result}
+    bookmark = written["bookmark"]
+    result["write"] = {"bookmark": bookmark, "served_by_primary": written["results"][1]["meta"]["served_by_primary"]}
+
+    # The replica takes its snapshot, then answers the session at the bookmark itself.
+    started, deadline, read = time.time(), time.time() + 120, None
+    while time.time() < deadline:
+        status, read = db_query("database2", db["id"], token, {"sql": "SELECT body FROM notes"}, bookmark)
+        if status == 200 and read["results"][0]["meta"]["served_by_primary"] is False:
+            break
+        time.sleep(0.5)
+    result["replica_read"] = {"status": status, "rows": read["results"][0]["rows"] if status == 200 else read,
+                              "served_by_primary": read["results"][0]["meta"]["served_by_primary"]
+                              if status == 200 else None,
+                              "bookmark": read.get("bookmark") if status == 200 else None,
+                              "first_replica_answer_s": round(time.time() - started, 1)}
+
+    # A write sent to the replica's node runs on the primary; the session reads it right after.
+    status, forwarded = db_query("database2", db["id"], token,
+                                 {"sql": "INSERT INTO notes (body) VALUES (?1)", "params": ["sent to the replica"]},
+                                 result["replica_read"]["bookmark"])
+    after = forwarded["bookmark"] if status == 200 else None
+    status, again = db_query("database2", db["id"], token, {"sql": "SELECT count(*) FROM notes"}, after)
+    result["forwarded"] = {"write_served_by_primary": forwarded["results"][0]["meta"]["served_by_primary"]
+                           if isinstance(forwarded, dict) else forwarded,
+                           "count": again["results"][0]["rows"][0][0] if status == 200 else again,
+                           "read_served_by_primary": again["results"][0]["meta"]["served_by_primary"]
+                           if status == 200 else None}
+
+    # Lag under a burst of commits, then in sync.
+    for i in range(200):
+        db_query("database", db["id"], token, {"sql": "INSERT INTO notes (body) VALUES (?1)", "params": [f"burst {i}"]})
+    _, burst = db_get("database2", f"/v1/databases/{db['id']}/replication", token)
+    deadline, lag = time.time() + 30, None
+    while time.time() < deadline:
+        _, lag = db_get("database2", f"/v1/databases/{db['id']}/replication", token)
+        if isinstance(lag, dict) and lag.get("lag_commits") == 0 and lag.get("lag_ms") == 0:
+            break
+        time.sleep(0.2)
+    _, primary = db_get("database", f"/v1/databases/{db['id']}/replication", token)
+    result["lag"] = {"after_burst": burst, "settled": lag, "primary": primary}
+    status, without = db_query("database2", db["id"], token, {"sql": "SELECT count(*) FROM notes"})
+    result["without_session_served_by_primary"] = (without["results"][0]["meta"]["served_by_primary"]
+                                                   if status == 200 else without)
+    result["ok"] = (result["mode"] == "auto"
+                    and result["write"]["served_by_primary"] is True
+                    and result["replica_read"]["served_by_primary"] is False
+                    and result["replica_read"]["rows"] == [["written on the primary"]]
+                    and result["forwarded"]["write_served_by_primary"] is True
+                    and result["forwarded"]["count"] == 2
+                    and result["forwarded"]["read_served_by_primary"] is False
+                    and isinstance(lag, dict) and lag.get("role") == "replica" and lag.get("lag_commits") == 0
+                    and isinstance(primary, dict) and primary.get("role") == "primary"
+                    and lag.get("bookmark") == primary.get("bookmark")
+                    and result["without_session_served_by_primary"] is True)
+    return result
+
+
+def replicas_cleanup():
+    """Removes the second database node and the test database again."""
+    state = load_state()
+    cookie = platform_session(state)
+    removed = []
+    for n in platform_api(cookie, "GET", "/nodes"):
+        if n["role"] == "database" and n["name"].startswith("database-2"):
+            platform_api(cookie, "DELETE", f"/nodes/{n['id']}")
+            removed.append(n["id"])
+    if state.get("replicas_database"):
+        tenant_api(state, "DELETE", f"/tenants/{state['tenant']}/databases/{state['replicas_database']}",
+                   expect=(204, 404))
+    return {"ok": True, "removed_nodes": removed}
 
 
 def objects_runner_gone():
@@ -1835,6 +1982,12 @@ if __name__ == "__main__":
         out = objects_restore()
     elif step == "branches":
         out = branches()
+    elif step == "replicas-key":
+        out = replicas_key()
+    elif step == "replicas":
+        out = replicas()
+    elif step == "replicas-cleanup":
+        out = replicas_cleanup()
     elif step == "previews":
         out = previews()
     elif step == "matrix":

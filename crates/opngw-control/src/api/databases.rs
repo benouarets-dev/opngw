@@ -27,7 +27,7 @@ pub(super) fn routes() -> Router<AppStateRef> {
         )
         .route(
             "/tenants/{tenant}/databases/{id}",
-            get(database).delete(delete_database),
+            get(database).patch(update_database).delete(delete_database),
         )
         .route(
             "/tenants/{tenant}/databases/{id}/tokens",
@@ -55,6 +55,33 @@ pub struct DatabaseView {
     pub restored_to: Option<String>,
     /// `sqlite`; `kv` for a KV namespace, `queues` for an environment's queues (ADR-0090).
     pub kind: String,
+    /// Read replicas on the other database nodes (ADR-0125), as Cloudflare D1 names it.
+    pub read_replication: ReadReplication,
+}
+
+/// Cloudflare D1's `read_replication` (ADR-0125).
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ReadReplication {
+    /// `disabled` (the default) or `auto`: a replica on every other database node; queries of
+    /// sessions read from it, writes go to the primary.
+    pub mode: String,
+}
+
+/// Changes to a database.
+#[derive(Debug, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DatabaseUpdate {
+    pub read_replication: ReadReplication,
+}
+
+fn replication_mode(input: &ReadReplication) -> ApiResult<String> {
+    match input.mode.as_str() {
+        "disabled" | "auto" => Ok(input.mode.clone()),
+        _ => Err(ApiError::bad_request(
+            "read_replication.mode is disabled or auto",
+        )),
+    }
 }
 
 /// A page of databases by name.
@@ -72,6 +99,8 @@ pub struct DatabaseInput {
     pub name: String,
     /// Size limit in bytes (default 1 GiB, at most 10 GiB).
     pub max_bytes: Option<u64>,
+    /// Default `{"mode": "disabled"}`.
+    pub read_replication: Option<ReadReplication>,
 }
 
 /// A token without its secret.
@@ -115,6 +144,9 @@ fn view(d: HostedDatabase) -> DatabaseView {
         created_at: crate::clock::format(d.created_at),
         restored_to: d.restore.map(|(_, at)| crate::clock::format(at)),
         kind: d.kind,
+        read_replication: ReadReplication {
+            mode: d.read_replication,
+        },
     }
 }
 
@@ -200,6 +232,12 @@ pub async fn create_database(
     if !(1024 * 1024..=crate::databases::MAX_BYTES).contains(&max_bytes) {
         return Err(ApiError::bad_request("max_bytes is 1 MiB to 10 GiB"));
     }
+    let read_replication = input
+        .read_replication
+        .as_ref()
+        .map(replication_mode)
+        .transpose()?
+        .unwrap_or_else(|| "disabled".into());
     let database = HostedDatabase {
         id: Uuid::new_v4(),
         tenant_id: tenant,
@@ -208,6 +246,7 @@ pub async fn create_database(
         created_at: crate::clock::now(),
         restore: None,
         kind: "sqlite".into(),
+        read_replication,
     };
     let entry = audit(
         &authed,
@@ -216,10 +255,46 @@ pub async fn create_database(
         "database.create",
         format!("database:{}", database.id),
     )
-    .after(serde_json::json!({ "name": database.name, "max_bytes": max_bytes }));
+    .after(serde_json::json!({
+        "name": database.name,
+        "max_bytes": max_bytes,
+        "read_replication": { "mode": database.read_replication },
+    }));
     state.databases.create_database(&database, entry).await?;
     state.database_hub.notify();
     Ok((StatusCode::CREATED, Json(view(database))))
+}
+
+/// Changes a database: its read replication (ADR-0125).
+#[utoipa::path(patch, path = "/api/v1/tenants/{tenant}/databases/{id}", tag = "databases",
+    params(("tenant" = Uuid, Path), ("id" = Uuid, Path)),
+    request_body = DatabaseUpdate,
+    responses((status = 200, body = DatabaseView)))]
+pub async fn update_database(
+    State(state): State<AppStateRef>,
+    authed: Authed,
+    Path((tenant, id)): Path<(Uuid, Uuid)>,
+    Json(input): Json<DatabaseUpdate>,
+) -> ApiResult<Json<DatabaseView>> {
+    let (org, scope) = tenant_scope(&state, &authed, tenant).await?;
+    authed.require(Permission::ConfigWrite, scope)?;
+    let mode = replication_mode(&input.read_replication)?;
+    let before = owned(&state, tenant, id).await?;
+    let entry = audit(
+        &authed,
+        org,
+        tenant,
+        "database.update",
+        format!("database:{id}"),
+    )
+    .before(serde_json::json!({ "read_replication": { "mode": before.read_replication } }))
+    .after(serde_json::json!({ "read_replication": { "mode": mode } }));
+    state
+        .databases
+        .set_read_replication(tenant, id, &mode, entry)
+        .await?;
+    state.database_hub.notify();
+    Ok(Json(view(owned(&state, tenant, id).await?)))
 }
 
 /// Removes a database; database nodes delete its file.

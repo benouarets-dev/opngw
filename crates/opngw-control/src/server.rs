@@ -520,6 +520,10 @@ fn sync_service(state: &Arc<AppState>) -> SyncService {
         .with_editor(state.vault.clone().map(|vault| crate::databases::Editor {
             storage: Arc::clone(&state.storage),
             vault,
+        }))
+        .with_replication(state.vault.clone().map(|vault| crate::databases::Editor {
+            storage: Arc::clone(&state.storage),
+            vault,
         })),
     )
 }

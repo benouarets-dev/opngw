@@ -196,6 +196,23 @@ pub async fn editor_token(
         .encode(ring::hmac::sign(&key, format!("database-editor:{database}").as_bytes()).as_ref()))
 }
 
+/// A database's replication token (ADR-0125): read replicas on other database nodes pull with
+/// it; the primary's node receives only its SHA-256.
+///
+/// # Errors
+///
+/// The store or the vault failed.
+pub async fn replication_token(
+    store: &dyn StorageStore,
+    vault: &Vault,
+    database: uuid::Uuid,
+) -> Result<String, String> {
+    let key = seed_key(store, vault).await?;
+    Ok(URL_SAFE_NO_PAD.encode(
+        ring::hmac::sign(&key, format!("database-replication:{database}").as_bytes()).as_ref(),
+    ))
+}
+
 /// The tenant's console key (ADR-0105): the control plane browses the tenant's buckets with it.
 /// Storage nodes receive it with every tenant that has buckets; its id begins with `OGWC`.
 ///

@@ -61,7 +61,9 @@ pub use bindings::{
     BindingRoute, BindingStore, BoundEnvironment, EnvironmentBinding, RunnerEnvironment,
 };
 pub use branches::{BranchStore, DatabaseBranch, status as branch_status};
-pub use databases::{AppDatabase, DatabaseState, DatabaseStore, DatabaseToken, HostedDatabase};
+pub use databases::{
+    AppDatabase, DatabaseNode, DatabaseState, DatabaseStore, DatabaseToken, HostedDatabase,
+};
 pub use domains::JitMember;
 pub use email::{
     Attempt as EmailAttempt, ClaimedMessage, EmailDomain, EmailKey, EmailMessage, EmailStore,

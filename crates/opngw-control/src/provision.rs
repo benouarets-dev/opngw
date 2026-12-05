@@ -650,6 +650,7 @@ async fn bind_database(
                 created_at: crate::clock::now(),
                 restore: None,
                 kind: kind.to_owned(),
+                read_replication: "disabled".into(),
             }
         });
         let database_id = existing

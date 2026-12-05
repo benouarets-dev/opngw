@@ -15,6 +15,9 @@ service Database {
 message WatchRequest {
   uint64 known_version = 1;
   string software_version = 2;
+  // Where other database nodes reach this node's API (`http(s)://host:port`) to pull read
+  // replicas of its databases (ADR-0125); "" = none.
+  string replication_url = 3;
 }
 
 message DatabaseState {
@@ -22,6 +25,9 @@ message DatabaseState {
   repeated HostedDatabase databases = 2;
   // Where commits are shipped (ADR-0067); absent: no backups.
   Backup backup = 3;
+  // Databases other nodes keep (ADR-0125): their local files are deleted, their backups stay.
+  // Sent to nodes from agent 0.1.6 on, which receive only the databases they keep.
+  repeated string elsewhere = 4;
 }
 
 // The platform backup bucket. Its secret travels only over this authenticated stream; the node
@@ -50,4 +56,11 @@ message HostedDatabase {
   // backup of its own), the node creates it as a consistent copy of this database's file.
   // "" = a new empty database. Nodes before agent 0.1.6 ignore it.
   string branch_of = 7;
+  // A read replica (ADR-0125): the primary's node (`http(s)://host:port`) the replica pulls from
+  // and forwards writes to; "" = this node keeps the database itself.
+  string primary_url = 8;
+  // The token a replica pulls with (replicas only).
+  string replication_token = 9;
+  // SHA-256 of the replication token (the primary only): replicas that present it may pull.
+  bytes replication_token_hash = 10;
 }

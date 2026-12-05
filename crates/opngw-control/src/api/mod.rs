@@ -627,6 +627,7 @@ async fn require_api_version(request: Request, next: Next) -> Response {
         bucket_objects::set_lifecycle,
         postgres_upgrades::upgrades, postgres_upgrades::schedule, postgres_upgrades::cancel,
         databases::databases, databases::database, databases::create_database,
+        databases::update_database,
         databases::delete_database, databases::tokens, databases::create_token,
         databases::delete_token, databases::restore, transfer::export, transfer::import,
         editor::sqlite_schemas, editor::sqlite_tables, editor::sqlite_table, editor::sqlite_rows,

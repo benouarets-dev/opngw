@@ -348,6 +348,10 @@ async fn control_full(
                 endpoint: "http://storage:9000".into(),
                 storage: store.clone(),
                 vault: Arc::clone(&vault),
+            }))
+            .with_replication(Some(opngw_control::databases::Editor {
+                storage: store.clone(),
+                vault: Arc::clone(&vault),
             })),
         );
     tokio::spawn(sync::serve(
@@ -3589,6 +3593,175 @@ async fn joining_node(
     }
 }
 
+/// ADR-0125: the oldest database node keeps the primaries, the others run read replicas of the
+/// databases with `read_replication.mode = auto` and learn of the rest only to delete their files.
+#[tokio::test]
+async fn database_nodes_receive_primaries_replicas_and_the_rest() {
+    use opngw_proto::database::WatchRequest;
+    use opngw_proto::database::database_client::DatabaseClient;
+
+    let dir = temp_dir("db-replicas");
+    let control = control(&dir).await;
+    let (app, session) = (&control.app, control.session.as_str());
+    let (status, created) = call(
+        app,
+        session,
+        "POST",
+        "/api/v1/setup-keys",
+        Some(json!({ "name": "db", "role": "database", "ttl_hours": 1, "max_uses": 2 })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let mut client = sync_client(&dir, &control).await;
+    let secret = created["secret"].as_str().unwrap();
+    let first = join(&mut client, secret).await.unwrap();
+    // Created a moment later: the second node is younger.
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let second = join(&mut client, secret).await.unwrap();
+
+    let ca = std::fs::read(dir.join("sync-ca.pem")).unwrap();
+    let channel = tonic::transport::Channel::from_shared(format!(
+        "https://localhost:{}",
+        control.sync_addr.port()
+    ))
+    .unwrap()
+    .tls_config(
+        tonic::transport::ClientTlsConfig::new()
+            .ca_certificate(tonic::transport::Certificate::from_pem(ca))
+            .domain_name("localhost"),
+    )
+    .unwrap()
+    .connect()
+    .await
+    .unwrap();
+    let mut databases = DatabaseClient::new(channel);
+    let watch = |token: String, url: &str| {
+        let request = WatchRequest {
+            known_version: 0,
+            software_version: "0.1.6".into(),
+            replication_url: url.into(),
+        };
+        let mut databases = databases.clone();
+        async move {
+            databases
+                .watch(bearer(request, &token))
+                .await
+                .unwrap()
+                .into_inner()
+        }
+    };
+    let mut primary = watch(first.token.clone(), "http://db1:9100").await;
+    let mut replica = watch(second.token.clone(), "http://db2:9100").await;
+
+    let base = format!("/api/v1/tenants/{}/databases", control.tenant);
+    let (status, plain) = call(
+        app,
+        session,
+        "POST",
+        &base,
+        Some(json!({ "name": "plain" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{plain}");
+    assert_eq!(plain["read_replication"]["mode"], "disabled");
+    let (status, read) = call(
+        app,
+        session,
+        "POST",
+        &base,
+        Some(json!({ "name": "read", "read_replication": { "mode": "auto" } })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{read}");
+    let (plain, read) = (
+        plain["id"].as_str().unwrap().to_owned(),
+        read["id"].as_str().unwrap().to_owned(),
+    );
+
+    let state = loop {
+        let state = next_message(&mut primary).await;
+        if state.databases.len() == 2 {
+            break state;
+        }
+    };
+    assert_eq!(state.elsewhere, Vec::<String>::new());
+    for database in &state.databases {
+        assert!(database.primary_url.is_empty() && database.replication_token.is_empty());
+        assert_eq!(database.replication_token_hash.len(), 32);
+    }
+    let hash_of = |id: &str| {
+        state
+            .databases
+            .iter()
+            .find(|d| d.id == id)
+            .unwrap()
+            .replication_token_hash
+            .clone()
+    };
+    let state = loop {
+        let state = next_message(&mut replica).await;
+        if state.databases.len() == 1 && state.elsewhere.len() == 1 {
+            break state;
+        }
+    };
+    assert_eq!(state.elsewhere, std::slice::from_ref(&plain));
+    let copy = &state.databases[0];
+    assert_eq!(copy.id, read);
+    assert_eq!(copy.primary_url, "http://db1:9100");
+    assert_eq!(copy.replication_token_hash, Vec::<u8>::new());
+    let hash = ring::digest::digest(&ring::digest::SHA256, copy.replication_token.as_bytes());
+    assert_eq!(hash.as_ref(), hash_of(&read).as_slice());
+
+    // Disabled again: the replica's node only deletes its copy.
+    let (status, body) = call(
+        app,
+        session,
+        "PATCH",
+        &format!("{base}/{read}"),
+        Some(json!({ "read_replication": { "mode": "disabled" } })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["read_replication"]["mode"], "disabled");
+    let (status, _) = call(
+        app,
+        session,
+        "PATCH",
+        &format!("{base}/{read}"),
+        Some(json!({ "read_replication": { "mode": "sometimes" } })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let state = loop {
+        let state = next_message(&mut replica).await;
+        if state.databases.is_empty() {
+            break state;
+        }
+    };
+    let mut elsewhere = state.elsewhere.clone();
+    elsewhere.sort();
+    let mut both = vec![plain, read];
+    both.sort();
+    assert_eq!(elsewhere, both);
+
+    // A node before agent 0.1.6 keeps receiving every database, as before.
+    let mut old = databases
+        .watch(bearer(
+            WatchRequest {
+                known_version: 0,
+                software_version: "0.1.5".into(),
+                replication_url: String::new(),
+            },
+            &second.token,
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    let state = next_message(&mut old).await;
+    assert_eq!(state.databases.len(), 2);
+    assert_eq!(state.elsewhere, Vec::<String>::new());
+}
+
 /// M19: database nodes receive the databases with the hashes of their tokens, never a token.
 #[tokio::test]
 async fn database_nodes_receive_databases_and_token_hashes() {
@@ -3642,6 +3815,7 @@ async fn database_nodes_receive_databases_and_token_hashes() {
             WatchRequest {
                 known_version: 0,
                 software_version: "test".into(),
+                replication_url: String::new(),
             },
             &joined.token,
         ))

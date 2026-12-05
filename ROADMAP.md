@@ -27,7 +27,7 @@
 | [M16 – Kubernetes](#m16--kubernetes) | ⚪ not started (0/5) |
 | [M17 – User directory](#m17--user-directory) | 🟢 done (20/20) |
 | [M18 – Application hosting](#m18--application-hosting) | 🟡 in progress (12/25) |
-| [M19 – Data services](#m19--data-services) | 🟡 in progress (8/12) |
+| [M19 – Data services](#m19--data-services) | 🟡 in progress (9/12) |
 | [M20 – Enterprise SSO for applications](#m20--enterprise-sso-for-applications) | 🟡 in progress (6/7) |
 | [M21 – Usage & billing](#m21--usage--billing) | 🟡 in progress (5/7) |
 | [M22 – Managed DNS & Email Sending](#m22--managed-dns--email-sending) | 🟡 in progress (10/14) |
@@ -668,7 +668,7 @@ managed PostgreSQL instances via `containerd`/Docker — for hosted applications
   - [x] Versioning and lifecycle rules (S3 API and console; opngw-storage v0.1.1, storage nodes
     need an agent built with it) (ADR-0107)
   - [ ] Public buckets and custom domains via the gateways
-- [ ] SQLite databases (D1 architecture) per application and environment:
+- [x] SQLite databases (D1 architecture) per application and environment:
   - [x] Single-primary writer per database (WAL mode) with HTTP/JSON query API (bound parameters,
     transactional batches) and strict resource limits (size, statement time, rows)
     - [x] Engine and query API with authorizer, limits and token hashes (ADR-0064,
@@ -680,8 +680,14 @@ managed PostgreSQL instances via `containerd`/Docker — for hosted applications
     - [x] Generations of snapshot plus checksum-verified WAL segments per commit, uploads to the
       platform bucket `opngw-backups`, automatic restore of missing databases, 7-day retention,
       point-in-time restore through API and console (ADR-0067)
-  - [ ] Asynchronous read replicas pulling WAL frames with optional session LSN/bookmark tokens
+  - [x] Asynchronous read replicas pulling WAL frames with optional session LSN/bookmark tokens
     for read-your-own-writes consistency (writes transparently routed to the primary)
+    - [x] Bookmarks `<generation>-<sequence>`, replicas on the other database nodes pulling the
+      primary's snapshot and WAL frames (long polling), sessions `first-primary`,
+      `first-unconstrained` or a bookmark (`x-opngw-session`), writes and unserved sessions
+      forwarded to the primary, lag per replica, `read_replication.mode` per database, sessions in
+      the bindings RPC and all four SDKs (ADR-0125)
+  - [x] FTS5 full-text search (`fts5`, `fts5vocab`) as on D1; other virtual tables refused
 - [x] Managed PostgreSQL instances per application and environment provisioned via `opngw-agent`
   (`containerd` / Docker runtime): isolated volumes, automated base backups + WAL archiving to
   opngw S3 object storage, connection pooling, and rolling minor upgrades

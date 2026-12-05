@@ -46,6 +46,12 @@
 #     preview leave the base alone; after the preview is closed no bucket, key, directory, blob or
 #     volume of it is left (the runner removes the retired volume), and the PostgreSQL branch's
 #     volume of step branches goes once its backups are deleted;
+#   - SQLite read replicas (ADR-0125, step replicas): a second database node joins with a setup
+#     key (container `opngw-e2e-database2`, alias `database2`); a database with read replication
+#     takes a write on the primary node, the replica answers a session's read at the write's
+#     bookmark itself (`served_by_primary: false`), forwards a write to the primary and reads it
+#     right after, and reports its lag (in sync after a burst of 200 commits); without a session
+#     the primary answers; the node and the database are removed again;
 #   - backups of Durable Objects and restores (ADR-0092, step restore, after the cold starts: it
 #     replaces the runner): counters written and backed up on request, one more write after the
 #     backup; two restores on the same runner (the first over namespace directories as workerd
@@ -70,7 +76,7 @@
 #   E2E_HOST=opngw-dev E2E_KEEP=1 scripts/e2e-devhost.sh # leave the installation running
 #   E2E_HOST=opngw-dev scripts/e2e-devhost.sh down       # clean up a kept installation
 #   (`sleep` alone reruns the sleeping class host check of step matrix on a kept installation)
-#   steps: build prepare images up test kvq objects matrix workers branches previews coldstart restore down (default:
+#   steps: build prepare images up test kvq objects matrix workers branches replicas previews coldstart restore down (default:
 #   all of them in this order);
 #   `reset` removes the installation but keeps the images (then `up test` again); `setup` creates
 #   only the first user (for `up setup workers`)
@@ -96,6 +102,10 @@
 #   E2E_OPNGW_REF       commit of this repository to build (default: HEAD)
 #   OPNGW_AGENT_DIR     opngw-agent repository (default: ../opngw-agent)
 #   E2E_AGENT_REF       its commit to build (default: HEAD)
+#   OPNGW_DATABASE_DIR  an opngw-database checkout the agent is built against instead of its
+#                       pinned tag (for an engine not tagged yet; the agent is then built without
+#                       --locked)
+#   E2E_DATABASE_REF    its commit (default: HEAD)
 #   OPNGW_SDK_DIR       opngw-sdk repository for the matrix applications (default: ../opngw-sdk)
 #   E2E_SDK_REF         its commit to build (default: HEAD)
 #   E2E_AGENT_VERSION   version the built agent reports, for an unreleased one (the control plane
@@ -151,6 +161,14 @@ step_build() {
   rm -rf "$src" && mkdir -p "$src/opngw" "$src/agent" "$src/e2e"
   git -C "$ROOT" archive "${E2E_OPNGW_REF:-HEAD}" | tar -x -C "$src/opngw"
   git -C "$agent_repo" archive "${E2E_AGENT_REF:-HEAD}" | tar -x -C "$src/agent"
+  local agent_locked=--locked
+  if [[ -n "${OPNGW_DATABASE_DIR:-}" ]]; then
+    mkdir -p "$src/database"
+    git -C "$OPNGW_DATABASE_DIR" archive "${E2E_DATABASE_REF:-HEAD}" | tar -x -C "$src/database"
+    printf '\n[patch."https://github.com/benouarets-dev/opngw-database"]\nopngw-database = { path = "../database/crates/opngw-database" }\n' \
+      >>"$src/agent/Cargo.toml"
+    agent_locked=
+  fi
   if [[ -n "${E2E_AGENT_VERSION:-}" ]]; then
     # The workspace version and the agent's entry in Cargo.lock (--locked).
     sed -i.bak "s/^version = \".*\"/version = \"$E2E_AGENT_VERSION\"/" "$src/agent/Cargo.toml"
@@ -162,7 +180,7 @@ step_build() {
   local script='set -e
     export CARGO_PROFILE_RELEASE_LTO=false CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16
     (cd opngw && cargo build -q --release --locked -p opngw-control -p opngw-gateway)
-    (cd agent && cargo build -q --release --locked -p opngw-agent)'
+    (cd agent && cargo build -q --release '"$agent_locked"' -p opngw-agent)'
   if [[ $with_matrix == 1 ]]; then
     stage_matrix
     script+='
@@ -520,6 +538,31 @@ volume_gone() { # pattern limit
   return 1
 }
 
+step_replicas() {
+  mkdir -p "$results"
+  say "SQLite read replicas (ADR-0125): a second database node, sessions, forwarded writes, lag"
+  local key image network
+  key=$(driver replicas-key | tail -n 1)
+  image=$(remote "docker inspect --format '{{.Config.Image}}' \$(docker ps -qf label=com.docker.compose.service=database | head -n 1)")
+  network=$(remote "docker inspect --format '{{range \$k, \$v := .NetworkSettings.Networks}}{{\$k}} {{end}}' \$(docker ps -qf label=com.docker.compose.service=database | head -n 1)" | awk '{print $1}')
+  remote "docker rm -f opngw-e2e-database2 >/dev/null 2>&1 || true
+    docker run -d --name opngw-e2e-database2 --label com.opngw.managed=true --network $network \
+      --network-alias database2 --read-only --tmpfs /tmp --cap-drop ALL \
+      --security-opt no-new-privileges:true -v opngw_shared:/shared:ro \
+      -e OPNGW_ENDPOINT=https://control:8444 -e OPNGW_CA=/shared/sync-ca.pem \
+      -e OPNGW_SETUP_KEY='$key' -e OPNGW_NODE_NAME=database-2 -e OPNGW_STATE_DIR=/tmp/database \
+      -e OPNGW_LISTEN=0.0.0.0:9100 -e OPNGW_ADVERTISE_URL=http://database2:9100 \
+      $image database >/dev/null"
+  local ok=0
+  driver replicas | tail -n 1 | tee "$results/replicas.json"
+  jq -e .ok "$results/replicas.json" >/dev/null && ok=1
+  remote "docker logs opngw-e2e-database2 2>&1" | grep -E 'replica|snapshot|primary' | tail -n 8 \
+    | tee "$results/replicas-node2.log" >&2 || true
+  driver replicas-cleanup | tail -n 1 >&2 || true
+  remote "docker rm -f opngw-e2e-database2 >/dev/null 2>&1 || true"
+  [[ $ok == 1 ]] || { compose logs --tail 60 database control >&2; exit 1; }
+}
+
 step_previews() {
   mkdir -p "$results"
   local check env seconds instance volume buckets
@@ -654,13 +697,13 @@ steps=("$@")
 with_matrix=0
 if [[ ${#steps[@]} -eq 0 || " ${steps[*]} " == *" matrix "* ]]; then with_matrix=1; fi
 if [[ ${#steps[@]} -eq 0 ]]; then
-  steps=(build prepare images up test kvq objects matrix workers branches previews coldstart restore)
+  steps=(build prepare images up test kvq objects matrix workers branches replicas previews coldstart restore)
   # A full run cleans up after itself, also when a step fails (E2E_KEEP=1 keeps everything).
   if [[ "${E2E_KEEP:-0}" != 1 ]]; then trap step_down EXIT; fi
 fi
 for s in "${steps[@]}"; do
   case "$s" in
-    build | prepare | images | up | setup | test | kvq | objects | matrix | sleep | workers | branches | previews | coldstart | restore | reset | down) "step_$s" ;;
+    build | prepare | images | up | setup | test | kvq | objects | matrix | sleep | workers | branches | replicas | previews | coldstart | restore | reset | down) "step_$s" ;;
     *) echo "unknown step: $s" >&2; exit 1 ;;
   esac
 done
