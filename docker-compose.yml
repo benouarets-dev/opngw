@@ -298,6 +298,8 @@ services:
     environment:
       OPNGW_INSTALL_DIR: ${OPNGW_INSTALL_DIR:?run ./install.sh to set the installation directory}
       OPNGW_UPDATES_DIR: /updates
+      # Registry logins for private registries (--registry), copied there by install.sh.
+      DOCKER_CONFIG: ${OPNGW_INSTALL_DIR:?run ./install.sh}/.opngw/docker
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
       - ${OPNGW_INSTALL_DIR:?run ./install.sh}:${OPNGW_INSTALL_DIR:?run ./install.sh}

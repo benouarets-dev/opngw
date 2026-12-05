@@ -87,10 +87,11 @@ checkout_version() {
   sed -n 's/^version = "\(.*\)"$/\1/p' "$DIR/Cargo.toml" 2>/dev/null | head -n 1
 }
 
-# The image the control plane runs.
+# The image the control plane's container names (running or not: a crashed control plane still
+# names the version that was installed).
 control_image() {
   local id
-  id="$(compose ps -q control 2>/dev/null | head -n 1 || true)"
+  id="$(compose ps -aq control 2>/dev/null | head -n 1 || true)"
   [[ -n "$id" ]] || return 0
   docker inspect --format '{{.Config.Image}}' "$id" 2>/dev/null || true
 }
@@ -108,9 +109,30 @@ running_version() {
   fi
 }
 
-# Whether the installation runs this version.
+# Whether the installation runs this version (its control plane container is running).
 installed() { # version
-  [[ -n "$1" && "$(running_version)" == "$1" ]]
+  [[ -n "$1" && "$(running_version)" == "$1" ]] || return 1
+  [[ -n "$(compose ps -q --status running control 2>/dev/null | head -n 1)" ]]
+}
+
+# The control plane's tenant API port inside its container ([listener] address).
+control_port() {
+  local port
+  port="$(awk '/^\[listener\]/ { l = 1; next } /^\[/ { l = 0 }
+       l && /^address *= */ { sub(/.*:/, ""); sub(/".*/, ""); print; exit }' \
+    "$DIR/.opngw/config/control.toml" 2>/dev/null || true)"
+  echo "${port:-8080}"
+}
+
+# Whether the control plane answers GET /readyz: asked from inside its network namespace (it
+# listens on loopback there; the consoles share it), with this updater's image.
+control_ready() {
+  local id image
+  id="$(compose ps -q --status running control 2>/dev/null | head -n 1 || true)"
+  image="$(own_image)"
+  [[ -n "$id" && -n "$image" ]] || return 1
+  docker run --rm --network "container:$id" --entrypoint curl "$image" \
+    -fsS -m 5 "http://127.0.0.1:$(control_port)/readyz" >/dev/null 2>&1
 }
 
 # The updater's own image (it has sqlite3 for the database snapshots).
@@ -168,15 +190,14 @@ local_address() { # bind default
 
 # One round of health checks; sets GATE (the failed check) and GATE_MESSAGE.
 checks() { # version
-  local control gateway https code domain
+  local gateway https code domain
   GATE="" GATE_MESSAGE=""
   if ! installed "$1"; then
-    GATE=version GATE_MESSAGE="the control plane runs $(running_version || true), not $1"
+    GATE=version GATE_MESSAGE="the control plane does not run $1 (installed: $(running_version || true), running: $(compose ps -q --status running control 2>/dev/null | grep -q . && echo yes || echo no))"
     return 1
   fi
-  control="$(local_address "$(setting CONSOLE_BIND)" 127.0.0.1:3000)"
-  if ! curl -fsS -m 5 "http://$control/readyz" >/dev/null 2>&1; then
-    GATE=control GATE_MESSAGE="the control plane is not ready (http://$control/readyz)"
+  if ! control_ready; then
+    GATE=control GATE_MESSAGE="the control plane is not ready (GET /readyz)"
     return 1
   fi
   gateway="$(local_address "$(setting GATEWAY_ADMIN_BIND)" 127.0.0.1:9090)"

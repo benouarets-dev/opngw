@@ -664,6 +664,20 @@ ACME_CONTACT="[]"
 [[ -n "$ACME_EMAIL" ]] && ACME_CONTACT="[\"mailto:${ACME_EMAIL}\"]"
 
 mkdir -p "$CONFIG_DIR"
+# Registry logins of the user running the installer (a private registry given with --registry):
+# the updater container pulls the next release with them (DOCKER_CONFIG in its environment). A
+# configuration that keeps its secrets in a credential helper cannot be used there.
+DOCKER_AUTH_DIR="${ROOT_DIR}/.opngw/docker"
+mkdir -p "$DOCKER_AUTH_DIR"
+chmod 700 "$DOCKER_AUTH_DIR"
+DOCKER_USER_CONFIG="${DOCKER_CONFIG:-${HOME:-/root}/.docker}/config.json"
+if [[ -z "$OPNGW_UPDATER" && -f "$DOCKER_USER_CONFIG" ]]; then
+  if grep -q '"credsStore"\|"credHelpers"' "$DOCKER_USER_CONFIG"; then
+    echo "Note: your Docker registry logins live in a credential helper; the updater cannot use them." >&2
+  else
+    install -m 600 "$DOCKER_USER_CONFIG" "${DOCKER_AUTH_DIR}/config.json"
+  fi
+fi
 # Root of a private ACME directory's TLS certificate, mounted at /etc/opngw/acme-ca.pem (kept
 # from an earlier run unless --acme-ca-bundle is given again; empty when unused).
 if [[ -n "$ACME_CA_BUNDLE" ]]; then
