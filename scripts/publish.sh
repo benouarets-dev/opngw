@@ -93,7 +93,9 @@ for arch in "${ARCHES[@]}"; do
     cargo zigbuild -q --release --locked --target "$target.$GLIBC" -p opngw-agent)
   cp "$ROOT/target/publish/cargo-agent/$target/release/opngw-agent" "$bin/"
 done
-for dir in var/lib/opngw shared var/lib/opngw-agent var/lib/opngw-storage var/lib/opngw-database; do
+# The bindings and objects directories as well: their volumes take the owner from the image.
+for dir in var/lib/opngw shared var/lib/opngw-agent var/lib/opngw-storage var/lib/opngw-database \
+  var/lib/opngw-bindings var/lib/opngw-objects; do
   mkdir -p "$WORK/stage/rootfs/$dir"
 done
 

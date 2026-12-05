@@ -16,12 +16,19 @@
 #     --no-platform-letsencrypt                   # opt out of Let's Encrypt for platform console
 #   ./install.sh --update                         # newest release of the channel (final or beta)
 #   ./install.sh --update --version v0.1.11       # exactly this release
+#
+# Without GitHub (a mirror of the repository and a release feed of your own, e.g. a lab):
+#   OPNGW_DIR=/opt/opngw ./install.sh --repo-url git://mirror.example/opngw.git \
+#     --releases-api https://feed.example/api/releases --registry registry.example/opngw ...
 
 set -euo pipefail
 
-RELEASES_API="https://api.github.com/repos/benouarets-dev/opngw/releases"
+# Defaults of the release source; --releases-api and --repo-url (kept in .env) replace them.
+DEFAULT_RELEASES_API="https://api.github.com/repos/benouarets-dev/opngw/releases"
+DEFAULT_REPO_URL="https://github.com/benouarets-dev/opngw.git"
 
-# --version and --channel decide which release is fetched, before the options are read in full.
+# --version, --channel and the release source decide which release is fetched from where, before
+# the options are read in full.
 INSTALL_VERSION="${INSTALL_VERSION:-}"
 CHANNEL_FLAG=""
 args=("$@")
@@ -29,6 +36,8 @@ for ((i = 0; i < ${#args[@]}; i++)); do
   case "${args[i]}" in
     --version) INSTALL_VERSION="${args[i + 1]:-}" ;;
     --channel) CHANNEL_FLAG="${args[i + 1]:-}" ;;
+    --releases-api) OPNGW_RELEASES_API="${args[i + 1]:-}" ;;
+    --repo-url) OPNGW_REPO_URL="${args[i + 1]:-}" ;;
   esac
 done
 if [[ -n "$INSTALL_VERSION" ]]; then
@@ -84,7 +93,9 @@ channel_tags() { # channel
 
 # The newest release of a channel.
 newest_release() { # channel
-  { curl -fsSL "${RELEASES_API}?per_page=50" 2>/dev/null || true; } | channel_tags "$1" | semver_max
+  local api="${OPNGW_RELEASES_API:-$DEFAULT_RELEASES_API}" sep="?"
+  [[ "$api" != *\?* ]] || sep="&"
+  { curl -fsSL "${api}${sep}per_page=50" 2>/dev/null || true; } | channel_tags "$1" | semver_max
 }
 
 # The release to install: --version, OPNGW_REF, else the newest release of the channel (its
@@ -112,6 +123,12 @@ stored_channel() { # .env
   echo "${channel:-final}"
 }
 
+# A setting kept in an installation's .env (empty if there is none).
+stored_setting() { # .env key
+  [[ -f "$1" ]] || return 0
+  sed -n "s/^$2=//p" "$1" | head -n 1
+}
+
 # Only the release functions (tests: OPNGW_INSTALL_FUNCTIONS=1 source install.sh).
 if [[ -n "${OPNGW_INSTALL_FUNCTIONS:-}" ]]; then
   # shellcheck disable=SC2317 # reached when the script is run instead of sourced
@@ -133,15 +150,20 @@ if [[ ! -f "${SELF_DIR}/docker-compose.yml" || ! -f "${SELF_DIR}/deploy/docker/D
       exit 1
     fi
   fi
+  OPNGW_RELEASES_API="${OPNGW_RELEASES_API:-$(stored_setting "${OPNGW_DIR}/.env" OPNGW_RELEASES_API)}"
+  OPNGW_REPO_URL="${OPNGW_REPO_URL:-$(stored_setting "${OPNGW_DIR}/.env" OPNGW_REPO_URL)}"
   OPNGW_REF="$(release_ref "$(stored_channel "${OPNGW_DIR}/.env")")"
   if [[ -d "${OPNGW_DIR}/.git" ]]; then
+    [[ -z "${OPNGW_REPO_URL:-}" ]] || git -C "$OPNGW_DIR" remote set-url origin "$OPNGW_REPO_URL"
     echo "Updating ${OPNGW_DIR} (${OPNGW_REF})..."
     git -C "$OPNGW_DIR" fetch -q --depth 1 origin "$OPNGW_REF"
     git -C "$OPNGW_DIR" checkout -q FETCH_HEAD
   else
     echo "Fetching opngw (${OPNGW_REF}) into ${OPNGW_DIR}..."
-    git clone -q --depth 1 --branch "$OPNGW_REF" https://github.com/benouarets-dev/opngw.git "$OPNGW_DIR"
+    git clone -q --depth 1 --branch "$OPNGW_REF" "${OPNGW_REPO_URL:-$DEFAULT_REPO_URL}" "$OPNGW_DIR"
   fi
+  # The release this checkout is (it names the images); exported only when it is one.
+  [[ "$OPNGW_REF" == "main" ]] || export OPNGW_RELEASE="$OPNGW_REF"
   # Piped into bash, standard input is the script: questions read from the terminal instead.
   if [[ ! -t 0 ]] && { : </dev/tty; } 2>/dev/null; then
     OPNGW_FETCHED=1 exec bash "${OPNGW_DIR}/install.sh" "$@" </dev/tty
@@ -156,7 +178,8 @@ ENV_FILE="${ROOT_DIR}/.env"
 SETTINGS=(BASE_DOMAIN CONSOLE_DOMAIN PLATFORM_DOMAIN STORAGE_DOMAIN DATABASE_DOMAIN REGISTRY_DOMAIN SYNC_HOST
   ACME_EMAIL REGION CONSOLE_LETSENCRYPT PLATFORM_LETSENCRYPT CONSOLE_BIND PLATFORM_BIND SYNC_BIND
   EDGE_LISTENER_BIND BUILD_IMAGES OPNGW_SUBNET OPNGW_BRIDGE_ADDRESS
-  OPNGW_TENANT_SUBNETS OPNGW_ALLOW_REGISTRIES ACME_STAGING RELEASE_CHANNEL)
+  OPNGW_TENANT_SUBNETS OPNGW_ALLOW_REGISTRIES ACME_STAGING RELEASE_CHANNEL OPNGW_REGISTRY
+  BUILDKIT_MODE OPNGW_RELEASES_API OPNGW_REPO_URL)
 if [[ -f "$ENV_FILE" ]]; then
   while IFS='=' read -r key value; do
     for setting in "${SETTINGS[@]}"; do
@@ -211,6 +234,13 @@ OPNGW_BRIDGE_ADDRESS="${OPNGW_BRIDGE_ADDRESS:-10.233.0.1}"
 OPNGW_TENANT_SUBNETS="${OPNGW_TENANT_SUBNETS:-10.234.0.0/16}"
 OPNGW_ALLOW_REGISTRIES="${OPNGW_ALLOW_REGISTRIES:-localhost:5000,docker.io/library}"
 ACME_STAGING="${ACME_STAGING:-false}"
+# BuildKit runs rootless (default). `privileged` is for hosts where rootless BuildKit cannot create
+# its user namespace, e.g. an unprivileged LXC container: a privileged BuildKit container is root
+# on the host if it is compromised, so it is a deviation from a production setup.
+BUILDKIT_MODE="${BUILDKIT_MODE:-rootless}"
+# Where releases come from: the releases API (GitHub's format) and the repository; empty: GitHub.
+OPNGW_RELEASES_API="${OPNGW_RELEASES_API:-}"
+OPNGW_REPO_URL="${OPNGW_REPO_URL:-}"
 # Release channel of updates: final releases only, or prereleases (betas) as well (ADR-0079).
 RELEASE_CHANNEL="${CHANNEL_FLAG:-${RELEASE_CHANNEL:-final}}"
 # Set by the updater container: it recreates every service except itself (ADR-0079).
@@ -250,6 +280,9 @@ Options:
                                   with --build: opngw)
   --tag <tag>                     Image tag (default: this release's version, with --build: local)
   --acme-staging                  Use Let's Encrypt staging directory (testing)
+  --buildkit <rootless|privileged>
+                                  How BuildKit runs (default: rootless). privileged only where
+                                  rootless BuildKit cannot work (e.g. an LXC container); kept
   --install-docker                Install Docker Engine (Ubuntu/Debian) without asking
   --allow-registries <list>       Image repositories the runner may pull from, comma separated
                                   (default: localhost:5000,docker.io/library)
@@ -258,6 +291,10 @@ Options:
                                   channel, keep every setting of the last run, pull (or
                                   rebuild) and restart (no questions)
   --version <tag>                 Install or update to exactly this release (e.g. v0.1.11)
+  --releases-api <url>            Releases API to find releases in (GitHub's format; default:
+                                  GitHub's), for mirrors and installations without GitHub; kept
+  --repo-url <url>                Git repository releases are fetched from (default: GitHub's
+                                  benouarets-dev/opngw); kept
   --channel <final|beta>          Release channel of updates (kept for later runs; default:
                                   final); beta also offers prereleases (vX.Y.Z-beta.N)
   -h, --help                      Show this help
@@ -289,12 +326,15 @@ while [[ $# -gt 0 ]]; do
     --no-build) BUILD_IMAGES="false"; shift ;;
     --configure-only) CONFIGURE_ONLY="true"; shift ;;
     --acme-staging) ACME_STAGING="true"; shift ;;
+    --buildkit) BUILDKIT_MODE="$2"; shift 2 ;;
     --install-docker) INSTALL_DOCKER="true"; shift ;;
     --allow-registries) OPNGW_ALLOW_REGISTRIES="$2"; shift 2 ;;
     --non-interactive) NON_INTERACTIVE="true"; shift ;;
     --update) UPDATE="true"; NON_INTERACTIVE="true"; shift ;;
     --version) shift 2 ;;
     --channel) RELEASE_CHANNEL="$2"; shift 2 ;;
+    --releases-api) OPNGW_RELEASES_API="$2"; shift 2 ;;
+    --repo-url) OPNGW_REPO_URL="$2"; shift 2 ;;
     -h|--help) usage; exit 0 ;;
     *) echo "Unknown option: $1" >&2; usage >&2; exit 1 ;;
   esac
@@ -304,14 +344,31 @@ if [[ "$RELEASE_CHANNEL" != "final" && "$RELEASE_CHANNEL" != "beta" ]]; then
   echo "Error: --channel must be final or beta." >&2
   exit 1
 fi
+if [[ "$BUILDKIT_MODE" != "rootless" && "$BUILDKIT_MODE" != "privileged" ]]; then
+  echo "Error: --buildkit must be rootless or privileged." >&2
+  exit 1
+fi
 
 # The version of this checkout names the published images (scripts/publish.sh).
+HEAD_COMMIT="$(git -C "$ROOT_DIR" rev-parse -q --verify HEAD 2>/dev/null || true)"
 if [[ "$BUILD_IMAGES" == "true" ]]; then
   OPNGW_REGISTRY="${OPNGW_REGISTRY:-opngw}"
   OPNGW_TAG="${OPNGW_TAG:-local}"
 else
+  # The prefix of --build's local images, kept from an earlier run, is no source to pull from.
+  [[ "$OPNGW_REGISTRY" != "opngw" ]] || OPNGW_REGISTRY=""
   OPNGW_REGISTRY="${OPNGW_REGISTRY:-ghcr.io/benouarets-dev/opngw}"
-  OPNGW_TAG="${OPNGW_TAG:-$(sed -n 's/^version = "\(.*\)"$/\1/p' "${ROOT_DIR}/Cargo.toml" | head -n 1)}"
+  # The release asked for or fetched names the images; else the one this checkout was installed
+  # as (a later run without --version, as long as the checkout is the same commit); else the
+  # version of this checkout.
+  release="${INSTALL_VERSION:-${OPNGW_RELEASE:-}}"
+  if [[ -z "$release" && -n "$HEAD_COMMIT" && "$(stored_setting "$ENV_FILE" OPNGW_RELEASE_COMMIT)" == "$HEAD_COMMIT" ]]; then
+    release="$(stored_setting "$ENV_FILE" OPNGW_RELEASE)"
+  fi
+  if [[ ! "$release" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+    release="$(sed -n 's/^version = "\(.*\)"$/\1/p' "${ROOT_DIR}/Cargo.toml" | head -n 1)"
+  fi
+  OPNGW_TAG="${OPNGW_TAG:-${release#v}}"
 fi
 
 if [[ "$UPDATE" == "true" ]]; then
@@ -326,8 +383,10 @@ fi
 if [[ ( "$UPDATE" == "true" || -n "$INSTALL_VERSION" ) && -z "${OPNGW_FETCHED:-}" && -d "${ROOT_DIR}/.git" ]]; then
   OPNGW_REF="$(release_ref "$RELEASE_CHANNEL")"
   echo "Fetching opngw ${OPNGW_REF} (channel ${RELEASE_CHANNEL}) into ${ROOT_DIR}..."
+  [[ -z "$OPNGW_REPO_URL" ]] || git -C "$ROOT_DIR" remote set-url origin "$OPNGW_REPO_URL"
   git -C "$ROOT_DIR" fetch -q --depth 1 origin "$OPNGW_REF"
   git -C "$ROOT_DIR" checkout -q FETCH_HEAD
+  [[ "$OPNGW_REF" == "main" ]] || export OPNGW_RELEASE="$OPNGW_REF"
   OPNGW_FETCHED=1 exec bash "${ROOT_DIR}/install.sh" "$@"
 fi
 
@@ -492,6 +551,20 @@ fi
 
 mkdir -p "$CONFIG_DIR"
 
+# The releases the platform console offers (default: GitHub's releases API).
+UPDATES_RELEASES_LINE=""
+[[ -z "$OPNGW_RELEASES_API" ]] || UPDATES_RELEASES_LINE="releases_url = \"${OPNGW_RELEASES_API}\""
+
+# Compose files: privileged BuildKit replaces the rootless one; a docker-compose.override.yml next
+# to the compose file stays in effect (COMPOSE_FILE turns off compose's own lookup of it).
+COMPOSE_FILE_LINE=""
+if [[ "$BUILDKIT_MODE" == "privileged" ]]; then
+  COMPOSE_FILE_LINE="COMPOSE_FILE=docker-compose.yml:deploy/compose/buildkit-privileged.yml"
+  if [[ -f "${ROOT_DIR}/docker-compose.override.yml" ]]; then
+    COMPOSE_FILE_LINE+=":docker-compose.override.yml"
+  fi
+fi
+
 # 1. Write .env (mode 0600)
 umask 077
 cat >"$ENV_FILE" <<EOF
@@ -499,8 +572,15 @@ cat >"$ENV_FILE" <<EOF
 # run (./install.sh --update).
 OPNGW_REGISTRY=${OPNGW_REGISTRY}
 OPNGW_TAG=${OPNGW_TAG}
+# The release installed and its commit (a later run of the same checkout keeps its images).
+OPNGW_RELEASE=${OPNGW_TAG}
+OPNGW_RELEASE_COMMIT=${HEAD_COMMIT}
 BUILD_IMAGES=${BUILD_IMAGES}
 RELEASE_CHANNEL=${RELEASE_CHANNEL}
+OPNGW_RELEASES_API=${OPNGW_RELEASES_API}
+OPNGW_REPO_URL=${OPNGW_REPO_URL}
+BUILDKIT_MODE=${BUILDKIT_MODE}
+${COMPOSE_FILE_LINE}
 # The updater container mounts the installation at this path (ADR-0079).
 OPNGW_INSTALL_DIR=${ROOT_DIR}
 
@@ -633,6 +713,7 @@ upstream_password_env = "OPNGW_REGISTRY_PASSWORD"
 # volume \`updates\`, which only the two share.
 [updates]
 dir = "/var/lib/opngw/updates"
+${UPDATES_RELEASES_LINE}
 ${PLATFORM_ROUTES}
 # Local single-host gateway joins automatically.
 [[setup_key]]
@@ -925,6 +1006,9 @@ if [[ "$READY" != "true" ]]; then
   echo " Warning: gateway did not report /readyz within 120s. Check: docker compose logs"
 fi
 echo ""
+if [[ "$BUILDKIT_MODE" == "privileged" ]]; then
+  echo " BuildKit:         privileged (--buildkit privileged), not rootless"
+fi
 echo " Tenant console:   ${CONSOLE_ORIGIN} (served by the gateway: ${CONSOLE_LETSENCRYPT})"
 if [[ "$CONSOLE_LETSENCRYPT" == "false" ]]; then
   echo "   -> Opted out of Let's Encrypt. Point NetBird Reverse Proxy to http://${CONSOLE_BIND}"

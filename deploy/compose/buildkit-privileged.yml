@@ -1,0 +1,14 @@
+# Privileged BuildKit instead of the rootless one (install.sh --buildkit privileged).
+#
+# Only for hosts where rootless BuildKit cannot create its user namespace, such as an unprivileged
+# LXC container. A privileged container is root on the host if BuildKit is compromised, so this is
+# not a production setup: build steps still run in their own namespaces, but the daemon itself is
+# not confined. install.sh adds this file to COMPOSE_FILE in .env.
+services:
+  buildkit:
+    image: moby/buildkit:v0.20.0
+    privileged: true
+    security_opt: !reset []
+    volumes: !override
+      - buildkit-data:/var/lib/buildkit
+      - ./.opngw/buildkit:/etc/buildkit/certs:ro
