@@ -332,6 +332,7 @@ fn cloudflare_config_ts_is_translated_after_the_build() {
         panic!("built");
     };
     assert_eq!(build.args["WRANGLER_CONFIG"], CF_CONFIG);
+    assert_eq!(build.args["WRANGLER_DEFERRED"], "1");
     assert_eq!(codes(&t, Level::Info), vec!["cloudflare_config_ts"]);
     let dockerfile = &t.dockerfiles.as_ref().unwrap()[COMPONENT];
     assert!(dockerfile.contains("--print-config"), "{dockerfile}");
@@ -532,4 +533,27 @@ fn browser_maps_to_browser_run() {
         "{:?}",
         t.diagnostics
     );
+}
+
+/// A Wrangler file without main and assets that the framework's build completes (`SolidStart`,
+/// Nitro's deployConfig) is translated after the build too; without a build it stays an error.
+#[test]
+fn framework_builds_complete_the_configuration() {
+    let config = r#"{ "name": "Solid_App", "compatibility_date": "2026-01-01", "observability": { "enabled": true } }"#;
+    let package = r#"{ "dependencies": { "@solidjs/start": "2" } }"#;
+    let t = translate(&files(&[
+        ("wrangler.jsonc", config),
+        ("package.json", package),
+    ]));
+    assert!(t.deferred);
+    let m = manifest(&t);
+    assert_eq!(m.name, "solid-app");
+    let opngw_core::manifest::Source::Build(build) = &m.components[0].source else {
+        panic!("built");
+    };
+    assert_eq!(build.args["WRANGLER_CONFIG"], "wrangler.jsonc");
+    assert_eq!(build.args["WRANGLER_DEFERRED"], "1");
+    assert_eq!(codes(&t, Level::Info), vec!["framework_config"]);
+    let t = translate(&files(&[("wrangler.jsonc", config)]));
+    assert_eq!(codes(&t, Level::Error), vec!["invalid_config"]);
 }

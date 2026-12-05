@@ -170,9 +170,15 @@ step_build() {
     agent_locked=
   fi
   if [[ -n "${E2E_AGENT_VERSION:-}" ]]; then
-    # The workspace version and the agent's entry in Cargo.lock (--locked).
+    # The workspace version and, in Cargo.lock (--locked), the entry of every member crate that
+    # inherits it (opngw-agent, opngw-workerd, …).
     sed -i.bak "s/^version = \".*\"/version = \"$E2E_AGENT_VERSION\"/" "$src/agent/Cargo.toml"
-    awk -v v="$E2E_AGENT_VERSION" '/^name = "opngw-agent"$/ {print; getline; print "version = \"" v "\""; next} {print}' \
+    local members
+    members=$(grep -l '^version.workspace = true' "$src"/agent/crates/*/Cargo.toml \
+      | xargs sed -n 's/^name = "\(.*\)"$/\1/p' | paste -sd' ' -)
+    awk -v v="$E2E_AGENT_VERSION" -v members="$members" \
+      'BEGIN {n = split(members, m, " "); for (i = 1; i <= n; i++) inherit["name = \"" m[i] "\""] = 1}
+       ($0 in inherit) {print; getline; print "version = \"" v "\""; next} {print}' \
       "$src/agent/Cargo.lock" >"$src/agent/Cargo.lock.new" && mv "$src/agent/Cargo.lock.new" "$src/agent/Cargo.lock"
   fi
   # The image contexts of this checkout (the node Dockerfile and the test applications).
@@ -232,7 +238,7 @@ step_prepare() {
 step_images() {
   # Built on the host from what step build left there, one build at a time with other agents'.
   say "images $registry/{control,gateway,agent,workerd}:local and the test applications (on $host)"
-  remote "$heavy sh '$dir/.e2e/slot.sh' bash -c '
+  remote "$heavy$(heavy_cpus) sh '$dir/.e2e/slot.sh' bash -c '
     set -e; cd $remote_src
     rm -rf ctx workerd && mkdir ctx workerd
     cp e2e/node/Dockerfile $remote_bin/opngw-control $remote_bin/opngw-gateway $remote_bin/opngw-agent ctx/
@@ -340,7 +346,8 @@ c3_args() { # framework
     docusaurus) echo "-- --package-manager npm" ;;
     next) echo "--variant vinext" ;;
     next-opennext) echo "--variant opennext" ;;
-    nuxt) echo "-- --template minimal" ;;
+    # nuxi's own flags for what C3's e2e answers at the prompt (no official modules).
+    nuxt) echo "-- --template minimal --no-modules" ;;
     react-router) echo "-- --no-install --no-git-init" ;;
     solid) echo "-- --ts --v2 --template basic" ;;
     svelte) echo "-- --no-install --no-add-ons --template minimal --types ts" ;;
@@ -358,8 +365,18 @@ c3_pm() { # framework
 }
 
 # Host-side heavy work stays off cores 0-1 (the dev UI servers): a systemd scope for the
-# processes, --cpuset-cpus for the containers whose CPU time lands in dockerd's cgroup.
-heavy="systemd-run --scope -q -p AllowedCPUs=2-11 -p CPUWeight=50 -p IOWeight=50"
+# processes, --cpuset-cpus for the containers whose CPU time lands in dockerd's cgroup. The
+# cores are the host's online ones but 0 and 1 (some cores of the dev host are offline, so a
+# fixed range such as 2-11 names cores that are not there): the host's build-cpus, which devbuild
+# uses too, else derived from the online cores.
+heavy_cpus() {
+  [ -n "${heavy_cpu_list:-}" ] || heavy_cpu_list=$(remote "command -v build-cpus >/dev/null && build-cpus" || true)
+  [ -n "${heavy_cpu_list:-}" ] || heavy_cpu_list=$(remote "cat /sys/devices/system/cpu/online" | tr ',' '\n' \
+    | while IFS=- read -r a b; do for ((i = a; i <= ${b:-$a}; i++)); do [ "$i" -gt 1 ] && echo "$i"; done; done \
+    | paste -sd, -)
+  echo "$heavy_cpu_list"
+}
+heavy="systemd-run --scope -q -p CPUWeight=50 -p IOWeight=50 -p AllowedCPUs="
 
 workers_projects() {
   local p
@@ -388,7 +405,7 @@ step_workers() {
       *) remote "[ -d '$w/$p' ] || cp -R '$dir/.e2e/workers/templates/$p' '$w/$p'" ;;
     esac
     if [ -n "$create" ]; then
-      remote "[ -d '$w/$p' ] || $heavy sh '$dir/.e2e/slot.sh' docker run --rm --cpuset-cpus 2-11 -v '$w:/w' \\
+      remote "[ -d '$w/$p' ] || $heavy$(heavy_cpus) sh '$dir/.e2e/slot.sh' docker run --rm --cpuset-cpus $(heavy_cpus) -v '$w:/w' \\
         -v '$dir/.e2e/workers/create.sh:/create.sh:ro' -w /w -e CI=1 -e C3_VERSION=$c3_version \\
         -e ANSWER=$( [ "$p" = fw-gatsby ] && echo n ) -e C3_PM=$(c3_pm "${p#fw-}") \\
         node:24-bookworm sh /create.sh $p $create" >"$results/workers/$p-create.log" 2>&1 \
@@ -401,7 +418,7 @@ step_workers() {
       jq -c '{project, ok: false, stage: "translate", errors}' "$results/workers/$p.translate" >"$results/workers/$p.json"
       failed=1; continue
     fi
-    if ! remote "set -eo pipefail; cd '$dir'; $heavy sh '$dir/.e2e/slot.sh' docker build --progress=plain --cpuset-cpus 2-11 \
+    if ! remote "set -eo pipefail; cd '$dir'; $heavy$(heavy_cpus) sh '$dir/.e2e/slot.sh' docker build --progress=plain --cpuset-cpus $(heavy_cpus) \
         -f '$dir/.e2e/driver/workers/$p/Dockerfile' --build-arg OPNGW_ENVIRONMENT=production \
         -t localhost:5000/e2e/w-$p:1 '$w/$p' 2>&1 | grep -v '^#[0-9]* .*echo .Ly8g'
       docker --config '$dir/.e2e/docker' push -q localhost:5000/e2e/w-$p:1 >/dev/null" \

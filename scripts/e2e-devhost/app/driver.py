@@ -1728,7 +1728,7 @@ WORKERS_CHECKS = {
     "fw-react-router": {"/": "React Router"},
     "fw-redwood": {"/": "RedwoodSDK"},
     "fw-solid": {"/": "Hello world"},
-    "fw-svelte": {"/": "SvelteKit app"},
+    "fw-svelte": {"/": "Welcome to SvelteKit"},  # the minimal template's page (C3 2.75.4 still names "SvelteKit app")
     "fw-tanstack-start": {"/": "TanStack Start Starter"},
     "fw-vike": {"/": "Vike"},
     "fw-vue": {"/": "Vite App"},

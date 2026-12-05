@@ -19,11 +19,12 @@ if [ "${C3_PM:-npm}" = pnpm ]; then
 fi
 (while sleep 3; do printf '%s\r' "${ANSWER:-}"; done) | timeout 900 script -qec "$run $name $*" /dev/null
 found=""
-for f in wrangler.json wrangler.jsonc wrangler.toml; do
+# A cf CLI project (new vinext) has cloudflare.config.ts instead (opngw ADR-0122 addendum).
+for f in wrangler.json wrangler.jsonc wrangler.toml cloudflare.config.ts; do
   [ -f "$name/$f" ] && found=$f
 done
 [ -n "$found" ] || {
-  echo "create.sh: $name has no Wrangler file" >&2
+  echo "create.sh: $name has no Wrangler file and no cloudflare.config.ts" >&2
   exit 1
 }
 rm -rf "$name/node_modules"

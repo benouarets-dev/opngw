@@ -333,11 +333,17 @@ by importing the module through the Cloudflare Vite plugin. opngw does the same,
   `cloudflare_config_ts`): one isolate component `worker` with preset `wrangler` and
   `WRANGLER_CONFIG=cloudflare.config.ts`, the application's name from `package.json`, no
   resources.
-- The build runs the framework's build (the Vite plugin writes the Wrangler configuration and
-  `.wrangler/deploy/config.json`), then `wrangler deploy --dry-run` as for every project.
-  `opngw-pack.mjs` fails with `cloudflare_config_ts` when the build wrote no configuration (a cf
-  project without Vite needs a `wrangler.jsonc` until `cf build`'s output is stable), and keeps
-  the configuration Wrangler used as `/opngw/wrangler.json`. The next Dockerfile step
+- The build runs the framework's build. For a cf CLI project the Cloudflare Vite plugin writes
+  the cf CLI's Build Output (`.cloudflare/output/v1/workers/<worker>/`: `worker.config.json`,
+  the bundle and the assets); `opngw-pack.mjs` reads it as the Wrangler configuration it stands
+  for (bindings by `type`: `d1`, `kv`, `r2`, `queue`, `durableObject`, `workflow`, `worker`,
+  `assets`, `images`, `text`, `json`, `secret`, … to Wrangler's keys; scheduled and queue
+  triggers; domains as routes) and takes the bundle as it is, without Wrangler. A build that
+  writes a Wrangler configuration with `.wrangler/deploy/config.json` instead goes through
+  `wrangler deploy --dry-run` as every project does. A build that writes neither fails with
+  `cloudflare_config_ts` (a cf project without Vite needs a `wrangler.jsonc`), and a Build
+  Output binding type without a Wrangler counterpart with `unsupported_binding`. The
+  configuration is kept as `/opngw/wrangler.json`. The next Dockerfile step
   (`--print-config`, never cached: `ARG OPNGW_BUILD` is the deployment) prints it into the build
   output as `opngw:config i/n <base64>` lines and `opngw:config-sha256 <hex>`.
 - The control plane, when all builds succeeded and before anything is provisioned
@@ -354,6 +360,11 @@ The build output is the channel because it already travels from every runner to 
 plane (`BuildReport.log`, 64 KiB tail); a field of its own would need the agent to read the
 pushed image back. The configuration is the user's own code's output and goes through the same
 translator, so nothing is trusted that a Wrangler file would not be.
+
+A Wrangler file without `main` and `assets` whose framework build writes the rest (SolidStart;
+Nitro with `deployConfig`) takes the same path (info `framework_config`, build argument
+`WRANGLER_DEFERRED=1`): `wrangler deploy` would use the redirected configuration the build
+wrote, so that is what opngw translates.
 
 ### A2. Frameworks
 

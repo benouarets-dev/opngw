@@ -1758,7 +1758,8 @@ fn cf_config_manifest(
     let Some(worker) = manifest.components.iter().find(|c| {
         c.name == opngw_wrangler::COMPONENT
             && matches!(&c.source, opngw_core::manifest::Source::Build(b)
-                if b.args.get("WRANGLER_CONFIG").is_some_and(|f| f == opngw_wrangler::CF_CONFIG))
+                if b.args.get("WRANGLER_DEFERRED").is_some_and(|d| d == "1")
+                    || b.args.get("WRANGLER_CONFIG").is_some_and(|f| f == opngw_wrangler::CF_CONFIG))
     }) else {
         return Ok(None);
     };

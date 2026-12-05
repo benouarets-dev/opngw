@@ -292,9 +292,10 @@ const WRANGLER_PACK: &str = include_str!("manifest/wrangler-pack.mjs");
 
 /// Build arguments the `wrangler` preset's Dockerfile reads (ADR-0122 §4); the control plane
 /// adds `OPNGW_ENVIRONMENT`.
-pub const WRANGLER_ARGS: [&str; 6] = [
+pub const WRANGLER_ARGS: [&str; 7] = [
     "OPNGW_ENVIRONMENT",
     "WRANGLER_CONFIG",
+    "WRANGLER_DEFERRED",
     "WRANGLER_MAIN",
     "WRANGLER_ENVS",
     "WRANGLER_ASSETS",
@@ -305,7 +306,10 @@ pub const WRANGLER_ARGS: [&str; 6] = [
 /// script unless it deploys with Wrangler itself), Wrangler's dry run and the pack script; the
 /// image holds `/worker` and `/opngw` only. Full Debian, not Alpine or slim: framework builds may
 /// run workerd (Astro's prerendering through Miniflare), which needs glibc and the system's CA
-/// certificates.
+/// certificates. Node resolves `localhost` to IPv4 first in the build: frameworks that
+/// prerender through a local preview server (Waku's static generation through `vite preview`
+/// and the Cloudflare Vite plugin) otherwise cannot reach it in a container
+/// (`ECONNREFUSED 127.0.0.1:4173`).
 fn wrangler_dockerfile(build: Option<&str>) -> String {
     use base64::Engine as _;
     let pack = base64::engine::general_purpose::STANDARD.encode(WRANGLER_PACK);
@@ -317,7 +321,8 @@ fn wrangler_dockerfile(build: Option<&str>) -> String {
     });
     let build = build.unwrap_or(local::WRANGLER_BUILD);
     format!(
-        "FROM node:22-bookworm AS build\nWORKDIR /app\nCOPY . .\n{WRANGLER_INSTALL}{args}\
+        "FROM node:22-bookworm AS build\nWORKDIR /app\n\
+         ENV NODE_OPTIONS=--dns-result-order=ipv4first\nCOPY . .\n{WRANGLER_INSTALL}{args}\
          RUN case \",$WRANGLER_ENVS,\" in *\",$OPNGW_ENVIRONMENT,\"*) \
          if [ -n \"$OPNGW_ENVIRONMENT\" ]; then export CLOUDFLARE_ENV=\"$OPNGW_ENVIRONMENT\"; fi;; esac \
          && {build}\n\

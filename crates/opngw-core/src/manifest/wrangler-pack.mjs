@@ -65,11 +65,116 @@ if (fs.existsSync(redirect)) {
   redirectedDir = path.dirname(file);
   console.log(`opngw: using the redirected configuration ${path.relative(app, file)}`);
 }
-const deferred = (process.env.WRANGLER_CONFIG ?? "") === "cloudflare.config.ts";
+// WRANGLER_DEFERRED=1: the configuration the build writes is the Worker's (a cf CLI project, or a
+// Wrangler file without main and assets that a framework build completes); it is printed for
+// the control plane's translation.
+const deferred =
+  (process.env.WRANGLER_CONFIG ?? "") === "cloudflare.config.ts" || process.env.WRANGLER_DEFERRED === "1";
+
+// The cf CLI's Build Output (v1): what a cloudflare.config.ts project's build writes instead of a
+// Wrangler configuration (.cloudflare/output/v1/workers/<worker>/worker.config.json with the
+// bundle and the assets next to it). It is read as the Wrangler configuration it stands for;
+// the bundle is already built, so Wrangler does not run.
+const BINDINGS = {
+  // type → [Wrangler key, how one binding of it reads]
+  d1: ["d1_databases", (b, c) => ({ binding: b, database_name: c.name ?? c.databaseName ?? b })],
+  kv: ["kv_namespaces", (b) => ({ binding: b })],
+  r2: ["r2_buckets", (b, c) => ({ binding: b, bucket_name: c.name ?? c.bucketName ?? b })],
+  queue: ["queues", (b, c) => ({ binding: b, queue: c.name ?? c.queue ?? b })],
+  hyperdrive: ["hyperdrive", (b) => ({ binding: b })],
+  durableObject: ["durable_objects", (b, c) => ({ name: b, class_name: c.className ?? c.class_name })],
+  workflow: ["workflows", (b, c) => ({ binding: b, name: c.name ?? b, class_name: c.className ?? c.class_name })],
+  worker: ["services", (b, c) => ({ binding: b, service: c.name ?? c.service ?? c.worker, ...(c.entrypoint ? { entrypoint: c.entrypoint } : {}) })],
+  service: ["services", (b, c) => ({ binding: b, service: c.name ?? c.service ?? c.worker, ...(c.entrypoint ? { entrypoint: c.entrypoint } : {}) })],
+  sendEmail: ["send_email", (b, c) => ({ name: b, ...c, type: undefined })],
+  analyticsEngine: ["analytics_engine_datasets", (b, c) => ({ binding: b, dataset: c.dataset ?? c.name ?? b })],
+  rateLimit: ["ratelimits", (b, c) => ({ name: b, namespace_id: c.namespaceId ?? c.namespace_id, simple: c.simple ?? { limit: c.limit, period: c.period } })],
+  secretsStoreSecret: ["secrets_store_secrets", (b, c) => ({ binding: b, store_id: c.storeId, secret_name: c.secretName ?? c.name })],
+  mtlsCertificate: ["mtls_certificates", (b, c) => ({ binding: b, certificate_id: c.certificateId ?? c.id })],
+  vectorize: ["vectorize", (b, c) => ({ binding: b, index_name: c.name ?? c.indexName })],
+};
+const SINGLE = { images: "images", versionMetadata: "version_metadata", ai: "ai", browser: "browser", media: "media" };
+function fromBuildOutput(dir) {
+  const workers = path.join(dir, "workers");
+  const names = fs.readdirSync(workers).filter((n) => fs.existsSync(path.join(workers, n, "worker.config.json")));
+  const name = names.includes("default") ? "default" : names.length === 1 ? names[0] : null;
+  if (!name) fail("cloudflare_config_ts", `the build output has ${names.length} Workers (${names.join(", ")}); opngw runs one per project`);
+  const workerDir = path.join(workers, name);
+  const c = JSON.parse(fs.readFileSync(path.join(workerDir, "worker.config.json"), "utf8"));
+  const config = {
+    name: c.name,
+    compatibility_date: c.compatibilityDate,
+    compatibility_flags: c.compatibilityFlags ?? [],
+    main: c.manifest?.mainModule ?? "index.js",
+  };
+  const vars = {};
+  const secrets = [];
+  for (const [binding, b] of Object.entries(c.env ?? {})) {
+    const type = b?.type;
+    if (type === "assets") {
+      config.assets = { ...(config.assets ?? {}), binding };
+    } else if (type === "text" || type === "json") {
+      vars[binding] = b.value;
+    } else if (type === "secret") {
+      secrets.push(binding);
+    } else if (SINGLE[type]) {
+      config[SINGLE[type]] = { binding };
+    } else if (BINDINGS[type]) {
+      const [key, read] = BINDINGS[type];
+      const entry = read(binding, b);
+      if (key === "queues") {
+        config.queues = config.queues ?? { producers: [] };
+        config.queues.producers.push(entry);
+      } else if (key === "durable_objects") {
+        config.durable_objects = config.durable_objects ?? { bindings: [] };
+        config.durable_objects.bindings.push(entry);
+      } else {
+        (config[key] = config[key] ?? []).push(entry);
+      }
+    } else {
+      fail("unsupported_binding", `${binding}: a binding of type ${type} in the build output has no opngw equivalent yet`);
+    }
+  }
+  if (Object.keys(vars).length > 0) config.vars = vars;
+  if (secrets.length > 0) config.secrets = { required: secrets };
+  const a = c.assets ?? {};
+  if (fs.existsSync(path.join(workerDir, "assets"))) {
+    config.assets = {
+      ...(config.assets ?? {}),
+      directory: "assets",
+      ...(a.htmlHandling ? { html_handling: a.htmlHandling } : {}),
+      ...(a.notFoundHandling ? { not_found_handling: a.notFoundHandling } : {}),
+      ...(a.runWorkerFirst !== undefined ? { run_worker_first: a.runWorkerFirst } : {}),
+    };
+  }
+  const crons = [];
+  for (const t of c.triggers ?? []) {
+    if (t?.type === "scheduled" && t.schedule) crons.push(t.schedule);
+    if (t?.type === "queue" && t.queue) {
+      config.queues = config.queues ?? { producers: [] };
+      (config.queues.consumers = config.queues.consumers ?? []).push({ queue: t.queue });
+    }
+  }
+  if (crons.length > 0) config.triggers = { crons };
+  const routes = (c.domains ?? []).map((d) => ({ pattern: typeof d === "string" ? d : d.domain ?? d.pattern, custom_domain: true }));
+  if (routes.length > 0) config.routes = routes;
+  // The modules as the build wrote them.
+  fs.cpSync(path.join(workerDir, "bundle"), OUT_WORKER, { recursive: true });
+  console.log(`opngw: using the cf Build Output ${path.relative(app, workerDir)}`);
+  return { config, dir: workerDir };
+}
+let built = false;
+const buildOutput = path.join(app, ".cloudflare", "output", "v1");
+if (deferred && !redirected && fs.existsSync(path.join(buildOutput, "workers"))) {
+  const found = fromBuildOutput(buildOutput);
+  redirected = found.config;
+  redirectedDir = found.dir;
+  built = true;
+}
 if (deferred && !redirected) {
   fail(
-    "cloudflare_config_ts",
-    "the build wrote no Wrangler configuration for cloudflare.config.ts: opngw evaluates it through the project's build with the Cloudflare Vite plugin (vite build writes .wrangler/deploy/config.json); a project without Vite needs a wrangler.jsonc",
+    (process.env.WRANGLER_CONFIG ?? "") === "cloudflare.config.ts" ? "cloudflare_config_ts" : "framework_config",
+    "the build wrote no configuration of the Worker: opngw takes it from the project's own build (the Cloudflare Vite plugin writes the cf Build Output, frameworks such as Nitro a Wrangler configuration with .wrangler/deploy/config.json); a project whose build writes neither needs main or assets in a wrangler.jsonc",
   );
 }
 
@@ -85,7 +190,7 @@ if (!redirected) {
   if (environment !== "" && environments.includes(environment)) args.push("--env", environment);
 }
 const main = redirected ? redirected.main : process.env.WRANGLER_MAIN;
-if (main) {
+if (main && !built) {
   execFileSync(command, args, {
     stdio: "inherit",
     // As `npm run deploy` would: the project's own tools (a custom build's esbuild) on PATH.

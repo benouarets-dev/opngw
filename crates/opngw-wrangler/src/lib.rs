@@ -903,7 +903,17 @@ pub fn translate(input: &Input) -> Translation {
     let framework = frameworks::detect(input.files.get("package.json").map(String::as_str));
     let Some(source) = config_file(|f| input.files.contains_key(f)) else {
         if input.files.contains_key("cloudflare.config.ts") {
-            return deferred(input, framework, out);
+            out.info(
+                CF_CONFIG,
+                "cloudflare_config_ts",
+                "cloudflare.config.ts is evaluated by the project's build (the Cloudflare Vite plugin writes the cf Build Output or a Wrangler configuration); the bindings are translated from what the build wrote",
+            );
+            let name = input
+                .files
+                .get("package.json")
+                .and_then(|p| serde_json::from_str::<Value>(p).ok())
+                .and_then(|p| p.get("name").and_then(Value::as_str).map(label));
+            return deferred(input, framework, out, CF_CONFIG, name);
         }
         out.error(
             "",
@@ -923,7 +933,20 @@ pub fn translate(input: &Input) -> Translation {
             return finish(Some(source), framework, out, None);
         }
     };
-    let built = translate_config(&config, source, input, framework.as_ref(), &mut out);
+    // A Wrangler file without main and assets whose framework build writes the rest (Nitro's
+    // deployConfig, SolidStart): Wrangler deploys the redirected configuration the build wrote,
+    // so opngw translates that one, as for cloudflare.config.ts.
+    let has = |k: &str| config.get(k).is_some_and(|v| !is_empty(v));
+    if !has("main") && !has("assets") && framework.as_ref().is_some_and(|f| f.build.is_some()) {
+        out.info(
+            "main",
+            "framework_config",
+            format!("{source} has neither main nor assets: the framework's build writes the Worker's configuration, and the bindings are translated from what it wrote"),
+        );
+        let name = config.get("name").and_then(Value::as_str).map(label);
+        return deferred(input, framework, out, source, name);
+    }
+    let built = translate_config(&config, source, input, framework.as_ref(), &mut out, false);
     finish(Some(source), framework, out, built)
 }
 
@@ -935,18 +958,14 @@ pub const CF_CONFIG: &str = "cloudflare.config.ts";
 /// function of the mode and await helpers). The manifest has the one component that builds
 /// (`WRANGLER_CONFIG=cloudflare.config.ts`); the build's Wrangler configuration is translated by
 /// [`translate_built`] before the deployment provisions anything.
-fn deferred(input: &Input, framework: Option<Framework>, mut out: Out) -> Translation {
-    out.info(
-        CF_CONFIG,
-        "cloudflare_config_ts",
-        "cloudflare.config.ts is evaluated by the project's build (the Cloudflare Vite plugin writes the Wrangler configuration); the bindings are translated from what the build wrote",
-    );
-    let name = input
-        .files
-        .get("package.json")
-        .and_then(|p| serde_json::from_str::<Value>(p).ok())
-        .and_then(|p| p.get("name").and_then(Value::as_str).map(label))
-        .unwrap_or_else(|| COMPONENT.to_owned());
+fn deferred(
+    input: &Input,
+    framework: Option<Framework>,
+    mut out: Out,
+    source: &str,
+    name: Option<String>,
+) -> Translation {
+    let name = name.unwrap_or_else(|| COMPONENT.to_owned());
     let config = serde_json::json!({
         "name": name,
         "compatibility_date": WORKERD_DATE,
@@ -955,11 +974,12 @@ fn deferred(input: &Input, framework: Option<Framework>, mut out: Out) -> Transl
     let Value::Object(config) = config else {
         unreachable!("an object")
     };
-    let built = translate_config(&config, CF_CONFIG, input, framework.as_ref(), &mut out);
+    let built = translate_config(&config, source, input, framework.as_ref(), &mut out, true);
     // What the provisional configuration made up says nothing about the project.
-    out.diagnostics
-        .retain(|d| d.code == "cloudflare_config_ts" || d.level == Level::Error);
-    let mut t = finish(Some(CF_CONFIG), framework, out, built);
+    out.diagnostics.retain(|d| {
+        matches!(d.code, "cloudflare_config_ts" | "framework_config") || d.level == Level::Error
+    });
+    let mut t = finish(Some(source), framework, out, built);
     t.deferred = true;
     t
 }
@@ -1089,6 +1109,7 @@ fn translate_config(
     input: &Input,
     framework: Option<&Framework>,
     out: &mut Out,
+    deferred: bool,
 ) -> Option<(String, BTreeMap<String, String>)> {
     // Keys: classify every top-level key.
     // A key without a value (null, [], {}, "") is as if it were not there: the configurations
@@ -1568,6 +1589,10 @@ fn translate_config(
     // Build arguments of the wrangler preset (ADR-0122 §4).
     let mut args: BTreeMap<String, String> = BTreeMap::new();
     args.insert("WRANGLER_CONFIG".into(), source.to_owned());
+    if deferred {
+        // The build's configuration is translated after the build (ADR-0122 addendum).
+        args.insert("WRANGLER_DEFERRED".into(), "1".into());
+    }
     if let Some(main) = main {
         args.insert("WRANGLER_MAIN".into(), main.to_owned());
     }
