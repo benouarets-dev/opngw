@@ -8,7 +8,8 @@
 #   - bindings in real per-environment networks: SDK RPC v1 against SQLite and a bucket, a
 #     standalone PostgreSQL database through the proxy's pooling (20 clients, at most 10 server
 #     connections), and what the environment's network can reach (scripts/e2e-devhost/app);
-#   - nothing listens on the host's public addresses except the gateway (80, 443, 8445) and the
+#   - nothing listens on the host's public addresses except the gateway (E2E_HTTP_PORT 18080,
+#     E2E_HTTPS_PORT 18443 — the host's 80/443 belong to the dev servers' Caddy — and 8445) and the
 #     sync API (8444), checked with `ss` on the host and by connecting from this machine;
 #   - scale to zero: `hello` sleeps after the idle period, a request is held by the gateway, the
 #     environment wakes and the request is answered; the cold start is timed E2E_RUNS times
@@ -81,6 +82,8 @@
 #   E2E_PUBLIC_ADDRESS  the host's address this machine connects to (default: first of hostname -I)
 #   E2E_DIR             installation directory on the host (default: /root/opngw-e2e; removed by down)
 #   E2E_DOMAIN          made-up base domain of the installation (default: e2e.test)
+#   E2E_HTTP_PORT       host port of the gateway's HTTP listener (default: 18080; 80 is Caddy's)
+#   E2E_HTTPS_PORT      host port of the gateway's HTTPS listener (default: 18443; 443 is Caddy's)
 #   E2E_RUNS            cold starts to time per application (default: 10)
 #   E2E_COLDSTART_APPS  applications to time (default: "hello edge")
 #   E2E_IDLE            idle period of the test environments (default: 1m, the minimum)
@@ -112,6 +115,8 @@ host=${E2E_HOST:?set E2E_HOST to the ssh destination of the Docker host}
 context=${E2E_DOCKER_CONTEXT:-$host}
 dir=${E2E_DIR:-/root/opngw-e2e}
 domain=${E2E_DOMAIN:-e2e.test}
+http_port=${E2E_HTTP_PORT:-18080}
+https_port=${E2E_HTTPS_PORT:-18443}
 runs=${E2E_RUNS:-10}
 idle=${E2E_IDLE:-1m}
 stage=${E2E_STAGE:-${TMPDIR:-/tmp}/opngw-e2e}
@@ -228,6 +233,10 @@ step_up() {
     --registry '$registry' --tag local --sync-host '$address'" >&2
   # Class hosts of sleeping environments stop soon, so step matrix sees them stop and start.
   remote "printf 'OPNGW_CLASS_HOST_IDLE=%s\n' '${E2E_CLASS_HOST_IDLE:-10s}' >> '$dir/.env'"
+  # The host's 80 and 443 belong to the dev servers (Caddy): the gateway publishes elsewhere.
+  remote "sed -i -e 's/^GATEWAY_HTTP_BIND=.*/GATEWAY_HTTP_BIND=0.0.0.0:$http_port/' \
+    -e 's/^GATEWAY_HTTPS_BIND=.*/GATEWAY_HTTPS_BIND=0.0.0.0:$https_port/' '$dir/.env'
+    grep -q '^GATEWAY_HTTPS_BIND=0.0.0.0:$https_port\$' '$dir/.env'"
   say "starting control, registry, storage, database, gateway, bindings, runner"
   compose up -d --no-deps control registry storage database gateway bindings runner >&2
   for _ in $(seq 1 60); do
@@ -275,7 +284,7 @@ driver() { # step args...
   remote "docker run --rm --network container:$control -v '$dir/.e2e/driver:/state' \
     -e E2E_SETUP_TOKEN='$token' -e E2E_APP_IMAGE='$image' -e E2E_ISOLATE_IMAGE='$isolate' \
     -e E2E_MATRIX_IMAGES='$matrix' \
-    -e E2E_PUBLIC_ADDRESS='$address' \
+    -e E2E_PUBLIC_ADDRESS='$address' -e E2E_HTTPS_PORT='$https_port' \
     -e E2E_DOMAIN='$domain' -e E2E_IDLE='$idle' -e E2E_PROBE='${E2E_PROBE:-}' \
     e2e/app:local python /app/driver.py $*"
 }
@@ -298,7 +307,7 @@ step_test() {
   local hello_port
   hello_port=$(remote "docker ps --filter label=com.opngw.application --filter label=com.opngw.component=web --format '{{.Ports}}'" \
     | grep -oE '10\.233\.0\.1:[0-9]+' | head -n 1 || true)
-  E2E_PROBE="opngw-bindings:80,$(ip_of gateway):7443,$(ip_of gateway):8443,$(ip_of storage):9000,$(ip_of database):9100,$(ip_of control):8444,10.233.0.1:5000${hello_port:+,$hello_port},$address:22,$address:443" \
+  E2E_PROBE="opngw-bindings:80,$(ip_of gateway):7443,$(ip_of gateway):8443,$(ip_of storage):9000,$(ip_of database):9100,$(ip_of control):8444,10.233.0.1:5000${hello_port:+,$hello_port},$address:22,$address:$https_port" \
     driver sdk | tail -n 1 | tee "$results/sdk.json"
   say "isolate edge: routed through the gateway, bindings in env"
   driver isolate | tail -n 1 | tee "$results/isolate.json"
@@ -307,7 +316,7 @@ step_test() {
   remote "ss -ltnH" | awk '{print $4}' | grep -vE '^(127\.|\[::1\]|\[::ffff:127\.)' | sort -u | tee "$results/listeners.txt"
   say "ports reachable from here on $address"
   out=""
-  for port in 22 80 443 3000 3001 5000 5080 5432 7443 8080 8081 8082 8444 8445 9000 9090 9100; do
+  for port in 22 $http_port $https_port 3000 3001 5000 5080 5432 7443 8080 8081 8082 8444 8445 9000 9090 9100; do
     if nc -z -w 2 "$address" "$port" 2>/dev/null; then out+="$port open"$'\n'; else out+="$port closed"$'\n'; fi
   done
   printf '%s' "$out" | tee "$results/ports.txt"

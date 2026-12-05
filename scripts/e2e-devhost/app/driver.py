@@ -62,6 +62,8 @@ TENANT_ORIGIN = f"https://app.{DOMAIN}"
 PLATFORM_ORIGIN = f"https://admin.{DOMAIN}"
 STATE = os.environ.get("E2E_STATE", "/state/driver.json")
 PUBLIC = os.environ.get("E2E_PUBLIC_ADDRESS", "127.0.0.1")
+# The gateway's HTTPS port on the host (443 belongs to the dev servers there).
+HTTPS_PORT = int(os.environ.get("E2E_HTTPS_PORT", "18443"))
 EMAIL = "e2e@" + DOMAIN
 
 
@@ -205,7 +207,7 @@ def gateway_request(host, method, path, timeout=60):
     ctx.check_hostname = False
     ctx.verify_mode = ssl.CERT_NONE
     started = time.monotonic()
-    with socket.create_connection((PUBLIC, 443), timeout=timeout) as sock:
+    with socket.create_connection((PUBLIC, HTTPS_PORT), timeout=timeout) as sock:
         with ctx.wrap_socket(sock, server_hostname=host) as tls:
             tls.sendall(f"{method} {path} HTTP/1.1\r\nHost: {host}\r\nContent-Length: 0\r\n"
                         f"Connection: close\r\n\r\n".encode())
@@ -1238,7 +1240,7 @@ def ws_connect(host, path):
     ctx = ssl.create_default_context()
     ctx.check_hostname = False
     ctx.verify_mode = ssl.CERT_NONE
-    sock = socket.create_connection((PUBLIC, 443), timeout=30)
+    sock = socket.create_connection((PUBLIC, HTTPS_PORT), timeout=30)
     tls = ctx.wrap_socket(sock, server_hostname=host)
     key = base64.b64encode(os.urandom(16)).decode()
     tls.sendall(f"GET {path} HTTP/1.1\r\nHost: {host}\r\nUpgrade: websocket\r\n"
