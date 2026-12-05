@@ -73,8 +73,9 @@ pub use email_routing::{
 };
 pub use email_service::{
     EVENT_TYPES as EMAIL_EVENT_TYPES, EmailEvent, EmailServiceStore, EmailWebhook, EventCount,
-    EventQuery, MAX_WEBHOOKS as MAX_EMAIL_WEBHOOKS, SUPPRESSION_REASONS, Suppression,
-    WebhookDelivery, new_event as new_email_event,
+    EventQuery, MAX_WEBHOOKS as MAX_EMAIL_WEBHOOKS, PutSuppression, SUPPRESSION_REASONS,
+    Suppression, SuppressionFilter, SuppressionPatch, SuppressionScope, WebhookDelivery,
+    new_event as new_email_event,
 };
 pub use github_oidc::{
     Exchange as GithubExchange, ExchangeRefusal as GithubExchangeRefusal, GithubDeployToken,

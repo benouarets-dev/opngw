@@ -18,19 +18,21 @@ use crate::clock;
 use crate::domain::Permission;
 use crate::email::Email;
 use crate::store::{
-    EMAIL_EVENT_TYPES, EmailEvent, EmailWebhook, EventQuery, SUPPRESSION_REASONS, StoreError,
-    Suppression,
+    EMAIL_EVENT_TYPES, EmailEvent, EmailWebhook, EventQuery, PutSuppression, SUPPRESSION_REASONS,
+    StoreError, Suppression, SuppressionFilter, SuppressionScope,
 };
 
 pub(super) fn routes() -> Router<AppStateRef> {
     Router::new()
         .route(
             "/tenants/{tenant}/email/suppressions",
-            get(suppressions).post(add_suppression),
+            get(suppressions)
+                .post(add_suppression)
+                .layer(axum::middleware::map_response(deprecated)),
         )
         .route(
             "/tenants/{tenant}/email/suppressions/{address}",
-            delete(remove_suppression),
+            delete(remove_suppression).layer(axum::middleware::map_response(deprecated)),
         )
         .route("/tenants/{tenant}/email/events", get(events))
         .route(
@@ -50,6 +52,14 @@ pub(super) fn routes() -> Router<AppStateRef> {
             "/tenants/{tenant}/email/webhooks/{id}/test",
             post(test_webhook),
         )
+}
+
+/// The per-address suppression API is deprecated (ADR-0117 §9, removed in 0.3.0).
+async fn deprecated(response: axum::response::Response) -> axum::response::Response {
+    super::email::deprecated(
+        response,
+        "/api/v1/tenants/{tenant}/email/sending/suppressions",
+    )
 }
 
 /// Without a credential: one-click unsubscribe (RFC 8058).
@@ -80,12 +90,19 @@ async fn member(
 
 // -------------------------------------------------------------------------------- suppressions
 
-/// An address mail no longer goes to.
+/// An address mail no longer goes to (deprecated shape; `…/email/sending/suppressions` has
+/// Cloudflare's, ADR-0117 §6).
 #[derive(Debug, Serialize, ToSchema)]
 pub struct SuppressionView {
+    pub id: Uuid,
     pub address: String,
-    /// `hard_bounce`, `soft_bounce`, `complaint`, `unsubscribe` or `manual`.
+    /// `account` or `sending_domain`.
+    pub scope_type: &'static str,
+    /// The sending domain of a `sending_domain` entry.
+    pub scope_value: Option<String>,
+    /// `manual`, `complaint`, `hard_bounce`, `soft_bounce` or `policy`.
     pub reason: String,
+    /// The note of a manual entry, else the delivery diagnostic.
     pub detail: Option<String>,
     /// The message whose bounce, complaint or unsubscribe caused it.
     pub message_id: Option<Uuid>,
@@ -103,10 +120,14 @@ pub struct SuppressionPage {
 }
 
 fn suppression_view(s: Suppression) -> SuppressionView {
+    let (scope_type, value) = s.scope.parts();
     SuppressionView {
+        id: s.id,
+        scope_value: (!value.is_empty()).then(|| value.to_owned()),
+        scope_type,
         address: s.address,
         reason: s.reason,
-        detail: s.detail,
+        detail: s.note.or(s.detail),
         message_id: s.message_id,
         created_at: clock::format(s.created_at),
         expires_at: s.expires_at.map(clock::format),
@@ -124,7 +145,8 @@ pub struct SuppressionQuery {
     pub reason: Option<String>,
 }
 
-/// The tenant's suppression list.
+/// Deprecated (removed in 0.3.0; use `GET …/email/sending/suppressions`): the tenant's
+/// suppression list, every scope.
 #[utoipa::path(get, path = "/api/v1/tenants/{tenant}/email/suppressions", tag = "email",
     params(("tenant" = Uuid, Path), PageQuery, SuppressionQuery),
     responses((status = 200, body = SuppressionPage)))]
@@ -146,10 +168,19 @@ pub async fn suppressions(
         )));
     }
     let (offset, limit) = page.range();
-    let q = query.q.as_deref().map(str::trim).filter(|q| !q.is_empty());
+    let filter = SuppressionFilter {
+        contains: query
+            .q
+            .as_deref()
+            .map(str::trim)
+            .filter(|q| !q.is_empty())
+            .map(str::to_owned),
+        reason: query.reason.clone(),
+        ..SuppressionFilter::default()
+    };
     let (list, total) = email
         .store
-        .email_suppressions(tenant, q, query.reason.as_deref(), offset, limit)
+        .email_suppressions(tenant, &filter, offset, limit)
         .await?;
     Ok(Json(SuppressionPage {
         suppressions: list.into_iter().map(suppression_view).collect(),
@@ -176,7 +207,8 @@ fn address(text: &str) -> ApiResult<String> {
     }
 }
 
-/// Adds an address to the suppression list (reason `manual`).
+/// Deprecated (removed in 0.3.0; use `POST …/email/sending/suppressions`): adds an address to
+/// the suppression list (a `manual` `account` entry).
 #[utoipa::path(post, path = "/api/v1/tenants/{tenant}/email/suppressions", tag = "email",
     request_body = SuppressionInput, params(("tenant" = Uuid, Path)),
     responses((status = 201, body = SuppressionView),
@@ -197,26 +229,31 @@ pub async fn add_suppression(
     if detail.as_ref().is_some_and(|d| d.chars().count() > 200) {
         return Err(ApiError::bad_request("detail has at most 200 characters"));
     }
+    let now = clock::now();
     let suppression = Suppression {
+        id: Uuid::now_v7(),
         tenant_id: tenant,
         address: address.clone(),
+        scope: SuppressionScope::Account,
         reason: "manual".into(),
-        detail,
+        note: detail,
+        detail: None,
         message_id: None,
-        created_at: clock::now(),
+        created_at: now,
+        updated_at: now,
         expires_at: None,
     };
-    let entry = audit(
-        &authed,
-        org,
-        tenant,
-        "email.suppression.add",
-        format!("email-suppression:{address}"),
-    );
-    if !email
+    let existing = SuppressionFilter {
+        email: Some(address.clone()),
+        scope_type: Some("account".into()),
+        ..SuppressionFilter::default()
+    };
+    if email
         .store
-        .add_suppression(&suppression, Some(entry))
+        .email_suppressions(tenant, &existing, 0, 1)
         .await?
+        .1
+        > 0
     {
         return Err(ApiError::new(
             StatusCode::CONFLICT,
@@ -224,10 +261,32 @@ pub async fn add_suppression(
             format!("{address} is on the suppression list already"),
         ));
     }
-    Ok((StatusCode::CREATED, Json(suppression_view(suppression))))
+    let entry = audit(
+        &authed,
+        org,
+        tenant,
+        "email.suppression.add",
+        format!("email-suppression:{}", suppression.id),
+    )
+    .after(serde_json::json!({ "email": address, "scope": "account", "reason": "manual" }));
+    match email
+        .store
+        .put_suppression(&suppression, Some(entry))
+        .await?
+    {
+        PutSuppression::Created(s) | PutSuppression::Replaced(s) => {
+            Ok((StatusCode::CREATED, Json(suppression_view(s))))
+        }
+        PutSuppression::ReadOnly(_) => Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "conflict",
+            format!("{address} is on the suppression list already"),
+        )),
+    }
 }
 
-/// Removes an address from the suppression list: mail goes to it again.
+/// Deprecated (removed in 0.3.0; use `DELETE …/email/sending/suppressions/{id}`): removes every
+/// mutable entry of an address: mail goes to it again.
 #[utoipa::path(delete, path = "/api/v1/tenants/{tenant}/email/suppressions/{address}",
     tag = "email", params(("tenant" = Uuid, Path), ("address" = String, Path)),
     responses((status = 204)))]
@@ -789,7 +848,7 @@ pub async fn unsubscribe_state(
         .ok_or_else(ApiError::not_found)?;
     let found = email
         .store
-        .suppressed_addresses(what.tenant, std::slice::from_ref(&what.address))
+        .suppressed_addresses(what.tenant, "", std::slice::from_ref(&what.address))
         .await?;
     Ok(Json(UnsubscribeView {
         unsubscribed: !found.is_empty(),
@@ -798,7 +857,8 @@ pub async fn unsubscribe_state(
 }
 
 /// One-click unsubscribe (RFC 8058): the mail client posts `List-Unsubscribe=One-Click`; any
-/// body is accepted. The address is suppressed for the tenant (reason `unsubscribe`).
+/// body is accepted. The address is suppressed for the tenant (a `manual` `account` entry with
+/// the note `one-click unsubscribe`, ADR-0117 §6).
 #[utoipa::path(post, path = "/api/v1/email/unsubscribe", tag = "email",
     params(UnsubscribeQuery),
     responses((status = 200, body = UnsubscribeView), (status = 404, description = "invalid link")))]
@@ -824,17 +884,25 @@ pub async fn unsubscribe(
     )
     .org(tenant.organization_id)
     .tenant(what.tenant)
-    .after(serde_json::json!({ "reason": "unsubscribe", "message": what.message }));
+    .after(
+        serde_json::json!({ "reason": "manual", "note": "one-click unsubscribe",
+        "message": what.message }),
+    );
+    let now = clock::now();
     let added = email
         .store
         .add_suppression(
             &Suppression {
+                id: Uuid::now_v7(),
                 tenant_id: what.tenant,
                 address: what.address.clone(),
-                reason: "unsubscribe".into(),
-                detail: Some("one-click unsubscribe".into()),
+                scope: SuppressionScope::Account,
+                reason: "manual".into(),
+                note: Some("one-click unsubscribe".into()),
+                detail: None,
                 message_id: Some(what.message),
-                created_at: clock::now(),
+                created_at: now,
+                updated_at: now,
                 expires_at: None,
             },
             Some(entry),

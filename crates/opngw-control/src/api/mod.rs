@@ -33,6 +33,7 @@ mod email_delivery;
 mod email_dns;
 mod email_mta;
 mod email_routing;
+mod email_sending;
 mod exports;
 mod firewall;
 mod import;
@@ -588,8 +589,11 @@ async fn require_api_version(request: Request, next: Next) -> Response {
         queues::purge, queues::redrive,
         objects::storage, objects::hosts, objects::backups, objects::request_backup, hosting::restore_objects,
         email::domains, email::add_domain, email::domain, email::verify_domain,
-        email::remove_domain, email::keys, email::create_key, email::delete_key, email::send,
-        email::messages, email::message,
+        email::remove_domain, email::update_domain, email::keys, email::create_key,
+        email::delete_key, email::send, email::messages, email::message, email_sending::send,
+        email_sending::send_raw, email_sending::suppressions, email_sending::suppression,
+        email_sending::create_suppression, email_sending::update_suppression,
+        email_sending::delete_suppression, email_sending::import_suppressions,
         email_delivery::suppressions, email_delivery::add_suppression,
         email_delivery::remove_suppression, email_delivery::events,
         email_delivery::message_events, email_delivery::metrics, email_delivery::webhooks,
@@ -1252,6 +1256,7 @@ pub fn router(state: AppStateRef) -> Router {
         .merge(databases::routes())
         .merge(email::routes())
         .merge(email_delivery::routes())
+        .merge(email_sending::routes())
         .merge(email_dns::routes())
         .merge(billing::routes())
         .merge(email_routing::routes())

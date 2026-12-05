@@ -1,6 +1,7 @@
 # ADR-0108: Email sending
 
-- **Status:** accepted
+- **Status:** accepted; the send API, the binding's answers, limits and suppressions are amended
+  by ADR-0117 (Cloudflare Email Service parity)
 - **Date:** 2026-12-04
 - **Context:** M22 "Managed DNS & Email Sending" (PLATFORM.md §4: Email Service, the sending
   half after Cloudflare Email Sending; the receiving half is M26); ADR-0049 (the control plane's

@@ -10,6 +10,7 @@ pub mod autodns;
 pub mod dkim;
 pub mod events;
 pub mod mta;
+pub mod notice;
 pub mod plan;
 pub mod raw;
 pub mod routing;
@@ -34,8 +35,11 @@ use crate::clock;
 use crate::mail::{RawTransport, RelayConfig};
 use crate::store::{ClaimedMessage, EmailAttempt, EmailStore};
 
-/// Largest message the send API takes (`max_message_bytes` may only lower it).
-pub const MAX_MESSAGE_BYTES: usize = 5 * 1024 * 1024;
+/// Largest message the send API takes, Cloudflare's 25 MiB (`max_message_bytes` may only lower
+/// it; ADR-0117 §5).
+pub const MAX_MESSAGE_BYTES: usize = 25 * 1024 * 1024;
+/// Recipients per message, Cloudflare's 50 (`max_recipients` may only lower it).
+pub const MAX_RECIPIENTS: usize = 50;
 /// Days the delivery log keeps sent and failed messages.
 pub const LOG_DAYS: i64 = 30;
 /// Hours an idempotency key stays bound to its message.
@@ -71,7 +75,10 @@ const fn default_queue() -> u32 {
     1_000
 }
 const fn default_size() -> usize {
-    1024 * 1024
+    MAX_MESSAGE_BYTES
+}
+const fn default_true() -> bool {
+    true
 }
 const fn default_recipients() -> usize {
     50
@@ -107,10 +114,10 @@ pub struct EmailConfig {
     /// Messages each tenant may have waiting (default 1000).
     #[serde(default = "default_queue")]
     pub queue_limit: u32,
-    /// Largest message in bytes after encoding (default 1 MiB, at most 5 MiB).
+    /// Largest message in bytes after encoding (default and at most 25 MiB).
     #[serde(default = "default_size")]
     pub max_message_bytes: usize,
-    /// Recipients (To, Cc and Bcc together) per message (default 50, at most 100).
+    /// Recipients (To, Cc and Bcc together) per message (default and at most 50).
     #[serde(default = "default_recipients")]
     pub max_recipients: usize,
     /// Inbound mail through the edges (ADR-0111).
@@ -119,6 +126,10 @@ pub struct EmailConfig {
     /// SMTP submission for applications (ADR-0108 §10).
     #[serde(default)]
     pub submission: Option<submission::SubmissionConfig>,
+    /// A hard bounce also mails a notice to the sender address, as Cloudflare does (default on;
+    /// ADR-0117 §8).
+    #[serde(default = "default_true")]
+    pub bounce_notices: bool,
 }
 
 impl EmailConfig {
@@ -169,10 +180,10 @@ impl EmailConfig {
             return Err("email.rate_per_minute and email.queue_limit are positive");
         }
         if !(1024..=MAX_MESSAGE_BYTES).contains(&self.max_message_bytes) {
-            return Err("email.max_message_bytes is between 1 KiB and 5 MiB");
+            return Err("email.max_message_bytes is between 1 KiB and 25 MiB");
         }
-        if !(1..=100).contains(&self.max_recipients) {
-            return Err("email.max_recipients is between 1 and 100");
+        if !(1..=MAX_RECIPIENTS).contains(&self.max_recipients) {
+            return Err("email.max_recipients is between 1 and 50");
         }
         if let Some(routing) = &self.routing {
             routing.check()?;
@@ -457,6 +468,29 @@ impl Email {
             .map_err(|e| e.to_string())
     }
 
+    /// Queues a bounce notice to the sender of `message` (ADR-0117 §8) unless notices are off;
+    /// failures are logged.
+    pub async fn queue_bounce_notice(
+        &self,
+        message: &crate::store::EmailMessage,
+        bounced: &[(String, String)],
+    ) {
+        if !self.config.bounce_notices {
+            return;
+        }
+        let notices = notice::Notices {
+            vault: &self.vault,
+            queue_limit: self.config.queue_limit,
+        };
+        match notice::queue(&*self.store, notices, message, bounced).await {
+            Ok(true) => self.wake(),
+            Ok(false) => {}
+            Err(error) => {
+                tracing::error!(%error, message = %message.id, "bounce notice not queued");
+            }
+        }
+    }
+
     /// Seals a message's content while it waits.
     ///
     /// # Errors
@@ -580,6 +614,7 @@ impl Email {
     }
 
     /// Signs and sends one message; what to record. The future owns what it needs.
+    #[allow(clippy::too_many_lines)] // the checks before an attempt, then relay or direct
     fn attempt(
         &self,
         claimed: &ClaimedMessage,
@@ -595,6 +630,10 @@ impl Email {
         let max_age = self.direct().then(|| {
             Duration::from_hours(u64::from(self.config.delivery_settings().max_age_hours))
         });
+        let notices = self
+            .config
+            .bounce_notices
+            .then_some(self.config.queue_limit);
         async move {
             let failed = |error: String| EmailAttempt::Failed { error };
             let retry = |message: &crate::store::EmailMessage, error: String| {
@@ -612,7 +651,7 @@ impl Email {
             };
             // Recipients suppressed since the message was queued are dropped (ADR-0108 §11).
             let suppressed = match store
-                .suppressed_addresses(message.tenant_id, &message.recipients)
+                .suppressed_addresses(message.tenant_id, &message.from_domain, &message.recipients)
                 .await
             {
                 Ok(found) => found,
@@ -680,6 +719,10 @@ impl Email {
                 signed: &signed,
                 max_age,
                 now,
+                notices: notices.map(|queue_limit| notice::Notices {
+                    vault: &vault,
+                    queue_limit,
+                }),
             };
             direct_attempt(&*store, &*transport, &message, recipients, &delivery).await
         }
@@ -697,6 +740,8 @@ struct Delivery<'a> {
     signed: &'a [u8],
     max_age: Option<Duration>,
     now: time::OffsetDateTime,
+    /// Bounce notices to the sender (ADR-0117 §8), unless turned off.
+    notices: Option<notice::Notices<'a>>,
 }
 
 #[allow(clippy::too_many_lines)] // one attempt from the results to the status, as in ADR-0123 §5
@@ -712,6 +757,7 @@ async fn direct_attempt(
         signed,
         max_age,
         now,
+        notices,
     } = *delivery;
     let finished = if message.attempts > 0 {
         match store.finished_email_recipients(message.id).await {
@@ -803,6 +849,14 @@ async fn direct_attempt(
     }
     if let Err(error) = store.record_email_events(&events).await {
         tracing::error!(%error, message = %message.id, "delivery events not recorded");
+    }
+    if let Some(notices) = notices {
+        match notice::queue(store, notices, message, &notice::bounced(&events)).await {
+            Ok(_) => {}
+            Err(error) => {
+                tracing::error!(%error, message = %message.id, "bounce notice not queued");
+            }
+        }
     }
     tracing::info!(
         message = %message.id,
@@ -926,18 +980,223 @@ pub struct OutgoingAttachment {
     pub content_id: Option<String>,
 }
 
-/// Attachments per message.
-pub const MAX_ATTACHMENTS: usize = 20;
+/// Attachments per message (Cloudflare's 32).
+pub const MAX_ATTACHMENTS: usize = 32;
 
-/// Whether an application may set a header of this name.
+/// Custom headers besides `X-…` that a message may set (Cloudflare's allowlist, ADR-0117 §5).
+const ALLOWED_HEADERS: [&str; 26] = [
+    "in-reply-to",
+    "references",
+    "thread-index",
+    "thread-topic",
+    "list-unsubscribe",
+    "list-unsubscribe-post",
+    "list-id",
+    "list-archive",
+    "list-help",
+    "list-owner",
+    "list-post",
+    "list-subscribe",
+    "precedence",
+    "auto-submitted",
+    "content-language",
+    "keywords",
+    "comments",
+    "importance",
+    "priority",
+    "sensitivity",
+    "organization",
+    "require-recipient-valid-since",
+    "expires",
+    "reply-by",
+    "archived-at",
+    "otp-token",
+];
+/// Headers that have a field of their own in the send API.
+const API_FIELD_HEADERS: [&str; 6] = ["from", "to", "cc", "bcc", "subject", "reply-to"];
+/// Allowlisted (non-`X-`) headers per message.
+const MAX_LISTED_HEADERS: usize = 20;
+/// Bytes of a header name and of a value, and of all custom headers together.
+const MAX_HEADER_NAME: usize = 100;
+const MAX_HEADER_VALUE: usize = 2048;
+const MAX_HEADERS_BYTES: usize = 16 * 1024;
+
+/// Whether an application may set a header of this name: `X-…` (not `X-Opngw-…`) or one of
+/// Cloudflare's allowlist.
 #[must_use]
 pub fn allowed_header(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
-    (lower.starts_with("x-") && lower.len() > 2 && !lower.starts_with("x-opngw"))
-        || matches!(
-            lower.as_str(),
-            "list-unsubscribe" | "list-unsubscribe-post" | "in-reply-to" | "references"
-        )
+    x_header(name) || ALLOWED_HEADERS.contains(&lower.as_str())
+}
+
+/// `X-[A-Za-z0-9_-]+`, not opngw's own.
+fn x_header(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.starts_with("x-")
+        && lower.len() > 2
+        && !lower.starts_with("x-opngw")
+        && lower[2..]
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+/// Why custom headers are refused: the cause (ADR-0117 §3: `header_not_allowed`,
+/// `header_use_api_field`, `header_value_invalid`, `header_value_too_long`,
+/// `header_name_invalid`, `headers_too_large`, `headers_too_many`) and the reason.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeaderRefusal {
+    pub code: &'static str,
+    pub message: String,
+}
+
+fn refuse(code: &'static str, message: impl Into<String>) -> HeaderRefusal {
+    HeaderRefusal {
+        code,
+        message: message.into(),
+    }
+}
+
+/// Checks the custom headers of a message against Cloudflare's rules (ADR-0117 §5): the
+/// allowlist and `X-…` names, the fields of their own, the platform's headers, value formats
+/// and the size limits. A refused header refuses the whole message.
+///
+/// # Errors
+///
+/// Returns the first refusal.
+pub fn check_headers(headers: &[(String, String)]) -> Result<(), HeaderRefusal> {
+    let mut total = 0;
+    let mut listed = 0;
+    let unsubscribe = headers
+        .iter()
+        .find(|(n, _)| n.eq_ignore_ascii_case("list-unsubscribe"))
+        .map(|(_, v)| v.as_str());
+    for (name, value) in headers {
+        let lower = name.to_ascii_lowercase();
+        if name.is_empty()
+            || name.len() > MAX_HEADER_NAME
+            || !name.bytes().all(|b| b.is_ascii_graphic() && b != b':')
+        {
+            return Err(refuse(
+                "header_name_invalid",
+                format!("header name {name:?} is invalid (at most {MAX_HEADER_NAME} bytes)"),
+            ));
+        }
+        if API_FIELD_HEADERS.contains(&lower.as_str()) {
+            return Err(refuse(
+                "header_use_api_field",
+                format!("set {name} with its own field, not in headers"),
+            ));
+        }
+        if lower.starts_with("x-") {
+            if !x_header(name) {
+                return Err(if lower.starts_with("x-opngw") {
+                    refuse(
+                        "header_not_allowed",
+                        format!("{name} is set by the platform"),
+                    )
+                } else {
+                    refuse(
+                        "header_name_invalid",
+                        format!("{name}: X- headers are X-[A-Za-z0-9_-]+"),
+                    )
+                });
+            }
+        } else if ALLOWED_HEADERS.contains(&lower.as_str()) {
+            listed += 1;
+        } else {
+            return Err(refuse(
+                "header_not_allowed",
+                format!("{name} is not an allowed header (X-… or the allowlist)"),
+            ));
+        }
+        if value.len() > MAX_HEADER_VALUE {
+            return Err(refuse(
+                "header_value_too_long",
+                format!("{name}: a value has at most {MAX_HEADER_VALUE} bytes"),
+            ));
+        }
+        if value.trim().is_empty() || value.contains(['\r', '\n', '\0']) {
+            return Err(refuse(
+                "header_value_invalid",
+                format!("{name}: a value is not empty and has no line breaks"),
+            ));
+        }
+        check_value(&lower, name, value, unsubscribe)?;
+        total += name.len() + value.len() + 4;
+    }
+    if listed > MAX_LISTED_HEADERS {
+        return Err(refuse(
+            "headers_too_many",
+            format!("at most {MAX_LISTED_HEADERS} headers besides X-…"),
+        ));
+    }
+    if total > MAX_HEADERS_BYTES {
+        return Err(refuse(
+            "headers_too_large",
+            "custom headers have at most 16 KB together",
+        ));
+    }
+    Ok(())
+}
+
+/// The value rules of single headers.
+fn check_value(
+    lower: &str,
+    name: &str,
+    value: &str,
+    unsubscribe: Option<&str>,
+) -> Result<(), HeaderRefusal> {
+    let one_of = |allowed: &[&str]| {
+        if allowed.contains(&value.trim().to_ascii_lowercase().as_str()) {
+            Ok(())
+        } else {
+            Err(refuse(
+                "header_value_invalid",
+                format!("{name} is one of {}", allowed.join(", ")),
+            ))
+        }
+    };
+    match lower {
+        "list-unsubscribe" => {
+            let uris: Vec<&str> = value
+                .split(',')
+                .map(str::trim)
+                .filter(|u| !u.is_empty())
+                .collect();
+            let valid = !uris.is_empty()
+                && uris.iter().all(|u| {
+                    u.starts_with('<')
+                        && u.ends_with('>')
+                        && (u[1..].to_ascii_lowercase().starts_with("https://")
+                            || u[1..].to_ascii_lowercase().starts_with("mailto:"))
+                });
+            if valid {
+                Ok(())
+            } else {
+                Err(refuse(
+                    "header_value_invalid",
+                    "List-Unsubscribe has <https://…> and/or <mailto:…> URIs",
+                ))
+            }
+        }
+        "list-unsubscribe-post" => {
+            let https = unsubscribe.is_some_and(|u| u.to_ascii_lowercase().contains("<https://"));
+            if value == "List-Unsubscribe=One-Click" && https {
+                Ok(())
+            } else {
+                Err(refuse(
+                    "header_value_invalid",
+                    "List-Unsubscribe-Post is exactly List-Unsubscribe=One-Click and needs an \
+                     HTTPS List-Unsubscribe",
+                ))
+            }
+        }
+        "precedence" => one_of(&["bulk", "list", "junk"]),
+        "importance" => one_of(&["high", "normal", "low"]),
+        "priority" => one_of(&["normal", "non-urgent", "urgent"]),
+        "sensitivity" => one_of(&["personal", "private", "company-confidential"]),
+        _ => Ok(()),
+    }
 }
 
 enum Body {

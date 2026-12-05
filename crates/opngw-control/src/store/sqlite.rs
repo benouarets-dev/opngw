@@ -48,6 +48,7 @@ impl SqliteStore {
             .connect_with(options)
             .await?;
         MIGRATOR.run(&pool).await.map_err(sqlx::Error::from)?;
+        super::email_service::adopt_legacy_suppressions(&pool).await?;
         Ok(Self { pool })
     }
 

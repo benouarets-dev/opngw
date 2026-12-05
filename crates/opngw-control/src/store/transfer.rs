@@ -210,7 +210,7 @@ pub const TABLES: &[TableSpec] = &[
         ..t("email_domains", TENANT)
     },
     t("email_keys", TENANT),
-    t("email_suppressions", TENANT),
+    t("email_sending_suppressions", TENANT),
     TableSpec {
         sealed: &[("sealed_secret", "email-webhook:{id}")],
         // A delivery error belongs to this installation.
@@ -244,6 +244,10 @@ pub const EXCLUDED: &[(&str, &str)] = &[
     (
         "public_certificates",
         "issued again for the hosts the tenant deploys",
+    ),
+    (
+        "email_suppressions",
+        "emptied into email_sending_suppressions when the store opens (ADR-0117 §6)",
     ),
     ("tenant_memberships", "accounts of the installation"),
     ("invitations", "accounts of the installation"),

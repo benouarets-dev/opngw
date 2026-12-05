@@ -30,7 +30,7 @@
 | [M19 – Data services](#m19--data-services) | 🟡 in progress (8/12) |
 | [M20 – Enterprise SSO for applications](#m20--enterprise-sso-for-applications) | 🟡 in progress (6/7) |
 | [M21 – Usage & billing](#m21--usage--billing) | 🟡 in progress (5/7) |
-| [M22 – Managed DNS & Email Sending](#m22--managed-dns--email-sending) | 🟡 in progress (9/13) |
+| [M22 – Managed DNS & Email Sending](#m22--managed-dns--email-sending) | 🟡 in progress (10/14) |
 | [M23 – Bindings & runtime](#m23--bindings--runtime) | 🟡 in progress (10/13) |
 | [M24 – KV & Queues](#m24--kv--queues) | 🟢 done (4/4) |
 | [M25 – Durable Objects & Workflows](#m25--durable-objects--workflows) | 🟢 done (6/6) |
@@ -857,6 +857,14 @@ This milestone adds a mail submission service; the existing SMTP client alone is
   as an activity log with search, metrics per domain (sent, delivered, bounce and complaint rates)
   and optional signed webhooks to the application. (ADR-0108 §12: DSN and ARF reports at the
   return path through M26's edges, events API, metrics, signed webhooks with retries)
+- [x] The send API and the binding match Cloudflare's Email Service, so code written for its
+  `send_email` binding or Email Sending REST API runs unchanged (user decision 2026-12-05: "SMTP
+  wie bei Cloudflare Workers"). (ADR-0117: `POST …/email/sending/send` and `…/send_raw` with
+  Cloudflare's envelope and numeric codes, binding `send()` → `{messageId}` with `E_…` codes,
+  address objects, attachments with `type`/`content_id` (32), 25 MiB, Cloudflare's header rules,
+  50 recipients; suppressions with ids, `account`/`sending_domain` scopes, notes, `read_only`,
+  `PATCH` and bulk import; per-domain `enabled` and `drop_suppressed_recipients`; bounce notices
+  to the sender; ADR-0108's shapes as deprecated aliases until 0.3.0)
 - [ ] Domain onboarding as one flow, like Cloudflare's: add the domain, the DNS plan (DKIM, SPF,
   DMARC, return path) is applied automatically through a configured provider or shown for manual
   entry, then verified; a domain used for sending and routing shares one verification.

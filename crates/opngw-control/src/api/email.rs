@@ -52,7 +52,7 @@ pub(super) fn routes() -> Router<AppStateRef> {
         )
         .route(
             "/tenants/{tenant}/email/domains/{domain}",
-            get(domain).delete(remove_domain),
+            get(domain).patch(update_domain).delete(remove_domain),
         )
         .route(
             "/tenants/{tenant}/email/domains/{domain}/verify",
@@ -110,6 +110,11 @@ pub struct EmailDomainView {
     pub checked_at: Option<String>,
     pub verified_at: Option<String>,
     pub created_at: String,
+    /// Sending is on; off rejects sends with `sending_disabled` (ADR-0117 §7).
+    pub enabled: bool,
+    /// A send with a suppressed recipient drops that recipient and delivers to the rest instead
+    /// of failing (default off; ADR-0117 §6).
+    pub drop_suppressed_recipients: bool,
 }
 
 /// A page of sending domains by name.
@@ -219,6 +224,8 @@ pub(super) fn domain_view(email: &Email, d: EmailDomain) -> EmailDomainView {
         checked_at: d.checked_at.map(clock::format),
         verified_at: d.verified_at.map(clock::format),
         created_at: clock::format(d.created_at),
+        enabled: d.enabled,
+        drop_suppressed_recipients: d.drop_suppressed_recipients,
         domain: d.domain,
     }
 }
@@ -348,6 +355,8 @@ pub async fn add_domain(
         dns_mode: "manual".into(),
         dns_provider_id: None,
         dns_records: None,
+        enabled: true,
+        drop_suppressed_recipients: false,
     };
     let entry = audit(
         &authed,
@@ -381,6 +390,59 @@ pub async fn domain(
 ) -> ApiResult<Json<EmailDomainView>> {
     tenant_scope(&state, &authed, tenant).await?;
     let email = service(&state)?;
+    let found = find_domain(email, tenant, &domain).await?;
+    Ok(Json(
+        with_routing(email, &found, domain_view(email, found.clone())).await?,
+    ))
+}
+
+/// Settings of a sending domain to change; a missing field stays as it is.
+#[derive(Debug, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct EmailDomainSettings {
+    /// Turns sending on or off (wrangler's `email sending enable`/`disable`).
+    #[serde(default)]
+    pub enabled: Option<bool>,
+    /// Drop suppressed recipients instead of failing the send.
+    #[serde(default)]
+    pub drop_suppressed_recipients: Option<bool>,
+}
+
+/// Changes the settings of a sending domain (ADR-0117 §7).
+#[utoipa::path(patch, path = "/api/v1/tenants/{tenant}/email/domains/{domain}", tag = "email",
+    request_body = EmailDomainSettings,
+    params(("tenant" = Uuid, Path), ("domain" = String, Path)),
+    responses((status = 200, body = EmailDomainView)))]
+pub async fn update_domain(
+    State(state): State<AppStateRef>,
+    authed: Authed,
+    Path((tenant, domain)): Path<(Uuid, String)>,
+    Json(input): Json<EmailDomainSettings>,
+) -> ApiResult<Json<EmailDomainView>> {
+    let (org, scope) = tenant_scope(&state, &authed, tenant).await?;
+    authed.require(Permission::ConfigWrite, scope)?;
+    let email = service(&state)?;
+    let found = find_domain(email, tenant, &domain).await?;
+    let entry = audit(
+        &authed,
+        org,
+        tenant,
+        "email.domain.update",
+        format!("email-domain:{}", found.domain),
+    )
+    .after(serde_json::json!({
+        "enabled": input.enabled,
+        "drop_suppressed_recipients": input.drop_suppressed_recipients,
+    }));
+    email
+        .store
+        .set_email_domain_settings(
+            found.id,
+            input.enabled,
+            input.drop_suppressed_recipients,
+            entry,
+        )
+        .await?;
     let found = find_domain(email, tenant, &domain).await?;
     Ok(Json(
         with_routing(email, &found, domain_view(email, found.clone())).await?,
@@ -769,12 +831,38 @@ impl Caller {
     }
 }
 
-/// One address or a list.
+/// An address with a display name: `{address, name}` (REST) or `{email, name}` (the Workers
+/// binding's `EmailAddress`).
+#[derive(Debug, Clone, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct NamedAddress {
+    #[serde(alias = "email")]
+    pub address: String,
+    #[serde(default)]
+    pub name: Option<String>,
+}
+
+/// `a@example.com`, `Name <a@example.com>`, or `{address, name}` (ADR-0117 §1).
+#[derive(Debug, Clone, Deserialize, ToSchema)]
+#[serde(untagged)]
+pub enum AddressInput {
+    Text(String),
+    Named(NamedAddress),
+}
+
+impl From<&str> for AddressInput {
+    fn from(text: &str) -> Self {
+        Self::Text(text.to_owned())
+    }
+}
+
+/// One address or a list of them.
 #[derive(Debug, Clone, Deserialize, ToSchema)]
 #[serde(untagged)]
 pub enum Recipients {
-    One(String),
-    Many(Vec<String>),
+    // Lists first: an address object could otherwise be read from a one-element array.
+    Many(Vec<AddressInput>),
+    One(AddressInput),
 }
 
 impl Default for Recipients {
@@ -784,15 +872,19 @@ impl Default for Recipients {
 }
 
 impl Recipients {
-    fn list(&self) -> Vec<String> {
+    fn list(&self) -> Vec<AddressInput> {
         match self {
             Self::One(one) => vec![one.clone()],
             Self::Many(many) => many.clone(),
         }
     }
+
+    fn is_empty(&self) -> bool {
+        matches!(self, Self::Many(many) if many.is_empty())
+    }
 }
 
-/// A file of a message (ADR-0108 §9).
+/// A file of a message (ADR-0108 §9, ADR-0117 §1).
 #[derive(Debug, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct AttachmentInput {
@@ -800,36 +892,45 @@ pub struct AttachmentInput {
     pub filename: String,
     /// Base64.
     pub content: String,
-    /// `type/subtype`; default `application/octet-stream`.
+    /// MIME type, `type/subtype`; default `application/octet-stream`.
+    #[serde(default, rename = "type")]
+    pub kind: Option<String>,
+    /// Deprecated: `type` (removed in 0.3.0).
     #[serde(default)]
     pub content_type: Option<String>,
     /// `attachment` (default) or `inline` (with `content_id`, referenced as `cid:` in HTML).
     #[serde(default)]
     pub disposition: Option<String>,
-    #[serde(default)]
+    #[serde(default, alias = "contentId")]
     pub content_id: Option<String>,
 }
 
-/// A message to send: structured, or raw (`from`, `to`, `raw` only).
+/// A message to send: Cloudflare's `EmailBuilder` (ADR-0117 §1); on the deprecated
+/// `…/email/messages` also a raw message (`from`, `to`, `raw`).
 #[derive(Debug, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SendInput {
-    /// `noreply@example.com` or `Shop <noreply@example.com>`, on a verified sending domain of the
-    /// tenant (and allowed for the sending key or binding). For a raw message: the envelope
-    /// sender, equal to the address of its `From` header.
-    pub from: String,
-    /// Recipients (one address or a list); To, Cc and Bcc together at most `max_recipients`.
-    #[schema(value_type = Vec<String>)]
+    /// `noreply@example.com`, `Shop <noreply@example.com>` or `{address, name}`, on a verified
+    /// sending domain of the tenant (and allowed for the sending key or binding). For a raw
+    /// message: the envelope sender, equal to the address of its `From` header.
+    #[schema(value_type = Object)]
+    pub from: AddressInput,
+    /// Recipients (an address or a list); To, Cc and Bcc together at most 50, at least one.
+    #[serde(default)]
+    #[schema(value_type = Object)]
     pub to: Recipients,
     /// Copies, in the headers.
     #[serde(default)]
-    pub cc: Vec<String>,
+    #[schema(value_type = Object)]
+    pub cc: Recipients,
     /// Receive the message without appearing in its headers.
     #[serde(default)]
-    pub bcc: Vec<String>,
+    #[schema(value_type = Object)]
+    pub bcc: Recipients,
     /// Where replies go.
-    #[serde(default)]
-    pub reply_to: Option<String>,
+    #[serde(default, alias = "replyTo")]
+    #[schema(value_type = Option<Object>)]
+    pub reply_to: Option<AddressInput>,
     /// 1–998 characters (structured messages).
     #[serde(default)]
     pub subject: Option<String>,
@@ -839,17 +940,18 @@ pub struct SendInput {
     /// HTML; with `text`, a multipart/alternative message.
     #[serde(default)]
     pub html: Option<String>,
-    /// Extra headers: `X-…` (except `X-Opngw-…`), `List-Unsubscribe`, `List-Unsubscribe-Post`,
-    /// `In-Reply-To`, `References`.
+    /// Custom headers after Cloudflare's rules: `X-…` (except `X-Opngw-…`) and the allowlist
+    /// (ADR-0117 §5).
     #[serde(default)]
     pub headers: BTreeMap<String, String>,
-    /// Files, at most 20.
+    /// Files, at most 32.
     #[serde(default)]
     pub attachments: Vec<AttachmentInput>,
-    /// Adds a one-click unsubscribe link (RFC 8058) for the message's only recipient.
+    /// opngw: adds a one-click unsubscribe link (RFC 8058) for the message's only recipient.
     #[serde(default)]
     pub unsubscribe: bool,
-    /// A whole MIME message, base64; with it only `from` and `to`.
+    /// Deprecated (`…/email/sending/send_raw`): a whole MIME message, base64; with it only
+    /// `from` and `to`.
     #[serde(default)]
     pub raw: Option<String>,
 }
@@ -921,8 +1023,34 @@ fn mailbox(field: &str, text: &str) -> ApiResult<Mailbox> {
         .map_err(|_| ApiError::bad_request(format!("{field}: {text:?} is not an address")))
 }
 
-fn mailboxes(field: &str, list: &[String]) -> ApiResult<Vec<Mailbox>> {
-    list.iter().map(|t| mailbox(field, t)).collect()
+fn address_mailbox(field: &str, address: &AddressInput) -> ApiResult<Mailbox> {
+    match address {
+        AddressInput::Text(text) => mailbox(field, text),
+        AddressInput::Named(named) => {
+            let email = named.address.trim().parse().map_err(|_| {
+                ApiError::bad_request(format!("{field}: {:?} is not an address", named.address))
+            })?;
+            let name = named
+                .name
+                .as_deref()
+                .map(str::trim)
+                .filter(|n| !n.is_empty())
+                .map(str::to_owned);
+            if name.as_deref().is_some_and(|n| n.contains(['\r', '\n'])) {
+                return Err(ApiError::bad_request(format!(
+                    "{field}: a name has no line breaks"
+                )));
+            }
+            Ok(Mailbox::new(name, email))
+        }
+    }
+}
+
+fn mailboxes(field: &str, list: &Recipients) -> ApiResult<Vec<Mailbox>> {
+    list.list()
+        .iter()
+        .map(|a| address_mailbox(field, a))
+        .collect()
 }
 
 /// Whether `allowed` (domains or addresses) covers the address `from` at `domain`.
@@ -1028,7 +1156,7 @@ fn too_many(code: &'static str, message: &str, retry_after: u64) -> Refused {
     }
 }
 
-/// What to send: the send API's body, or a raw message from SMTP.
+/// What to send: the send API's body, or a raw message (`send_raw`, SMTP).
 pub(crate) enum Content {
     Input(Box<SendInput>),
     Raw {
@@ -1088,7 +1216,20 @@ async fn prepare(email: &Email, tenant: Uuid, id: Uuid, content: Content) -> Api
                 .decode(input.raw.as_deref().unwrap_or_default().trim())
                 .map_err(|_| invalid("raw is not base64"))?;
             let input = *input;
-            (input.from, input.to.list(), Some(raw))
+            let from = match input.from {
+                AddressInput::Text(text) => text,
+                AddressInput::Named(named) => named.address,
+            };
+            let to = input
+                .to
+                .list()
+                .into_iter()
+                .map(|a| match a {
+                    AddressInput::Text(text) => text,
+                    AddressInput::Named(named) => named.address,
+                })
+                .collect();
+            (from, to, Some(raw))
         }
         Content::Input(input) => return structured(email, tenant, id, *input).await,
     };
@@ -1098,11 +1239,21 @@ async fn prepare(email: &Email, tenant: Uuid, id: Uuid, content: Content) -> Api
     }
     let from = mailbox("from", &from)?;
     let from_address = from.email.to_string().to_ascii_lowercase();
-    let to = mailboxes("to", &to)?;
+    let to = to
+        .iter()
+        .map(|t| mailbox("recipients", t))
+        .collect::<ApiResult<Vec<_>>>()?;
     if to.is_empty() {
-        return Err(invalid("to needs at least one recipient"));
+        return Err(invalid("recipients needs at least one address"));
     }
-    let content = crate::email::raw::prepare(&raw, &from_address, id).map_err(invalid)?;
+    let content = crate::email::raw::prepare(&raw, &from_address, id).map_err(|e| {
+        let code = if e.contains("From header") {
+            "field_missing"
+        } else {
+            "email_invalid"
+        };
+        ApiError::new(StatusCode::BAD_REQUEST, code, e)
+    })?;
     Ok(Prepared {
         from_domain: from.email.domain().to_ascii_lowercase(),
         from_address,
@@ -1120,17 +1271,26 @@ async fn structured(
 ) -> ApiResult<Prepared> {
     use base64::Engine;
     let b64 = base64::engine::general_purpose::STANDARD;
-    let from = mailbox("from", &input.from)?;
+    let from = address_mailbox("from", &input.from)?;
     let subject = input.subject.unwrap_or_default();
     if subject.trim().is_empty() || subject.chars().count() > 998 {
         return Err(invalid("subject must have 1–998 characters"));
     }
-    if input.attachments.len() > crate::email::MAX_ATTACHMENTS {
-        return Err(invalid(format!(
-            "at most {} attachments",
-            crate::email::MAX_ATTACHMENTS
-        )));
+    if input.text.as_deref().is_none_or(str::is_empty)
+        && input.html.as_deref().is_none_or(str::is_empty)
+    {
+        return Err(invalid("a message needs text or html"));
     }
+    if input.attachments.len() > crate::email::MAX_ATTACHMENTS {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "too_many_attachments",
+            format!("at most {} attachments", crate::email::MAX_ATTACHMENTS),
+        ));
+    }
+    let headers: Vec<(String, String)> = input.headers.into_iter().collect();
+    crate::email::check_headers(&headers)
+        .map_err(|r| ApiError::new(StatusCode::BAD_REQUEST, r.code, r.message))?;
     let mut attachments = Vec::with_capacity(input.attachments.len());
     for a in input.attachments {
         let filename = a.filename.trim().to_owned();
@@ -1164,31 +1324,32 @@ async fn structured(
                 .map_err(|_| invalid(format!("attachment {filename}: content is not base64")))?,
             filename,
             content_type: a
-                .content_type
+                .kind
+                .or(a.content_type)
                 .unwrap_or_else(|| "application/octet-stream".into()),
             inline,
             content_id: a.content_id,
         });
     }
+    if input.to.is_empty() && input.cc.is_empty() && input.bcc.is_empty() {
+        return Err(invalid("to, cc or bcc needs at least one recipient"));
+    }
     let mut outgoing = Outgoing {
-        to: mailboxes("to", &input.to.list())?,
+        to: mailboxes("to", &input.to)?,
         cc: mailboxes("cc", &input.cc)?,
         bcc: mailboxes("bcc", &input.bcc)?,
         reply_to: input
             .reply_to
-            .as_deref()
-            .map(|r| mailbox("reply_to", r))
+            .as_ref()
+            .map(|r| address_mailbox("reply_to", r))
             .transpose()?,
         subject,
-        text: input.text,
-        html: input.html,
-        headers: input.headers.into_iter().collect(),
+        text: input.text.filter(|t| !t.is_empty()),
+        html: input.html.filter(|h| !h.is_empty()),
+        headers,
         attachments,
         from,
     };
-    if outgoing.to.is_empty() {
-        return Err(invalid("to needs at least one recipient"));
-    }
     let recipients = envelope(&[&outgoing.to, &outgoing.cc, &outgoing.bcc]);
     if input.unsubscribe {
         if recipients.len() != 1 {
@@ -1237,6 +1398,15 @@ pub(crate) struct Accepted {
     /// `202` for a new message, `200` for a replay of an idempotency key.
     pub replayed: bool,
     pub message: EmailMessage,
+    /// Recipients dropped because they are suppressed (the domain's
+    /// `drop_suppressed_recipients`, ADR-0117 §6).
+    pub suppressed: Vec<String>,
+}
+
+/// The `Message-ID` of a message (`<{id simple}@{from domain}>`), Cloudflare's `message_id`.
+#[must_use]
+pub(crate) fn message_id_header(message: &EmailMessage) -> String {
+    format!("<{}@{}>", message.id.simple(), message.from_domain)
 }
 
 /// The send core of the HTTPS API, the email binding and SMTP submission: checks From
@@ -1279,29 +1449,53 @@ pub(crate) async fn submit(
         }
         _ => {}
     }
-    match email
+    let domain = match email
         .store
         .email_domain(tenant, &prepared.from_domain)
         .await?
     {
-        Some(domain) if domain.verified => {}
-        _ => {
+        None => {
             return Err(ApiError::new(
                 StatusCode::UNPROCESSABLE_ENTITY,
-                "domain_not_verified",
+                "domain_not_configured",
                 format!(
-                    "{} is not a verified sending domain of this tenant",
+                    "{} is not a sending domain of this tenant; add it first",
                     prepared.from_domain
                 ),
             )
             .into());
         }
-    }
+        Some(domain) if !domain.verified => {
+            return Err(ApiError::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "domain_not_ready",
+                format!(
+                    "{} is not verified yet: its DNS records were not all found; no email was \
+                     sent, try again after the check passes",
+                    prepared.from_domain
+                ),
+            )
+            .into());
+        }
+        Some(domain) if !domain.enabled => {
+            return Err(ApiError::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "sending_disabled",
+                format!("sending is turned off for {}", prepared.from_domain),
+            )
+            .into());
+        }
+        Some(domain) => domain,
+    };
     if prepared.recipients.len() > email.config.max_recipients {
-        return Err(invalid(format!(
-            "at most {} recipients (to, cc and bcc together)",
-            email.config.max_recipients
-        ))
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "too_many_recipients",
+            format!(
+                "at most {} recipients (to, cc and bcc together)",
+                email.config.max_recipients
+            ),
+        )
         .into());
     }
     if let Origin::Binding { policy, .. } = origin
@@ -1319,18 +1513,26 @@ pub(crate) async fn submit(
     }
     let suppressed = email
         .store
-        .suppressed_addresses(tenant, &prepared.recipients)
+        .suppressed_addresses(tenant, &prepared.from_domain, &prepared.recipients)
         .await?;
+    let mut prepared = prepared;
     if !suppressed.is_empty() {
-        return Err(ApiError::new(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "recipient_suppressed",
-            format!(
-                "on the tenant's suppression list: {}; remove an address there to send to it again",
-                suppressed.join(", ")
-            ),
-        )
-        .into());
+        if domain.drop_suppressed_recipients {
+            prepared.recipients.retain(|r| !suppressed.contains(r));
+        }
+        if !domain.drop_suppressed_recipients || prepared.recipients.is_empty() {
+            return Err(ApiError::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "recipient_suppressed",
+                format!(
+                    "on the suppression list for {}: {}; remove an entry there to send to the \
+                     address again",
+                    prepared.from_domain,
+                    suppressed.join(", ")
+                ),
+            )
+            .into());
+        }
     }
     if prepared.content.len() > email.config.max_message_bytes {
         return Err(too_large(prepared.content.len(), email.config.max_message_bytes).into());
@@ -1426,10 +1628,27 @@ pub(crate) async fn submit(
         .await;
     match result {
         Ok(Enqueued::New) => {
+            if !suppressed.is_empty() {
+                let events: Vec<_> = suppressed
+                    .iter()
+                    .map(|r| {
+                        crate::store::new_email_event(
+                            &message,
+                            "suppressed",
+                            Some(r.clone()),
+                            Some("on the suppression list; dropped".into()),
+                        )
+                    })
+                    .collect();
+                if let Err(error) = email.store.record_email_events(&events).await {
+                    tracing::error!(%error, message = %message.id, "suppressed events not recorded");
+                }
+            }
             email.wake();
             Ok(Accepted {
                 replayed: false,
                 message,
+                suppressed,
             })
         }
         Ok(Enqueued::Existing(earlier)) => {
@@ -1445,6 +1664,7 @@ pub(crate) async fn submit(
             Ok(Accepted {
                 replayed: true,
                 message: *earlier,
+                suppressed: Vec::new(),
             })
         }
         Err(StoreError::Rejected(reason)) => {
@@ -1456,6 +1676,34 @@ pub(crate) async fn submit(
             Err(error.into())
         }
     }
+}
+
+/// The error codes of the deprecated `…/email/messages` shapes (ADR-0117 §9): the finer causes
+/// of ADR-0117 §3 as ADR-0108 named them.
+pub(crate) fn legacy_refusal(mut refused: Refused) -> Refused {
+    let error = &mut refused.error;
+    error.code = match error.code {
+        "too_many_recipients" | "too_many_attachments" | "email_invalid" | "field_missing" => {
+            "bad_request"
+        }
+        code if code.starts_with("header") => "bad_request",
+        "domain_not_configured" | "domain_not_ready" | "sending_disabled" => "domain_not_verified",
+        code => code,
+    };
+    if error.code == "bad_request" {
+        error.status = StatusCode::BAD_REQUEST;
+    }
+    refused
+}
+
+/// `Deprecation: true` and the successor of a deprecated endpoint (removed in 0.3.0).
+pub(crate) fn deprecated(mut response: Response, successor: &str) -> Response {
+    let headers = response.headers_mut();
+    headers.insert("deprecation", HeaderValue::from_static("true"));
+    if let Ok(link) = HeaderValue::from_str(&format!("<{successor}>; rel=\"successor-version\"")) {
+        headers.insert(header::LINK, link);
+    }
+    response
 }
 
 /// `202` with the message, or `200` and `Idempotent-Replayed: true` for a replay.
@@ -1471,6 +1719,7 @@ pub(crate) fn accepted_response(accepted: Accepted) -> Response {
     }
 }
 
+/// Deprecated (removed in 0.3.0; use `POST …/email/sending/send` and `…/send_raw`, ADR-0117).
 /// Sends a message: checks From, recipients and limits, queues it and answers at once (202);
 /// the worker signs it with the domain's DKIM key and hands it to the relay. The delivery status
 /// is at `GET …/email/messages/{id}`. With an `Idempotency-Key` header, the same request within
@@ -1513,8 +1762,12 @@ pub async fn send(
         Content::Input(Box::new(input)),
         (idempotency, request_hash),
     )
-    .await?;
-    Ok(accepted_response(accepted))
+    .await
+    .map_err(legacy_refusal)?;
+    Ok(deprecated(
+        accepted_response(accepted),
+        &format!("/api/v1/tenants/{tenant}/email/sending/send"),
+    ))
 }
 
 /// The answer to SMTP `DATA` (ADR-0108 §10).
@@ -1548,10 +1801,16 @@ pub(crate) async fn submit_smtp(
             match refused.error.code {
                 "rate_limited" => Reply::new(451, "4.7.0", text),
                 "queue_full" => Reply::new(452, "4.3.1", text),
-                "from_not_allowed" | "domain_not_verified" => Reply::new(550, "5.7.1", text),
+                "from_not_allowed" | "domain_not_configured" | "sending_disabled" => {
+                    Reply::new(550, "5.7.1", text)
+                }
+                "domain_not_ready" => Reply::new(451, "4.7.1", text),
                 "recipient_suppressed" => Reply::new(550, "5.1.1", text),
                 "too_large" => Reply::new(552, "5.3.4", text),
-                "bad_request" => Reply::new(554, "5.6.0", text),
+                "too_many_recipients" => Reply::new(452, "4.5.3", text),
+                "bad_request" | "email_invalid" | "field_missing" | "too_many_attachments" => {
+                    Reply::new(554, "5.6.0", text)
+                }
                 "unavailable" => Reply::new(451, "4.3.0", text),
                 _ => Reply::new(451, "4.3.0", "Temporary failure, try again later"),
             }
@@ -1612,15 +1871,17 @@ pub async fn messages(
 }
 
 /// A message's delivery status (a sending key sees its own only).
+/// `id` is the message's UUID or its `Message-ID` (`<…@domain>`, Cloudflare's `message_id`).
 #[utoipa::path(get, path = "/api/v1/tenants/{tenant}/email/messages/{id}", tag = "email",
-    params(("tenant" = Uuid, Path), ("id" = Uuid, Path)),
+    params(("tenant" = Uuid, Path), ("id" = String, Path)),
     responses((status = 200, body = EmailMessageView)))]
 pub async fn message(
     State(state): State<AppStateRef>,
     caller: Caller,
-    Path((tenant, id)): Path<(Uuid, Uuid)>,
+    Path((tenant, id)): Path<(Uuid, String)>,
 ) -> ApiResult<Json<EmailMessageView>> {
     caller.reach(&state, tenant, Permission::ConfigRead).await?;
+    let id = message_uuid(&id).ok_or_else(ApiError::not_found)?;
     let email = service(&state)?;
     let found = email
         .store
@@ -1631,9 +1892,52 @@ pub async fn message(
     Ok(Json(message_view(found)))
 }
 
+/// The UUID of a message from its UUID or its `Message-ID`.
+pub(crate) fn message_uuid(text: &str) -> Option<Uuid> {
+    let text = text.trim();
+    let local = text
+        .strip_prefix('<')
+        .and_then(|t| t.strip_suffix('>'))
+        .unwrap_or(text);
+    let local = local.split_once('@').map_or(local, |(l, _)| l);
+    Uuid::try_parse(local).ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn messages_are_found_by_uuid_or_message_id() {
+        let id = Uuid::now_v7();
+        assert_eq!(message_uuid(&id.to_string()), Some(id));
+        assert_eq!(
+            message_uuid(&format!("<{}@example.com>", id.simple())),
+            Some(id)
+        );
+        assert_eq!(message_uuid("<nope@example.com>"), None);
+    }
+
+    #[test]
+    fn addresses_are_strings_or_objects() {
+        let input: SendInput = serde_json::from_value(serde_json::json!({
+            "from": {"address": "a@example.com", "name": "Shop"},
+            "to": ["b@x.test", {"email": "c@x.test", "name": "C"}],
+            "cc": "d@x.test",
+            "reply_to": "Help <h@example.com>",
+            "subject": "s", "text": "t",
+            "attachments": [{"content": "AA==", "filename": "a.bin", "type": "image/png",
+                "disposition": "inline", "content_id": "logo"}]
+        }))
+        .unwrap();
+        assert_eq!(
+            address_mailbox("from", &input.from).unwrap().to_string(),
+            "Shop <a@example.com>"
+        );
+        assert_eq!(mailboxes("to", &input.to).unwrap().len(), 2);
+        assert_eq!(mailboxes("cc", &input.cc).unwrap().len(), 1);
+        assert_eq!(input.attachments[0].kind.as_deref(), Some("image/png"));
+    }
 
     #[test]
     fn keys_permit_domains_or_single_addresses() {

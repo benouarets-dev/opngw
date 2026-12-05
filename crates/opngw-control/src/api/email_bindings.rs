@@ -15,7 +15,11 @@ use ring::digest::{SHA256, digest};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use super::email::{Content, Origin, Refused, SendInput, idempotency_key, message_view, submit};
+use super::email::{
+    Accepted, Content, Origin, Refused, SendInput, deprecated, idempotency_key, legacy_refusal,
+    message_view, submit,
+};
+use super::email_sending::{SendRawInput, cause_of, send_result};
 use super::{ApiError, AppStateRef};
 use crate::store::EventQuery;
 
@@ -26,8 +30,11 @@ pub const EMAIL_SECRET: &str = "opngw-email-token";
 
 /// The email bindings' routes (merged into the bindings API's router).
 pub fn router(state: AppStateRef) -> Router {
+    let root = "/v1/environments/{application}/{environment}/email/{name}";
     let base = "/v1/environments/{application}/{environment}/email/{name}/messages";
     Router::new()
+        .route(&format!("{root}/send"), post(send_builder))
+        .route(&format!("{root}/send_raw"), post(send_raw))
         .route(base, post(send))
         .route(&format!("{base}/{{id}}"), get(status))
         .layer(DefaultBodyLimit::max(2 * crate::email::MAX_MESSAGE_BYTES))
@@ -159,8 +166,130 @@ async fn binding(
     Ok((d.tenant_id, policy))
 }
 
-/// `POST …/messages`: the send API's body or a raw message (`from`, `to`, `raw`), optionally
-/// with `Idempotency-Key` → `202` (`200` on a replay) with the message.
+/// The binding's error of a refused send: Cloudflare's `E_…` code (ADR-0117 §3, §4).
+fn binding_failure(refused: Refused) -> Failure {
+    let cause = cause_of(&refused.error);
+    let Refused { error, retry_after } = refused;
+    Failure {
+        status: cause.status,
+        code: cause.binding,
+        message: error.message,
+        retry_after,
+    }
+}
+
+/// `200 {"message_id", "queued", "suppressed_recipients"}` (`Idempotent-Replayed: true` on a
+/// replay).
+fn sent(accepted: &Accepted) -> Response {
+    let result = send_result(accepted);
+    let mut response = Json(json!({
+        "message_id": result.message_id,
+        "queued": result.queued,
+        "suppressed_recipients": result.suppressed_recipients,
+    }))
+    .into_response();
+    if accepted.replayed {
+        response
+            .headers_mut()
+            .insert("idempotent-replayed", HeaderValue::from_static("true"));
+    }
+    response
+}
+
+async fn send_as_binding(
+    state: &AppStateRef,
+    headers: &HeaderMap,
+    (application, environment, name): (Uuid, &str, &str),
+    content: impl FnOnce() -> Result<Content, Failure>,
+    bytes: &[u8],
+) -> Result<Response, Failure> {
+    let (tenant, policy) = binding(state, headers, (application, environment, name)).await?;
+    let content = content()?;
+    let idempotency = idempotency_key(headers).map_err(|e| binding_failure(e.into()))?;
+    let org = state
+        .store
+        .tenant(tenant)
+        .await?
+        .ok_or_else(|| Failure::new(StatusCode::NOT_FOUND, "binding_not_found", "no tenant"))?
+        .organization_id;
+    let accepted = submit(
+        state,
+        (tenant, org),
+        Origin::Binding {
+            application,
+            environment,
+            binding: name,
+            policy: &policy,
+        },
+        content,
+        (idempotency, digest(&SHA256, bytes).as_ref().to_vec()),
+    )
+    .await
+    .map_err(binding_failure)?;
+    Ok(sent(&accepted))
+}
+
+fn validation(message: String) -> Failure {
+    Failure::new(StatusCode::BAD_REQUEST, "E_VALIDATION_ERROR", message)
+}
+
+/// `POST …/send`: Cloudflare's builder (ADR-0117 §1, §4) → `200 {"message_id", …}`; errors
+/// carry Cloudflare's `E_…` codes.
+async fn send_builder(
+    State(state): State<AppStateRef>,
+    headers: HeaderMap,
+    Path((application, environment, name)): Path<(Uuid, String, String)>,
+    bytes: axum::body::Bytes,
+) -> Result<Response, Failure> {
+    let content = || {
+        let input: SendInput = serde_json::from_slice(&bytes)
+            .map_err(|e| validation(format!("invalid message: {e}")))?;
+        if input.raw.is_some() {
+            return Err(validation(
+                "raw is not a field of send; use send_raw".into(),
+            ));
+        }
+        Ok(Content::Input(Box::new(input)))
+    };
+    send_as_binding(
+        &state,
+        &headers,
+        (application, &environment, &name),
+        content,
+        &bytes,
+    )
+    .await
+}
+
+/// `POST …/send_raw`: `{from, recipients, mime_message}` (Cloudflare's `EmailMessage`).
+async fn send_raw(
+    State(state): State<AppStateRef>,
+    headers: HeaderMap,
+    Path((application, environment, name)): Path<(Uuid, String, String)>,
+    bytes: axum::body::Bytes,
+) -> Result<Response, Failure> {
+    let content = || {
+        let input: SendRawInput = serde_json::from_slice(&bytes)
+            .map_err(|e| validation(format!("invalid message: {e}")))?;
+        Ok(Content::Raw {
+            from: input.from,
+            to: input.recipients,
+            raw: input.mime_message.into_bytes(),
+        })
+    };
+    send_as_binding(
+        &state,
+        &headers,
+        (application, &environment, &name),
+        content,
+        &bytes,
+    )
+    .await
+}
+
+/// Deprecated (removed in 0.3.0; `…/send` and `…/send_raw`): `POST …/messages`: the send API's
+/// body or a raw message (`from`, `to`, `raw`), optionally with `Idempotency-Key` → `202`
+/// (`200` on a replay) with the message.
 async fn send(
     State(state): State<AppStateRef>,
     headers: HeaderMap,
@@ -194,8 +323,12 @@ async fn send(
         Content::Input(Box::new(input)),
         (idempotency, digest(&SHA256, &bytes).as_ref().to_vec()),
     )
-    .await?;
-    Ok(super::email::accepted_response(accepted))
+    .await
+    .map_err(legacy_refusal)?;
+    Ok(deprecated(
+        super::email::accepted_response(accepted),
+        &format!("/v1/environments/{application}/{environment}/email/{name}/send"),
+    ))
 }
 
 /// `GET …/messages/{id}`: a message this binding sent, with its delivery events.

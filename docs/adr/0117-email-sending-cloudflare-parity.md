@@ -188,17 +188,19 @@ The API, members (sessions and management tokens) only, in Cloudflare's envelope
 Scope values are lowercased, lose trailing dots, and are letters, digits, `.`, `-`, `_` up to 253
 characters (else 400 `invalid_scope_value`). Validation failures of these calls are `400 /
 10001` with the Cloudflare code word (`invalid_scope_value`, `scope_value_requires_type`,
-`scope_immutable`) as `message`. Migration 0125 rebuilds `email_suppressions` with `id`,
-`scope_type`, `scope_value`, `note` and the reason `policy`; existing bounce and complaint rows
-take the sending domain of their message, manual and unsubscribe rows become `manual` `account`
-entries.
+`scope_immutable`) as `message`. Migration 0126 creates `email_sending_suppressions` with `id`,
+`scope_type`, `scope_value`, `note` and the reason `policy` (a table of its own: migration 0135
+rebuilds `email_suppressions` and runs after 0126 on a new database). When the store opens it
+moves the rows of `email_suppressions` there: bounce and complaint rows take the sending domain
+of their message, manual and unsubscribe rows become `manual` `account` entries; the old table
+stays empty and is dropped in 0.3.0.
 
 ### 7. Sending domains: settings
 
 Every sending domain gains `enabled` (default on; off rejects sends with 10203) and
 `drop_suppressed_recipients` (default off), shown in its view and changed with `PATCH
 /api/v1/tenants/{tenant}/email/domains/{domain} {enabled?, drop_suppressed_recipients?}`
-(migration 0125). The CLI mirrors wrangler's `email sending` commands: `opngw email sending
+(migration 0126). The CLI mirrors wrangler's `email sending` commands: `opngw email sending
 enable <domain>` (adds the domain, or turns sending on again, and prints the DNS records),
 `disable <domain>` (asks unless `--force`), `status <domain>` (wrangler's `settings`), `dns
 <domain>` (wrangler's `dns get`: type, name, content, priority, TTL per record) and `list`.

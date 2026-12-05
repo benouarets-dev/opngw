@@ -149,6 +149,7 @@ Cloudflare's Email Service is the reference for what a developer sees (developer
   Cloudflare `E_RECIPIENT_SUPPRESSED` / `10205`), which equals Cloudflare's default. Cloudflare
   sends a bounce notification to the sender address; opngw reports bounces as events and
   webhooks only.
+  *All three are mirrored since ADR-0117 (§6 scopes and the drop setting, §8 bounce notices).*
 
 ### 7. Egress address and greeting name
 

@@ -41,6 +41,10 @@ pub struct EmailDomain {
     pub dns_provider_id: Option<Uuid>,
     /// The records automatic DNS created and tracks (`email::autodns::Tracked`, JSON).
     pub dns_records: Option<serde_json::Value>,
+    /// Sending is on (wrangler's `email sending enable`/`disable`, ADR-0117 §7).
+    pub enabled: bool,
+    /// Suppressed recipients are dropped and the rest is sent, instead of failing the send.
+    pub drop_suppressed_recipients: bool,
 }
 
 impl std::fmt::Debug for EmailDomain {
@@ -222,6 +226,14 @@ pub trait EmailStore:
         domain: &str,
         audit: AuditEntry,
     ) -> StoreResult<()>;
+    /// Changes the settings of a sending domain (`None` keeps one); `NotFound`.
+    async fn set_email_domain_settings(
+        &self,
+        id: Uuid,
+        enabled: Option<bool>,
+        drop_suppressed_recipients: Option<bool>,
+        audit: AuditEntry,
+    ) -> StoreResult<()>;
 
     async fn email_keys(
         &self,
@@ -299,6 +311,8 @@ struct DomainRow {
     dns_mode: String,
     dns_provider_id: Option<String>,
     dns_records: Option<String>,
+    enabled: bool,
+    drop_suppressed_recipients: bool,
 }
 
 impl DomainRow {
@@ -336,6 +350,8 @@ impl DomainRow {
                 .map(|text| serde_json::from_str(&text))
                 .transpose()
                 .map_err(|e| StoreError::Corrupt(e.to_string()))?,
+            enabled: self.enabled,
+            drop_suppressed_recipients: self.drop_suppressed_recipients,
         })
     }
 }
@@ -344,7 +360,7 @@ macro_rules! domain_columns {
     () => {
         "id, tenant_id, domain, zone, selector, public_key, sealed_key, status, \
     last_check, survey, checked_at, verified_at, created_at, dns_mode, dns_provider_id, \
-    dns_records"
+    dns_records, enabled, drop_suppressed_recipients"
     };
 }
 
@@ -541,6 +557,31 @@ impl EmailStore for SqliteStore {
         .bind(if verified { "verified" } else { "pending" })
         .bind(verified)
         .bind(&at)
+        .bind(id.to_string())
+        .execute(&mut *tx)
+        .await?;
+        if result.rows_affected() == 0 {
+            return Err(StoreError::NotFound);
+        }
+        append_audit(&mut tx, audit).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn set_email_domain_settings(
+        &self,
+        id: Uuid,
+        enabled: Option<bool>,
+        drop_suppressed_recipients: Option<bool>,
+        audit: AuditEntry,
+    ) -> StoreResult<()> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let result = sqlx::query(
+            "UPDATE email_domains SET enabled = COALESCE(?, enabled), \
+             drop_suppressed_recipients = COALESCE(?, drop_suppressed_recipients) WHERE id = ?",
+        )
+        .bind(enabled)
+        .bind(drop_suppressed_recipients)
         .bind(id.to_string())
         .execute(&mut *tx)
         .await?;
@@ -968,7 +1009,7 @@ impl EmailStore for SqliteStore {
             .execute(&self.pool)
             .await?;
         // Expired suppressions (ADR-0123 §6).
-        sqlx::query("DELETE FROM email_suppressions WHERE expires_at <= ?")
+        sqlx::query("DELETE FROM email_sending_suppressions WHERE expires_at <= ?")
             .bind(clock::format(clock::now()))
             .execute(&self.pool)
             .await?;

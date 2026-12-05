@@ -859,6 +859,7 @@ async fn idempotency_keys_rate_and_queue_limits() {
     assert_eq!(status, StatusCode::BAD_REQUEST);
     let mut bad = message("noreply@example.com");
     bad["to"] = json!([]);
+    bad["bcc"] = json!([]);
     let (status, _) = call(&h, "POST", &path, &owner, Some(bad)).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
 }
@@ -1532,7 +1533,7 @@ async fn raw_mail_attachments_unsubscribe_and_suppression() {
     let (_, list) = call(
         &h,
         "GET",
-        &format!("{suppressions}?reason=unsubscribe"),
+        &format!("{suppressions}?reason=manual"),
         &owner,
         None,
     )
@@ -1963,6 +1964,515 @@ async fn email_bindings_send_with_the_environments_identity() {
         (status, code.as_deref()),
         (StatusCode::NOT_FOUND, Some("message_not_found"))
     );
+
+    // Cloudflare's send_email calls (ADR-0117 §4): `message_id` and `E_…` codes.
+    let (status, code, sent) = rpc(
+        "POST",
+        "mail/send",
+        "tok",
+        Some(json!({
+            "from": { "email": "noreply@example.com", "name": "Shop" },
+            "to": { "email": "ops@customer.example", "name": "Ops" },
+            "subject": "Alert", "text": "disk full",
+        })),
+        None,
+    )
+    .await;
+    assert_eq!((status, code), (StatusCode::OK, None), "{sent}");
+    assert!(
+        sent["message_id"]
+            .as_str()
+            .unwrap()
+            .ends_with("@example.com>"),
+        "{sent}"
+    );
+    assert_eq!(sent["queued"], json!(["ops@customer.example"]));
+    for (body, expected, error) in [
+        (
+            mail("sales@example.com", "ops@customer.example"),
+            StatusCode::FORBIDDEN,
+            "E_SENDER_NOT_VERIFIED",
+        ),
+        (
+            mail("noreply@example.com", "dev@customer.example"),
+            StatusCode::FORBIDDEN,
+            "E_RECIPIENT_NOT_ALLOWED",
+        ),
+        (
+            json!({ "from": "noreply@example.com", "to": "ops@customer.example",
+                "subject": "x", "text": "y", "headers": { "From": "a@b.example" } }),
+            StatusCode::BAD_REQUEST,
+            "E_HEADER_USE_API_FIELD",
+        ),
+        (
+            json!({ "from": "noreply@example.com", "subject": "x", "text": "y" }),
+            StatusCode::BAD_REQUEST,
+            "E_VALIDATION_ERROR",
+        ),
+    ] {
+        let (status, code, answer) = rpc("POST", "mail/send", "tok", Some(body), None).await;
+        assert_eq!(
+            (status, code.as_deref()),
+            (expected, Some(error)),
+            "{answer}"
+        );
+        assert_eq!(answer["error"]["code"], error);
+    }
+    let (status, code, _) = rpc(
+        "POST",
+        "open/send",
+        "tok",
+        Some(mail("a@nowhere.example", "x@y.example")),
+        None,
+    )
+    .await;
+    assert_eq!(
+        (status, code.as_deref()),
+        (StatusCode::FORBIDDEN, Some("E_SENDER_DOMAIN_NOT_AVAILABLE"))
+    );
+    let mime =
+        "From: billing@example.com\r\nTo: anyone@else.example\r\nSubject: Hi\r\n\r\nHello\r\n";
+    let (status, _, raw_sent) = rpc(
+        "POST",
+        "open/send_raw",
+        "tok",
+        Some(
+            json!({ "from": "billing@example.com", "recipients": ["anyone@else.example"],
+            "mime_message": mime }),
+        ),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{raw_sent}");
+    assert_eq!(raw_sent["queued"], json!(["anyone@else.example"]));
+    let (status, code, _) = rpc(
+        "POST",
+        "open/send_raw",
+        "tok",
+        Some(
+            json!({ "from": "billing@example.com", "recipients": ["anyone@else.example"],
+            "mime_message": "Subject: Hi\r\n\r\nHello\r\n" }),
+        ),
+        None,
+    )
+    .await;
+    assert_eq!(
+        (status, code.as_deref()),
+        (StatusCode::BAD_REQUEST, Some("E_FIELD_MISSING"))
+    );
+}
+
+/// Cloudflare's Email Sending REST API (ADR-0117): `send` and `send_raw` with the envelope and
+/// numeric codes, the domain settings, and the suppression list with ids, scopes, `PATCH` and
+/// bulk import.
+#[tokio::test]
+async fn cloudflare_sending_api_and_suppressions() {
+    let h = harness(Some((config(600, 100), Arc::new(RawRecorder::default())))).await;
+    let t = h.tenant;
+    let owner = Auth::Session(&h.owner);
+    verified_domain(&h).await;
+    let send_path = format!("/api/v1/tenants/{t}/email/sending/send");
+    let suppressions = format!("/api/v1/tenants/{t}/email/sending/suppressions");
+    let mail = |to: Value| json!({ "from": "noreply@example.com", "to": to, "subject": "Hi", "text": "Hello" });
+
+    // Address objects, the envelope and the Message-ID.
+    let (status, sent) = call(
+        &h,
+        "POST",
+        &send_path,
+        &owner,
+        Some(json!({
+            "from": { "address": "noreply@example.com", "name": "Shop" },
+            "to": ["a@x.test", { "address": "b@x.test", "name": "B" }],
+            "reply_to": { "address": "help@example.com" },
+            "subject": "Hi", "html": "<p>Hello</p>",
+            "headers": { "X-Order": "42", "List-Id": "<news.example.com>" },
+            "attachments": [{ "content": b64(b"PNG"), "filename": "logo.png", "type": "image/png",
+                "disposition": "inline", "content_id": "logo" }],
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{sent}");
+    assert_eq!(sent["success"], true);
+    assert_eq!(sent["errors"], json!([]));
+    assert_eq!(sent["result"]["queued"], json!(["a@x.test", "b@x.test"]));
+    assert_eq!(sent["result"]["delivered"], json!([]));
+    let message_id = sent["result"]["message_id"].as_str().unwrap().to_owned();
+    assert!(message_id.starts_with('<') && message_id.ends_with("@example.com>"));
+    let encoded = message_id
+        .replace('<', "%3C")
+        .replace('>', "%3E")
+        .replace('@', "%40");
+    let (status, view) = call(
+        &h,
+        "GET",
+        &format!("/api/v1/tenants/{t}/email/messages/{encoded}"),
+        &owner,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{view}");
+    assert_eq!(view["recipients"], json!(["a@x.test", "b@x.test"]));
+
+    // Errors in Cloudflare's envelope with its numeric codes.
+    let attachments: Vec<Value> = (0..33)
+        .map(|i| json!({ "content": b64(b"x"), "filename": format!("{i}.txt"), "type": "text/plain", "disposition": "attachment" }))
+        .collect();
+    for (body, expected, code) in [
+        (
+            json!({ "from": "a@other.example", "to": "x@y.test", "subject": "s", "text": "t" }),
+            StatusCode::FORBIDDEN,
+            10204,
+        ),
+        (
+            json!({ "from": "a@example.com", "to": "x@y.test", "subject": "s", "text": "t",
+                "headers": { "Subject": "nope" } }),
+            StatusCode::BAD_REQUEST,
+            10001,
+        ),
+        (
+            json!({ "from": "a@example.com", "to": "x@y.test", "subject": "s", "text": "t",
+                "headers": { "Received": "nope" } }),
+            StatusCode::BAD_REQUEST,
+            10001,
+        ),
+        (
+            json!({ "from": "a@example.com", "to": "x@y.test", "subject": "s", "text": "t",
+                "headers": { "List-Unsubscribe": "<http://example.com/u>" } }),
+            StatusCode::BAD_REQUEST,
+            10001,
+        ),
+        (
+            json!({ "from": "a@example.com", "to": "x@y.test", "subject": "s", "text": "t",
+                "attachments": attachments }),
+            StatusCode::BAD_REQUEST,
+            10001,
+        ),
+        (
+            json!({ "from": "a@example.com", "to": (0..51).map(|i| format!("r{i}@y.test")).collect::<Vec<_>>(),
+                "subject": "s", "text": "t" }),
+            StatusCode::BAD_REQUEST,
+            10001,
+        ),
+    ] {
+        let (status, body) = call(&h, "POST", &send_path, &owner, Some(body)).await;
+        assert_eq!(status, expected, "{body}");
+        assert_eq!(body["success"], false);
+        assert_eq!(body["result"], Value::Null);
+        assert_eq!(body["errors"][0]["code"], code, "{body}");
+        assert!(body["errors"][0]["detail"].is_string());
+    }
+    let (status, body) = call(
+        &h,
+        "POST",
+        &format!("/api/v1/tenants/{t}/email/domains"),
+        &owner,
+        Some(json!({ "domain": "pending.example" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let (status, body) = call(
+        &h,
+        "POST",
+        &send_path,
+        &owner,
+        Some(json!({ "from": "a@pending.example", "to": "x@y.test", "subject": "s", "text": "t" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["errors"][0]["code"], 10206);
+    assert_eq!(
+        body["errors"][0]["message"],
+        "email.sending.error.email.sending_not_ready"
+    );
+
+    // send_raw: the envelope and the MIME text.
+    let (status, raw) = call(
+        &h,
+        "POST",
+        &format!("/api/v1/tenants/{t}/email/sending/send_raw"),
+        &owner,
+        Some(json!({ "from": "noreply@example.com", "recipients": ["r@x.test"],
+            "mime_message": "From: noreply@example.com\r\nTo: r@x.test\r\nSubject: Hi\r\n\r\nHello\r\n" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{raw}");
+    assert_eq!(raw["result"]["queued"], json!(["r@x.test"]));
+    let (status, raw) = call(
+        &h,
+        "POST",
+        &format!("/api/v1/tenants/{t}/email/sending/send_raw"),
+        &owner,
+        Some(
+            json!({ "from": "noreply@example.com", "recipients": ["r@x.test"],
+            "mime_message": "no header here" }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{raw}");
+    assert_eq!(raw["errors"][0]["code"], 10202);
+
+    // Suppressions: a sending-domain entry blocks mail from that domain only.
+    let (status, created) = call(
+        &h,
+        "POST",
+        &suppressions,
+        &owner,
+        Some(json!({ "email": "Gone@X.test", "note": "left",
+            "scope": { "type": "sending_domain", "value": "Example.COM." } })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{created}");
+    assert_eq!(
+        created["result"]["scope"],
+        json!({ "type": "sending_domain", "value": "example.com" })
+    );
+    let id = created["result"]["id"].as_str().unwrap().to_owned();
+    let (status, body) = call(
+        &h,
+        "POST",
+        &send_path,
+        &owner,
+        Some(mail(json!("gone@x.test"))),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["errors"][0]["code"], 10205);
+    let (status, other) = call(
+        &h,
+        "POST",
+        &suppressions,
+        &owner,
+        Some(json!({ "email": "other@x.test",
+            "scope": { "type": "sending_domain", "value": "mail.example.com" } })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{other}");
+    let (status, body) = call(
+        &h,
+        "POST",
+        &send_path,
+        &owner,
+        Some(mail(json!("other@x.test"))),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, list) = call(
+        &h,
+        "GET",
+        &format!("{suppressions}?scope_type=sending_domain&scope_value=example.com"),
+        &owner,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{list}");
+    assert_eq!(list["result"].as_array().unwrap().len(), 1, "{list}");
+    let entry = &list["result"][0];
+    assert_eq!(
+        (
+            &entry["email"],
+            &entry["reason"],
+            &entry["note"],
+            &entry["read_only"]
+        ),
+        (
+            &json!("gone@x.test"),
+            &json!("manual"),
+            &json!("left"),
+            &json!(false)
+        )
+    );
+    assert_eq!(entry["expires_at"], Value::Null);
+    let (status, body) = call(
+        &h,
+        "GET",
+        &format!("{suppressions}?scope_value=example.com"),
+        &owner,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body["errors"][0]["message"], "scope_value_requires_type");
+    let (status, body) = call(
+        &h,
+        "PATCH",
+        &format!("{suppressions}/{id}"),
+        &owner,
+        Some(json!({ "scope": { "type": "account" } })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body["errors"][0]["message"], "scope_immutable");
+    let (status, patched) = call(
+        &h,
+        "PATCH",
+        &format!("{suppressions}/{id}"),
+        &owner,
+        Some(json!({ "note": "", "expires_at": "2999-01-01T00:00:00Z" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{patched}");
+    assert!(patched["result"].get("note").is_none(), "{patched}");
+    assert!(
+        patched["result"]["expires_at"]
+            .as_str()
+            .unwrap()
+            .starts_with("2999-01-01T00:00:00"),
+        "{patched}"
+    );
+
+    // Drop suppressed recipients: the rest is sent; none left is still an error.
+    let (status, domain) = call(
+        &h,
+        "PATCH",
+        &format!("/api/v1/tenants/{t}/email/domains/example.com"),
+        &owner,
+        Some(json!({ "drop_suppressed_recipients": true })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{domain}");
+    assert_eq!(domain["drop_suppressed_recipients"], true);
+    assert_eq!(domain["enabled"], true);
+    let (status, body) = call(
+        &h,
+        "POST",
+        &send_path,
+        &owner,
+        Some(mail(json!(["gone@x.test", "ok@x.test"]))),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["result"]["queued"], json!(["ok@x.test"]));
+    assert_eq!(
+        body["result"]["suppressed_recipients"],
+        json!(["gone@x.test"])
+    );
+    let (status, body) = call(
+        &h,
+        "POST",
+        &send_path,
+        &owner,
+        Some(mail(json!("gone@x.test"))),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["errors"][0]["code"], 10205);
+
+    // Bulk import: duplicates, invalid items.
+    let (status, imported) = call(
+        &h,
+        "POST",
+        &format!("{suppressions}/bulk"),
+        &owner,
+        Some(json!({ "items": [
+            "a@x.test",
+            { "email": "A@x.test" },
+            { "email": "not an address" },
+            { "email": "b@x.test", "scope": { "type": "sending_domain", "value": "bad domain" } },
+            { "email": "c@x.test", "expires_at": "2999-01-01T00:00:00Z", "note": "import" },
+        ] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{imported}");
+    let result = &imported["result"];
+    assert_eq!(
+        (
+            &result["total"],
+            &result["processed"],
+            &result["deduplicated"],
+            &result["invalid"]
+        ),
+        (&json!(5), &json!(2), &json!(1), &json!(2)),
+        "{imported}"
+    );
+    assert_eq!(result["items"][0]["status"], "processed");
+    assert_eq!(result["items"][1]["status"], "invalid");
+    let (status, page) = call(
+        &h,
+        "GET",
+        &format!("{suppressions}?per_page=2"),
+        &owner,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    assert_eq!(page["result_info"]["count"], 2);
+    let cursor = page["result_info"]["next_cursor"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let (_, next) = call(
+        &h,
+        "GET",
+        &format!("{suppressions}?cursor={cursor}&per_page=2"),
+        &owner,
+        None,
+    )
+    .await;
+    assert_eq!(next["result_info"]["count"], 2, "{next}");
+    let (_, search) = call(
+        &h,
+        "GET",
+        &format!("{suppressions}?search=a%40"),
+        &owner,
+        None,
+    )
+    .await;
+    assert_eq!(search["result"].as_array().unwrap().len(), 1, "{search}");
+
+    // Delete; then the entry is gone.
+    let (status, gone) = call(&h, "DELETE", &format!("{suppressions}/{id}"), &owner, None).await;
+    assert_eq!(status, StatusCode::OK, "{gone}");
+    assert_eq!(gone["result"]["id"], id.as_str());
+    let (status, body) = call(&h, "GET", &format!("{suppressions}/{id}"), &owner, None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(body["errors"][0]["code"], 10000);
+
+    // The deprecated endpoint answers as before, with its successor named.
+    let (status, headers, body) = call_with(
+        &h.app,
+        "POST",
+        &format!("/api/v1/tenants/{t}/email/messages"),
+        &owner,
+        &[],
+        Some(mail(json!("x@y.test"))),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    assert_eq!(headers.get("deprecation").unwrap(), "true");
+
+    // Sending turned off for the domain.
+    let (status, _) = call(
+        &h,
+        "PATCH",
+        &format!("/api/v1/tenants/{t}/email/domains/example.com"),
+        &owner,
+        Some(json!({ "enabled": false })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, body) = call(
+        &h,
+        "POST",
+        &send_path,
+        &owner,
+        Some(mail(json!("x@y.test"))),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body["errors"][0]["code"], 10203);
+
+    // The deprecated endpoint keeps ADR-0108's codes.
+    let (status, body) = call(
+        &h,
+        "POST",
+        &format!("/api/v1/tenants/{t}/email/messages"),
+        &owner,
+        Some(mail(json!("x@y.test"))),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(body["error"], "domain_not_verified");
 }
 
 /// SMTP credentials belong to an application and send through the same core (ADR-0108 §10).
@@ -2341,6 +2851,11 @@ async fn direct_delivery_records_outcomes_per_recipient() {
     );
     resolve.set_addresses("mx.customer.example", &["127.0.0.1".parse().unwrap()]);
     resolve.set_mx("nomail.example", Mx::Null);
+    // Bounce notices go back to the senders at example.com (ADR-0117 §8).
+    resolve.set_mx(
+        "example.com",
+        Mx::Hosts(vec![(10, "mx.customer.example".into())]),
+    );
     let config: EmailConfig = toml::from_str(&format!(
         "[delivery]\nport = {}\nsource_addresses = [\"127.0.0.1\"]\n",
         mx.address.port()
@@ -2406,6 +2921,20 @@ async fn direct_delivery_records_outcomes_per_recipient() {
     assert_eq!(list["suppressions"][0]["address"], "gone@customer.example");
     assert_eq!(list["suppressions"][0]["reason"], "hard_bounce");
     assert_eq!(list["suppressions"][0]["expires_at"], Value::Null);
+    assert_eq!(list["suppressions"][0]["scope_value"], "example.com");
+    // The sender gets a bounce notice (ADR-0117 §8), once.
+    assert_eq!(email.deliver_due().await, 1);
+    let notice = mx.take();
+    assert_eq!(notice.len(), 1);
+    assert_eq!(notice[0].to, ["a@example.com"]);
+    assert!(
+        notice[0]
+            .data
+            .contains("Subject: Undelivered Mail Returned to Sender")
+    );
+    assert!(notice[0].data.contains("gone@customer.example"));
+    assert!(notice[0].data.contains("mailer-daemon@example.com"));
+    assert_eq!(email.deliver_due().await, 0);
 
     // Greylisted: deferred for that recipient only; the retry goes only to it.
     mx.answer("slow@customer.example", &["451 4.2.0 greylisted"]);
@@ -2458,6 +2987,8 @@ async fn direct_delivery_records_outcomes_per_recipient() {
             && d.contains("gave up")),
         "{events:?}"
     );
+    assert_eq!(email.deliver_due().await, 1, "the bounce notice");
+    assert_eq!(mx.take()[0].to, ["a@example.com"]);
 
     // A null MX bounces at once; 5.7.1 (content) is not suppressed; a full mailbox is a soft
     // bounce for 24 hours.

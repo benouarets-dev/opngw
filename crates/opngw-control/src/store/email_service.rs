@@ -28,29 +28,105 @@ pub const EVENT_TYPES: [&str; 9] = [
     "unsubscribed",
 ];
 
-/// Why mail no longer goes to an address.
+/// Why mail no longer goes to an address (Cloudflare's reasons, ADR-0117 §6).
 pub const SUPPRESSION_REASONS: [&str; 5] = [
+    "manual",
+    "complaint",
     "hard_bounce",
     "soft_bounce",
-    "complaint",
-    "unsubscribe",
-    "manual",
+    "policy",
 ];
 
-/// An address on a tenant's suppression list.
+/// Where a suppression applies (ADR-0117 §6).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SuppressionScope {
+    /// Every sending domain of the tenant.
+    Account,
+    /// One sending domain (lowercase, without a trailing dot).
+    SendingDomain(String),
+}
+
+impl SuppressionScope {
+    /// `scope_type` and `scope_value` as stored (`''` for `account`).
+    #[must_use]
+    pub fn parts(&self) -> (&'static str, &str) {
+        match self {
+            Self::Account => ("account", ""),
+            Self::SendingDomain(domain) => ("sending_domain", domain),
+        }
+    }
+
+    fn from_parts(kind: &str, value: String) -> StoreResult<Self> {
+        match kind {
+            "account" => Ok(Self::Account),
+            "sending_domain" => Ok(Self::SendingDomain(value)),
+            other => Err(StoreError::Corrupt(format!("suppression scope {other}"))),
+        }
+    }
+}
+
+/// A suppressed address of a tenant, in one scope.
 #[derive(Debug, Clone)]
 pub struct Suppression {
+    pub id: Uuid,
     pub tenant_id: Uuid,
     /// Lowercase.
     pub address: String,
+    pub scope: SuppressionScope,
     /// One of [`SUPPRESSION_REASONS`].
     pub reason: String,
+    /// For people (at most 1,000 characters).
+    pub note: Option<String>,
+    /// The delivery diagnostic that caused it.
     pub detail: Option<String>,
     /// The message whose bounce, complaint or unsubscribe caused it.
     pub message_id: Option<Uuid>,
     pub created_at: OffsetDateTime,
+    pub updated_at: OffsetDateTime,
     /// When it stops suppressing; `None` = never (ADR-0123 §6).
     pub expires_at: Option<OffsetDateTime>,
+}
+
+impl Suppression {
+    /// Whether clients may not change it: `policy` entries, which only operators create.
+    #[must_use]
+    pub fn read_only(&self) -> bool {
+        self.reason == "policy"
+    }
+}
+
+/// Which suppressions a listing shows (every field narrows it).
+#[derive(Debug, Clone, Default)]
+pub struct SuppressionFilter {
+    /// Part of the address.
+    pub contains: Option<String>,
+    /// One address exactly.
+    pub email: Option<String>,
+    /// One reason.
+    pub reason: Option<String>,
+    /// `account` or `sending_domain`.
+    pub scope_type: Option<String>,
+    /// One sending domain (with `scope_type` `sending_domain`).
+    pub scope_value: Option<String>,
+    /// A whole address exactly, or `user@` for that user on every domain.
+    pub search: Option<String>,
+}
+
+/// What putting a manual suppression did.
+#[derive(Debug, Clone)]
+pub enum PutSuppression {
+    Created(Suppression),
+    /// An entry of the address and scope existed and was replaced.
+    Replaced(Suppression),
+    /// An entry of the address and scope exists and is read-only; nothing changed.
+    ReadOnly(Suppression),
+}
+
+/// A change to a suppression: `None` leaves a field as it is.
+#[derive(Debug, Clone, Default)]
+pub struct SuppressionPatch {
+    pub expires_at: Option<Option<OffsetDateTime>>,
+    pub note: Option<Option<String>>,
 }
 
 /// Something that happened to a message.
@@ -151,29 +227,56 @@ pub struct WebhookDelivery {
 
 #[async_trait]
 pub trait EmailServiceStore: Send + Sync {
-    /// A page of the tenant's suppressions, newest first: `q` is a substring of the address.
+    /// A page of the tenant's suppressions that `filter` selects (expired ones never), newest
+    /// first, and how many there are.
     async fn email_suppressions(
         &self,
         tenant: Uuid,
-        q: Option<&str>,
-        reason: Option<&str>,
+        filter: &SuppressionFilter,
         offset: i64,
         limit: i64,
     ) -> StoreResult<(Vec<Suppression>, i64)>;
-    /// Which of `addresses` (lowercase) are suppressed.
+    /// One suppression by id (also an expired one that was not purged yet).
+    async fn email_suppression(&self, tenant: Uuid, id: Uuid) -> StoreResult<Option<Suppression>>;
+    /// Which of `addresses` (lowercase) are suppressed for mail from `domain`: an `account`
+    /// entry or a `sending_domain` entry of exactly that domain (ADR-0117 §6).
     async fn suppressed_addresses(
         &self,
         tenant: Uuid,
+        domain: &str,
         addresses: &[String],
     ) -> StoreResult<Vec<String>>;
-    /// Adds an address; `false` when it was on the list already and stays as it was (an entry
-    /// that expires sooner than the new one is extended).
+    /// Adds an automatic entry (bounce, complaint, unsubscribe); `false` when the address was
+    /// suppressed in that scope already and stays as it was (an entry that expires sooner than
+    /// the new one is extended).
     async fn add_suppression(
         &self,
         suppression: &Suppression,
         audit: Option<AuditEntry>,
     ) -> StoreResult<bool>;
-    /// `NotFound` if the address is not on the list.
+    /// Creates a manual entry, or replaces the mutable entry of the same address and scope.
+    async fn put_suppression(
+        &self,
+        suppression: &Suppression,
+        audit: Option<AuditEntry>,
+    ) -> StoreResult<PutSuppression>;
+    /// Changes an entry; `NotFound`, or `Rejected("read_only")`.
+    async fn update_suppression(
+        &self,
+        tenant: Uuid,
+        id: Uuid,
+        patch: &SuppressionPatch,
+        audit: AuditEntry,
+    ) -> StoreResult<Suppression>;
+    /// Deletes an entry; `NotFound`, or `Rejected("read_only")`.
+    async fn delete_suppression(
+        &self,
+        tenant: Uuid,
+        id: Uuid,
+        audit: AuditEntry,
+    ) -> StoreResult<Suppression>;
+    /// Deletes every mutable entry of an address (the deprecated per-address API); `NotFound`
+    /// if there is none.
     async fn remove_suppression(
         &self,
         tenant: Uuid,
@@ -251,27 +354,168 @@ pub trait EmailServiceStore: Send + Sync {
 
 #[derive(FromRow)]
 struct SuppressionRow {
+    id: String,
     tenant_id: String,
     address: String,
+    scope_type: String,
+    scope_value: String,
     reason: String,
+    note: Option<String>,
     detail: Option<String>,
     message_id: Option<String>,
     created_at: String,
+    updated_at: String,
     expires_at: Option<String>,
 }
 
 impl SuppressionRow {
     fn into_suppression(self) -> StoreResult<Suppression> {
         Ok(Suppression {
+            id: uuid(&self.id)?,
             tenant_id: uuid(&self.tenant_id)?,
             address: self.address,
+            scope: SuppressionScope::from_parts(&self.scope_type, self.scope_value)?,
             reason: self.reason,
+            note: self.note,
             detail: self.detail,
             message_id: opt_uuid(self.message_id.as_deref())?,
             created_at: ts(&self.created_at)?,
+            updated_at: ts(&self.updated_at)?,
             expires_at: opt_ts(self.expires_at.as_deref())?,
         })
     }
+}
+
+const SUPPRESSION_COLUMNS: &str = "id, tenant_id, address, scope_type, scope_value, reason, note, \
+    detail, message_id, created_at, updated_at, expires_at";
+
+async fn suppression_in(
+    tx: &mut Transaction<'_, Sqlite>,
+    tenant: Uuid,
+    id: Uuid,
+) -> StoreResult<Option<Suppression>> {
+    let row: Option<SuppressionRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT {SUPPRESSION_COLUMNS} FROM email_sending_suppressions \
+         WHERE tenant_id = ? AND id = ?"
+    )))
+    .bind(tenant.to_string())
+    .bind(id.to_string())
+    .fetch_optional(&mut **tx)
+    .await?;
+    row.map(SuppressionRow::into_suppression).transpose()
+}
+
+async fn suppression_of(
+    tx: &mut Transaction<'_, Sqlite>,
+    s: &Suppression,
+) -> StoreResult<Option<Suppression>> {
+    let (kind, value) = s.scope.parts();
+    let row: Option<SuppressionRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT {SUPPRESSION_COLUMNS} FROM email_sending_suppressions \
+         WHERE tenant_id = ? AND address = ? AND scope_type = ? AND scope_value = ?"
+    )))
+    .bind(s.tenant_id.to_string())
+    .bind(&s.address)
+    .bind(kind)
+    .bind(value)
+    .fetch_optional(&mut **tx)
+    .await?;
+    row.map(SuppressionRow::into_suppression).transpose()
+}
+
+async fn insert_suppression(tx: &mut Transaction<'_, Sqlite>, s: &Suppression) -> StoreResult<()> {
+    let (kind, value) = s.scope.parts();
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "INSERT INTO email_sending_suppressions ({SUPPRESSION_COLUMNS}) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+    )))
+    .bind(s.id.to_string())
+    .bind(s.tenant_id.to_string())
+    .bind(&s.address)
+    .bind(kind)
+    .bind(value)
+    .bind(&s.reason)
+    .bind(&s.note)
+    .bind(&s.detail)
+    .bind(s.message_id.map(|m| m.to_string()))
+    .bind(clock::format(s.created_at))
+    .bind(clock::format(s.updated_at))
+    .bind(s.expires_at.map(clock::format))
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
+/// Moves the rows of the old per-address table into `email_sending_suppressions` (ADR-0117 §6,
+/// migration 0126): bounces and complaints take the sending domain of their message, manual and
+/// unsubscribe entries become `manual` `account` entries.
+pub(super) async fn adopt_legacy_suppressions(pool: &sqlx::SqlitePool) -> StoreResult<()> {
+    #[derive(FromRow)]
+    struct Legacy {
+        tenant_id: String,
+        address: String,
+        reason: String,
+        detail: Option<String>,
+        message_id: Option<String>,
+        created_at: String,
+        expires_at: Option<String>,
+        from_domain: Option<String>,
+    }
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let rows: Vec<Legacy> = sqlx::query_as(
+        "SELECT s.tenant_id, s.address, s.reason, s.detail, s.message_id, s.created_at, \
+         s.expires_at, m.from_domain FROM email_suppressions s \
+         LEFT JOIN email_messages m ON m.id = s.message_id",
+    )
+    .fetch_all(&mut *tx)
+    .await?;
+    if rows.is_empty() {
+        return Ok(());
+    }
+    for row in rows {
+        let automatic = matches!(
+            row.reason.as_str(),
+            "hard_bounce" | "soft_bounce" | "complaint"
+        );
+        let scope = match (&row.from_domain, automatic) {
+            (Some(domain), true) => SuppressionScope::SendingDomain(domain.clone()),
+            _ => SuppressionScope::Account,
+        };
+        let (reason, note, detail) = match row.reason.as_str() {
+            "unsubscribe" => (
+                "manual".to_owned(),
+                Some("one-click unsubscribe".to_owned()),
+                None,
+            ),
+            "manual" => ("manual".to_owned(), row.detail, None),
+            other => (other.to_owned(), None, row.detail),
+        };
+        let (kind, value) = scope.parts();
+        sqlx::query(
+            "INSERT OR IGNORE INTO email_sending_suppressions (id, tenant_id, address, \
+             scope_type, scope_value, reason, note, detail, message_id, created_at, updated_at, \
+             expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(Uuid::now_v7().to_string())
+        .bind(&row.tenant_id)
+        .bind(&row.address)
+        .bind(kind)
+        .bind(value)
+        .bind(reason)
+        .bind(note)
+        .bind(detail)
+        .bind(&row.message_id)
+        .bind(&row.created_at)
+        .bind(&row.created_at)
+        .bind(&row.expires_at)
+        .execute(&mut *tx)
+        .await?;
+    }
+    sqlx::query("DELETE FROM email_suppressions")
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(())
 }
 
 #[derive(FromRow)]
@@ -385,23 +629,35 @@ impl EmailServiceStore for SqliteStore {
     async fn email_suppressions(
         &self,
         tenant: Uuid,
-        q: Option<&str>,
-        reason: Option<&str>,
+        filter: &SuppressionFilter,
         offset: i64,
         limit: i64,
     ) -> StoreResult<(Vec<Suppression>, i64)> {
-        const WHERE: &str = " FROM email_suppressions WHERE tenant_id = ?1 \
-            AND (?2 IS NULL OR instr(address, ?2) > 0) AND (?3 IS NULL OR reason = ?3) \
-            AND (expires_at IS NULL OR expires_at > ?4)";
-        let q = q.map(str::to_ascii_lowercase);
+        const WHERE: &str = " FROM email_sending_suppressions WHERE tenant_id = ?1 \
+            AND (?2 IS NULL OR instr(address, ?2) > 0) AND (?3 IS NULL OR address = ?3) \
+            AND (?4 IS NULL OR reason = ?4) AND (?5 IS NULL OR scope_type = ?5) \
+            AND (?6 IS NULL OR scope_value = ?6) \
+            AND (?7 IS NULL OR address = ?7 \
+                OR (substr(?7, -1) = '@' AND substr(address, 1, length(?7)) = ?7)) \
+            AND (expires_at IS NULL OR expires_at > ?8)";
+        let lower = |v: &Option<String>| v.as_deref().map(str::to_ascii_lowercase);
+        let (contains, email, search) = (
+            lower(&filter.contains),
+            lower(&filter.email),
+            lower(&filter.search),
+        );
         let now = clock::format(clock::now());
         let rows: Vec<SuppressionRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-            "SELECT tenant_id, address, reason, detail, message_id, created_at, expires_at{WHERE} \
-             ORDER BY created_at DESC, address LIMIT ?5 OFFSET ?6"
+            "SELECT {SUPPRESSION_COLUMNS}{WHERE} \
+             ORDER BY created_at DESC, id DESC LIMIT ?9 OFFSET ?10"
         )))
         .bind(tenant.to_string())
-        .bind(&q)
-        .bind(reason)
+        .bind(&contains)
+        .bind(&email)
+        .bind(&filter.reason)
+        .bind(&filter.scope_type)
+        .bind(&filter.scope_value)
+        .bind(&search)
         .bind(&now)
         .bind(limit)
         .bind(offset)
@@ -409,8 +665,12 @@ impl EmailServiceStore for SqliteStore {
         .await?;
         let total: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT COUNT(*){WHERE}")))
             .bind(tenant.to_string())
-            .bind(&q)
-            .bind(reason)
+            .bind(&contains)
+            .bind(&email)
+            .bind(&filter.reason)
+            .bind(&filter.scope_type)
+            .bind(&filter.scope_value)
+            .bind(&search)
             .bind(&now)
             .fetch_one(&self.pool)
             .await?;
@@ -421,9 +681,17 @@ impl EmailServiceStore for SqliteStore {
         Ok((list, total))
     }
 
+    async fn email_suppression(&self, tenant: Uuid, id: Uuid) -> StoreResult<Option<Suppression>> {
+        let mut tx = self.pool.begin().await?;
+        let found = suppression_in(&mut tx, tenant, id).await?;
+        tx.commit().await?;
+        Ok(found)
+    }
+
     async fn suppressed_addresses(
         &self,
         tenant: Uuid,
+        domain: &str,
         addresses: &[String],
     ) -> StoreResult<Vec<String>> {
         if addresses.is_empty() {
@@ -432,12 +700,14 @@ impl EmailServiceStore for SqliteStore {
         let list =
             serde_json::to_string(addresses).map_err(|e| StoreError::Corrupt(e.to_string()))?;
         let found: Vec<String> = sqlx::query_scalar(
-            "SELECT address FROM email_suppressions WHERE tenant_id = ? \
+            "SELECT DISTINCT address FROM email_sending_suppressions WHERE tenant_id = ? \
              AND address IN (SELECT value FROM json_each(?)) \
+             AND (scope_type = 'account' OR (scope_type = 'sending_domain' AND scope_value = ?)) \
              AND (expires_at IS NULL OR expires_at > ?) ORDER BY address",
         )
         .bind(tenant.to_string())
         .bind(list)
+        .bind(domain.to_ascii_lowercase())
         .bind(clock::format(clock::now()))
         .fetch_all(&self.pool)
         .await?;
@@ -450,24 +720,32 @@ impl EmailServiceStore for SqliteStore {
         audit: Option<AuditEntry>,
     ) -> StoreResult<bool> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let (kind, value) = suppression.scope.parts();
         // An entry is only ever extended: an expired one is replaced, a lasting one stays
-        // (ADR-0123 §6).
-        let result = sqlx::query(
-            "INSERT INTO email_suppressions \
-             (tenant_id, address, reason, detail, message_id, created_at, expires_at) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) \
-             ON CONFLICT (tenant_id, address) DO UPDATE SET reason = excluded.reason, \
-             detail = excluded.detail, message_id = excluded.message_id, \
-             created_at = excluded.created_at, expires_at = excluded.expires_at \
-             WHERE email_suppressions.expires_at IS NOT NULL AND (excluded.expires_at IS NULL \
-             OR excluded.expires_at > email_suppressions.expires_at)",
-        )
+        // (ADR-0123 §6); read-only entries stay as they are.
+        let result = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "INSERT INTO email_sending_suppressions ({SUPPRESSION_COLUMNS}) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12) \
+             ON CONFLICT (tenant_id, address, scope_type, scope_value) DO UPDATE SET \
+             reason = excluded.reason, note = excluded.note, detail = excluded.detail, \
+             message_id = excluded.message_id, created_at = excluded.created_at, \
+             updated_at = excluded.updated_at, expires_at = excluded.expires_at \
+             WHERE email_sending_suppressions.reason <> 'policy' \
+             AND email_sending_suppressions.expires_at IS NOT NULL \
+             AND (excluded.expires_at IS NULL \
+             OR excluded.expires_at > email_sending_suppressions.expires_at)"
+        )))
+        .bind(suppression.id.to_string())
         .bind(suppression.tenant_id.to_string())
         .bind(&suppression.address)
+        .bind(kind)
+        .bind(value)
         .bind(&suppression.reason)
+        .bind(&suppression.note)
         .bind(&suppression.detail)
         .bind(suppression.message_id.map(|m| m.to_string()))
         .bind(clock::format(suppression.created_at))
+        .bind(clock::format(suppression.updated_at))
         .bind(suppression.expires_at.map(clock::format))
         .execute(&mut *tx)
         .await?;
@@ -479,6 +757,107 @@ impl EmailServiceStore for SqliteStore {
         Ok(added)
     }
 
+    async fn put_suppression(
+        &self,
+        suppression: &Suppression,
+        audit: Option<AuditEntry>,
+    ) -> StoreResult<PutSuppression> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let outcome = match suppression_of(&mut tx, suppression).await? {
+            Some(existing) if existing.read_only() => {
+                tx.commit().await?;
+                return Ok(PutSuppression::ReadOnly(existing));
+            }
+            Some(existing) => {
+                sqlx::query(
+                    "UPDATE email_sending_suppressions SET reason = ?, note = ?, detail = NULL, \
+                     message_id = NULL, updated_at = ?, expires_at = ? WHERE id = ?",
+                )
+                .bind(&suppression.reason)
+                .bind(&suppression.note)
+                .bind(clock::format(suppression.updated_at))
+                .bind(suppression.expires_at.map(clock::format))
+                .bind(existing.id.to_string())
+                .execute(&mut *tx)
+                .await?;
+                PutSuppression::Replaced(Suppression {
+                    id: existing.id,
+                    created_at: existing.created_at,
+                    detail: None,
+                    message_id: None,
+                    ..suppression.clone()
+                })
+            }
+            None => {
+                insert_suppression(&mut tx, suppression).await?;
+                PutSuppression::Created(suppression.clone())
+            }
+        };
+        if let Some(audit) = audit {
+            append_audit(&mut tx, audit).await?;
+        }
+        tx.commit().await?;
+        Ok(outcome)
+    }
+
+    async fn update_suppression(
+        &self,
+        tenant: Uuid,
+        id: Uuid,
+        patch: &SuppressionPatch,
+        audit: AuditEntry,
+    ) -> StoreResult<Suppression> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut found = suppression_in(&mut tx, tenant, id)
+            .await?
+            .ok_or(StoreError::NotFound)?;
+        if found.read_only() {
+            return Err(StoreError::Rejected("read_only"));
+        }
+        if let Some(expires_at) = patch.expires_at {
+            found.expires_at = expires_at;
+        }
+        if let Some(note) = &patch.note {
+            found.note.clone_from(note);
+        }
+        found.updated_at = clock::now();
+        sqlx::query(
+            "UPDATE email_sending_suppressions SET note = ?, expires_at = ?, updated_at = ? \
+             WHERE id = ?",
+        )
+        .bind(&found.note)
+        .bind(found.expires_at.map(clock::format))
+        .bind(clock::format(found.updated_at))
+        .bind(id.to_string())
+        .execute(&mut *tx)
+        .await?;
+        append_audit(&mut tx, audit).await?;
+        tx.commit().await?;
+        Ok(found)
+    }
+
+    async fn delete_suppression(
+        &self,
+        tenant: Uuid,
+        id: Uuid,
+        audit: AuditEntry,
+    ) -> StoreResult<Suppression> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let found = suppression_in(&mut tx, tenant, id)
+            .await?
+            .ok_or(StoreError::NotFound)?;
+        if found.read_only() {
+            return Err(StoreError::Rejected("read_only"));
+        }
+        sqlx::query("DELETE FROM email_sending_suppressions WHERE id = ?")
+            .bind(id.to_string())
+            .execute(&mut *tx)
+            .await?;
+        append_audit(&mut tx, audit).await?;
+        tx.commit().await?;
+        Ok(found)
+    }
+
     async fn remove_suppression(
         &self,
         tenant: Uuid,
@@ -486,12 +865,14 @@ impl EmailServiceStore for SqliteStore {
         audit: AuditEntry,
     ) -> StoreResult<()> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        let result =
-            sqlx::query("DELETE FROM email_suppressions WHERE tenant_id = ? AND address = ?")
-                .bind(tenant.to_string())
-                .bind(address)
-                .execute(&mut *tx)
-                .await?;
+        let result = sqlx::query(
+            "DELETE FROM email_sending_suppressions WHERE tenant_id = ? AND address = ? \
+             AND reason <> 'policy'",
+        )
+        .bind(tenant.to_string())
+        .bind(address)
+        .execute(&mut *tx)
+        .await?;
         if result.rows_affected() == 0 {
             return Err(StoreError::NotFound);
         }

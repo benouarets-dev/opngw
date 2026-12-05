@@ -9,7 +9,9 @@ use uuid::Uuid;
 
 use super::Email;
 use crate::clock;
-use crate::store::{EmailEvent, EmailMessage, Suppression, WebhookDelivery, new_email_event};
+use crate::store::{
+    EmailEvent, EmailMessage, Suppression, SuppressionScope, WebhookDelivery, new_email_event,
+};
 
 /// Local part prefix of the envelope sender: `bounce-<message id>@<return path>.<domain>`.
 pub const BOUNCE_PREFIX: &str = "bounce-";
@@ -211,13 +213,18 @@ pub fn suppression(
     detail: Option<String>,
 ) -> Suppression {
     let now = clock::now();
+    // Bounces and complaints apply to the sending domain of the message (ADR-0117 §6).
     Suppression {
+        id: Uuid::now_v7(),
         tenant_id: message.tenant_id,
         address: recipient.to_ascii_lowercase(),
+        scope: SuppressionScope::SendingDomain(message.from_domain.to_ascii_lowercase()),
         reason: reason.to_owned(),
+        note: None,
         detail,
         message_id: Some(message.id),
         created_at: now,
+        updated_at: now,
         expires_at: lasts.map(|d| now + d),
     }
 }
@@ -300,6 +307,9 @@ pub async fn record_report(
         .record_email_events(&events)
         .await
         .map_err(|e| e.to_string())?;
+    email
+        .queue_bounce_notice(message, &super::notice::bounced(&events))
+        .await;
     if !events.is_empty() {
         email.wake();
     }
