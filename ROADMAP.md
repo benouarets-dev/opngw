@@ -894,7 +894,9 @@ This milestone adds a mail submission service; the existing SMTP client alone is
   provider_id?, routing_subdomain?, takeover_apex?, verify?}`, `GET …/onboarding/{domain}`,
   `POST …/onboarding/{domain}/verify`; steps with codes, the whole plan and the tenant's DNS
   providers for a console wizard; idempotent re-runs; routing on a subdomain next to Microsoft 365;
-  CLI `opngw email domains enable|verify|status`; the console wizard is a separate step)
+  CLI `opngw email domains enable|verify|status`; console wizard Email → Add domain in four steps
+  (name and purpose, DNS, records and plan, verify) with the step and domain in the URL, resumable
+  from the domain's page)
 - [ ] **Outcome:** an application can send authenticated mail through opngw using the binding, the
   SDK/API or private SMTP submission, with bounces and complaints handled, while an existing
   Exchange or other mail setup continues unchanged (the check with a real domain and a real
