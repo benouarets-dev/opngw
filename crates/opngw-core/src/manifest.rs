@@ -284,8 +284,11 @@ pub fn translated_variable(key: &str) -> bool {
 
 /// Installs a Workers project's dependencies from its lock file (ADR-0122 §4): npm retries with
 /// `--legacy-peer-deps` (templates with peer conflicts that npm 10 refuses), Bun lock files use
-/// Bun.
-const WRANGLER_INSTALL: &str = "RUN corepack enable \\\n    && if [ -f pnpm-lock.yaml ]; then pnpm install --frozen-lockfile; \\\n    elif [ -f yarn.lock ]; then yarn install --frozen-lockfile; \\\n    elif [ -f bun.lock ] || [ -f bun.lockb ]; then npm install -g bun@1 && bun install --frozen-lockfile; \\\n    elif [ -f package-lock.json ]; then npm ci || npm ci --legacy-peer-deps; \\\n    else npm install || npm install --legacy-peer-deps; fi\n";
+/// Bun. A frozen install that fails goes on with the next lock file: a template's stale lock file
+/// next to the one its creator wrote (`SolidStart`'s `pnpm-lock.yaml` beside the
+/// `package-lock.json` of C3 under npm) does not stop the build, as it does not stop the
+/// creator's own `npm run deploy`.
+const WRANGLER_INSTALL: &str = "RUN corepack enable \\\n    && { { [ -f pnpm-lock.yaml ] && pnpm install --frozen-lockfile; } \\\n    || { [ -f yarn.lock ] && yarn install --frozen-lockfile; } \\\n    || { { [ -f bun.lock ] || [ -f bun.lockb ]; } && npm install -g bun@1 && bun install --frozen-lockfile; } \\\n    || { [ -f package-lock.json ] && { npm ci || npm ci --legacy-peer-deps; }; } \\\n    || npm install || npm install --legacy-peer-deps; }\n";
 
 /// Packs Wrangler's dry-run output for an isolate (ADR-0122 §4).
 const WRANGLER_PACK: &str = include_str!("manifest/wrangler-pack.mjs");

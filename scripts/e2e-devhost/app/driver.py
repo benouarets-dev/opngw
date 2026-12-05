@@ -1732,7 +1732,9 @@ WORKERS_CHECKS = {
     "fw-tanstack-start": {"/": "TanStack Start Starter"},
     "fw-vike": {"/": "Vike"},
     "fw-vue": {"/": "Vite App"},
-    "fw-waku": {"/": "Waku"},
+    # Waku 1.0.0-alpha.10's template answers / with its client shell; wrangler dev (Cloudflare's own
+    # runtime) answers the same build identically.
+    "fw-waku": {"/": "<script>import(\"/assets/index-"},
 }
 
 
