@@ -528,6 +528,19 @@ DNS) and, for Kubernetes, M16.
   Router, TanStack Start, Hono, Qwik, Analog and the others Cloudflare documents, each with its
   own Cloudflare adapter and covered by the CI suite (user, 2026-12-04: "vinext usw soll auch
   funktionieren und alles andere auch").
+  - [x] Cloudflare's templates and C3's examples per binding kind (7 + 7) green in the e2e step
+    `workers` (ADR-0122 §10)
+  - [x] Framework matrix green from each framework's C3 command and Cloudflare adapter, unchanged
+    (ADR-0122 addendum 2026-12-05): vinext (`cloudflare.config.ts`, the cf Build Output),
+    OpenNext, Astro, SvelteKit, Nuxt, React Router, React, Vue, TanStack Start, RedwoodSDK, Qwik,
+    Analog, SolidStart, Vike, Waku, Docusaurus, Gatsby, Hono
+  - [ ] Angular: blocked outside opngw. C3's template (create-cloudflare 2.75.4) constructs
+    `AngularAppEngine({ allowedHosts: ['localhost'] })`, and `@angular/ssr` 22 answers 400 for
+    every other host, on Cloudflare's `workers.dev` as on opngw (the e2e step checks that
+    identical 400). It needs a fix in C3's template or the app (`security.allowedHosts`).
+  - [x] Runtime gaps closed (ADR-0122 addendum A3): R2 multipart uploads, service binding RPC and
+    named entrypoints, the Cache API, version metadata, rate limits, Secrets Store, Analytics
+    Engine, mTLS certificates, renamed Durable Object classes; D1 `dump()` fails as on Cloudflare
 - [ ] Treat Wrangler configuration compatibility and Workers runtime compatibility separately:
   validate Cloudflare-specific APIs against available opngw runtimes/bindings (M19 for storage,
   queues and databases); unsupported behavior is reported before deployment.
