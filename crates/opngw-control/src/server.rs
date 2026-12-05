@@ -260,12 +260,17 @@ fn login_settings(config: &ControlConfig) -> api::login::LoginSettings {
                     targets: l.upstream.clone(),
                     tls: l.upstream_tls,
                     platform_routes: Vec::new(),
+                    public_buckets: None,
                 },
             });
     settings
         .upstream
         .platform_routes
         .clone_from(&config.platform_routes);
+    settings.upstream.public_buckets = config
+        .hosting
+        .as_ref()
+        .and_then(crate::config::HostingConfig::public_buckets);
     settings
 }
 

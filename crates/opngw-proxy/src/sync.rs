@@ -356,19 +356,27 @@ async fn fetch_listener_key(session: &mut Session, path: &Path, id: &str) -> Opt
 /// Directory with the introspection client secrets (one file per `secret_id`, mode 0600).
 const SECRETS_DIR: &str = "secrets";
 
-/// Makes the introspection secrets of a snapshot available: from the state directory or, if
-/// missing and connected, from the control plane. Secrets no longer referenced are forgotten and
-/// their files deleted.
+/// Makes the introspection secrets of a snapshot, and the read keys of its public buckets
+/// (ADR-0127), available: from the state directory or, if missing and connected, from the control
+/// plane. Secrets no longer referenced are forgotten and their files deleted.
 async fn install_introspection_secrets(
     mut session: Option<&mut Session>,
     dir: &Path,
     routing: &Routing,
-    directories: &[opngw_core::auth::DirectoryConfig],
+    snapshot: &RoutingSnapshot,
 ) {
-    let ids: Vec<&str> = directories
+    let ids: Vec<&str> = snapshot
+        .directories
         .iter()
         .filter_map(|d| d.introspection.as_ref())
         .map(|i| i.secret_id.as_str())
+        .chain(
+            snapshot
+                .routes
+                .iter()
+                .filter_map(|r| r.bucket.as_ref())
+                .map(|b| b.secret_id.as_str()),
+        )
         // Used as a file name: only the ids the control plane generates (hex).
         .filter(|id| !id.is_empty() && id.len() <= 64 && id.bytes().all(|b| b.is_ascii_hexdigit()))
         .collect();
@@ -482,7 +490,7 @@ async fn restore(dir: &Path, verifier: &Verifier, routing: &Routing) -> Option<A
                 return None;
             }
             install_listener_certs(None, dir, routing, &snapshot.listener_certificates).await;
-            install_introspection_secrets(None, dir, routing, &snapshot.directories).await;
+            install_introspection_secrets(None, dir, routing, &snapshot).await;
             tracing::info!(
                 version = snapshot.version,
                 "restored last known configuration"
@@ -1097,7 +1105,7 @@ async fn install_and_persist(
         &snapshot.listener_certificates,
     )
     .await;
-    install_introspection_secrets(Some(session), state_dir, routing, &snapshot.directories).await;
+    install_introspection_secrets(Some(session), state_dir, routing, snapshot).await;
     if let Err(err) = persist(state_dir, bytes, signature) {
         tracing::warn!(error = %err, "cannot persist configuration");
     }

@@ -43,6 +43,7 @@ rustls-pki-types.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
+time.workspace = true
 tokio.workspace = true
 tokio-stream.workspace = true
 tokio-rustls.workspace = true
@@ -57,4 +58,5 @@ webpki-roots.workspace = true
 
 [dev-dependencies]
 opngw-identity = { workspace = true, features = ["test-util"] }
+opngw-storage.workspace = true
 wat = "1"

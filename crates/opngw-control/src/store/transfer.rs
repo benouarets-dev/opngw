@@ -239,6 +239,10 @@ pub const EXCLUDED: &[(&str, &str)] = &[
         "deployed again from the imported draft (deploying checks host conflicts)",
     ),
     (
+        "storage_bucket_domains",
+        "custom domains of buckets are proven again in the target installation (ADR-0127)",
+    ),
+    (
         "deployment_dns_declarations",
         "deployed again from the imported draft",
     ),

@@ -6,6 +6,7 @@
 pub mod auth;
 pub mod bindings;
 pub mod bot;
+pub mod bucket;
 pub mod cache;
 pub mod certs;
 pub mod challenge;

@@ -829,6 +829,26 @@ pub struct RouteConfig {
     /// `proxy-wasm` plugins executed on request/response headers for this route (M13).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub wasm_plugins: Vec<WasmPluginConfig>,
+    /// A public bucket served on this host (ADR-0127): only `GET` and `HEAD` of objects, signed by
+    /// the gateway for the storage nodes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bucket: Option<PublicBucketConfig>,
+}
+
+/// The bucket behind a public host (ADR-0127). The secret of the read key is not part of the
+/// snapshot: gateways fetch it by `secret_id` from the control plane.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PublicBucketConfig {
+    /// Bucket name (path-style addressing at the storage nodes).
+    pub name: String,
+    /// Id of the bucket's public read key.
+    pub access_key: String,
+    /// Id under which gateways fetch the key's secret (hex).
+    pub secret_id: String,
+    /// Lowest TLS version a client must offer (`1.2` or `1.3`); absent: no check.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_tls: Option<String>,
 }
 
 /// Maximum decoded size of a single `proxy-wasm` module in bytes (512 KiB).

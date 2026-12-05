@@ -448,6 +448,7 @@ pub(super) async fn check_access(state: &AppState, route: &Route) -> ApiResult<(
         waiting_room: None,
         cache: None,
         wasm_plugins: Vec::new(),
+        bucket: None,
     };
     validate_access(&[probe], &[], &directories).map_err(|e| ApiError::bad_request(e.to_string()))
 }

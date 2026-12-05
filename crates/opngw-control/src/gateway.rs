@@ -723,6 +723,8 @@ pub struct SnapshotInput {
     pub applications: Vec<TenantRouting>,
     /// Bindings of application environments that run (ADR-0083).
     pub bindings: Vec<crate::store::BindingRoute>,
+    /// Public buckets (ADR-0127): managed URL on, or active custom domains.
+    pub public_buckets: Vec<crate::store::PublicBucketRouting>,
 }
 
 /// Public `DNSSEC` metadata of an authoritative DNS zone (never contains the private key).
@@ -839,6 +841,130 @@ pub struct LoginUpstream {
     pub tls: bool,
     /// Platform services on their own hosts, such as the consoles (ADR-0056).
     pub platform_routes: Vec<crate::config::PlatformRoute>,
+    /// Public buckets, if configured (ADR-0127).
+    pub public_buckets: Option<PublicBuckets>,
+}
+
+/// Where gateways send public bucket requests and how managed URLs look (ADR-0127).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PublicBuckets {
+    /// Parent domain of the managed URLs, if any.
+    pub domain: Option<String>,
+    /// The storage nodes (`host:port`) as gateways reach them.
+    pub upstream: Vec<String>,
+    /// Requests per minute and client address on a managed URL.
+    pub rate_limit_per_minute: u32,
+}
+
+/// Pool of the storage nodes behind public buckets.
+const PUBLIC_BUCKETS_POOL: &str = "opngw-public-buckets";
+
+/// Routes every host of a public bucket (ADR-0127): its managed URL and its active custom
+/// domains. A host that another route serves already keeps that route.
+fn add_public_buckets(
+    snapshot: &mut RoutingSnapshot,
+    input: &SnapshotInput,
+    login: &LoginUpstream,
+) {
+    let Some(config) = &login.public_buckets else {
+        return;
+    };
+    let mut added = false;
+    for bucket in &input.public_buckets {
+        let managed = config
+            .domain
+            .as_deref()
+            .filter(|_| bucket.public_url)
+            .map(|domain| (crate::public_buckets::managed_host(bucket.id, domain), None));
+        let custom = bucket.domains.iter().map(|d| (d.host.clone(), Some(d)));
+        for (host, domain) in managed.into_iter().chain(custom) {
+            if snapshot
+                .routes
+                .iter()
+                .any(|r| r.host.as_deref() == Some(host.as_str()))
+            {
+                tracing::warn!(host, bucket = %bucket.id, "another route serves this host; the bucket's domain is left out");
+                continue;
+            }
+            snapshot
+                .routes
+                .push(public_bucket_route(config, bucket, host, domain));
+            added = true;
+        }
+    }
+    if added {
+        snapshot.pools.push(opngw_core::config::PoolConfig {
+            name: PUBLIC_BUCKETS_POOL.into(),
+            targets: config.upstream.clone(),
+            health_check: None,
+            tls: false,
+            circuit_breaker: None,
+            slow_start_ms: None,
+            protocol: opngw_core::config::UpstreamProtocol::Http1,
+            wake: false,
+        });
+    }
+}
+
+/// The route of one public bucket host: the managed URL (`domain` = `None`) is rate limited and
+/// never cached; a custom domain has its own cache and TLS settings.
+fn public_bucket_route(
+    config: &PublicBuckets,
+    bucket: &crate::store::PublicBucketRouting,
+    host: String,
+    domain: Option<&crate::store::BucketDomain>,
+) -> RouteConfig {
+    RouteConfig {
+        host: Some(host),
+        prefix: "/".into(),
+        pool: PUBLIC_BUCKETS_POOL.into(),
+        strip_prefix: false,
+        access: opngw_core::auth::RouteAccess {
+            public: true,
+            ..Default::default()
+        },
+        tenant: Some(bucket.tenant_id.to_string()),
+        api: None,
+        rate_limits: if domain.is_none() {
+            vec![opngw_core::ratelimit::RateLimit {
+                key: opngw_core::ratelimit::RateKey::Ip,
+                requests: config.rate_limit_per_minute,
+                window_seconds: 60,
+            }]
+        } else {
+            Vec::new()
+        },
+        quotas: Vec::new(),
+        max_body_bytes: None,
+        schema: None,
+        crs: None,
+        version: None,
+        timeout_ms: Some(300_000),
+        retries: None,
+        rewrite: None,
+        cors: None,
+        websockets: false,
+        region: None,
+        waiting_room: None,
+        cache: domain
+            .filter(|d| d.cache_enabled)
+            .map(|d| opngw_core::config::CacheConfig {
+                enabled: true,
+                default_ttl_seconds: d.cache_default_ttl,
+                max_ttl_seconds: d.cache_max_ttl,
+                max_body_bytes: 10_485_760,
+                stale_while_error_seconds: 0,
+                tiered: true,
+                vary: Vec::new(),
+            }),
+        wasm_plugins: Vec::new(),
+        bucket: Some(opngw_core::config::PublicBucketConfig {
+            name: bucket.name.clone(),
+            access_key: crate::storage::public_key_id(bucket.id),
+            secret_id: crate::storage::public_secret_id(bucket.id),
+            min_tls: domain.map(|d| d.min_tls.clone()),
+        }),
+    }
 }
 
 impl RealmRouting {
@@ -893,6 +1019,7 @@ impl RealmRouting {
             waiting_room: None,
             cache: None,
             wasm_plugins: Vec::new(),
+            bucket: None,
         }
     }
 }
@@ -1263,6 +1390,7 @@ impl TenantRouting {
                     waiting_room: r.waiting_room.clone(),
                     cache: r.cache.clone(),
                     wasm_plugins: r.wasm_plugins.clone(),
+                    bucket: None,
                 })
                 .collect(),
             rules: firewall_rules(&draft.rules),
@@ -1553,6 +1681,7 @@ pub fn merge(
     add_platform_routes(&mut snapshot, login)?;
     add_applications(&mut snapshot, input);
     add_realms(&mut snapshot, input, login)?;
+    add_public_buckets(&mut snapshot, input, login);
     validate_routing(&snapshot.pools, &mut snapshot.routes)
         .map_err(|e| format!("conflicts with the deployed configuration of another tenant: {e}"))?;
     // Versions share host and prefix only within a tenant.
@@ -1753,6 +1882,93 @@ mod application_routing_tests {
         let snapshot = merge(1, &input, &LoginUpstream::default()).unwrap();
         let pools: Vec<&str> = snapshot.pools.iter().map(|p| p.name.as_str()).collect();
         assert_eq!(pools, ["tenant-pool", "app-b"]);
+    }
+
+    #[test]
+    fn public_buckets_get_routes_that_never_take_over_routed_hosts() {
+        let id = Uuid::now_v7();
+        let domain = |host: &str, cache: bool| crate::store::BucketDomain {
+            host: host.into(),
+            bucket_id: id,
+            token: "t".into(),
+            verified_at: Some(crate::clock::now()),
+            enabled: true,
+            min_tls: "1.3".into(),
+            cache_enabled: cache,
+            cache_default_ttl: 60,
+            cache_max_ttl: 600,
+            created_at: crate::clock::now(),
+        };
+        let input = SnapshotInput {
+            tenants: vec![routing("tenant-pool", "taken.example.org")],
+            public_buckets: vec![crate::store::PublicBucketRouting {
+                id,
+                tenant_id: Uuid::nil(),
+                name: "site".into(),
+                public_url: true,
+                domains: vec![
+                    domain("assets.example.org", true),
+                    domain("taken.example.org", false),
+                ],
+            }],
+            ..SnapshotInput::default()
+        };
+        // Not configured: nothing is routed.
+        let snapshot = merge(1, &input, &LoginUpstream::default()).unwrap();
+        assert_eq!(snapshot.routes.len(), 1);
+        let login = LoginUpstream {
+            public_buckets: Some(PublicBuckets {
+                domain: Some("pub.example.com".into()),
+                upstream: vec!["storage:9000".into()],
+                rate_limit_per_minute: 100,
+            }),
+            ..LoginUpstream::default()
+        };
+        let snapshot = merge(1, &input, &login).unwrap();
+        let hosts: Vec<&str> = snapshot
+            .routes
+            .iter()
+            .filter(|r| r.bucket.is_some())
+            .filter_map(|r| r.host.as_deref())
+            .collect();
+        let managed = format!("{}.pub.example.com", id.simple());
+        assert_eq!(hosts, [managed.as_str(), "assets.example.org"]);
+        let taken = snapshot
+            .routes
+            .iter()
+            .find(|r| r.host.as_deref() == Some("taken.example.org"))
+            .unwrap();
+        assert_eq!(taken.pool, "tenant-pool");
+        let route = |host: &str| {
+            snapshot
+                .routes
+                .iter()
+                .find(|r| r.host.as_deref() == Some(host))
+                .unwrap()
+        };
+        let (managed, custom) = (route(&managed), route("assets.example.org"));
+        assert_eq!(managed.rate_limits[0].requests, 100);
+        assert!(managed.cache.is_none() && managed.bucket.as_ref().unwrap().min_tls.is_none());
+        assert_eq!(custom.rate_limits, []);
+        assert_eq!(custom.cache.as_ref().unwrap().default_ttl_seconds, 60);
+        let bucket = custom.bucket.as_ref().unwrap();
+        assert_eq!(
+            (bucket.name.as_str(), bucket.min_tls.as_deref()),
+            ("site", Some("1.3"))
+        );
+        assert_eq!(bucket.access_key, crate::storage::public_key_id(id));
+        assert!(
+            snapshot
+                .routes
+                .iter()
+                .all(|r| r.access.public || r.bucket.is_none())
+        );
+        let pool = snapshot
+            .pools
+            .iter()
+            .find(|p| p.name == PUBLIC_BUCKETS_POOL)
+            .unwrap();
+        assert_eq!(pool.targets, ["storage:9000"]);
     }
 
     #[test]

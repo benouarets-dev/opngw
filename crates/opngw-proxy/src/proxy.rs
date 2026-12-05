@@ -150,6 +150,8 @@ enum Reject {
     /// The route's component sleeps and did not start in time, or too many requests wait for it
     /// (ADR-0085).
     ColdStart(crate::wake::HoldError),
+    /// A public bucket only serves reads of objects (ADR-0127).
+    Bucket(crate::bucket::Refusal),
 }
 
 /// State of the tightest rate limit of a request (for `RateLimit` headers and `Retry-After`).
@@ -197,6 +199,11 @@ impl Reject {
             Self::BadGateway => StatusCode::BAD_GATEWAY,
             Self::GatewayTimeout => StatusCode::GATEWAY_TIMEOUT,
             Self::TooManyRequests(_) => StatusCode::TOO_MANY_REQUESTS,
+            Self::Bucket(refusal) => match refusal {
+                crate::bucket::Refusal::Method => StatusCode::METHOD_NOT_ALLOWED,
+                crate::bucket::Refusal::Listing => StatusCode::NOT_FOUND,
+                crate::bucket::Refusal::TlsVersion => StatusCode::FORBIDDEN,
+            },
             Self::Blocked(status) => match StatusCode::from_u16(status) {
                 Ok(status) => status,
                 Err(_) => StatusCode::FORBIDDEN,
@@ -223,6 +230,11 @@ impl Reject {
             Self::Misdirected => "wrong_region",
             Self::ZeroTrustDenied(reason) => reason,
             Self::ColdStart(error) => error.code(),
+            Self::Bucket(refusal) => match refusal {
+                crate::bucket::Refusal::Method => "method_not_allowed",
+                crate::bucket::Refusal::Listing => "not_found",
+                crate::bucket::Refusal::TlsVersion => "tls_version_too_low",
+            },
         }
     }
 
@@ -264,6 +276,11 @@ impl Reject {
                 header::RETRY_AFTER,
                 HeaderValue::from(crate::wake::RETRY_AFTER_SECONDS),
             );
+        }
+        if let Self::Bucket(crate::bucket::Refusal::Method) = self {
+            response
+                .headers_mut()
+                .insert(header::ALLOW, HeaderValue::from_static("GET, HEAD"));
         }
         response
     }
@@ -1807,7 +1824,7 @@ impl Gateway {
         let route = selected.route;
         // The path as the route sees it, without a version segment (`/v2`).
         let path = selected.path(path).to_owned();
-        strip_api_version_query(&mut request)?;
+        strip_query(route, &mut request, &path)?;
         if let Some(preflight) = cors(route, &request, trace) {
             return Ok(preflight);
         }
@@ -1878,6 +1895,32 @@ impl Gateway {
             )
             .await?;
         self.finish_l2_cache(response, cache_plan).await
+    }
+
+    /// Signs a public bucket's request for the storage nodes with the bucket's read key
+    /// (ADR-0127); without the key's secret (not fetched yet) they would refuse it.
+    fn sign_public_bucket(
+        &self,
+        route: &crate::router::Route,
+        outgoing: &mut Outgoing,
+        path: &str,
+    ) -> Result<(), Reject> {
+        let Some(bucket) = &route.bucket else {
+            return Ok(());
+        };
+        let secret = self
+            .routing
+            .secrets()
+            .get(bucket.secret_id())
+            .ok_or(Reject::NoHealthyTarget)?;
+        outgoing.path_and_query = bucket.sign(
+            &outgoing.parts.method,
+            path,
+            &mut outgoing.parts.headers,
+            &secret,
+            &crate::bucket::amz_datetime(unix_now()),
+        );
+        Ok(())
     }
 
     fn stale_or_reject(
@@ -2078,15 +2121,14 @@ impl Gateway {
             trace,
         )
         .await?;
-        Ok((
-            Outgoing {
-                parts,
-                path_and_query,
-                body,
-                replayable,
-            },
-            upgrade,
-        ))
+        let mut outgoing = Outgoing {
+            parts,
+            path_and_query,
+            body,
+            replayable,
+        };
+        self.sign_public_bucket(route, &mut outgoing, rule_path)?;
+        Ok((outgoing, upgrade))
     }
 
     /// Prepares outgoing request parts: protocol version, sanitized/forwarded headers, WebSocket
@@ -3059,6 +3101,40 @@ fn strip_api_version_query(request: &mut Request<InboundBody>) -> Result<(), Rej
         *request.uri_mut() = format!("{path}?{query}")
             .parse()
             .map_err(|_| Reject::BadRequest)?;
+    }
+    Ok(())
+}
+
+/// Removes the API version from the query; on a public bucket's route answers what the bucket
+/// does not serve and drops the whole query, so neither the cache nor the storage nodes see S3
+/// sub-resources (ADR-0127).
+fn strip_query(
+    route: &crate::router::Route,
+    request: &mut Request<InboundBody>,
+    path: &str,
+) -> Result<(), Reject> {
+    strip_api_version_query(request)?;
+    public_bucket_request(route, request, path)
+}
+
+fn public_bucket_request(
+    route: &crate::router::Route,
+    request: &mut Request<InboundBody>,
+    path: &str,
+) -> Result<(), Reject> {
+    let Some(bucket) = &route.bucket else {
+        return Ok(());
+    };
+    let ja4 = request
+        .extensions()
+        .get::<Arc<opngw_waf::tls::ClientHello>>()
+        .map(|hello| hello.ja4.as_str());
+    bucket
+        .admit(request.method(), path, ja4)
+        .map_err(Reject::Bucket)?;
+    if request.uri().query().is_some() {
+        let path = request.uri().path().to_owned();
+        *request.uri_mut() = path.parse().map_err(|_| Reject::BadRequest)?;
     }
     Ok(())
 }

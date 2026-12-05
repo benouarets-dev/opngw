@@ -1092,8 +1092,22 @@ impl Sync for SyncService {
             .store
             .introspection_secret(&secret_id)
             .await
-            .map_err(|_| Status::internal("internal error"))?
+            .map_err(|_| Status::internal("internal error"))?;
+        let Some(sealed) = sealed else {
+            // The read key of a public bucket (ADR-0127), only while the bucket is public.
+            let secret = match &self.scale {
+                Some(state) => crate::public_buckets::gateway_secret(state, &secret_id)
+                    .await
+                    .map_err(|error| {
+                        tracing::error!(error, "cannot derive a public bucket's read key");
+                        Status::internal("internal error")
+                    })?,
+                None => None,
+            }
             .ok_or_else(|| Status::not_found("unknown introspection secret"))?;
+            tracing::info!(node = %node.name, secret_id, "public bucket key delivered");
+            return Ok(Response::new(IntrospectionSecretResponse { secret }));
+        };
         let secret = pki
             .vault
             .open(&format!("introspection:{secret_id}"), &sealed)
@@ -1514,6 +1528,7 @@ mod tests {
                     waiting_room: None,
                     cache: None,
                     wasm_plugins: Vec::new(),
+                    bucket: None,
                 })
                 .collect(),
             api_keys: vec![],

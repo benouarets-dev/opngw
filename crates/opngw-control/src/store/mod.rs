@@ -112,7 +112,10 @@ pub use runners::{ContainerState, RunnerStore};
 pub use scale::{EnvironmentScale, ScaleConfig, ScaleState, ScaleStore};
 pub use scim::{AccountChange, GroupFilter, ScimAccount, ScimStore, ScimToken, UserFilter};
 pub use secrets::SecretStore;
-pub use storage::{AppBucket, StorageBucket, StorageKey, StorageState, StorageStore};
+pub use storage::{
+    AppBucket, BucketDomain, BucketPublic, MAX_BUCKET_DOMAINS, PublicBucketRouting, StorageBucket,
+    StorageKey, StorageState, StorageStore,
+};
 pub use transfer::{
     EXCLUDED as TRANSFER_EXCLUDED, Row as TransferRow, TABLES as TRANSFER_TABLES, TableSpec,
     Tables as TransferTables, TransferStore, blob as transfer_blob,

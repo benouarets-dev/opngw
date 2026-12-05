@@ -270,6 +270,9 @@ pub struct HostingConfig {
     /// `107374182400` for 100 GiB); without it there is no limit.
     #[serde(default)]
     pub storage_quota_bytes: Option<u64>,
+    /// Public buckets through the gateways (ADR-0127): managed URLs and custom domains.
+    #[serde(default)]
+    pub public_buckets: Option<PublicBucketsConfig>,
     /// PostgreSQL images by major version, pinned by digest (install.sh resolves them), e.g.
     /// `{ "18" = "docker.io/library/postgres:18-alpine@sha256:…" }`; resources of
     /// `kind: postgres` need their version here.
@@ -302,6 +305,23 @@ pub struct HostingConfig {
 pub const OBJECTS_BACKUP_MINUTES: u32 = 15;
 
 impl HostingConfig {
+    /// Public buckets with the storage nodes as the gateways reach them (ADR-0127), if
+    /// configured: `[hosting.public_buckets]` with its own `upstream` or the bindings' storage.
+    #[must_use]
+    pub fn public_buckets(&self) -> Option<crate::gateway::PublicBuckets> {
+        let config = self.public_buckets.as_ref()?;
+        let upstream = if config.upstream.is_empty() {
+            vec![self.bindings.as_ref()?.storage.clone()]
+        } else {
+            config.upstream.clone()
+        };
+        Some(crate::gateway::PublicBuckets {
+            domain: config.domain.clone(),
+            upstream,
+            rate_limit_per_minute: config.rate_limit_per_minute,
+        })
+    }
+
     /// The interval of scheduled Durable Object backups; `None` when they are off.
     #[must_use]
     pub fn objects_backup_interval(&self) -> Option<time::Duration> {
@@ -310,6 +330,28 @@ impl HostingConfig {
             .unwrap_or(OBJECTS_BACKUP_MINUTES);
         (minutes > 0).then(|| time::Duration::minutes(i64::from(minutes)))
     }
+}
+
+/// Public buckets (ADR-0127). Custom domains work once the gateways know where the storage
+/// nodes are (`upstream`, or `[hosting.bindings] storage`); managed URLs need `domain`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PublicBucketsConfig {
+    /// Parent of the managed URLs, `https://<bucket id>.<domain>` (a wildcard DNS record
+    /// `*.<domain>` points at the gateways); without it buckets have no managed URL.
+    #[serde(default)]
+    pub domain: Option<String>,
+    /// The storage nodes' S3 API as the gateways reach it (`host:port`, e.g. `storage:9000`);
+    /// default: `[hosting.bindings] storage`.
+    #[serde(default)]
+    pub upstream: Vec<String>,
+    /// Requests per minute and client address on a managed URL (default 1200).
+    #[serde(default = "default_public_rate_limit")]
+    pub rate_limit_per_minute: u32,
+}
+
+const fn default_public_rate_limit() -> u32 {
+    1200
 }
 
 /// Where the bindings of hosted applications lead (ADR-0083), as the gateways and the runners'
@@ -842,6 +884,29 @@ impl ControlConfig {
             .is_some_and(|m| m > 1440)
         {
             return invalid("hosting.objects_backup_minutes is at most 1440 (a day)");
+        }
+        if let Some(public) = self
+            .hosting
+            .as_ref()
+            .and_then(|h| h.public_buckets.as_ref())
+        {
+            if public.domain.as_deref().is_some_and(|d| {
+                crate::domains::normalize(d).as_deref() != Some(d) || !d.contains('.')
+            }) {
+                return invalid(
+                    "hosting.public_buckets.domain is a lower-case DNS name such as pub.example.com",
+                );
+            }
+            if public
+                .upstream
+                .iter()
+                .any(|u| u.is_empty() || u.contains('/') || u.contains(char::is_whitespace))
+            {
+                return invalid("hosting.public_buckets.upstream lists host:port without a path");
+            }
+            if public.rate_limit_per_minute == 0 {
+                return invalid("hosting.public_buckets.rate_limit_per_minute is at least 1");
+            }
         }
         if let Some(registry) = &self.registry {
             check_registry(registry, self)?;

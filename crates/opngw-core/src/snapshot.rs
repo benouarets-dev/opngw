@@ -257,6 +257,7 @@ mod tests {
                 waiting_room: None,
                 cache: None,
                 wasm_plugins: Vec::new(),
+                bucket: None,
             }],
             api_keys: vec![],
             directories: vec![],

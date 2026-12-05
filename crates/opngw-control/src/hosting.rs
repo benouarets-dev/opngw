@@ -1483,6 +1483,7 @@ async fn ensure_certificates(
 pub async fn run(state: Arc<AppState>, mut stop: watch::Receiver<bool>) {
     let mut published = None;
     let mut certificates = BTreeSet::new();
+    let mut bucket_certificates = BTreeSet::new();
     loop {
         if let Err(error) = crate::scale::tick(&state).await {
             tracing::error!(error, "scale to zero pass failed");
@@ -1501,6 +1502,11 @@ pub async fn run(state: Arc<AppState>, mut stop: watch::Receiver<bool>) {
         }
         if let Err(error) = ensure_certificates(&state, &mut certificates).await {
             tracing::error!(error, "cannot request certificates for applications");
+        }
+        if let Err(error) =
+            crate::public_buckets::ensure_certificates(&state, &mut bucket_certificates).await
+        {
+            tracing::error!(error, "cannot request certificates for public buckets");
         }
         match state.hosting.active_app_deployments().await {
             Ok(active) => {

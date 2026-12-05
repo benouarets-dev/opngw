@@ -132,6 +132,8 @@ pub struct Route {
     pub cache: Option<opngw_core::config::CacheConfig>,
     /// Compiled `proxy-wasm` plugins for request/response header phases (M13).
     pub wasm_plugins: Vec<Arc<crate::wasm::CompiledPlugin>>,
+    /// Public bucket served on the route's host (ADR-0127).
+    pub bucket: Option<crate::bucket::PublicBucket>,
 }
 
 /// A route chosen for a request.
@@ -241,6 +243,12 @@ impl Router {
                     .map(|p| crate::wasm::CompiledPlugin::compile(p).map(Arc::new))
                     .collect::<Result<Vec<_>, _>>()
                     .map_err(|err| format!("WASM plugins for route {id}: {err}"))?;
+                let bucket = r
+                    .bucket
+                    .as_ref()
+                    .map(crate::bucket::PublicBucket::new)
+                    .transpose()
+                    .map_err(|err| format!("bucket of route {id}: {err}"))?;
                 Ok(Route {
                     id,
                     rate_limits,
@@ -261,6 +269,7 @@ impl Router {
                     waiting_room: r.waiting_room.clone(),
                     cache: r.cache.clone(),
                     wasm_plugins,
+                    bucket,
                     host: HostMatch::parse(r.host.as_deref()),
                     prefix: r.prefix.clone(),
                     pool: pool(&r.pool),
@@ -438,6 +447,7 @@ mod tests {
             waiting_room: None,
             cache: None,
             wasm_plugins: Vec::new(),
+            bucket: None,
         }
     }
 

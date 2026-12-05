@@ -117,6 +117,14 @@ async fn control_full(
     github_api: &str,
     bindings: Option<opngw_control::config::BindingsConfig>,
 ) -> Control {
+    // Public buckets (ADR-0127) at the bindings' storage node.
+    let public_buckets = bindings
+        .as_ref()
+        .map(|b| opngw_control::gateway::PublicBuckets {
+            domain: Some("pub.example.com".into()),
+            upstream: vec![b.storage.clone()],
+            rate_limit_per_minute: 1200,
+        });
     let store = Arc::new(SqliteStore::open("sqlite::memory:").await.unwrap());
     let admin = User {
         id: Uuid::now_v7(),
@@ -197,6 +205,7 @@ async fn control_full(
             database_endpoint: Some("https://db.example.com".into()),
             backup_endpoint: Some("http://storage:9000".into()),
             storage_quota_bytes: None,
+            public_buckets: None,
             objects_backup_minutes: None,
             postgres_images: std::collections::BTreeMap::from([(
                 "17".to_owned(),
@@ -244,6 +253,7 @@ async fn control_full(
                 targets: vec!["127.0.0.1:9".into()],
                 tls: false,
                 platform_routes: Vec::new(),
+                public_buckets,
             },
         },
         mail: None,
@@ -14266,5 +14276,369 @@ async fn previews_branch_their_sqlite_databases() {
             .unwrap()
             .iter()
             .any(|e| e["name"] == "preview-pr-7")
+    );
+}
+
+/// ADR-0127: a bucket's managed URL and a custom domain serve `GET` and `HEAD` of its objects
+/// through the gateway, signed with the bucket's read key; nothing else reaches the bucket.
+#[tokio::test]
+#[allow(clippy::too_many_lines)] // one scenario
+async fn public_buckets_serve_objects_through_the_gateway() {
+    use opngw_database::backup::ObjectStore as _;
+
+    let dir = temp_dir("public-buckets");
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let storage_addr = listener.local_addr().unwrap();
+    let control = control_full(
+        &dir,
+        None,
+        "http://127.0.0.1:9",
+        Some(opngw_control::config::BindingsConfig {
+            address: "127.0.0.1:9".into(),
+            storage: storage_addr.to_string(),
+            database: "127.0.0.1:9".into(),
+            control: None,
+            control_listen: None,
+        }),
+    )
+    .await;
+    let (app, session) = (&control.app, control.session.as_str());
+
+    // A storage node that takes the installation's buckets and keys every 100 ms.
+    let storage = opngw_storage::Storage::open(&dir.join("storage"))
+        .await
+        .unwrap();
+    let synced = storage.clone();
+    let state = Arc::clone(&control.state);
+    tokio::spawn(async move {
+        let vault = state.vault.clone().unwrap();
+        loop {
+            if let Ok(opened) =
+                opngw_control::storage::opened(state.storage.as_ref(), &vault, None).await
+            {
+                let buckets = opened
+                    .buckets
+                    .into_iter()
+                    .map(|b| opngw_storage::Bucket {
+                        id: Uuid::parse_str(&b.id).unwrap(),
+                        tenant: Uuid::parse_str(&b.tenant).unwrap(),
+                        key: b.data_key.as_slice().try_into().unwrap(),
+                        name: b.name,
+                    })
+                    .collect();
+                let keys = opened
+                    .keys
+                    .into_iter()
+                    .map(|k| opngw_storage::AccessKey {
+                        tenant: Uuid::parse_str(&k.tenant).unwrap(),
+                        buckets: if k.all_buckets { Vec::new() } else { k.buckets },
+                        write: k.write,
+                        id: k.id,
+                        secret: k.secret,
+                    })
+                    .collect();
+                let _ = synced.sync(buckets, keys).await;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    });
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, opngw_storage::s3::router(storage)).await;
+    });
+
+    // A bucket with one object, written with an ordinary access key.
+    let base = format!("/api/v1/tenants/{}/storage", control.tenant);
+    let (status, bucket) = call(
+        app,
+        session,
+        "POST",
+        &format!("{base}/buckets"),
+        Some(json!({ "name": "site" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{bucket}");
+    let bucket_id = Uuid::parse_str(bucket["id"].as_str().unwrap()).unwrap();
+    let (status, key) = call(
+        app,
+        session,
+        "POST",
+        &format!("{base}/keys"),
+        Some(json!({ "name": "writer", "write": true, "buckets": ["site"] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{key}");
+    let writer = opngw_database::s3::S3Store::new(opngw_database::s3::S3Config {
+        endpoint: format!("http://{storage_addr}"),
+        bucket: "site".into(),
+        region: "auto".into(),
+        access_key_id: key["id"].as_str().unwrap().into(),
+        secret_access_key: key["secret"].as_str().unwrap().into(),
+    })
+    .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        match writer
+            .put("docs/hello world.txt", b"hello public".to_vec())
+            .await
+        {
+            Ok(()) => break,
+            Err(err) => {
+                assert!(Instant::now() < deadline, "upload failed: {err}");
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        }
+    }
+
+    // Private until the managed URL is on: no read key for anyone.
+    let managed = format!("{base}/buckets/site/domains/managed");
+    let (status, view) = call(app, session, "GET", &managed, None).await;
+    assert_eq!(status, StatusCode::OK, "{view}");
+    assert_eq!(view["enabled"], false);
+    assert!(view["url"].is_null());
+    let host = format!("{}.pub.example.com", bucket_id.simple());
+    assert_eq!(view["domain"], host.as_str());
+    let public_key = opngw_control::storage::public_key_id(bucket_id);
+    let keys = |state: &opngw_control::store::StorageState| state.public.clone();
+    let state = control.state.storage.storage_state().await.unwrap();
+    assert_eq!(keys(&state), Vec::<Uuid>::new());
+
+    // The gateway.
+    let (status, node) = call(
+        app,
+        session,
+        "POST",
+        "/api/v1/nodes",
+        Some(json!({ "name": "gw-1", "role": "gateway" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{node}");
+    let gw = gateway(
+        &dir,
+        &control,
+        node["signing_key"].as_str().unwrap(),
+        node["token"].as_str().unwrap(),
+    )
+    .await;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while ready(&gw).await != StatusCode::OK {
+        assert!(Instant::now() < deadline, "gateway not ready");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let at = |host: String, method: &'static str, path: &'static str| {
+        let gw = &gw;
+        async move { send_gw(gw, method, path, &[("host", host.as_str())], Vec::new()).await }
+    };
+    assert_eq!(
+        at(host.clone(), "GET", "/docs/hello%20world.txt").await.0,
+        StatusCode::NOT_FOUND,
+        "no route while private"
+    );
+
+    let (status, view) = call(
+        app,
+        session,
+        "PUT",
+        &managed,
+        Some(json!({ "enabled": true })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{view}");
+    assert_eq!(view["url"], format!("https://{host}").as_str());
+    let state = control.state.storage.storage_state().await.unwrap();
+    assert_eq!(keys(&state), [bucket_id]);
+    let opened = opngw_control::storage::opened(
+        control.state.storage.as_ref(),
+        control.state.vault.as_deref().unwrap(),
+        None,
+    )
+    .await
+    .unwrap();
+    let read_key = opened.keys.iter().find(|k| k.id == public_key).unwrap();
+    assert!(!read_key.write && !read_key.all_buckets);
+    assert_eq!(read_key.buckets, ["site"]);
+
+    // Reads of objects pass (the gateway fetched the key's secret over the sync API).
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let (status, _, body) = at(host.clone(), "GET", "/docs/hello%20world.txt").await;
+        if status == StatusCode::OK {
+            assert_eq!(body, "hello public");
+            break;
+        }
+        assert!(Instant::now() < deadline, "not served: {status} {body}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let (status, headers, body) = at(host.clone(), "HEAD", "/docs/hello%20world.txt").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body, "");
+    assert_eq!(headers["content-length"], "12");
+    let (status, _, body) = send_gw(
+        &gw,
+        "GET",
+        "/docs/hello%20world.txt",
+        &[("host", host.as_str()), ("range", "bytes=0-4")],
+        Vec::new(),
+    )
+    .await;
+    assert_eq!(
+        (status, body.as_str()),
+        (StatusCode::PARTIAL_CONTENT, "hello")
+    );
+    // S3 sub-resources are dropped with the query: still the object, never a listing.
+    let (status, _, body) = at(host.clone(), "GET", "/docs/hello%20world.txt?list-type=2").await;
+    assert_eq!((status, body.as_str()), (StatusCode::OK, "hello public"));
+    // Client credentials are replaced, not forwarded.
+    let (status, _, _) = send_gw(
+        &gw,
+        "GET",
+        "/docs/hello%20world.txt",
+        &[
+            ("host", host.as_str()),
+            ("authorization", "AWS4-HMAC-SHA256 bogus"),
+        ],
+        Vec::new(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        at(host.clone(), "GET", "/docs/missing.txt").await.0,
+        StatusCode::NOT_FOUND
+    );
+
+    // No listing, no writes.
+    let (status, _, body) = at(host.clone(), "GET", "/").await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert!(body.contains("not_found"), "{body}");
+    let (status, _, body) = at(host.clone(), "GET", "/?list-type=2").await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    for method in ["PUT", "POST", "DELETE"] {
+        let (status, headers, _) = send_gw(
+            &gw,
+            method,
+            "/docs/hello%20world.txt",
+            &[("host", host.as_str())],
+            b"overwrite".to_vec(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED, "{method}");
+        assert_eq!(headers["allow"], "GET, HEAD");
+    }
+    assert_eq!(
+        writer.get("docs/hello world.txt").await.unwrap().unwrap(),
+        b"hello public"
+    );
+
+    // A custom domain: pending until its TXT record is found, then served with its own settings.
+    let custom = format!("{base}/buckets/site/domains/custom");
+    let (status, domain) = call(
+        app,
+        session,
+        "POST",
+        &custom,
+        Some(json!({ "domain": "Assets.Example.ORG", "min_tls": "1.3",
+                     "cache": { "enabled": true, "default_ttl_seconds": 60 } })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{domain}");
+    assert_eq!(domain["domain"], "assets.example.org");
+    assert_eq!(domain["status"], "pending");
+    let record = domain["verification"]["record_name"].as_str().unwrap();
+    assert_eq!(record, "_opngw-verification.assets.example.org");
+    for (input, refused) in [
+        (
+            json!({ "domain": "*.example.org" }),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            json!({ "domain": "assets.example.org" }),
+            StatusCode::CONFLICT,
+        ),
+        (
+            json!({ "domain": "x.pub.example.com" }),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            json!({ "domain": "b.example.org", "min_tls": "1.0" }),
+            StatusCode::BAD_REQUEST,
+        ),
+    ] {
+        assert_eq!(
+            call(app, session, "POST", &custom, Some(input)).await.0,
+            refused
+        );
+    }
+    let verify = format!("{custom}/assets.example.org/verify");
+    assert_eq!(
+        call(app, session, "POST", &verify, None).await.0,
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    control.dns.set(
+        record,
+        &[domain["verification"]["record_value"].as_str().unwrap()],
+    );
+    let (status, domain) = call(app, session, "POST", &verify, None).await;
+    assert_eq!(status, StatusCode::OK, "{domain}");
+    assert_eq!(domain["status"], "active");
+    assert!(domain["verification"].is_null());
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let (status, _, body) = at(
+            "assets.example.org".into(),
+            "GET",
+            "/docs/hello%20world.txt",
+        )
+        .await;
+        if status == StatusCode::OK {
+            assert_eq!(body, "hello public", "TLS 1.3 meets the minimum");
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "custom domain not served: {status} {body}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let (status, list) = call(app, session, "GET", &custom, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(list["domains"][0]["cache"]["enabled"], true);
+
+    // Off again: the managed URL is gone, the domain keeps the bucket public; without the domain
+    // the read key is gone as well.
+    let (status, _) = call(
+        app,
+        session,
+        "PUT",
+        &managed,
+        Some(json!({ "enabled": false })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while at(host.clone(), "GET", "/docs/hello%20world.txt").await.0 != StatusCode::NOT_FOUND {
+        assert!(Instant::now() < deadline, "managed URL still served");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let state = control.state.storage.storage_state().await.unwrap();
+    assert_eq!(keys(&state), [bucket_id]);
+    let (status, _) = call(
+        app,
+        session,
+        "DELETE",
+        &format!("{custom}/assets.example.org"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let state = control.state.storage.storage_state().await.unwrap();
+    assert_eq!(keys(&state), Vec::<Uuid>::new());
+    assert!(
+        opngw_control::public_buckets::gateway_secret(
+            &control.state,
+            &opngw_control::storage::public_secret_id(bucket_id)
+        )
+        .await
+        .unwrap()
+        .is_none(),
+        "private buckets hand out no read key"
     );
 }

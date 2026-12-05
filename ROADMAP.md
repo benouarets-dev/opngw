@@ -27,7 +27,7 @@
 | [M16 – Kubernetes](#m16--kubernetes) | ⚪ not started (0/5) |
 | [M17 – User directory](#m17--user-directory) | 🟢 done (20/20) |
 | [M18 – Application hosting](#m18--application-hosting) | 🟡 in progress (12/25) |
-| [M19 – Data services](#m19--data-services) | 🟡 in progress (9/12) |
+| [M19 – Data services](#m19--data-services) | 🟡 in progress (10/12) |
 | [M20 – Enterprise SSO for applications](#m20--enterprise-sso-for-applications) | 🟡 in progress (6/7) |
 | [M21 – Usage & billing](#m21--usage--billing) | 🟡 in progress (5/7) |
 | [M22 – Managed DNS & Email Sending](#m22--managed-dns--email-sending) | 🟡 in progress (10/14) |
@@ -661,13 +661,16 @@ managed PostgreSQL instances via `containerd`/Docker — for hosted applications
     (signed `Host` preserved, uploads beyond the node body limit) (ADR-0062)
 - [ ] Object storage engine: content-addressed chunks with checksums, replication within a region,
   repair, metadata per bucket shard in SQLite
-- [ ] Encryption at rest, versioning, lifecycle rules, quotas; public buckets and custom domains via
+- [x] Encryption at rest, versioning, lifecycle rules, quotas; public buckets and custom domains via
   the gateways
   - [x] Encryption at rest: AES-256-GCM per blob, key from the bucket's data key (ADR-0060)
   - [x] Quotas per tenant (`[hosting] storage_quota_bytes`, `QuotaExceeded`)
   - [x] Versioning and lifecycle rules (S3 API and console; opngw-storage v0.1.1, storage nodes
     need an agent built with it) (ADR-0107)
-  - [ ] Public buckets and custom domains via the gateways
+  - [x] Public buckets and custom domains via the gateways: managed URL
+    `https://<bucket id>.<domain>` (off by default, rate limited) and custom domains (TXT record or
+    a verified organization domain, ACME certificate, minimum TLS, cache), only `GET`/`HEAD` of
+    objects, signed by the gateways with a derived read-only key (ADR-0127)
 - [x] SQLite databases (D1 architecture) per application and environment:
   - [x] Single-primary writer per database (WAL mode) with HTTP/JSON query API (bound parameters,
     transactional batches) and strict resource limits (size, statement time, rows)

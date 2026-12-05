@@ -261,6 +261,7 @@ async fn harness_inner(
                     database_endpoint: None,
                     backup_endpoint: backup_endpoint.clone(),
                     storage_quota_bytes: None,
+                    public_buckets: None,
                     objects_backup_minutes: None,
                     postgres_images: std::collections::BTreeMap::from([(
                         "18".to_owned(),

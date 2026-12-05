@@ -32,6 +32,7 @@ pub mod postgres;
 pub mod postgres_upgrade;
 pub mod providers;
 mod provision;
+pub mod public_buckets;
 pub mod queues;
 pub mod realm;
 pub mod regional;

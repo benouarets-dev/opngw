@@ -244,6 +244,49 @@ pub async fn console_credentials(
     Ok((id, secret))
 }
 
+/// Id of a bucket's public read key (ADR-0127): `OGWP` and 16 characters derived from the bucket
+/// id. Not secret; gateways find it in the snapshot.
+#[must_use]
+pub fn public_key_id(bucket: Uuid) -> String {
+    let digest = ring::digest::digest(
+        &ring::digest::SHA256,
+        format!("public-key-id:{bucket}").as_bytes(),
+    );
+    std::iter::once("OGWP".to_owned())
+        .chain(
+            digest.as_ref().iter().take(16).map(|b| {
+                char::from(KEY_ALPHABET[usize::from(*b) % KEY_ALPHABET.len()]).to_string()
+            }),
+        )
+        .collect()
+}
+
+/// Id under which gateways fetch a public bucket's read key: the bucket id as 32 hex digits.
+#[must_use]
+pub fn public_secret_id(bucket: Uuid) -> String {
+    bucket.simple().to_string()
+}
+
+/// The secret of a bucket's public read key (ADR-0127), derived from the installation's seed.
+/// Storage nodes receive it while the bucket is public; gateways fetch it by
+/// [`public_secret_id`].
+///
+/// # Errors
+///
+/// The store, the random number generator or the vault failed.
+pub async fn public_secret(
+    store: &dyn StorageStore,
+    vault: &Vault,
+    bucket: Uuid,
+) -> Result<String, String> {
+    let key = seed_key(store, vault).await?;
+    Ok(URL_SAFE_NO_PAD
+        .encode(ring::hmac::sign(&key, format!("public-key:{bucket}").as_bytes()).as_ref())
+        .chars()
+        .take(40)
+        .collect())
+}
+
 /// The installation's secrets derive from one sealed random seed, created on first use.
 async fn seed_key(store: &dyn StorageStore, vault: &Vault) -> Result<ring::hmac::Key, String> {
     const CONTEXT: &str = "storage-backup";
@@ -404,6 +447,24 @@ pub async fn opened(
         .collect::<Result<_, Status>>()?;
     let (mut buckets, mut keys): (Vec<Bucket>, Vec<AccessKey>) = (buckets, keys);
     keys.extend(console_keys(store, vault, &buckets).await?);
+    // Read-only keys of the public buckets (ADR-0127), for the gateways that serve them.
+    for id in &state.public {
+        let Some(bucket) = buckets.iter().find(|b| b.id == id.to_string()) else {
+            continue;
+        };
+        let secret = public_secret(store, vault, *id).await.map_err(|error| {
+            tracing::error!(error, "cannot derive a public read key");
+            Status::internal("internal error")
+        })?;
+        keys.push(AccessKey {
+            id: public_key_id(*id),
+            secret,
+            tenant: bucket.tenant.clone(),
+            buckets: vec![bucket.name.clone()],
+            all_buckets: false,
+            write: false,
+        });
+    }
     for kind in [BackupBucket::Databases, BackupBucket::Postgres] {
         let backup = backup_credentials(store, vault, kind)
             .await

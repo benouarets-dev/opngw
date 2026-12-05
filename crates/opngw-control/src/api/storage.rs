@@ -201,6 +201,19 @@ pub async fn delete_bucket(
 ) -> ApiResult<StatusCode> {
     let (org, scope) = tenant_scope(&state, &authed, tenant).await?;
     authed.require(Permission::ConfigWrite, scope)?;
+    // A public bucket's hosts leave the gateways' configuration with it (ADR-0127).
+    let public = match state.storage.bucket_public(tenant, &name).await? {
+        Some(bucket) => {
+            bucket.public_url
+                || state
+                    .storage
+                    .bucket_domains(bucket.id)
+                    .await?
+                    .iter()
+                    .any(crate::store::BucketDomain::active)
+        }
+        None => false,
+    };
     let entry = audit(
         &authed,
         org,
@@ -213,6 +226,9 @@ pub async fn delete_bucket(
         .delete_storage_bucket(tenant, &name, entry)
         .await?;
     state.storage_hub.notify();
+    if public {
+        super::config::republish(&state, None).await?;
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 

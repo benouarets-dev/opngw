@@ -17,8 +17,10 @@ service Sync {
   // Private key of a listener certificate from the snapshot (e.g. issued via ACME). The node keeps
   // it in its state directory (mode 0600); the control plane keeps it sealed.
   rpc ListenerKey(ListenerKeyRequest) returns (ListenerKeyResponse);
-  // Client secret of a token introspection endpoint from the snapshot (by its secret_id). The node
-  // keeps it in its state directory (mode 0600); the control plane keeps it sealed.
+  // Client secret of a token introspection endpoint from the snapshot (by its secret_id), or the
+  // secret of a public bucket's read key (RouteConfig.bucket.secret_id, ADR-0127) while the bucket
+  // is public. The node keeps it in its state directory (mode 0600); the control plane keeps it
+  // sealed or derives it.
   rpc IntrospectionSecret(IntrospectionSecretRequest) returns (IntrospectionSecretResponse);
   // Security events (firewall and managed rule matches) collected since the last batch; best
   // effort – the node drops events when its buffer is full and reports how many.

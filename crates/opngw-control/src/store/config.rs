@@ -577,9 +577,11 @@ async fn snapshot_input(tx: &mut Transaction<'_, Sqlite>) -> StoreResult<Snapsho
         })
         .collect::<StoreResult<_>>()?;
     let bindings = super::bindings::routes(tx).await?;
+    let public_buckets = super::storage::public_routing(tx).await?;
     Ok(SnapshotInput {
         applications,
         bindings,
+        public_buckets,
         realms,
         regional_retention,
         tenant_regions: tenant_regions.into_iter().collect(),

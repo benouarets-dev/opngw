@@ -2935,6 +2935,7 @@ mod tests {
                     waiting_room: None,
                     cache: None,
                     wasm_plugins: Vec::new(),
+                    bucket: None,
                 })
                 .collect(),
             ..Default::default()

@@ -149,6 +149,7 @@ async fn harness(github: &str) -> Harness {
                 database_endpoint: None,
                 backup_endpoint: None,
                 storage_quota_bytes: None,
+                public_buckets: None,
                 objects_backup_minutes: None,
                 postgres_images: std::collections::BTreeMap::new(),
                 postgres_domain: None,

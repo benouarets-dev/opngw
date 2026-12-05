@@ -78,6 +78,57 @@ pub struct StorageState {
     pub version: u64,
     pub buckets: Vec<StorageBucket>,
     pub keys: Vec<StorageKey>,
+    /// Buckets that are public now (ADR-0127): they get a read-only public key.
+    pub public: Vec<Uuid>,
+}
+
+/// Most custom domains of one bucket (ADR-0127).
+pub const MAX_BUCKET_DOMAINS: i64 = 50;
+
+/// A bucket's public access settings (ADR-0127).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BucketPublic {
+    pub id: Uuid,
+    pub tenant_id: Uuid,
+    pub name: String,
+    /// The managed URL is on.
+    pub public_url: bool,
+}
+
+/// A custom domain of a bucket (ADR-0127).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BucketDomain {
+    /// Host, lower case.
+    pub host: String,
+    pub bucket_id: Uuid,
+    /// Value of the verification TXT record (`opngw-verification=<token>`).
+    pub token: String,
+    pub verified_at: Option<OffsetDateTime>,
+    pub enabled: bool,
+    /// `1.2` or `1.3`.
+    pub min_tls: String,
+    pub cache_enabled: bool,
+    pub cache_default_ttl: u32,
+    pub cache_max_ttl: u32,
+    pub created_at: OffsetDateTime,
+}
+
+impl BucketDomain {
+    /// Verified and enabled: routed by the gateways.
+    #[must_use]
+    pub const fn active(&self) -> bool {
+        self.enabled && self.verified_at.is_some()
+    }
+}
+
+/// A public bucket as the gateways serve it: the managed URL if on, and its active domains.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PublicBucketRouting {
+    pub id: Uuid,
+    pub tenant_id: Uuid,
+    pub name: String,
+    pub public_url: bool,
+    pub domains: Vec<BucketDomain>,
 }
 
 #[async_trait]
@@ -155,6 +206,118 @@ pub trait StorageStore: Send + Sync + std::fmt::Debug {
     async fn storage_version(&self) -> StoreResult<u64>;
     /// Every bucket and access key, read consistently with their version.
     async fn storage_state(&self) -> StoreResult<StorageState>;
+    /// A tenant's bucket with its public access settings.
+    async fn bucket_public(&self, tenant: Uuid, name: &str) -> StoreResult<Option<BucketPublic>>;
+    /// Turns the managed URL of a bucket on or off.
+    async fn set_bucket_public_url(
+        &self,
+        bucket: Uuid,
+        enabled: bool,
+        audit: AuditEntry,
+    ) -> StoreResult<()>;
+    /// A bucket's custom domains by host.
+    async fn bucket_domains(&self, bucket: Uuid) -> StoreResult<Vec<BucketDomain>>;
+    /// Adds a custom domain; `Conflict` if the host is taken, `Rejected` beyond
+    /// [`MAX_BUCKET_DOMAINS`].
+    async fn create_bucket_domain(
+        &self,
+        domain: &BucketDomain,
+        audit: AuditEntry,
+    ) -> StoreResult<()>;
+    /// Stores a domain's `verified_at`, `enabled`, `min_tls` and cache settings.
+    async fn update_bucket_domain(
+        &self,
+        domain: &BucketDomain,
+        audit: AuditEntry,
+    ) -> StoreResult<()>;
+    /// Removes a custom domain.
+    async fn delete_bucket_domain(
+        &self,
+        bucket: Uuid,
+        host: &str,
+        audit: AuditEntry,
+    ) -> StoreResult<()>;
+    /// Every public bucket with its active custom domains.
+    async fn public_buckets(&self) -> StoreResult<Vec<PublicBucketRouting>>;
+    /// A bucket if it is public now (the gateways' read key is handed out only then).
+    async fn public_bucket(&self, id: Uuid) -> StoreResult<Option<PublicBucketRouting>>;
+}
+
+type DomainRow = (
+    String,
+    String,
+    String,
+    Option<String>,
+    bool,
+    String,
+    bool,
+    i64,
+    i64,
+    String,
+);
+
+const DOMAIN_COLUMNS: &str = "host, bucket_id, token, verified_at, enabled, min_tls, \
+     cache_enabled, cache_default_ttl, cache_max_ttl, created_at";
+
+fn domain_row(
+    (host, bucket, token, verified, enabled, min_tls, cache, ttl, max_ttl, created): DomainRow,
+) -> StoreResult<BucketDomain> {
+    let seconds = |v: i64| {
+        u32::try_from(v).map_err(|_| StoreError::Corrupt(format!("bucket domain ttl {v}")))
+    };
+    Ok(BucketDomain {
+        host,
+        bucket_id: uuid(&bucket)?,
+        token,
+        verified_at: verified.as_deref().map(ts).transpose()?,
+        enabled,
+        min_tls,
+        cache_enabled: cache,
+        cache_default_ttl: seconds(ttl)?,
+        cache_max_ttl: seconds(max_ttl)?,
+        created_at: ts(&created)?,
+    })
+}
+
+/// Every public bucket (managed URL on, or an active custom domain), by name; suspended
+/// organizations' tenants are left out like their routes.
+pub(super) async fn public_routing(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+) -> StoreResult<Vec<PublicBucketRouting>> {
+    let buckets: Vec<(String, String, String, bool)> =
+        sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "SELECT b.id, b.tenant_id, b.name, b.public_url FROM storage_buckets b \
+         WHERE (b.public_url = 1 OR EXISTS (SELECT 1 FROM storage_bucket_domains d \
+             WHERE d.bucket_id = b.id AND d.enabled = 1 AND d.verified_at IS NOT NULL)) \
+         AND b.tenant_id NOT IN ({}) ORDER BY b.name",
+            super::billing::SUSPENDED_TENANTS
+        )))
+        .fetch_all(&mut **tx)
+        .await?;
+    let domains: Vec<DomainRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT {DOMAIN_COLUMNS} FROM storage_bucket_domains \
+         WHERE enabled = 1 AND verified_at IS NOT NULL ORDER BY host"
+    )))
+    .fetch_all(&mut **tx)
+    .await?;
+    let mut by_bucket: BTreeMap<Uuid, Vec<BucketDomain>> = BTreeMap::new();
+    for row in domains {
+        let domain = domain_row(row)?;
+        by_bucket.entry(domain.bucket_id).or_default().push(domain);
+    }
+    buckets
+        .into_iter()
+        .map(|(id, tenant, name, public_url)| {
+            let id = uuid(&id)?;
+            Ok(PublicBucketRouting {
+                domains: by_bucket.remove(&id).unwrap_or_default(),
+                id,
+                tenant_id: uuid(&tenant)?,
+                name,
+                public_url,
+            })
+        })
+        .collect()
 }
 
 type BucketRow = (String, String, String, Vec<u8>, String);
@@ -581,6 +744,11 @@ impl StorageStore for SqliteStore {
             .fetch_all(&mut *tx)
             .await?,
         );
+        let public = public_routing(&mut tx)
+            .await?
+            .into_iter()
+            .map(|b| b.id)
+            .collect();
         tx.commit().await?;
         Ok(StorageState {
             version: version(raw)?,
@@ -592,6 +760,164 @@ impl StorageStore for SqliteStore {
                 .into_iter()
                 .map(|row| key_row(row, &mut names))
                 .collect::<StoreResult<_>>()?,
+            public,
         })
+    }
+
+    async fn bucket_public(&self, tenant: Uuid, name: &str) -> StoreResult<Option<BucketPublic>> {
+        let row: Option<(String, bool)> = sqlx::query_as(
+            "SELECT id, public_url FROM storage_buckets WHERE tenant_id = ? AND name = ?",
+        )
+        .bind(tenant.to_string())
+        .bind(name)
+        .fetch_optional(&self.pool)
+        .await?;
+        row.map(|(id, public_url)| {
+            Ok(BucketPublic {
+                id: uuid(&id)?,
+                tenant_id: tenant,
+                name: name.to_owned(),
+                public_url,
+            })
+        })
+        .transpose()
+    }
+
+    async fn set_bucket_public_url(
+        &self,
+        bucket: Uuid,
+        enabled: bool,
+        audit: AuditEntry,
+    ) -> StoreResult<()> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let changed = sqlx::query(
+            "UPDATE storage_buckets SET public_url = ? WHERE id = ? AND public_url IS NOT ?",
+        )
+        .bind(enabled)
+        .bind(bucket.to_string())
+        .bind(enabled)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        if changed > 0 {
+            append_audit(&mut tx, audit).await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn bucket_domains(&self, bucket: Uuid) -> StoreResult<Vec<BucketDomain>> {
+        let rows: Vec<DomainRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "SELECT {DOMAIN_COLUMNS} FROM storage_bucket_domains WHERE bucket_id = ? ORDER BY host"
+        )))
+        .bind(bucket.to_string())
+        .fetch_all(&self.pool)
+        .await?;
+        rows.into_iter().map(domain_row).collect()
+    }
+
+    async fn create_bucket_domain(
+        &self,
+        domain: &BucketDomain,
+        audit: AuditEntry,
+    ) -> StoreResult<()> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let count: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM storage_bucket_domains WHERE bucket_id = ?")
+                .bind(domain.bucket_id.to_string())
+                .fetch_one(&mut *tx)
+                .await?;
+        if count >= MAX_BUCKET_DOMAINS {
+            return Err(StoreError::Rejected(
+                "a bucket has at most 50 custom domains",
+            ));
+        }
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "INSERT INTO storage_bucket_domains ({DOMAIN_COLUMNS}) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+        )))
+        .bind(&domain.host)
+        .bind(domain.bucket_id.to_string())
+        .bind(&domain.token)
+        .bind(domain.verified_at.map(clock::format))
+        .bind(domain.enabled)
+        .bind(&domain.min_tls)
+        .bind(domain.cache_enabled)
+        .bind(i64::from(domain.cache_default_ttl))
+        .bind(i64::from(domain.cache_max_ttl))
+        .bind(clock::format(domain.created_at))
+        .execute(&mut *tx)
+        .await
+        .map_err(map_conflict)?;
+        append_audit(&mut tx, audit).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn update_bucket_domain(
+        &self,
+        domain: &BucketDomain,
+        audit: AuditEntry,
+    ) -> StoreResult<()> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let changed = sqlx::query(
+            "UPDATE storage_bucket_domains SET verified_at = ?, enabled = ?, min_tls = ?, \
+             cache_enabled = ?, cache_default_ttl = ?, cache_max_ttl = ? \
+             WHERE host = ? AND bucket_id = ?",
+        )
+        .bind(domain.verified_at.map(clock::format))
+        .bind(domain.enabled)
+        .bind(&domain.min_tls)
+        .bind(domain.cache_enabled)
+        .bind(i64::from(domain.cache_default_ttl))
+        .bind(i64::from(domain.cache_max_ttl))
+        .bind(&domain.host)
+        .bind(domain.bucket_id.to_string())
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        if changed == 0 {
+            return Err(StoreError::NotFound);
+        }
+        append_audit(&mut tx, audit).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn delete_bucket_domain(
+        &self,
+        bucket: Uuid,
+        host: &str,
+        audit: AuditEntry,
+    ) -> StoreResult<()> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let removed =
+            sqlx::query("DELETE FROM storage_bucket_domains WHERE host = ? AND bucket_id = ?")
+                .bind(host)
+                .bind(bucket.to_string())
+                .execute(&mut *tx)
+                .await?
+                .rows_affected();
+        if removed == 0 {
+            return Err(StoreError::NotFound);
+        }
+        append_audit(&mut tx, audit).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn public_buckets(&self) -> StoreResult<Vec<PublicBucketRouting>> {
+        let mut tx = self.pool.begin().await?;
+        let buckets = public_routing(&mut tx).await?;
+        tx.commit().await?;
+        Ok(buckets)
+    }
+
+    async fn public_bucket(&self, id: Uuid) -> StoreResult<Option<PublicBucketRouting>> {
+        Ok(self
+            .public_buckets()
+            .await?
+            .into_iter()
+            .find(|b| b.id == id))
     }
 }
