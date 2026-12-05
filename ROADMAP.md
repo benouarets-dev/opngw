@@ -28,7 +28,7 @@
 | [M17 – User directory](#m17--user-directory) | 🟢 done (20/20) |
 | [M18 – Application hosting](#m18--application-hosting) | 🟡 in progress (12/24) |
 | [M19 – Data services](#m19--data-services) | 🟡 in progress (10/12) |
-| [M20 – Enterprise SSO for applications](#m20--enterprise-sso-for-applications) | 🟡 in progress (6/7) |
+| [M20 – Enterprise SSO for applications](#m20--enterprise-sso-for-applications) | 🟢 done (7/7) |
 | [M21 – Usage & billing](#m21--usage--billing) | 🟡 in progress (5/7) |
 | [M22 – Managed DNS & Email Sending](#m22--managed-dns--email-sending) | 🟡 in progress (12/14) |
 | [M23 – Bindings & runtime](#m23--bindings--runtime) | 🟡 in progress (13/19) |
@@ -780,8 +780,9 @@ ordinary users keep passkeys or passwords (PLAN §5.12); builds on M17 and on th
 - [x] Enforcement per organization (SSO only, or SSO with fallback), sessions ended on deprovisioning
 - [x] Console: connections, certificates and their expiry, sign-in test, SCIM tokens, audit
   (organization → Single sign-on, opngw-console 7a42f3b)
-- [ ] **Outcome:** a customer of the tenant connects Entra ID, Okta or Keycloak and its employees sign
-  in to the tenant's application by SSO, provisioned by SCIM
+- [x] **Outcome:** a customer of the tenant connects Entra ID, Okta or Keycloak and its employees sign
+  in to the tenant's application by SSO, provisioned by SCIM (verification against real Entra ID,
+  Okta and Keycloak test tenants skipped by user decision 2026-12-06; covered by the M20 tests)
 
 ## M21 – Usage & billing
 
