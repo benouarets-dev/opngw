@@ -9066,3 +9066,39 @@ async fn browser_egress_per_environment() {
     let (status, _) = call(&h.app, "GET", &other, Some(&h.admin), None).await;
     assert_ne!(status, StatusCode::OK);
 }
+
+/// A deployment without images of an application without a repository is the caller's mistake
+/// (422 `source_missing`), not an internal error, and provisions nothing (seen on TST).
+#[tokio::test]
+async fn deployments_without_image_or_repository_are_refused() {
+    let h = harness_with(true, Some("http://127.0.0.1:9")).await;
+    let base = format!("/api/v1/tenants/{}/applications", h.tenant);
+    let manifest = "version: 1\nname: shop\ncomponents:\n  api:\n    kind: api\n    \
+                    preset: fastapi\nresources:\n  chrome: { kind: browser }\n";
+    let (status, app) = call(
+        &h.app,
+        "POST",
+        &base,
+        Some(&h.admin),
+        Some(json!({ "manifest": manifest })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{app}");
+    let id = app["id"].as_str().unwrap();
+    let (status, error) = call(
+        &h.app,
+        "POST",
+        &format!("{base}/{id}/deployments"),
+        Some(&h.admin),
+        Some(json!({ "environment": "production", "images": {} })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{error}");
+    assert_eq!(error["error"], "source_missing", "{error}");
+    let message = error["message"].as_str().unwrap();
+    assert!(message.starts_with("images.api: "), "{message}");
+    assert!(
+        message.contains("connect a repository or pass --image"),
+        "{message}"
+    );
+}

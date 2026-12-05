@@ -1295,6 +1295,10 @@ pub(super) async fn start_at(
     let mut requested = postgres_images(state, &manifest, &input.images).map_err(invalid)?;
     pin_postgres_images(state, app, &input.environment, &manifest, &mut requested).await?;
     let (images, unbuilt) = crate::hosting::plan_images(&manifest, &requested).map_err(invalid)?;
+    // Before anything is provisioned: components without an image need a repository to build.
+    if !unbuilt.is_empty() && state.hosting.app_source(app.id).await?.is_none() {
+        return Err(source_missing(&unbuilt));
+    }
     let images = organization_images(state, app.tenant_id, images)
         .await?
         .map_err(invalid)?;
@@ -1459,6 +1463,19 @@ pub(super) async fn start_at(
     // Wake the runner for its builds.
     state.runner_hub.notify();
     Ok(deployment)
+}
+
+/// 422 `source_missing`: components without an image and no repository to build them from.
+fn source_missing(unbuilt: &[String]) -> ApiError {
+    let components: Vec<String> = unbuilt.iter().map(|c| format!("images.{c}")).collect();
+    ApiError::new(
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "source_missing",
+        format!(
+            "{}: no image and no repository to build from; connect a repository or pass --image",
+            components.join(", ")
+        ),
+    )
 }
 
 /// Build jobs for the components without an image, from the application's repository.
