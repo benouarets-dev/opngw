@@ -204,6 +204,8 @@ pub trait RealmStore: Send + Sync + std::fmt::Debug {
     async fn realms(&self, tenant: Uuid) -> StoreResult<Vec<Realm>>;
     /// A realm.
     async fn realm(&self, id: Uuid) -> StoreResult<Option<Realm>>;
+    /// User directories of every tenant whose domain is proven.
+    async fn verified_realms(&self) -> StoreResult<Vec<Realm>>;
     /// The realm with this verified domain.
     async fn realm_by_domain(&self, domain: &str) -> StoreResult<Option<Realm>>;
     /// Creates a realm with its first key.
@@ -833,6 +835,15 @@ impl RealmStore for SqliteStore {
                 .bind(tenant.to_string())
                 .fetch_all(&self.pool)
                 .await?;
+        rows.into_iter().map(RealmRow::into_realm).collect()
+    }
+
+    async fn verified_realms(&self) -> StoreResult<Vec<Realm>> {
+        let rows: Vec<RealmRow> = sqlx::query_as(realm_select!(
+            "WHERE domain_verified_at IS NOT NULL ORDER BY id"
+        ))
+        .fetch_all(&self.pool)
+        .await?;
         rows.into_iter().map(RealmRow::into_realm).collect()
     }
 

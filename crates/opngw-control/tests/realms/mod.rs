@@ -293,6 +293,23 @@ fn claims(token: &Value) -> Value {
 }
 
 #[tokio::test]
+async fn only_proven_sign_in_domains_count_as_verified() {
+    use opngw_control::store::RealmStore;
+    let s = setup().await;
+    let pending = create(
+        &s.h,
+        &format!("/api/v1/tenants/{}/realms", s.h.tenant),
+        json!({ "name": "Staff", "domain": "staff.example.com" }),
+    )
+    .await;
+    assert!(pending["domain_verified_at"].is_null());
+    let verified = s.h.store.verified_realms().await.unwrap();
+    let domains: Vec<&str> = verified.iter().map(|r| r.domain.as_str()).collect();
+    assert_eq!(domains, ["id.example.com"]);
+    assert_eq!(verified[0].id.to_string(), s.realm);
+}
+
+#[tokio::test]
 async fn realms_sign_people_in_with_openid_connect() {
     let s = setup().await;
     let mut ada = join(&s, "Ada@example.com").await;

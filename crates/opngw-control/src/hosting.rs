@@ -1547,19 +1547,17 @@ async fn ensure_certificates(
     asked: &mut BTreeSet<(Uuid, String)>,
 ) -> Result<(), String> {
     let mut wanted = application_hosts(state).await?;
-    // The proven sign-in domains of those tenants: an application's sign-in (`kind: oidc`) reads
-    // the issuer's discovery over HTTPS.
-    let tenants: BTreeSet<Uuid> = wanted.iter().map(|(tenant, _)| *tenant).collect();
-    for tenant in tenants {
-        for realm in state
-            .realms
-            .realms(tenant)
-            .await
-            .map_err(|e| e.to_string())?
-        {
-            if realm.domain_verified_at.is_some() && !crate::realm::is_localhost(&realm.domain) {
-                wanted.insert((tenant, realm.domain));
-            }
+    // Every proven sign-in domain: the gateways serve its sign-in pages (with or without an
+    // application of the tenant), and an application's sign-in (`kind: oidc`) reads the issuer's
+    // discovery over HTTPS.
+    for realm in state
+        .realms
+        .verified_realms()
+        .await
+        .map_err(|e| e.to_string())?
+    {
+        if !crate::realm::is_localhost(&realm.domain) {
+            wanted.insert((realm.tenant_id, realm.domain));
         }
     }
     let new: Vec<(Uuid, String)> = wanted.difference(asked).cloned().collect();
