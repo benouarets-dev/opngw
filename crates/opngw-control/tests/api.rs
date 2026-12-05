@@ -9187,7 +9187,9 @@ async fn domains_below_a_trusted_suffix_need_no_txt_record() {
     )
     .await;
     assert!(
-        audit.to_string().contains("installation trust (suffix app.lab)"),
+        audit
+            .to_string()
+            .contains("installation trust (suffix app.lab)"),
         "{audit}"
     );
 }
