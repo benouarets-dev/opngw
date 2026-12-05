@@ -87,7 +87,7 @@ fn every_binding_kind_translates_with_cloudflare_names() {
     assert!(build.args["WRANGLER_D1"].contains("\"dir\":\"db\""));
     assert!(build.args["WRANGLER_ASSETS"].contains("single-page-application"));
     let dockerfile = &t.dockerfiles.as_ref().unwrap()[COMPONENT];
-    assert!(dockerfile.contains("FROM node:22-bookworm-slim AS build"));
+    assert!(dockerfile.contains("FROM node:22-bookworm AS build"));
     assert!(dockerfile.contains("COPY --from=build /out/opngw /opngw"));
     assert!(
         dockerfile.contains("ARG WRANGLER_MAIN='src/index.ts'"),

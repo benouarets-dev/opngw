@@ -132,7 +132,8 @@ is several applications (each connected with its `path`), as it is several Worke
 The component's build uses the preset `wrangler` (newly allowed on `kind: isolate` and
 `kind: workflow`), whose generated Dockerfile:
 
-1. installs with the lock file's package manager (`node:22-alpine`, as ADR-0101);
+1. installs with the lock file's package manager on `node:22-bookworm` (full Debian: framework
+   builds such as Astro's prerendering run workerd, which needs glibc and CA certificates);
 2. runs the framework's build (§7), else the `build` script when it does not itself deploy;
 3. runs `wrangler deploy --dry-run --outdir /out/worker [--env <name>]` with the project's own
    Wrangler (else `wrangler@4` from npm): every bundling key, module rule, `nodejs_compat`

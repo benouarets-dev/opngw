@@ -281,8 +281,9 @@ pub const WRANGLER_ARGS: [&str; 6] = [
 
 /// The `wrangler` preset's Dockerfile: install, the framework's build (`build`, else the `build`
 /// script unless it deploys with Wrangler itself), Wrangler's dry run and the pack script; the
-/// image holds `/worker` and `/opngw` only. Debian, not Alpine: framework builds may run workerd
-/// (prerendering), which needs glibc.
+/// image holds `/worker` and `/opngw` only. Full Debian, not Alpine or slim: framework builds may
+/// run workerd (Astro's prerendering through Miniflare), which needs glibc and the system's CA
+/// certificates.
 fn wrangler_dockerfile(build: Option<&str>) -> String {
     use base64::Engine as _;
     let pack = base64::engine::general_purpose::STANDARD.encode(WRANGLER_PACK);
@@ -298,7 +299,7 @@ fn wrangler_dockerfile(build: Option<&str>) -> String {
                   elif [ -f yarn.lock ]; then yarn run build; else npm run build; fi; fi";
     let build = build.unwrap_or(script);
     format!(
-        "FROM node:22-bookworm-slim AS build\nWORKDIR /app\nCOPY . .\n{WRANGLER_INSTALL}{args}\
+        "FROM node:22-bookworm AS build\nWORKDIR /app\nCOPY . .\n{WRANGLER_INSTALL}{args}\
          RUN case \",$WRANGLER_ENVS,\" in *\",$OPNGW_ENVIRONMENT,\"*) \
          if [ -n \"$OPNGW_ENVIRONMENT\" ]; then export CLOUDFLARE_ENV=\"$OPNGW_ENVIRONMENT\"; fi;; esac \
          && {build}\n\
