@@ -182,7 +182,7 @@ SETTINGS=(BASE_DOMAIN CONSOLE_DOMAIN PLATFORM_DOMAIN STORAGE_DOMAIN DATABASE_DOM
   OPNGW_TENANT_SUBNETS OPNGW_ALLOW_REGISTRIES ACME_STAGING RELEASE_CHANNEL OPNGW_REGISTRY
   BUILDKIT_MODE OPNGW_RELEASES_API OPNGW_REPO_URL
   ACME_DIRECTORY_URL INTERNAL_ACME INTERNAL_ACME_DOMAINS INTERNAL_ACME_RESOLVER INTERNAL_ACME_BIND
-  AUTO_UPDATES AUTO_UPDATE_INTERVAL PUBLIC_BUCKET_DOMAIN TRUSTED_DOMAINS)
+  AUTO_UPDATES AUTO_UPDATE_INTERVAL PUBLIC_BUCKET_DOMAIN TRUSTED_DOMAINS TECHNITIUM_URLS)
 if [[ -f "$ENV_FILE" ]]; then
   while IFS='=' read -r key value; do
     for setting in "${SETTINGS[@]}"; do
@@ -259,6 +259,9 @@ INTERNAL_ACME_BIND="${INTERNAL_ACME_BIND:-127.0.0.1:8446}"
 # Domains verified by installation trust (ADR-0115 §5): user directory, organization and bucket
 # domains at or below these suffixes need no TXT record. Lab and private installations only.
 TRUSTED_DOMAINS="${TRUSTED_DOMAINS:-}"
+# Technitium DNS Servers tenants may use as DNS provider (ADR-0116): comma-separated base URL
+# prefixes for [dns.technitium] allowed_urls; empty: Technitium providers are refused.
+TECHNITIUM_URLS="${TECHNITIUM_URLS:-}"
 # Release channel of updates: final releases only, prereleases (betas) as well, or also dev builds
 # (ADR-0079 and its addendum).
 RELEASE_CHANNEL="${CHANNEL_FLAG:-${RELEASE_CHANNEL:-final}}"
@@ -324,6 +327,9 @@ Options:
                                   the LAN address for other clients such as Caddy)
   --trusted-domains <list>        Domain suffixes verified without a TXT record, comma separated
                                   (lab and private installations, e.g. app.lab,opngw.lab; kept)
+  --technitium-urls <list>        Technitium DNS Servers tenants may use as DNS provider, comma
+                                  separated base URLs (e.g. http://10.0.0.10:5380/); kept by
+                                  later runs. Without it Technitium providers are refused
   --install-docker                Install Docker Engine (Ubuntu/Debian) without asking
   --allow-registries <list>       Image repositories the runner may pull from, comma separated
                                   (default: localhost:5000,docker.io/library)
@@ -382,6 +388,7 @@ while [[ $# -gt 0 ]]; do
     --internal-acme-resolver) INTERNAL_ACME_RESOLVER="$2"; shift 2 ;;
     --internal-acme-bind) INTERNAL_ACME_BIND="$2"; shift 2 ;;
     --trusted-domains) TRUSTED_DOMAINS="$2"; shift 2 ;;
+    --technitium-urls) TECHNITIUM_URLS="$2"; shift 2 ;;
     --install-docker) INSTALL_DOCKER="true"; shift ;;
     --allow-registries) OPNGW_ALLOW_REGISTRIES="$2"; shift 2 ;;
     --non-interactive) NON_INTERACTIVE="true"; shift ;;
@@ -437,6 +444,24 @@ if [[ -n "$ACME_CA_BUNDLE" ]]; then
   if [[ "$INTERNAL_ACME" == "true" ]]; then
     echo "Error: --internal-acme trusts the installation's own root; drop --acme-ca-bundle." >&2
     exit 1
+  fi
+fi
+TECHNITIUM_SECTION=""
+if [[ -n "$TECHNITIUM_URLS" ]]; then
+  technitium_toml=""
+  IFS=',' read -r -a technitium_urls <<<"$TECHNITIUM_URLS"
+  for url in "${technitium_urls[@]}"; do
+    url="${url// /}"
+    [[ -z "$url" ]] && continue
+    if [[ ! "$url" =~ ^https?://[A-Za-z0-9.:_-]+(/[A-Za-z0-9._~/-]*)?$ ]]; then
+      echo "Error: --technitium-urls takes http(s) base URLs (e.g. http://10.0.0.10:5380/)." >&2
+      exit 1
+    fi
+    technitium_toml+="\"${url}\", "
+  done
+  if [[ -n "$technitium_toml" ]]; then
+    TECHNITIUM_SECTION=$'\n# Technitium DNS Servers tenants may use as DNS provider (ADR-0116); only these are called.\n[dns.technitium]\n'
+    TECHNITIUM_SECTION+="allowed_urls = [${technitium_toml%, }]"$'\n'
   fi
 fi
 if [[ -n "$INTERNAL_ACME_RESOLVER" && ! "$INTERNAL_ACME_RESOLVER" =~ ^(\[[0-9a-fA-F:]+\]|[0-9.]+):[0-9]+$ ]]; then
@@ -747,6 +772,7 @@ INTERNAL_ACME_DOMAINS=${INTERNAL_ACME_DOMAINS}
 INTERNAL_ACME_RESOLVER=${INTERNAL_ACME_RESOLVER}
 INTERNAL_ACME_BIND=${INTERNAL_ACME_BIND}
 TRUSTED_DOMAINS=${TRUSTED_DOMAINS}
+TECHNITIUM_URLS=${TECHNITIUM_URLS}
 REGION=${REGION}
 SYNC_HOST=${SYNC_HOST}
 
@@ -870,6 +896,7 @@ accept_terms = true
 ${ACME_CA_BUNDLE_LINE}
 ${ACME_DIRECTORY_SECTION}
 ${TRUSTED_DOMAINS_SECTION}
+${TECHNITIUM_SECTION}
 
 [sync]
 address = "0.0.0.0:8444"
