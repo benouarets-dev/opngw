@@ -9,6 +9,10 @@ use super::db::{Flag, Tx};
 use super::{SqlStore, StoreError, StoreResult};
 use crate::clock;
 
+/// How old a connected node's `last_seen_at` may get before the reconcile tick refreshes it:
+/// well inside the 30 s in which other instances count it as connected (ADR-0153 §3).
+const TOUCH_EVERY: time::Duration = time::Duration::seconds(15);
+
 /// A control plane instance as it last reported itself.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ControlInstance {
@@ -153,14 +157,37 @@ impl SqlStore {
         if nodes.is_empty() {
             return Ok(());
         }
-        let now = clock::format(now);
+        // Only rows that are stale or name another instance are written: this runs every
+        // reconcile tick (5 s), and on SQLite each write takes the single write lock.
+        let fresh_after = clock::format(now - TOUCH_EVERY);
         let instance = instance.to_string();
+        let known: Vec<(String, Option<String>, Option<String>)> =
+            sqlx::query_as("SELECT id, connected_instance, last_seen_at FROM nodes")
+                .fetch_all(&self.pool)
+                .await?;
+        let wanted: std::collections::HashSet<String> =
+            nodes.iter().map(ToString::to_string).collect();
+        let stale: Vec<String> = known
+            .into_iter()
+            .filter(|(id, _, _)| wanted.contains(id))
+            .filter(|(_, connected, seen)| {
+                connected.as_deref() != Some(instance.as_str())
+                    || seen
+                        .as_deref()
+                        .is_none_or(|seen| seen < fresh_after.as_str())
+            })
+            .map(|(id, _, _)| id)
+            .collect();
+        if stale.is_empty() {
+            return Ok(());
+        }
+        let now = clock::format(now);
         let mut tx = self.pool.begin_write().await?;
-        for node in nodes {
+        for node in &stale {
             sqlx::query("UPDATE nodes SET last_seen_at = ?, connected_instance = ? WHERE id = ?")
                 .bind(&now)
                 .bind(&instance)
-                .bind(node.to_string())
+                .bind(node)
                 .execute(&mut *tx)
                 .await?;
         }
@@ -325,6 +352,50 @@ impl ClusterStore for SqlStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn connected_nodes_are_touched_only_when_stale_or_moved() {
+        let store = SqlStore::open_for_tests().await.unwrap();
+        let node = Uuid::now_v7();
+        let created = clock::format(clock::now());
+        sqlx::query(
+            "INSERT INTO nodes (id, name, role, token_hash, created_at, token_issued_at) \
+             VALUES (?, 'r', 'runner', ?, ?, ?)",
+        )
+        .bind(node.to_string())
+        .bind(vec![1u8; 32])
+        .bind(&created)
+        .bind(&created)
+        .execute(&store.pool)
+        .await
+        .unwrap();
+        let seen = |store: &SqlStore| {
+            let pool = store.pool.clone();
+            async move {
+                sqlx::query_as::<_, (Option<String>, Option<String>)>(
+                    "SELECT connected_instance, last_seen_at FROM nodes",
+                )
+                .fetch_one(&pool)
+                .await
+                .unwrap()
+            }
+        };
+        let (a, b) = (Uuid::now_v7(), Uuid::now_v7());
+        let t0 = clock::now();
+        store.touch_connected_nodes(a, &[node], t0).await.unwrap();
+        let first = seen(&store).await;
+        assert_eq!(first, (Some(a.to_string()), Some(clock::format(t0))));
+        // Fresh: no write.
+        let t1 = t0 + time::Duration::seconds(5);
+        store.touch_connected_nodes(a, &[node], t1).await.unwrap();
+        assert_eq!(seen(&store).await, first);
+        // Another instance, or stale: written.
+        store.touch_connected_nodes(b, &[node], t1).await.unwrap();
+        assert_eq!(seen(&store).await.0, Some(b.to_string()));
+        let t2 = t1 + TOUCH_EVERY + time::Duration::seconds(1);
+        store.touch_connected_nodes(b, &[node], t2).await.unwrap();
+        assert_eq!(seen(&store).await.1, Some(clock::format(t2)));
+    }
 
     #[tokio::test]
     async fn instances_hub_versions_and_the_rollout_candidate() {

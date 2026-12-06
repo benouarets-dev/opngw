@@ -22,6 +22,15 @@ use crate::domain::{
     OrgMembership, OrgRole, Organization, Tenant, TenantMembership, TenantRole, User,
 };
 
+/// How long a SQLite statement waits for the write lock before failing with `database is
+/// locked`. Generous: on a host whose disk stalls (a single fsync took 41 s on TST, 2026-12-06)
+/// the writer holding the lock is slow, not stuck, and a wait beats a 500.
+const BUSY_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Settings of every pooled SQLite connection (the URL carries none of them).
+const BUSY_PRAGMAS: &str =
+    "PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 30000";
+
 static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations/sqlite");
 static PG_MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations/postgres");
 
@@ -68,7 +77,7 @@ impl SqlStore {
                     .journal_mode(SqliteJournalMode::Wal)
                     .synchronous(SqliteSynchronous::Normal)
                     .foreign_keys(true)
-                    .busy_timeout(Duration::from_secs(5));
+                    .busy_timeout(BUSY_TIMEOUT);
                 // In-memory databases exist per connection; tests use a single one.
                 let memory = url.contains(":memory:");
                 if !memory {
@@ -78,11 +87,7 @@ impl SqlStore {
                     .max_connections(if memory { 1 } else { 8 })
                     .after_connect(|conn, _| {
                         Box::pin(async move {
-                            conn.execute(
-                                "PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON; \
-                                 PRAGMA busy_timeout = 5000",
-                            )
-                            .await?;
+                            conn.execute(BUSY_PRAGMAS).await?;
                             Ok(())
                         })
                     })

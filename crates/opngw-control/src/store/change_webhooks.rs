@@ -197,7 +197,7 @@ impl WebhookStore for SqliteStore {
         keep: &[String],
     ) -> StoreResult<()> {
         let keep = serde_json::to_string(keep).unwrap_or_else(|_| "[]".into());
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.pool.begin_write().await?;
         for statement in [
             "DELETE FROM database_webhooks WHERE application_id = ? AND environment = ? \
              AND resource = ? AND webhook NOT IN (SELECT value FROM json_each(?))",
@@ -242,7 +242,7 @@ impl WebhookStore for SqliteStore {
         (application, environment, resource): Stream<'_>,
         d: &WebhookDelivery,
     ) -> StoreResult<()> {
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.pool.begin_write().await?;
         sqlx::query(
             "INSERT INTO database_webhook_deliveries (application_id, environment, resource, \
              webhook, started_at, duration_ms, events, status, first_cursor, last_cursor, error) \

@@ -189,6 +189,47 @@ if (!redirected) {
   if (config !== "") args.push("--config", config);
   if (environment !== "" && environments.includes(environment)) args.push("--env", environment);
 }
+// JSON with comments and trailing commas (wrangler.jsonc) as JSON.
+function jsonc(text) {
+  let out = "";
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i];
+    if (c === '"') {
+      let j = i + 1;
+      while (j < text.length && text[j] !== '"') j += text[j] === "\\" ? 2 : 1;
+      out += text.slice(i, j + 1);
+      i = j;
+    } else if (c === "/" && text[i + 1] === "/") {
+      while (i < text.length && text[i] !== "\n") i++;
+      out += "\n";
+    } else if (c === "/" && text[i + 1] === "*") {
+      i = text.indexOf("*/", i + 2);
+      if (i < 0) break;
+      i++;
+    } else {
+      out += c;
+    }
+  }
+  return JSON.parse(out.replace(/,(\s*[}\]])/g, "$1"));
+}
+// OpenNext: esbuild's keepNames (Wrangler's default) wraps functions in `__name(…)`, and a
+// library that inlines a function's source into the page (next-themes' theme script) then fails
+// in the browser with `ReferenceError: __name is not defined`. As OpenNext advises, opngw bundles
+// an OpenNext Worker with keep_names false unless its configuration sets keep_names itself.
+if (!redirected && fs.existsSync(path.join(app, ".open-next"))) {
+  const at = args.indexOf("--config");
+  const file = at >= 0 ? path.resolve(app, args[at + 1]) : ["wrangler.jsonc", "wrangler.json"].map((n) => path.join(app, n)).find((f) => fs.existsSync(f));
+  if (file && /\.jsonc?$/.test(file) && fs.existsSync(file)) {
+    const parsed = jsonc(fs.readFileSync(file, "utf8"));
+    if (!Object.hasOwn(parsed, "keep_names")) {
+      const derived = path.join(path.dirname(file), ".opngw-wrangler.json");
+      fs.writeFileSync(derived, JSON.stringify({ ...parsed, keep_names: false }));
+      if (at >= 0) args[at + 1] = derived;
+      else args.push("--config", derived);
+      console.log("opngw: bundling the OpenNext Worker with keep_names false");
+    }
+  }
+}
 const main = redirected ? redirected.main : process.env.WRANGLER_MAIN;
 if (main && !built) {
   execFileSync(command, args, {

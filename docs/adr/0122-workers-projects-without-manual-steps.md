@@ -166,8 +166,8 @@ would drop the assets.
   bound as `env.<assets.binding>` (a `Fetcher`) and used by the entry module before the user's
   `fetch`:
   - `html_handling`: `auto-trailing-slash` (default), `force-trailing-slash`,
-    `drop-trailing-slash`, `none`, with Cloudflare's 307 redirects between `/x`, `/x/`,
-    `/x.html` and `/x/index.html`;
+    `drop-trailing-slash`, `none`, with redirects between `/x`, `/x/`,
+    `/x.html` and `/x/index.html` (308 since the addendum of 2026-12-06; Cloudflare answers 307);
   - `not_found_handling`: `none` (default: 404, or the Worker when there is one),
     `404-page` (the nearest `404.html` upwards, status 404), `single-page-application`
     (`/index.html` with 200; with a Worker only for navigation requests, as Cloudflare does);
@@ -445,3 +445,11 @@ changes: `cloudflare_config_ts` is an info (an error only from the pack, A1);
 `durable_object_migration` only for transfers from another Worker; `unsupported_binding` no longer
 lists `analytics_engine_datasets`, `mtls_certificates`, `secrets_store_secrets`, `ratelimits` and
 `version_metadata`.
+
+## Addendum 2026-12-06: permanent HTML-handling redirects
+
+The assets worker answers the `html_handling` redirects (`/x` ↔ `/x/`, `/x.html` → `/x`) with
+`308 Permanent Redirect` instead of Cloudflare's `307`. The canonical form of an HTML path follows
+from the deployment's settings and never changes while it serves, so browsers and crawlers may
+cache it, and the method and body are kept as with 307. This is a deliberate difference from
+Cloudflare; `_redirects` rules keep the status they name.

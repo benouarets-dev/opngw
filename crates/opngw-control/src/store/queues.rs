@@ -78,7 +78,7 @@ impl QueueStore for SqliteStore {
         (application, environment): (Uuid, &str),
         d: &QueueDelivery,
     ) -> StoreResult<()> {
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.pool.begin_write().await?;
         sqlx::query(
             "INSERT INTO queue_deliveries (application_id, environment, queue, component, \
              started_at, duration_ms, messages, acked, retried, dead_lettered, http_status, error) \

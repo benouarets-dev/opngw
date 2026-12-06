@@ -175,3 +175,19 @@ the default for single-instance installations (ADR-0003) and is not deprecated.
 - Every future migration costs a second file; the guard and the schema comparison keep the two
   from drifting.
 - Pinning sqlx to 0.9.1 means sqlx upgrades are deliberate and re-run both engines.
+
+## Addendum 2026-12-06: SQLite under a slow disk
+
+TST answered `500 database is locked` in bursts of 30–60 s. The cause was the host's storage: a
+single 4 KiB synchronous write took up to 41 s (IO pressure "full" around 45 % on the Proxmox
+pool), so whichever writer held SQLite's write lock stalled and every other writer gave up after
+the 5 s busy timeout. The store now makes that rarer and gentler:
+
+- `busy_timeout` is 30 s on every pooled SQLite connection: a stalled writer is slow, not stuck,
+  and a wait beats a 500.
+- Hot paths do not write when nothing changes. A node token lookup (every request of every
+  node) reads first and writes only to promote a rotated token; the 5 s cluster tick
+  (ADR-0153 §3) refreshes a connected node's `last_seen_at`/`connected_instance` only when it is
+  older than 15 s or names another instance, in one write transaction.
+- Transactions that write start with `begin_write` (`BEGIN IMMEDIATE`), never a deferred
+  `begin` that upgrades to a write later; deferred `begin` is for read-only snapshots.

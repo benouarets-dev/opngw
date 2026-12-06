@@ -945,7 +945,7 @@ impl EmailRoutingStore for SqliteStore {
         if events.is_empty() {
             return Ok(());
         }
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.pool.begin_write().await?;
         for e in events {
             sqlx::query(sqlx::AssertSqlSafe(format!(
                 "INSERT INTO email_routing_events ({EVENT_COLUMNS}) \
