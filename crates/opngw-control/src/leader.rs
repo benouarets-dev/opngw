@@ -31,6 +31,8 @@ pub struct Leader {
     pub instance: Uuid,
     /// `[cluster] name` or the host name.
     pub name: String,
+    /// Start of the process.
+    pub started: time::OffsetDateTime,
     held: AtomicBool,
     generation: AtomicI64,
 }
@@ -42,6 +44,7 @@ impl Leader {
         Arc::new(Self {
             instance: Uuid::now_v7(),
             name,
+            started: clock::now(),
             held: AtomicBool::new(false),
             generation: AtomicI64::new(0),
         })
@@ -105,6 +108,18 @@ pub async fn supervise<F>(
                 "lease renewal timed out".to_owned(),
             ))
         });
+        // Every instance reports itself on each renewal (ADR-0153 §4), holder or not.
+        let seen = crate::store::ControlInstance {
+            id: leader.instance,
+            name: leader.name.clone(),
+            started_at: leader.started,
+            last_seen: clock::now(),
+            version: env!("CARGO_PKG_VERSION").to_owned(),
+            address: None,
+        };
+        if let Err(error) = store.heartbeat_instance(&seen).await {
+            tracing::debug!(%error, "instance heartbeat not stored");
+        }
         match attempt {
             Ok(Some(generation)) => {
                 renewed = Some(Instant::now());

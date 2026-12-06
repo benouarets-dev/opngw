@@ -1,0 +1,234 @@
+//! Control plane instances, hub change counters and the staged rollout's candidate in the store
+//! (ADR-0153, migration 0176).
+
+use time::OffsetDateTime;
+use uuid::Uuid;
+
+use super::db::{Flag, Tx};
+use super::{SqlStore, StoreError, StoreResult};
+use crate::clock;
+
+/// A control plane instance as it last reported itself.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ControlInstance {
+    /// Random id of the process (`leader::Leader::instance`).
+    pub id: Uuid,
+    /// `OPNGW_INSTANCE_NAME` or the host name.
+    pub name: String,
+    pub started_at: OffsetDateTime,
+    pub last_seen: OffsetDateTime,
+    /// Version of the binary.
+    pub version: String,
+    /// Internal API address for forwarding (ADR-0153 §3), if known.
+    pub address: Option<String>,
+}
+
+/// The candidate of a staged rollout (ADR-0027) shared by all instances.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RolloutCandidate {
+    pub version: i64,
+    pub started_at: OffsetDateTime,
+    /// A canary node rejected it.
+    pub halted: bool,
+}
+
+fn time(text: &str) -> StoreResult<OffsetDateTime> {
+    clock::parse(text).map_err(|_| StoreError::Corrupt(format!("timestamp {text}")))
+}
+
+impl SqlStore {
+    /// Records that the instance is alive (every renewal of the jobs lease, ADR-0153 §4).
+    ///
+    /// # Errors
+    ///
+    /// Returns the database error.
+    pub async fn heartbeat_instance(&self, instance: &ControlInstance) -> StoreResult<()> {
+        sqlx::query(
+            "INSERT INTO control_instances (id, name, started_at, last_seen, version, address) \
+             VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (id) DO UPDATE SET \
+             name = excluded.name, last_seen = excluded.last_seen, version = excluded.version, \
+             address = excluded.address",
+        )
+        .bind(instance.id.to_string())
+        .bind(&instance.name)
+        .bind(clock::format(instance.started_at))
+        .bind(clock::format(instance.last_seen))
+        .bind(&instance.version)
+        .bind(instance.address.as_deref())
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Instances seen at or after `since`, newest start first; older rows are removed.
+    ///
+    /// # Errors
+    ///
+    /// Returns the database error.
+    pub async fn control_instances(
+        &self,
+        since: OffsetDateTime,
+    ) -> StoreResult<Vec<ControlInstance>> {
+        let since = clock::format(since);
+        sqlx::query("DELETE FROM control_instances WHERE last_seen < ?")
+            .bind(&since)
+            .execute(&self.pool)
+            .await?;
+        let rows: Vec<(String, String, String, String, String, Option<String>)> = sqlx::query_as(
+            "SELECT id, name, started_at, last_seen, version, address FROM control_instances \
+             ORDER BY started_at DESC, id",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        rows.into_iter()
+            .map(|(id, name, started, seen, version, address)| {
+                Ok(ControlInstance {
+                    id: Uuid::parse_str(&id).map_err(|e| StoreError::Corrupt(e.to_string()))?,
+                    name,
+                    started_at: time(&started)?,
+                    last_seen: time(&seen)?,
+                    version,
+                    address,
+                })
+            })
+            .collect()
+    }
+
+    /// Increments the change counter of `hub` inside a write transaction and returns it.
+    ///
+    /// # Errors
+    ///
+    /// Returns the database error.
+    pub async fn bump_hub(tx: &mut Tx, hub: &str) -> StoreResult<i64> {
+        Ok(sqlx::query_scalar(
+            "INSERT INTO hub_versions (hub, version) VALUES (?, 1) ON CONFLICT (hub) DO UPDATE \
+             SET version = hub_versions.version + 1 RETURNING version",
+        )
+        .bind(hub)
+        .fetch_one(&mut **tx)
+        .await?)
+    }
+
+    /// The change counter of `hub` (0 before the first change).
+    ///
+    /// # Errors
+    ///
+    /// Returns the database error.
+    pub async fn hub_version(&self, hub: &str) -> StoreResult<i64> {
+        let version: Option<i64> =
+            sqlx::query_scalar("SELECT version FROM hub_versions WHERE hub = ?")
+                .bind(hub)
+                .fetch_optional(&self.pool)
+                .await?;
+        Ok(version.unwrap_or(0))
+    }
+
+    /// Stores (or with `None` clears) the rollout candidate and bumps the hub `rollout`.
+    ///
+    /// # Errors
+    ///
+    /// Returns the database error.
+    pub async fn set_rollout_candidate(
+        &self,
+        candidate: Option<RolloutCandidate>,
+    ) -> StoreResult<()> {
+        let mut tx = self.pool.begin_write().await?;
+        match candidate {
+            Some(c) => {
+                sqlx::query(
+                    "INSERT INTO rollout_candidates (id, version, started_at, halted) \
+                     VALUES (1, ?, ?, ?) ON CONFLICT (id) DO UPDATE SET \
+                     version = excluded.version, started_at = excluded.started_at, \
+                     halted = excluded.halted",
+                )
+                .bind(c.version)
+                .bind(clock::format(c.started_at))
+                .bind(c.halted)
+                .execute(&mut *tx)
+                .await?;
+            }
+            None => {
+                sqlx::query("DELETE FROM rollout_candidates")
+                    .execute(&mut *tx)
+                    .await?;
+            }
+        }
+        Self::bump_hub(&mut tx, "rollout").await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// The stored rollout candidate.
+    ///
+    /// # Errors
+    ///
+    /// Returns the database error.
+    pub async fn rollout_candidate(&self) -> StoreResult<Option<RolloutCandidate>> {
+        let row: Option<(i64, String, Flag)> = sqlx::query_as(
+            "SELECT version, started_at, halted FROM rollout_candidates WHERE id = 1",
+        )
+        .fetch_optional(&self.pool)
+        .await?;
+        row.map(|(version, started, halted)| {
+            Ok(RolloutCandidate {
+                version,
+                started_at: time(&started)?,
+                halted: halted.0,
+            })
+        })
+        .transpose()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn instances_hub_versions_and_the_rollout_candidate() {
+        let store = SqlStore::open_for_tests().await.unwrap();
+        let now = clock::now();
+        let instance = ControlInstance {
+            id: Uuid::now_v7(),
+            name: "control-1".into(),
+            started_at: now,
+            last_seen: now,
+            version: "0.1.0".into(),
+            address: None,
+        };
+        store.heartbeat_instance(&instance).await.unwrap();
+        let old = ControlInstance {
+            id: Uuid::now_v7(),
+            last_seen: now - time::Duration::minutes(5),
+            ..instance.clone()
+        };
+        store.heartbeat_instance(&old).await.unwrap();
+        let seen = store
+            .control_instances(now - time::Duration::minutes(1))
+            .await
+            .unwrap();
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].id, instance.id);
+
+        assert_eq!(store.hub_version("sync").await.unwrap(), 0);
+        let mut tx = store.pool.begin_write().await.unwrap();
+        assert_eq!(SqlStore::bump_hub(&mut tx, "sync").await.unwrap(), 1);
+        assert_eq!(SqlStore::bump_hub(&mut tx, "sync").await.unwrap(), 2);
+        tx.commit().await.unwrap();
+        assert_eq!(store.hub_version("sync").await.unwrap(), 2);
+
+        assert_eq!(store.rollout_candidate().await.unwrap(), None);
+        let candidate = RolloutCandidate {
+            version: 7,
+            started_at: now,
+            halted: true,
+        };
+        store.set_rollout_candidate(Some(candidate)).await.unwrap();
+        let stored = store.rollout_candidate().await.unwrap().unwrap();
+        assert_eq!((stored.version, stored.halted), (7, true));
+        assert_eq!(clock::format(stored.started_at), clock::format(now));
+        assert_eq!(store.hub_version("rollout").await.unwrap(), 1);
+        store.set_rollout_candidate(None).await.unwrap();
+        assert_eq!(store.rollout_candidate().await.unwrap(), None);
+    }
+}

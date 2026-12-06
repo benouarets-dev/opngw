@@ -25,6 +25,7 @@ mod github;
 mod github_oidc;
 mod hosting;
 mod infrastructure;
+mod instances;
 mod internal_dns;
 mod leases;
 mod management_grants;
@@ -171,6 +172,7 @@ pub use hosting::{
     HostingStore,
 };
 pub use infrastructure::InfrastructureStore;
+pub use instances::{ControlInstance, RolloutCandidate};
 pub use pki::{PkiStore, StoredCa, StoredCert};
 pub use platform_acme::{PlatformAccount, PlatformAcmeStore, PlatformAuthorization, PlatformOrder};
 pub use provisioning::{JobState, NodePool, ProvisioningJob, ProvisioningStore};

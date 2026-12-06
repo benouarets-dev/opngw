@@ -70,3 +70,16 @@ overwritten by the new connection; stale entries expire with `last_seen`.
 - Two new tables and one channel; no external message broker.
 - The rollout evaluator depends on stored reports instead of the local `connected` map, which also
   fixes the single-instance edge case of a canary node that is connected but has not reported yet.
+
+## Implementation notes
+
+- Migration 0176 (pair) holds the three tables: `control_instances` (as in §4),
+  `hub_versions (hub, version)` and `rollout_candidates`, a single row (`id = 1`: `version`,
+  `started_at`, `halted`) since there is one candidate per installation. The store has
+  `heartbeat_instance`/`control_instances`, `bump_hub` (inside a write transaction) /
+  `hub_version`, and `set_rollout_candidate` (bumps `rollout`) / `rollout_candidate`.
+- Every instance reports itself on each renewal of the jobs lease (`leader::supervise`, every 5 s,
+  holder or not); `control_instances(since)` drops rows older than `since`.
+- Still to do: NOTIFY in the hubs' write paths and the `PgListener`, the reconciliation tick, the
+  sync hub and the rollout evaluator reading `rollout_candidates`, `last_seen`/`connected_instance`
+  of nodes, the forwarding of §3 and the platform console's instance list.
