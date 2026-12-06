@@ -10667,6 +10667,22 @@ async fn realtime_apps_and_the_sfu_api_without_media_nodes() {
         (status, body["errorCode"].clone()),
         (StatusCode::SERVICE_UNAVAILABLE, json!("no_media_node"))
     );
+    // An empty body with a JSON content type is `{}` (Cloudflare's clients send it so); a body
+    // that is not JSON is refused.
+    for (body, expected) in [
+        ("", StatusCode::SERVICE_UNAVAILABLE),
+        ("{nope", StatusCode::BAD_REQUEST),
+    ] {
+        let request = Request::builder()
+            .method("POST")
+            .uri(&new)
+            .header(header::AUTHORIZATION, format!("Bearer {secret}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body))
+            .unwrap();
+        let response = h.tenant_app.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), expected, "{body:?}");
+    }
     let tracks = format!("/realtime/v1/apps/{uid}/sessions/0000000000/tracks/new");
     let (status, _) = bearer(
         &h.tenant_app,

@@ -399,10 +399,12 @@ pub async fn generate_ice_servers(
     State(state): State<AppStateRef>,
     headers: HeaderMap,
     Path(id): Path<String>,
-    input: Option<Json<CredentialsInput>>,
+    super::realtime_sfu::SfuBody(input): super::realtime_sfu::SfuBody,
 ) -> ApiResult<(StatusCode, Json<IceServers>)> {
     let key = bearer_key(&state, &headers, &id).await?;
-    let ttl = input.and_then(|Json(i)| i.ttl);
+    let ttl = serde_json::from_value::<CredentialsInput>(input)
+        .map_err(|_| ApiError::bad_request("ttl must be a number of seconds"))?
+        .ttl;
     let ice_servers = issue(&state, &key, ttl).await?;
     Ok((StatusCode::CREATED, Json(IceServers { ice_servers })))
 }
@@ -415,10 +417,12 @@ pub async fn generate(
     State(state): State<AppStateRef>,
     headers: HeaderMap,
     Path(id): Path<String>,
-    input: Option<Json<CredentialsInput>>,
+    super::realtime_sfu::SfuBody(input): super::realtime_sfu::SfuBody,
 ) -> ApiResult<(StatusCode, Json<IceServerSingle>)> {
     let key = bearer_key(&state, &headers, &id).await?;
-    let ttl = input.and_then(|Json(i)| i.ttl);
+    let ttl = serde_json::from_value::<CredentialsInput>(input)
+        .map_err(|_| ApiError::bad_request("ttl must be a number of seconds"))?
+        .ttl;
     let servers = issue(&state, &key, ttl).await?;
     let mut merged = IceServer {
         urls: Vec::new(),

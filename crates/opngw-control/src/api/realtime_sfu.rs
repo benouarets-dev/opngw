@@ -273,6 +273,36 @@ fn sfu_error(status: StatusCode, code: &str, description: &str) -> (StatusCode, 
     )
 }
 
+/// A JSON request body as Cloudflare's API takes it: empty (also with a JSON content type) is
+/// `{}`, so `sessions/new` needs no body.
+pub struct SfuBody(pub Value);
+
+impl<S: Send + Sync> axum::extract::FromRequest<S> for SfuBody {
+    type Rejection = (StatusCode, Json<Value>);
+
+    async fn from_request(req: axum::extract::Request, state: &S) -> Result<Self, Self::Rejection> {
+        let bytes = axum::body::Bytes::from_request(req, state)
+            .await
+            .map_err(|_| {
+                sfu_error(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_request",
+                    "unreadable body",
+                )
+            })?;
+        if bytes.iter().all(u8::is_ascii_whitespace) {
+            return Ok(Self(json!({})));
+        }
+        serde_json::from_slice(&bytes).map(Self).map_err(|_| {
+            sfu_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+                "the body is not JSON",
+            )
+        })
+    }
+}
+
 type SfuResult = Result<(StatusCode, Json<Value>), (StatusCode, Json<Value>)>;
 
 /// The app named in the path, if the bearer token is its secret.
@@ -359,7 +389,7 @@ pub async fn new_session(
     State(state): State<AppStateRef>,
     headers: HeaderMap,
     Path(app): Path<String>,
-    body: Option<Json<Value>>,
+    body: SfuBody,
 ) -> SfuResult {
     let app = bearer_app(&state, &headers, &app).await?;
     let region = state
@@ -380,7 +410,7 @@ pub async fn new_session(
                 "no media node is connected",
             )
         })?;
-    let body = body.map_or_else(|| json!({}), |Json(b)| b);
+    let body = body.0;
     forward(&state, &app, "sessions/new", &session, &body).await
 }
 
@@ -389,10 +419,10 @@ async fn session_call(
     headers: &HeaderMap,
     (app, session): (&str, &str),
     op: &str,
-    body: Option<Json<Value>>,
+    body: SfuBody,
 ) -> SfuResult {
     let app = bearer_app(state, headers, app).await?;
-    let body = body.map_or_else(|| json!({}), |Json(b)| b);
+    let body = body.0;
     forward(state, &app, op, session, &body).await
 }
 
@@ -401,7 +431,7 @@ pub async fn new_tracks(
     State(state): State<AppStateRef>,
     headers: HeaderMap,
     Path((app, session)): Path<(String, String)>,
-    body: Option<Json<Value>>,
+    body: SfuBody,
 ) -> SfuResult {
     session_call(&state, &headers, (&app, &session), "tracks/new", body).await
 }
@@ -411,7 +441,7 @@ pub async fn renegotiate(
     State(state): State<AppStateRef>,
     headers: HeaderMap,
     Path((app, session)): Path<(String, String)>,
-    body: Option<Json<Value>>,
+    body: SfuBody,
 ) -> SfuResult {
     session_call(&state, &headers, (&app, &session), "renegotiate", body).await
 }
@@ -421,7 +451,7 @@ pub async fn close_tracks(
     State(state): State<AppStateRef>,
     headers: HeaderMap,
     Path((app, session)): Path<(String, String)>,
-    body: Option<Json<Value>>,
+    body: SfuBody,
 ) -> SfuResult {
     session_call(&state, &headers, (&app, &session), "tracks/close", body).await
 }
@@ -431,7 +461,7 @@ pub async fn update_tracks(
     State(state): State<AppStateRef>,
     headers: HeaderMap,
     Path((app, session)): Path<(String, String)>,
-    body: Option<Json<Value>>,
+    body: SfuBody,
 ) -> SfuResult {
     session_call(&state, &headers, (&app, &session), "tracks/update", body).await
 }
@@ -441,7 +471,7 @@ pub async fn new_datachannels(
     State(state): State<AppStateRef>,
     headers: HeaderMap,
     Path((app, session)): Path<(String, String)>,
-    body: Option<Json<Value>>,
+    body: SfuBody,
 ) -> SfuResult {
     session_call(&state, &headers, (&app, &session), "datachannels/new", body).await
 }
@@ -505,10 +535,10 @@ pub async fn new_recording(
     State(state): State<AppStateRef>,
     headers: HeaderMap,
     Path((app, session)): Path<(String, String)>,
-    body: Option<Json<Value>>,
+    body: SfuBody,
 ) -> SfuResult {
     let app = bearer_app(&state, &headers, &app).await?;
-    let body = body.map_or_else(|| json!({}), |Json(b)| b);
+    let body = body.0;
     start_recording(&state, &app, &session, &body).await
 }
 
@@ -535,7 +565,14 @@ pub async fn get_session(
     headers: HeaderMap,
     Path((app, session)): Path<(String, String)>,
 ) -> SfuResult {
-    session_call(&state, &headers, (&app, &session), "get", None).await
+    session_call(
+        &state,
+        &headers,
+        (&app, &session),
+        "get",
+        SfuBody(json!({})),
+    )
+    .await
 }
 
 /// The SFU API without a session (the app's secret authenticates).
