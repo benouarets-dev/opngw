@@ -1099,6 +1099,9 @@ fn sign_in_resources_name_a_directory_and_a_component() {
             redirect: "/auth/callback".into(),
             scopes: Vec::new(),
             organizations: None,
+            roles: Vec::new(),
+            groups: Vec::new(),
+            attributes: Vec::new(),
         }
     );
     assert!(plain.resource_secrets().contains("auth-client-secret"));
@@ -1156,7 +1159,13 @@ fn sign_in_resources_name_a_directory_and_a_component() {
             "{auth}: missing {expected:?} in {found:#?}"
         );
     }
-    for field in ["directory: x", "organizations: optional"] {
+    for field in [
+        "directory: x",
+        "organizations: optional",
+        "roles: [{ name: owner }]",
+        "groups: [staff]",
+        "attributes: [{ key: phone, label: Phone }]",
+    ] {
         let bucket = problems(&text("").replace(
             "auth: { kind: oidc }",
             &format!("auth: {{ kind: oidc }}\n  files: {{ kind: bucket, {field} }}"),
@@ -2965,4 +2974,143 @@ fn moved_classes_name_their_application() {
         "version: 1\nname: chat\ncomponents:\n  chat:\n    kind: isolate\n    image: chat\n    isolate: { compatibility_date: 2026-11-01 }\nresources:\n  rooms: { kind: durable_object, class_name: Room, component: chat, application: Not_A_Label }\n",
     );
     assert!(bad.is_err());
+}
+
+#[test]
+#[allow(clippy::too_many_lines)] // one case per rule
+fn sign_in_resources_define_roles_groups_and_attributes() {
+    let text = |schema: &str| {
+        format!(
+            "version: 1\nname: shop\nresources:\n  auth:\n    kind: oidc\n{schema}components:\n  web:\n    kind: application\n    image: ghcr.io/acme/web:1\n    port: 3000\n    routes:\n      - {{ host: shop.example.com, access: {{ public: true }} }}\n"
+        )
+    };
+    let manifest = parse(&text(
+        "    roles:\n      - name: owner\n        description: \" Runs the company \"\n        permissions: [\"projects:write\", \"billing:read\", \"projects:write\"]\n        manage_members: true\n      - { name: support, kind: directory }\n    groups: [manduo-staff, sales]\n    attributes:\n      - { key: phone, label: \" Phone \" }\n      - { key: seats, label: Seats, kind: integer }\n",
+    ))
+    .unwrap();
+    let sign_in = manifest.resources["auth"].sign_in.clone().unwrap();
+    assert_eq!(
+        sign_in.roles,
+        [
+            DirectoryRole {
+                name: "owner".into(),
+                description: "Runs the company".into(),
+                kind: DirectoryRoleKind::Organization,
+                permissions: vec!["billing:read".into(), "projects:write".into()],
+                manage_members: true,
+            },
+            DirectoryRole {
+                name: "support".into(),
+                description: String::new(),
+                kind: DirectoryRoleKind::Directory,
+                permissions: Vec::new(),
+                manage_members: false,
+            },
+        ]
+    );
+    assert_eq!(sign_in.groups, ["manduo-staff", "sales"]);
+    assert_eq!(
+        sign_in.attributes,
+        [
+            DirectoryAttribute {
+                key: "phone".into(),
+                label: "Phone".into(),
+                kind: DirectoryAttributeKind::Text,
+            },
+            DirectoryAttribute {
+                key: "seats".into(),
+                label: "Seats".into(),
+                kind: DirectoryAttributeKind::Integer,
+            },
+        ]
+    );
+    // Without the keys nothing is defined.
+    let plain = parse(&text("")).unwrap();
+    let sign_in = plain.resources["auth"].sign_in.clone().unwrap();
+    assert!(sign_in.roles.is_empty() && sign_in.groups.is_empty() && sign_in.attributes.is_empty());
+
+    for (schema, path, expected) in [
+        (
+            "    roles: [{ name: Owner }]\n",
+            "roles[0].name",
+            "lower-case letters",
+        ),
+        (
+            "    roles: [{ name: a }, { name: a }]\n",
+            "roles[1].name",
+            "named twice",
+        ),
+        (
+            "    roles: [{ name: a, description: \"x\\u0007\" }]\n",
+            "roles[0].description",
+            "at most 200",
+        ),
+        (
+            "    roles: [{ name: a, permissions: [\"has space\"] }]\n",
+            "roles[0].permissions",
+            "without spaces",
+        ),
+        (
+            "    roles: [{ name: a, kind: directory, manage_members: true }]\n",
+            "roles[0].manage_members",
+            "only roles of organizations",
+        ),
+        ("    roles: [{ name: a, title: A }]\n", "", "unknown field"),
+        (
+            "    roles: [{ name: a, kind: global }]\n",
+            "",
+            "expected one of directory, organization",
+        ),
+        (
+            "    groups: [Staff]\n",
+            "groups[0]",
+            "a group name is a slug",
+        ),
+        ("    groups: [staff, staff]\n", "groups[1]", "named twice"),
+        (
+            "    attributes: [{ key: Phone, label: Phone }]\n",
+            "attributes[0].key",
+            "a key is a slug",
+        ),
+        (
+            "    attributes: [{ key: phone, label: \" \" }]\n",
+            "attributes[0].label",
+            "1–80 characters",
+        ),
+        (
+            "    attributes: [{ key: a, label: A }, { key: a, label: B }]\n",
+            "attributes[1].key",
+            "named twice",
+        ),
+        (
+            "    attributes: [{ key: a, label: A, kind: date }]\n",
+            "",
+            "expected one of text, integer, boolean",
+        ),
+        (
+            "    attributes: [{ key: a, label: A, required: true }]\n",
+            "",
+            "unknown field",
+        ),
+    ] {
+        let found = problems(&text(schema));
+        assert!(
+            found.iter().any(|p| (path.is_empty()
+                || p.contains(&format!("resources.auth.{path}")))
+                && p.contains(expected)),
+            "{schema}: missing {path} {expected:?} in {found:#?}"
+        );
+    }
+    let many = format!(
+        "    groups: [{}]\n",
+        (0..=DIRECTORY_GROUPS)
+            .map(|i| format!("g{i}"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+    assert!(
+        problems(&text(&many))
+            .iter()
+            .any(|p| p.contains("at most 100 groups"))
+    );
 }

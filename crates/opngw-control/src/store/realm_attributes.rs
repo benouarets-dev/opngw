@@ -5,6 +5,17 @@ use super::sqlite::append_audit;
 use super::{SqliteStore, StoreError, StoreResult};
 use crate::audit::AuditEntry;
 use crate::realm::attributes::{Attribute, AttributeKind, AttributeValues};
+use crate::realm::org::ManagedBy;
+
+/// The type of a stored definition.
+pub(super) fn attribute_kind(kind: &str) -> StoreResult<AttributeKind> {
+    match kind {
+        "text" => Ok(AttributeKind::Text),
+        "integer" => Ok(AttributeKind::Integer),
+        "boolean" => Ok(AttributeKind::Boolean),
+        _ => Err(StoreError::Corrupt("unknown attribute type".into())),
+    }
+}
 
 /// Persistence of directory-defined profile fields.
 #[async_trait]
@@ -40,21 +51,21 @@ pub trait RealmAttributeStore: Send + Sync + std::fmt::Debug {
 #[async_trait]
 impl RealmAttributeStore for SqliteStore {
     async fn realm_attributes(&self, realm: Uuid) -> StoreResult<Vec<Attribute>> {
-        let rows: Vec<(String, String, String)> = sqlx::query_as(
-            "SELECT key, label, kind FROM realm_attributes WHERE realm_id = ? ORDER BY key",
+        let rows: Vec<(String, String, String, Option<String>, Option<String>)> = sqlx::query_as(
+            "SELECT key, label, kind, managed_application, managed_resource FROM realm_attributes \
+             WHERE realm_id = ? ORDER BY key",
         )
         .bind(realm.to_string())
         .fetch_all(&self.pool)
         .await?;
         rows.into_iter()
-            .map(|(key, label, kind)| {
-                let kind = match kind.as_str() {
-                    "text" => AttributeKind::Text,
-                    "integer" => AttributeKind::Integer,
-                    "boolean" => AttributeKind::Boolean,
-                    _ => return Err(StoreError::Corrupt("unknown attribute type".into())),
-                };
-                Ok(Attribute { key, label, kind })
+            .map(|(key, label, kind, application, resource)| {
+                Ok(Attribute {
+                    key,
+                    label,
+                    kind: attribute_kind(&kind)?,
+                    managed_by: ManagedBy::from_columns(application, resource),
+                })
             })
             .collect()
     }
@@ -71,7 +82,7 @@ impl RealmAttributeStore for SqliteStore {
              WHERE EXISTS (SELECT 1 FROM realm_attributes WHERE realm_id = ?1 AND key = ?2) \
                 OR (SELECT COUNT(*) FROM realm_attributes WHERE realm_id = ?1) < 32 \
              ON CONFLICT (realm_id, key) DO UPDATE SET label = excluded.label \
-             WHERE realm_attributes.kind = excluded.kind",
+             WHERE realm_attributes.kind = excluded.kind AND realm_attributes.managed_application IS NULL",
         )
         .bind(realm.to_string())
         .bind(&field.key)
@@ -96,7 +107,9 @@ impl RealmAttributeStore for SqliteStore {
         audit: AuditEntry,
     ) -> StoreResult<()> {
         let mut tx = self.pool.begin_write().await?;
-        let removed = sqlx::query("DELETE FROM realm_attributes WHERE realm_id = ? AND key = ?")
+        let removed = sqlx::query(
+            "DELETE FROM realm_attributes WHERE realm_id = ? AND key = ? AND managed_application IS NULL",
+        )
             .bind(realm.to_string())
             .bind(key)
             .execute(&mut *tx)

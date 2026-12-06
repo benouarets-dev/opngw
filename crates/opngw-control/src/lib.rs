@@ -22,6 +22,7 @@ pub mod clock;
 pub mod cluster;
 pub mod config;
 pub mod databases;
+pub mod directory_schema;
 pub mod dns;
 pub mod domain;
 pub mod domains;

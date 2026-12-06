@@ -1317,10 +1317,15 @@ fn directory_ids(
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, utoipa::ToSchema)]
 pub struct DeploymentWarning {
     /// `routes_withheld`: the gateways do not serve the routes in `routes`.
+    /// `directory_schema`: the deployment could not apply the roles, groups or profile fields in
+    /// `entries` its manifest defines (ADR-0076 addendum "directory schema").
     pub code: &'static str,
     /// Why: `directory_unverified` (the routes admit people of a user directory whose domain is
     /// not verified yet; the gateways answer them with 401 until it is) or `directory_missing`
-    /// (the tenant has no user directory of that name; the gateways leave the routes out).
+    /// (the tenant has no user directory of that name; the gateways leave the routes out);
+    /// for `directory_schema` `managed_elsewhere` (another application's manifest defines them),
+    /// `differs` (people made them with other settings) or `in_use` (dropped from the manifest
+    /// or of a changed type, but people still have them).
     pub reason: &'static str,
     /// The user directory (its name, or the id the manifest gives).
     pub directory: String,
@@ -1328,6 +1333,9 @@ pub struct DeploymentWarning {
     pub hosts: Vec<String>,
     /// The routes as host and path prefix (`shop.example.com/account`).
     pub routes: Vec<String>,
+    /// `directory_schema`: the roles, groups and profile fields concerned, as `role:<name>`,
+    /// `group:<name>` and `attribute:<key>`.
+    pub entries: Vec<String>,
     /// What to do, for people.
     pub message: String,
 }
@@ -1424,6 +1432,7 @@ pub fn withheld_routes(
                         }
                     })
                     .collect(),
+                entries: Vec::new(),
                 message,
             }
         })

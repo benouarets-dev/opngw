@@ -36,6 +36,8 @@ pub struct Attribute {
     pub label: String,
     /// Value type.
     pub kind: AttributeKind,
+    /// The application resource whose manifest defines it; only deployments change it then.
+    pub managed_by: Option<crate::realm::org::ManagedBy>,
 }
 
 /// A value of a custom field.

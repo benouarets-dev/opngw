@@ -1133,7 +1133,81 @@ pub struct SignIn {
     /// keeps what the console set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub organizations: Option<SignInOrganizations>,
+    /// Roles the manifest defines in the directory (ADR-0076 addendum "directory schema"): every
+    /// deployment creates and updates them and deletes those it defined before and dropped.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub roles: Vec<DirectoryRole>,
+    /// Groups the manifest defines in the directory, by name.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub groups: Vec<String>,
+    /// Custom profile fields the manifest defines in the directory.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attributes: Vec<DirectoryAttribute>,
 }
+
+/// A role a sign-in resource defines in its directory (the settings of the roles API).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DirectoryRole {
+    /// Name, as in tokens: 1–50 lower-case letters, digits, `-` or `_`.
+    pub name: String,
+    /// What it is for, at most 200 characters.
+    #[serde(default)]
+    pub description: String,
+    /// Where it is given; `organization` (members of an organization) unless set.
+    #[serde(default)]
+    pub kind: DirectoryRoleKind,
+    /// Permissions such as `invoices:read`, sorted.
+    #[serde(default)]
+    pub permissions: Vec<String>,
+    /// Whether it lets members manage their organization (organization roles only).
+    #[serde(default)]
+    pub manage_members: bool,
+}
+
+/// Where a role is given.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DirectoryRoleKind {
+    /// To people everywhere in the directory, by administrators.
+    Directory,
+    /// To members of an organization.
+    #[default]
+    Organization,
+}
+
+/// A custom profile field a sign-in resource defines in its directory.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DirectoryAttribute {
+    /// Stable key, a slug.
+    pub key: String,
+    /// Name shown to people, 1–80 characters.
+    pub label: String,
+    /// Value type; `text` unless set.
+    #[serde(default)]
+    pub kind: DirectoryAttributeKind,
+}
+
+/// Value type of a custom profile field.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DirectoryAttributeKind {
+    /// Up to 500 characters.
+    #[default]
+    Text,
+    /// An integer.
+    Integer,
+    /// True or false.
+    Boolean,
+}
+
+/// Roles a directory has at most.
+pub const DIRECTORY_ROLES: usize = 100;
+/// Groups a directory has at most.
+pub const DIRECTORY_GROUPS: usize = 100;
+/// Custom profile fields a directory has at most.
+pub const DIRECTORY_ATTRIBUTES: usize = 32;
+/// Permissions a role has at most.
+pub const ROLE_PERMISSIONS: usize = 50;
 
 /// Whether the tokens of a sign-in client are for an organization of the person.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -2539,6 +2613,9 @@ struct RawResource {
     redirect: Option<Spanned<String>>,
     scopes: Option<Spanned<Vec<String>>>,
     organizations: Option<Spanned<SignInOrganizations>>,
+    roles: Option<Spanned<Vec<Spanned<RawRole>>>>,
+    groups: Option<Spanned<Vec<Spanned<String>>>>,
+    attributes: Option<Spanned<Vec<Spanned<RawAttribute>>>>,
     application: Option<Spanned<String>>,
     environment: Option<Spanned<String>>,
     delivery_delay: Option<Spanned<String>>,
@@ -2595,6 +2672,29 @@ struct RawSignIn {
     redirect: Option<Spanned<String>>,
     scopes: Option<Spanned<Vec<String>>>,
     organizations: Option<Spanned<SignInOrganizations>>,
+    roles: Option<Spanned<Vec<Spanned<RawRole>>>>,
+    groups: Option<Spanned<Vec<Spanned<String>>>>,
+    attributes: Option<Spanned<Vec<Spanned<RawAttribute>>>>,
+}
+
+/// A role in `resources.<r>.roles`.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawRole {
+    name: Spanned<String>,
+    description: Option<Spanned<String>>,
+    kind: Option<Spanned<DirectoryRoleKind>>,
+    permissions: Option<Spanned<Vec<String>>>,
+    manage_members: Option<Spanned<bool>>,
+}
+
+/// A profile field in `resources.<r>.attributes`.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawAttribute {
+    key: Spanned<String>,
+    label: Spanned<String>,
+    kind: Option<Spanned<DirectoryAttributeKind>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -3136,6 +3236,9 @@ impl Check {
                     redirect: resource.value.redirect,
                     scopes,
                     organizations: resource.value.organizations,
+                    roles: resource.value.roles,
+                    groups: resource.value.groups,
+                    attributes: resource.value.attributes,
                 };
                 let sign_in = self.sign_in(&name, kind, (provider, provider_at), raw, application);
                 let queue = self.queue_settings(
@@ -4222,6 +4325,9 @@ impl Check {
                 ("redirect", raw.redirect.map(|v| v.referenced)),
                 ("scopes", raw.scopes.map(|v| v.referenced)),
                 ("organizations", raw.organizations.map(|v| v.referenced)),
+                ("roles", raw.roles.map(|v| v.referenced)),
+                ("groups", raw.groups.map(|v| v.referenced)),
+                ("attributes", raw.attributes.map(|v| v.referenced)),
             ] {
                 if let Some(at) = at {
                     self.at(
@@ -4290,6 +4396,9 @@ impl Check {
             }
             list.value
         });
+        let roles = self.directory_roles(name, raw.roles);
+        let groups = self.directory_groups(name, raw.groups);
+        let attributes = self.directory_attributes(name, raw.attributes);
         Some(SignIn {
             directory,
             domain,
@@ -4297,7 +4406,173 @@ impl Check {
             redirect,
             scopes,
             organizations: raw.organizations.map(|o| o.value),
+            roles,
+            groups,
+            attributes,
         })
+    }
+
+    /// The roles of a sign-in resource, checked like the roles API checks them.
+    fn directory_roles(
+        &mut self,
+        name: &str,
+        raw: Option<Spanned<Vec<Spanned<RawRole>>>>,
+    ) -> Vec<DirectoryRole> {
+        let Some(list) = raw else {
+            return Vec::new();
+        };
+        if list.value.len() > DIRECTORY_ROLES {
+            self.at(
+                &list.referenced,
+                format!("resources.{name}.roles"),
+                format!("at most {DIRECTORY_ROLES} roles"),
+            );
+        }
+        let mut seen = BTreeSet::new();
+        let mut roles = Vec::new();
+        for (i, role) in list.value.into_iter().enumerate() {
+            let path = |field: &str| format!("resources.{name}.roles[{i}].{field}");
+            let role = role.value;
+            let role_name = role.name.value.trim().to_owned();
+            let name_ok =
+                |c: u8| c.is_ascii_lowercase() || c.is_ascii_digit() || b"-_".contains(&c);
+            if role_name.is_empty() || role_name.len() > 50 || !role_name.bytes().all(name_ok) {
+                self.at(
+                    &role.name.referenced,
+                    path("name"),
+                    "1–50 lower-case letters, digits, - or _",
+                );
+            } else if !seen.insert(role_name.clone()) {
+                self.at(&role.name.referenced, path("name"), "named twice");
+            }
+            let description = role.description.map_or_else(String::new, |d| {
+                let text = d.value.trim().to_owned();
+                if text.chars().count() > 200 || text.chars().any(char::is_control) {
+                    self.at(&d.referenced, path("description"), "at most 200 characters");
+                }
+                text
+            });
+            let kind = role.kind.map_or_default(|k| k.value);
+            let mut permissions: Vec<String> = role.permissions.map_or_else(Vec::new, |p| {
+                let list: Vec<String> = p.value.iter().map(|v| v.trim().to_owned()).collect();
+                if list.len() > ROLE_PERMISSIONS
+                    || !list
+                        .iter()
+                        .all(|v| v.len() <= 100 && crate::auth::valid_scope(v))
+                {
+                    self.at(
+                        &p.referenced,
+                        path("permissions"),
+                        format!(
+                            "at most {ROLE_PERMISSIONS} permissions like invoices:read, without spaces"
+                        ),
+                    );
+                }
+                list
+            });
+            permissions.sort_unstable();
+            permissions.dedup();
+            let manage_members = role.manage_members.is_some_and(|m| {
+                if m.value && kind != DirectoryRoleKind::Organization {
+                    self.at(
+                        &m.referenced,
+                        path("manage_members"),
+                        "only roles of organizations manage members",
+                    );
+                }
+                m.value
+            });
+            roles.push(DirectoryRole {
+                name: role_name,
+                description,
+                kind,
+                permissions,
+                manage_members,
+            });
+        }
+        roles
+    }
+
+    /// The groups of a sign-in resource: slugs, each once.
+    fn directory_groups(
+        &mut self,
+        name: &str,
+        raw: Option<Spanned<Vec<Spanned<String>>>>,
+    ) -> Vec<String> {
+        let Some(list) = raw else {
+            return Vec::new();
+        };
+        if list.value.len() > DIRECTORY_GROUPS {
+            self.at(
+                &list.referenced,
+                format!("resources.{name}.groups"),
+                format!("at most {DIRECTORY_GROUPS} groups"),
+            );
+        }
+        let mut groups = Vec::new();
+        for (i, group) in list.value.into_iter().enumerate() {
+            let path = format!("resources.{name}.groups[{i}]");
+            if !is_slug(&group.value) {
+                self.at(
+                    &group.referenced,
+                    path,
+                    "a group name is a slug: 1–63 lower-case letters, digits and -",
+                );
+            } else if groups.contains(&group.value) {
+                self.at(&group.referenced, path, "named twice");
+            } else {
+                groups.push(group.value);
+            }
+        }
+        groups
+    }
+
+    /// The custom profile fields of a sign-in resource: slug keys, each once, with a label.
+    fn directory_attributes(
+        &mut self,
+        name: &str,
+        raw: Option<Spanned<Vec<Spanned<RawAttribute>>>>,
+    ) -> Vec<DirectoryAttribute> {
+        let Some(list) = raw else {
+            return Vec::new();
+        };
+        if list.value.len() > DIRECTORY_ATTRIBUTES {
+            self.at(
+                &list.referenced,
+                format!("resources.{name}.attributes"),
+                format!("at most {DIRECTORY_ATTRIBUTES} attributes"),
+            );
+        }
+        let mut attributes: Vec<DirectoryAttribute> = Vec::new();
+        for (i, attribute) in list.value.into_iter().enumerate() {
+            let path = |field: &str| format!("resources.{name}.attributes[{i}].{field}");
+            let attribute = attribute.value;
+            let key = attribute.key.value;
+            if !is_slug(&key) {
+                self.at(
+                    &attribute.key.referenced,
+                    path("key"),
+                    "a key is a slug: 1–63 lower-case letters, digits and -",
+                );
+            } else if attributes.iter().any(|a| a.key == key) {
+                self.at(&attribute.key.referenced, path("key"), "named twice");
+            }
+            let label = attribute.label.value.trim().to_owned();
+            if label.is_empty() || label.chars().count() > 80 || label.chars().any(char::is_control)
+            {
+                self.at(
+                    &attribute.label.referenced,
+                    path("label"),
+                    "1–80 characters",
+                );
+            }
+            attributes.push(DirectoryAttribute {
+                key,
+                label,
+                kind: attribute.kind.map_or_default(|k| k.value),
+            });
+        }
+        attributes
     }
 
     /// The component people return to after signing in: named, or the only one with routes.
@@ -6226,6 +6501,17 @@ fn is_class_name(name: &str) -> bool {
 fn is_label(name: &str) -> bool {
     (1..=63).contains(&name.len())
         && name.starts_with(|c: char| c.is_ascii_lowercase())
+        && !name.ends_with('-')
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+/// A slug as user directories know it (group names, attribute keys): 1–63 characters `a-z`,
+/// `0-9`, `-`, not starting or ending with `-`.
+fn is_slug(name: &str) -> bool {
+    (1..=63).contains(&name.len())
+        && !name.starts_with('-')
         && !name.ends_with('-')
         && name
             .bytes()

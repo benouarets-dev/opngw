@@ -970,8 +970,11 @@ pub async fn environments(
     };
     let live = |env: &str| serving(env).map(|d| d.id);
     let directories = super::hosting::known_directories(&state, tenant).await?;
+    let schema = super::hosting::schema_warnings(&state, id).await?;
     let warnings = |env: &str| {
-        serving(env).map_or_else(Vec::new, |d| super::hosting::warnings(d, &directories))
+        serving(env).map_or_else(Vec::new, |d| {
+            super::hosting::warnings(d, &directories, &schema)
+        })
     };
     let deployment = |env: &str| {
         newest(env).map(|d| EnvironmentDeployment {

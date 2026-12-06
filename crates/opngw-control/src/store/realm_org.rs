@@ -9,13 +9,15 @@ use super::sqlite::{append_audit, map_conflict, ts, uuid};
 use super::{SqliteStore, StoreError, StoreResult};
 use crate::audit::AuditEntry;
 use crate::clock;
-use crate::realm::org::{OrgMember, Organization, Role, RoleKind, Standing};
+use crate::realm::org::{Group, ManagedBy, OrgMember, Organization, Role, RoleKind, Standing};
 
 /// Persistence of organizations and roles.
 #[async_trait]
 pub trait RealmOrgStore: Send + Sync + std::fmt::Debug {
     /// Groups in the directory, by name.
     async fn realm_groups(&self, realm: Uuid) -> StoreResult<Vec<String>>;
+    /// Groups in the directory with the application resource that manages each, by name.
+    async fn realm_group_entries(&self, realm: Uuid) -> StoreResult<Vec<Group>>;
     /// Adds a group to the directory.
     async fn create_realm_group(
         &self,
@@ -125,6 +127,8 @@ struct RoleRow {
     #[sqlx(try_from = "crate::store::db::Flag")]
     manage_members: bool,
     created_at: String,
+    managed_application: Option<String>,
+    managed_resource: Option<String>,
 }
 
 impl RoleRow {
@@ -139,6 +143,7 @@ impl RoleRow {
                 .map_err(|e| StoreError::Corrupt(e.to_string()))?,
             manage_members: self.manage_members,
             created_at: ts(&self.created_at)?,
+            managed_by: ManagedBy::from_columns(self.managed_application, self.managed_resource),
         })
     }
 }
@@ -213,6 +218,10 @@ macro_rules! member_select {
         )
     };
 }
+
+/// Why a person's change of a role does not apply: a manifest defines it (the API answers 409
+/// `managed_by_manifest` before it gets here).
+pub(crate) const MANAGED: &str = "an application's manifest manages it; change the manifest";
 
 /// A `LIKE` pattern for "contains".
 fn contains(query: &str) -> String {
@@ -291,7 +300,9 @@ impl RealmOrgStore for SqliteStore {
         audit: AuditEntry,
     ) -> StoreResult<()> {
         let mut tx = self.pool.begin_write().await?;
-        let removed = sqlx::query("DELETE FROM realm_groups WHERE realm_id = ? AND name = ?")
+        let removed = sqlx::query(
+            "DELETE FROM realm_groups WHERE realm_id = ? AND name = ? AND managed_application IS NULL",
+        )
             .bind(realm.to_string())
             .bind(name)
             .execute(&mut *tx)
@@ -303,6 +314,23 @@ impl RealmOrgStore for SqliteStore {
         append_audit(&mut tx, audit).await?;
         tx.commit().await?;
         Ok(())
+    }
+
+    async fn realm_group_entries(&self, realm: Uuid) -> StoreResult<Vec<Group>> {
+        let rows: Vec<(String, Option<String>, Option<String>)> = sqlx::query_as(
+            "SELECT name, managed_application, managed_resource FROM realm_groups \
+             WHERE realm_id = ? ORDER BY name",
+        )
+        .bind(realm.to_string())
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .map(|(name, application, resource)| Group {
+                name,
+                managed_by: ManagedBy::from_columns(application, resource),
+            })
+            .collect())
     }
 
     async fn realm_user_groups(&self, realm: Uuid, user: Uuid) -> StoreResult<Vec<String>> {
@@ -346,8 +374,8 @@ impl RealmOrgStore for SqliteStore {
 
     async fn realm_roles(&self, realm: Uuid) -> StoreResult<Vec<Role>> {
         let rows: Vec<RoleRow> = sqlx::query_as(
-            "SELECT id, realm_id, name, description, kind, permissions, manage_members, created_at \
-             FROM realm_roles WHERE realm_id = ? ORDER BY name",
+            "SELECT id, realm_id, name, description, kind, permissions, manage_members, created_at, \
+             managed_application, managed_resource FROM realm_roles WHERE realm_id = ? ORDER BY name",
         )
         .bind(realm.to_string())
         .fetch_all(&self.pool)
@@ -359,12 +387,12 @@ impl RealmOrgStore for SqliteStore {
         let mut tx = self.pool.begin_write().await?;
         let permissions = serde_json::to_string(&role.permissions)
             .map_err(|e| StoreError::Corrupt(e.to_string()))?;
-        sqlx::query(
+        let saved = sqlx::query(
             "INSERT INTO realm_roles (id, realm_id, name, description, kind, permissions, manage_members, \
              created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) \
              ON CONFLICT (id) DO UPDATE SET name = excluded.name, description = excluded.description, \
              permissions = excluded.permissions, manage_members = excluded.manage_members, \
-             updated_at = excluded.updated_at",
+             updated_at = excluded.updated_at WHERE realm_roles.managed_application IS NULL",
         )
         .bind(role.id.to_string())
         .bind(role.realm_id.to_string())
@@ -378,6 +406,9 @@ impl RealmOrgStore for SqliteStore {
         .execute(&mut *tx)
         .await
         .map_err(map_conflict)?;
+        if saved.rows_affected() == 0 {
+            return Err(StoreError::Rejected(MANAGED));
+        }
         append_audit(&mut tx, audit).await?;
         tx.commit().await?;
         Ok(())
@@ -390,12 +421,14 @@ impl RealmOrgStore for SqliteStore {
         audit: AuditEntry,
     ) -> StoreResult<()> {
         let mut tx = self.pool.begin_write().await?;
-        let n = sqlx::query("DELETE FROM realm_roles WHERE id = ? AND realm_id = ?")
-            .bind(role.to_string())
-            .bind(realm.to_string())
-            .execute(&mut *tx)
-            .await?
-            .rows_affected();
+        let n = sqlx::query(
+            "DELETE FROM realm_roles WHERE id = ? AND realm_id = ? AND managed_application IS NULL",
+        )
+        .bind(role.to_string())
+        .bind(realm.to_string())
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
         if n == 0 {
             return Err(StoreError::NotFound);
         }
@@ -688,7 +721,7 @@ impl RealmOrgStore for SqliteStore {
         }
         let rows: Vec<RoleRow> = sqlx::query_as(
             "SELECT r.id, r.realm_id, r.name, r.description, r.kind, r.permissions, r.manage_members, \
-             r.created_at FROM realm_roles r WHERE r.id IN \
+             r.created_at, r.managed_application, r.managed_resource FROM realm_roles r WHERE r.id IN \
              (SELECT role_id FROM realm_user_roles WHERE user_id = ? \
               UNION SELECT role_id FROM realm_org_roles WHERE user_id = ? AND org_id = ?) ORDER BY r.name",
         )

@@ -48,3 +48,39 @@ everybody until someone changed the client in the console.
 - A new client gets the manifest's mode, `none` without the key. On every deployment an existing
   client is put back to the mode the manifest names (audited `realm.client_update`); without the key
   it keeps what the console set, so manifests written before this addendum change nothing.
+
+## Addendum (2026-12-06): directory schema
+
+An application that needs roles, groups and profile fields in its directory (Manduo: 11
+organization roles, 13 groups, 7 fields) had a person create each one in the console. Its
+management access (ADR-0138) deliberately reaches only people data: it gives roles, groups and
+values to people, but defining them is directory schema and needs `members:manage`.
+
+- **Manifest:** a `kind: oidc` resource may list `roles` (`name`, `description`, `kind`
+  `organization` (default) or `directory`, `permissions`, `manage_members`), `groups` (names)
+  and `attributes` (`key`, `label`, `kind` `text` (default), `integer` or `boolean`): the shapes
+  and limits of the roles, groups and attributes APIs (100 roles, 100 groups, 32 fields). Other
+  kinds refuse the keys.
+- **Managed entries:** every deployment creates what is missing in the bound directory and marks
+  it as managed by the application and resource (`managed_application`, `managed_resource`,
+  migration 0188); it updates managed entries that differ and deletes managed entries the
+  manifest dropped. Only managed entries change. Changes are audited under the application
+  (`realm.role_create|update|adopt|delete`, `realm.group_create|adopt|delete`,
+  `realm.attribute_save|adopt|delete`).
+- **Entries people made** are taken over (`*_adopt`) when identical to the manifest's and
+  otherwise left alone and reported. An entry another application resource manages is reported,
+  so two applications sharing a directory do not fight.
+- **People still have it:** a dropped role, group or field that people still have (or a type
+  change of one in use) is not deleted or changed; it stays managed and is reported, never
+  cascaded. Taking it away and deploying again finishes the change.
+- **Reports** are the environment's deployment warnings with code `directory_schema` and reason
+  `managed_elsewhere`, `differs` or `in_use`, `entries` (`role:<name>`, `group:<name>`,
+  `attribute:<key>`) and the directory; each deployment replaces them (table
+  `directory_schema_warnings`, migration 0189).
+- **API:** the role and attribute lists carry `managed_by: {application, resource}` (or `null`);
+  `GET …/groups?details=true` answers `[{name, managed_by}]` (names without it, unchanged). Edits
+  and deletes of managed entries answer `409 managed_by_manifest`.
+- A preview with `branch: shared` leaves the base directory's schema to the base's deployments; a
+  preview with its own directory gets the schema like any environment. Deleting the application
+  leaves its entries to people (the marker is cleared); a tenant import clears the marker too, and
+  the target's first deployment takes the identical entries over.

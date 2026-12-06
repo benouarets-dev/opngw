@@ -15,6 +15,7 @@ mod changes;
 mod config;
 mod databases;
 pub mod db;
+mod directory_schema;
 mod domains;
 mod email;
 mod email_routing;
@@ -85,6 +86,7 @@ pub use changes::{ChangeStore, ChangeStreamState, StreamKey as ChangeStreamKey};
 pub use databases::{
     AppDatabase, DatabaseNode, DatabaseState, DatabaseStore, DatabaseToken, HostedDatabase,
 };
+pub use directory_schema::DirectorySchemaStore;
 pub use domains::JitMember;
 pub use email::{
     Attempt as EmailAttempt, ClaimedMessage, EmailDomain, EmailKey, EmailMessage, EmailStore,
@@ -331,6 +333,7 @@ pub trait Store:
     ReservedDomainStore
     + GithubTrustStore
     + ManagementGrantStore
+    + DirectorySchemaStore
     + ClusterStore
     + Send
     + Sync

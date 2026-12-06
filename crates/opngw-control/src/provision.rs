@@ -1211,6 +1211,10 @@ fn sign_in_addresses(
 /// A preview (ADR-0120 addendum) gets its own empty user directory (`branch: empty`, the
 /// default) or its own client of the base's directory (`branch: shared`), with the preview's
 /// hosts as redirect URIs; what it got is recorded for its removal.
+///
+/// The roles, groups and profile fields the resource defines are applied to the directory
+/// (ADR-0076 addendum "directory schema"), except by a preview that shares the base's directory;
+/// what could not be applied is recorded as the environment's deployment warnings.
 #[allow(clippy::too_many_lines)] // directory, client, secret and variables, in that order
 async fn sign_in(
     state: &AppState,
@@ -1226,7 +1230,9 @@ async fn sign_in(
         .iter()
         .filter_map(|(name, spec)| spec.sign_in.as_ref().map(|s| (name, s)))
         .collect();
+    let mut schema_warnings = Vec::new();
     if resources.is_empty() {
+        crate::directory_schema::record(state, application, environment, &schema_warnings).await?;
         return Ok(variables);
     }
     let vault = state.vault.as_ref().ok_or(PrepareError::NoVault)?;
@@ -1272,6 +1278,13 @@ async fn sign_in(
             }
             (None, _) => directory(state, tenant, resource, spec, audit).await?,
         };
+        // A preview sharing the base's directory leaves its schema to the base's deployments.
+        if !(preview.is_some() && mode == BranchMode::Shared) {
+            schema_warnings.extend(
+                crate::directory_schema::apply(state, application, (resource, spec), &realm, audit)
+                    .await?,
+            );
+        }
         let (redirect_uris, logout_uris) = sign_in_addresses(manifest, spec, preview);
         let client = match bound(&client_var) {
             Some(id) => state
@@ -1338,6 +1351,7 @@ async fn sign_in(
         variables.insert(client_var, client.id.to_string());
         variables.insert(directory_var, realm.id.to_string());
     }
+    crate::directory_schema::record(state, application, environment, &schema_warnings).await?;
     Ok(variables)
 }
 

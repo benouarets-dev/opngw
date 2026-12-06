@@ -15,7 +15,7 @@ use super::{ApiError, ApiResult, AppState, AppStateRef, Authed};
 use crate::clock;
 use crate::domain::{Permission, is_valid_slug};
 use crate::realm::Realm;
-use crate::realm::org::{OrgMember, Organization, Role, RoleInput, RoleKind};
+use crate::realm::org::{Group, ManagedBy, OrgMember, Organization, Role, RoleInput, RoleKind};
 use crate::store::StoreError;
 
 /// Roles of a directory at most.
@@ -69,17 +69,54 @@ pub(super) fn routes() -> Router<AppStateRef> {
 
 // ----------------------------------------------------------------------------- groups
 
-/// Names of the groups in a directory.
+/// `409 managed_by_manifest`: a deployment of the application's manifest defines the entry, so
+/// only a change of that manifest changes or removes it (ADR-0076 addendum "directory schema").
+pub(super) fn managed_by_manifest(what: &str, by: &ManagedBy) -> ApiError {
+    ApiError::new(
+        StatusCode::CONFLICT,
+        "managed_by_manifest",
+        format!(
+            "the {what} is defined by resource {} in the manifest of application {}; change the \
+             manifest and deploy",
+            by.resource, by.application
+        ),
+    )
+}
+
+/// `?details=true`: groups as objects with `managed_by` instead of names.
+#[derive(Debug, Deserialize, utoipa::IntoParams)]
+pub struct GroupsQuery {
+    /// Answer `[{name, managed_by}]` instead of names.
+    #[serde(default)]
+    details: bool,
+}
+
+/// The groups of a directory: names, or with `details` objects.
+#[derive(Debug, Serialize, ToSchema)]
+#[serde(untagged)]
+pub enum GroupList {
+    /// Names.
+    Names(Vec<String>),
+    /// Groups with the application resource that manages each.
+    Details(Vec<Group>),
+}
+
+/// Names of the groups in a directory; with `details=true` each with `managed_by`.
 #[utoipa::path(get, path = "/api/v1/tenants/{tenant}/realms/{realm}/groups", tag = "user directories",
-    params(("tenant" = Uuid, Path), ("realm" = Uuid, Path)),
-    responses((status = 200, body = Vec<String>)))]
+    params(("tenant" = Uuid, Path), ("realm" = Uuid, Path), GroupsQuery),
+    responses((status = 200, body = GroupList)))]
 pub async fn groups(
     State(state): State<AppStateRef>,
     authed: Authed,
     Path((tenant, realm)): Path<(Uuid, Uuid)>,
-) -> ApiResult<Json<Vec<String>>> {
+    Query(query): Query<GroupsQuery>,
+) -> ApiResult<Json<GroupList>> {
     let (_, realm) = find(&state, &authed, tenant, realm, Some(Permission::PeopleRead)).await?;
-    Ok(Json(state.realm_orgs.realm_groups(realm.id).await?))
+    Ok(Json(if query.details {
+        GroupList::Details(state.realm_orgs.realm_group_entries(realm.id).await?)
+    } else {
+        GroupList::Names(state.realm_orgs.realm_groups(realm.id).await?)
+    }))
 }
 
 /// A group's stable name, used in tokens.
@@ -136,6 +173,16 @@ pub async fn delete_group(
         Some(Permission::MembersManage),
     )
     .await?;
+    if let Some(by) = state
+        .realm_orgs
+        .realm_group_entries(realm.id)
+        .await?
+        .into_iter()
+        .find(|g| g.name == group)
+        .and_then(|g| g.managed_by)
+    {
+        return Err(managed_by_manifest("group", &by));
+    }
     let audit = entry(&authed, org, tenant, "realm.group_delete", realm.id)
         .before(serde_json::json!({ "group": group }));
     state
@@ -247,6 +294,7 @@ pub async fn create_role(
         permissions: input.permissions,
         manage_members: input.manage_members,
         created_at: clock::now(),
+        managed_by: None,
     };
     let audit = entry(&authed, org, tenant, "realm.role_create", realm.id)
         .after(serde_json::json!({ "role": role.id, "name": role.name,
@@ -280,6 +328,9 @@ pub async fn update_role(
         .into_iter()
         .find(|r| r.id == role)
         .ok_or_else(ApiError::not_found)?;
+    if let Some(by) = &old.managed_by {
+        return Err(managed_by_manifest("role", by));
+    }
     input.check().map_err(ApiError::bad_request)?;
     if input.kind != old.kind {
         return Err(ApiError::bad_request("kind cannot be changed"));
@@ -315,6 +366,16 @@ pub async fn delete_role(
         Some(Permission::MembersManage),
     )
     .await?;
+    if let Some(by) = state
+        .realm_orgs
+        .realm_roles(realm.id)
+        .await?
+        .into_iter()
+        .find(|r| r.id == role)
+        .and_then(|r| r.managed_by)
+    {
+        return Err(managed_by_manifest("role", &by));
+    }
     let audit = entry(&authed, org, tenant, "realm.role_delete", realm.id)
         .before(serde_json::json!({ "role": role }));
     state

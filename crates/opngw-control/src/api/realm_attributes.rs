@@ -75,10 +75,14 @@ pub async fn save(
             "attribute requires a slug and a label of 1–80 characters",
         ));
     }
+    if let Some(by) = managed(&state, realm.id, &key).await? {
+        return Err(super::realm_orgs::managed_by_manifest("attribute", &by));
+    }
     let field = Attribute {
         key,
         label: label.to_owned(),
         kind: input.kind,
+        managed_by: None,
     };
     let audit = entry(&authed, org, tenant, "realm.attribute_save", realm.id)
         .after(serde_json::json!({ "key": field.key, "kind": field.kind }));
@@ -87,6 +91,21 @@ pub async fn save(
         .save_realm_attribute(realm.id, &field, audit)
         .await?;
     Ok(Json(field))
+}
+
+/// The application resource that manages a profile field, if any.
+async fn managed(
+    state: &super::AppState,
+    realm: Uuid,
+    key: &str,
+) -> ApiResult<Option<crate::realm::org::ManagedBy>> {
+    Ok(state
+        .realm_attributes
+        .realm_attributes(realm)
+        .await?
+        .into_iter()
+        .find(|a| a.key == key)
+        .and_then(|a| a.managed_by))
 }
 
 /// Deletes a profile field and its values.
@@ -106,6 +125,9 @@ pub async fn remove(
         Some(Permission::MembersManage),
     )
     .await?;
+    if let Some(by) = managed(&state, realm.id, &key).await? {
+        return Err(super::realm_orgs::managed_by_manifest("attribute", &by));
+    }
     let audit = entry(&authed, org, tenant, "realm.attribute_delete", realm.id)
         .before(serde_json::json!({ "key": key }));
     state

@@ -134,7 +134,11 @@ pub const TABLES: &[TableSpec] = &[
         ..t("realm_totp", REALM_USER)
     },
     t("realm_assets", REALM),
-    t("realm_roles", REALM),
+    TableSpec {
+        // Applications come later; the first deployment on the target adopts what is identical.
+        reset: &[("managed_application", "")],
+        ..t("realm_roles", REALM)
+    },
     t("realm_orgs", REALM),
     t(
         "realm_org_members",
@@ -145,9 +149,17 @@ pub const TABLES: &[TableSpec] = &[
         "org_id IN (SELECT o.id FROM realm_orgs o JOIN realms r ON r.id = o.realm_id WHERE r.tenant_id = ?1)",
     ),
     t("realm_user_roles", REALM_USER),
-    t("realm_groups", REALM),
+    TableSpec {
+        // Applications come later; the first deployment on the target adopts what is identical.
+        reset: &[("managed_application", "")],
+        ..t("realm_groups", REALM)
+    },
     t("realm_user_groups", REALM),
-    t("realm_attributes", REALM),
+    TableSpec {
+        // Applications come later; the first deployment on the target adopts what is identical.
+        reset: &[("managed_application", "")],
+        ..t("realm_attributes", REALM)
+    },
     t("realm_user_attributes", REALM),
     TableSpec {
         sealed: &[("client_secret", "realm-provider:{id}")],
@@ -241,6 +253,10 @@ pub const TABLES: &[TableSpec] = &[
 /// Tables with a tenant reference that are not exported, and why (checked by a test, so a new
 /// table has to be placed in [`TABLES`] or here).
 pub const EXCLUDED: &[(&str, &str)] = &[
+    (
+        "directory_schema_warnings",
+        "what the last deployment could not apply; the target's first deployment tells again",
+    ),
     (
         "provisioning_jobs",
         "platform infrastructure (ADR-0119): `pool_id` is a node pool, not a tenant resource",

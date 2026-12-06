@@ -587,6 +587,8 @@ DNS).
 - [x] Routes from `opngw.yaml` in the normal route model (WAF, auth, rate limits, identity header)
 - [x] Sign-in as a manifest resource (`kind: oidc`): user directory and OpenID Connect client chosen
   or created at deployment, issuer, client ID and secret passed on (ADR-0076)
+  - [x] Roles, groups and profile fields of the directory from the manifest, applied and marked
+    `managed_by` by every deployment (ADR-0076 addendum "directory schema")
   (pools from reported runner addresses, ADR-0054)
 - [ ] Builder nodes: rootless BuildKit, no control plane secrets, push to an external OCI registry
   - [x] Rootless BuildKit on the single host, builds from the application's repository (token as

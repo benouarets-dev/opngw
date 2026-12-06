@@ -7286,6 +7286,341 @@ async fn applications_are_validated_paged_and_audited() {
 
 #[tokio::test]
 #[allow(clippy::too_many_lines)]
+async fn sign_in_resources_define_the_directory_schema() {
+    use opngw_control::store::{DirectorySchemaStore, RealmOrgStore, RealmStore};
+    let h = harness(true).await;
+    let base = format!("/api/v1/tenants/{}/applications", h.tenant);
+    let realms = format!("/api/v1/tenants/{}/realms", h.tenant);
+    let domains = format!("/api/v1/organizations/{}/domains", h.org);
+    let (status, domain) = call(
+        &h.app,
+        "POST",
+        &domains,
+        Some(&h.admin),
+        Some(json!({ "domain": "shop.example" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{domain}");
+    h.dns.set(
+        domain["record_name"].as_str().unwrap(),
+        &[domain["record_value"].as_str().unwrap()],
+    );
+    let (status, _) = call(
+        &h.app,
+        "POST",
+        &format!("{domains}/shop.example/verify"),
+        Some(&h.admin),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let digest = format!("@sha256:{}", "a".repeat(64));
+    let manifest = |name: &str, host: &str, schema: &str| {
+        format!(
+            "version: 1\nname: {name}\nresources:\n  auth:\n    kind: oidc\n    directory: Shop\n    domain: id.shop.example\n{schema}components:\n  web:\n    kind: application\n    image: ghcr.io/acme/web{digest}\n    port: 3000\n    env:\n      OIDC_ISSUER: \"${{auth-issuer}}\"\n    routes:\n      - {{ host: {host}, access: {{ public: true }} }}\n"
+        )
+    };
+    let first = "    roles:\n      - { name: owner, description: Owns it, permissions: [\"projects:write\"], manage_members: true }\n    groups: [staff]\n    attributes:\n      - { key: phone, label: Phone }\n";
+    let (status, app) = call(
+        &h.app,
+        "POST",
+        &base,
+        Some(&h.admin),
+        Some(json!({ "manifest": manifest("shop", "shop.example", first) })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{app}");
+    let id = app["id"].as_str().unwrap().to_owned();
+    let app_id = Uuid::parse_str(&id).unwrap();
+    let (router, admin) = (&h.app, h.admin.as_str());
+    let deploy = |app: String| {
+        let url = format!("{base}/{app}/deployments");
+        async move {
+            let body = json!({ "environment": "production" });
+            let (status, error) = call(router, "POST", &url, Some(admin), Some(body)).await;
+            // Preparation is done; no runner exists here.
+            assert_eq!(error["error"], "no_runner", "{status} {error}");
+        }
+    };
+    let set_manifest = |app: String, text: String| {
+        let url = format!("{base}/{app}");
+        async move {
+            let body = json!({ "manifest": text });
+            let (status, body) = call(router, "PUT", &url, Some(admin), Some(body)).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+        }
+    };
+    deploy(id.clone()).await;
+
+    let (_, list) = call(&h.app, "GET", &realms, Some(&h.admin), None).await;
+    let realm_id = list[0]["id"].as_str().unwrap().to_owned();
+    let realm = format!("{realms}/{realm_id}");
+    let get = |path: &'static str| {
+        let url = format!("{realm}/{path}");
+        async move { call(router, "GET", &url, Some(admin), None).await.1 }
+    };
+    let ours = json!({ "application": id, "resource": "auth" });
+
+    // Created and marked.
+    let roles = get("roles").await;
+    let roles = roles.as_array().unwrap();
+    assert_eq!(roles.len(), 1, "{roles:?}");
+    let owner = &roles[0];
+    assert_eq!(
+        (&owner["name"], &owner["kind"], &owner["description"]),
+        (&json!("owner"), &json!("organization"), &json!("Owns it"))
+    );
+    assert_eq!(owner["permissions"], json!(["projects:write"]));
+    assert_eq!(owner["manage_members"], true);
+    assert_eq!(owner["managed_by"], ours);
+    let owner_id = owner["id"].as_str().unwrap().to_owned();
+    assert_eq!(get("groups").await, json!(["staff"]));
+    assert_eq!(
+        get("groups?details=true").await,
+        json!([{ "name": "staff", "managed_by": ours }])
+    );
+    assert_eq!(
+        get("attributes").await,
+        json!([{ "key": "phone", "label": "Phone", "kind": "text", "managed_by": ours }])
+    );
+
+    // People cannot change or delete what the manifest defines.
+    let refused = |method: &'static str, path: String, body: Option<Value>| {
+        let url = format!("{realm}/{path}");
+        async move {
+            let (status, error) = call(router, method, &url, Some(admin), body).await;
+            assert_eq!(status, StatusCode::CONFLICT, "{method} {url}: {error}");
+            assert_eq!(error["error"], "managed_by_manifest");
+        }
+    };
+    refused(
+        "PUT",
+        format!("roles/{owner_id}"),
+        Some(json!({ "name": "owner", "kind": "organization", "description": "Mine" })),
+    )
+    .await;
+    refused("DELETE", format!("roles/{owner_id}"), None).await;
+    refused("DELETE", "groups/staff".into(), None).await;
+    refused(
+        "PUT",
+        "attributes/phone".into(),
+        Some(json!({ "label": "Mobile", "kind": "text" })),
+    )
+    .await;
+    refused("DELETE", "attributes/phone".into(), None).await;
+
+    // Entries people made: identical ones are taken over, others reported.
+    let create = |path: &'static str, body: Value| {
+        let url = format!("{realm}/{path}");
+        async move {
+            let (status, body) = call(router, "POST", &url, Some(admin), Some(body)).await;
+            assert_eq!(status, StatusCode::CREATED, "{url}: {body}");
+            body
+        }
+    };
+    create(
+        "roles",
+        json!({ "name": "viewer", "kind": "organization", "description": "Reads" }),
+    )
+    .await;
+    create(
+        "roles",
+        json!({ "name": "admin", "kind": "organization", "description": "Other" }),
+    )
+    .await;
+    create("groups", json!({ "name": "sales" })).await;
+    let (status, _) = call(
+        &h.app,
+        "PUT",
+        &format!("{realm}/attributes/seats"),
+        Some(&h.admin),
+        Some(json!({ "label": "Seats", "kind": "integer" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let second = "    roles:\n      - { name: owner, description: Runs it, permissions: [\"projects:write\", \"billing:read\"], manage_members: true }\n      - { name: viewer, description: Reads }\n      - { name: admin, description: Administers }\n    groups: [sales]\n    attributes:\n      - { key: phone, label: Phone number }\n      - { key: seats, label: Seats, kind: integer }\n";
+    set_manifest(id.clone(), manifest("shop", "shop.example", second)).await;
+    deploy(id.clone()).await;
+    let roles = get("roles").await;
+    let by_name = |name: &str| {
+        roles
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["name"] == name)
+            .cloned()
+            .unwrap_or(Value::Null)
+    };
+    assert_eq!(by_name("owner")["description"], "Runs it");
+    assert_eq!(
+        by_name("owner")["permissions"],
+        json!(["billing:read", "projects:write"])
+    );
+    assert_eq!(
+        by_name("owner")["id"],
+        owner_id.as_str(),
+        "updated in place"
+    );
+    assert_eq!(by_name("viewer")["managed_by"], ours, "adopted");
+    assert_eq!(
+        by_name("admin")["managed_by"],
+        Value::Null,
+        "not overwritten"
+    );
+    assert_eq!(by_name("admin")["description"], "Other");
+    assert_eq!(
+        get("groups?details=true").await,
+        json!([{ "name": "sales", "managed_by": ours }]),
+        "staff deleted, sales adopted"
+    );
+    assert_eq!(
+        get("attributes").await,
+        json!([
+            { "key": "phone", "label": "Phone number", "kind": "text", "managed_by": ours },
+            { "key": "seats", "label": "Seats", "kind": "integer", "managed_by": ours },
+        ])
+    );
+    let warnings = |app: Uuid| {
+        let store = Arc::clone(&h.store);
+        async move {
+            let stored = store.directory_schema_warnings(app).await.unwrap();
+            opngw_control::directory_schema::parse_warnings(stored)
+                .remove("production")
+                .unwrap_or_default()
+        }
+    };
+    let found = warnings(app_id).await;
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(
+        (found[0].code, found[0].reason, found[0].directory.as_str()),
+        ("directory_schema", "differs", "Shop")
+    );
+    assert_eq!(found[0].entries, ["role:admin"]);
+
+    // Dropped entries are deleted unless people have them.
+    let realm_uuid = Uuid::parse_str(&realm_id).unwrap();
+    let person = opngw_control::realm::RealmUser {
+        id: Uuid::now_v7(),
+        realm_id: realm_uuid,
+        email: "ada@shop.example".into(),
+        email_verified: true,
+        display_name: "Ada".into(),
+        has_password: false,
+        passkeys: 0,
+        totp: false,
+        locked_until: None,
+        disabled_at: None,
+        last_sign_in_at: None,
+        created_at: clock::now(),
+    };
+    h.store.create_realm_user(&person, None).await.unwrap();
+    h.store
+        .set_realm_user_groups(
+            realm_uuid,
+            person.id,
+            &["sales".to_owned()],
+            AuditEntry::new(None, "test", "test"),
+        )
+        .await
+        .unwrap();
+    let third = "    roles:\n      - { name: owner, description: Runs it, permissions: [\"projects:write\", \"billing:read\"], manage_members: true }\n    attributes:\n      - { key: phone, label: Phone number }\n      - { key: seats, label: Seats, kind: integer }\n";
+    set_manifest(id.clone(), manifest("shop", "shop.example", third)).await;
+    deploy(id.clone()).await;
+    let roles = get("roles").await;
+    let names: Vec<&str> = roles
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["admin", "owner"], "viewer deleted");
+    assert_eq!(get("groups").await, json!(["sales"]), "sales has a member");
+    let found = warnings(app_id).await;
+    assert_eq!(
+        found
+            .iter()
+            .map(|w| (w.reason, w.entries.clone()))
+            .collect::<Vec<_>>(),
+        [("in_use", vec!["group:sales".to_owned()])],
+        "{found:?}"
+    );
+
+    // A second application of the same directory leaves the first one's entries alone.
+    let crm_schema = "    roles:\n      - { name: owner, description: Something else }\n    groups: [crm-team]\n";
+    let (status, crm) = call(
+        &h.app,
+        "POST",
+        &base,
+        Some(&h.admin),
+        Some(json!({ "manifest": manifest("crm", "crm.shop.example", crm_schema) })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{crm}");
+    let crm_id = crm["id"].as_str().unwrap().to_owned();
+    deploy(crm_id.clone()).await;
+    let roles = get("roles").await;
+    let owner = roles
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["name"] == "owner")
+        .unwrap()
+        .clone();
+    assert_eq!(
+        (&owner["description"], &owner["managed_by"]),
+        (&json!("Runs it"), &ours)
+    );
+    let found = warnings(Uuid::parse_str(&crm_id).unwrap()).await;
+    assert_eq!(
+        (found.len(), found[0].reason, found[0].entries.clone()),
+        (1, "managed_elsewhere", vec!["role:owner".to_owned()]),
+        "{found:?}"
+    );
+    assert_eq!(
+        get("groups?details=true").await,
+        json!([
+            { "name": "crm-team", "managed_by": { "application": crm_id, "resource": "auth" } },
+            { "name": "sales", "managed_by": ours },
+        ])
+    );
+    deploy(id.clone()).await;
+    assert_eq!(get("groups").await, json!(["crm-team", "sales"]));
+
+    // Every change is audited under the application.
+    let (_, records) = call(
+        &h.app,
+        "GET",
+        &format!("/api/v1/tenants/{}/audit?limit=500", h.tenant),
+        Some(&h.admin),
+        None,
+    )
+    .await;
+    let subject = format!("application:{id}");
+    let actions: Vec<&str> = records
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|r| r["subject"] == subject.as_str())
+        .filter_map(|r| r["action"].as_str().filter(|a| a.starts_with("realm.")))
+        .collect();
+    for action in [
+        "realm.role_create",
+        "realm.role_update",
+        "realm.role_adopt",
+        "realm.role_delete",
+        "realm.group_create",
+        "realm.group_adopt",
+        "realm.group_delete",
+        "realm.attribute_save",
+        "realm.attribute_adopt",
+    ] {
+        assert!(actions.contains(&action), "{action} in {actions:?}");
+    }
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
 async fn sign_in_resources_create_a_directory_and_a_client() {
     let h = harness(true).await;
     let base = format!("/api/v1/tenants/{}/applications", h.tenant);

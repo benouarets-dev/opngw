@@ -605,16 +605,30 @@ pub(super) async fn warned_view(
     d: AppDeployment,
 ) -> ApiResult<DeploymentView> {
     let directories = known_directories(state, d.tenant_id).await?;
+    let schema = schema_warnings(state, d.application_id).await?;
     Ok(DeploymentView {
-        warnings: warnings(&d, &directories),
+        warnings: warnings(&d, &directories, &schema),
         ..view(d)
     })
 }
 
-/// The warnings of a deployment that is or may become live.
+/// What the last deployment of each environment of an application could not apply of its
+/// directory schema (ADR-0076 addendum "directory schema").
+pub(super) async fn schema_warnings(
+    state: &super::AppState,
+    application: Uuid,
+) -> ApiResult<BTreeMap<String, Vec<crate::hosting::DeploymentWarning>>> {
+    Ok(crate::directory_schema::parse_warnings(
+        state.store.directory_schema_warnings(application).await?,
+    ))
+}
+
+/// The warnings of a deployment that is or may become live: routes the gateways withhold, and
+/// what its environment's last deployment could not apply of the directory schema.
 pub(super) fn warnings(
     d: &AppDeployment,
     directories: &[crate::hosting::KnownDirectory],
+    schema: &BTreeMap<String, Vec<crate::hosting::DeploymentWarning>>,
 ) -> Vec<crate::hosting::DeploymentWarning> {
     if matches!(
         d.status,
@@ -622,10 +636,12 @@ pub(super) fn warnings(
     ) {
         return Vec::new();
     }
-    opngw_core::manifest::parse(&d.manifest).map_or_else(
+    let mut list = opngw_core::manifest::parse(&d.manifest).map_or_else(
         |_| Vec::new(),
         |manifest| crate::hosting::withheld_routes(&manifest, &d.environment, directories),
-    )
+    );
+    list.extend(schema.get(&d.environment).into_iter().flatten().cloned());
+    list
 }
 
 /// Checks a repository URL, branch and path; no credentials in the URL.
@@ -888,11 +904,12 @@ pub async fn deployments(
     let (offset, limit) = query.range();
     let (list, total) = state.hosting.app_deployments(id, offset, limit).await?;
     let directories = known_directories(&state, tenant).await?;
+    let schema = schema_warnings(&state, id).await?;
     Ok(Json(DeploymentPage {
         deployments: list
             .into_iter()
             .map(|d| DeploymentView {
-                warnings: warnings(&d, &directories),
+                warnings: warnings(&d, &directories, &schema),
                 ..view(d)
             })
             .collect(),
@@ -967,10 +984,11 @@ pub(super) async fn deployment_view(
         })
         .collect();
     let directories = known_directories(state, d.tenant_id).await?;
+    let schema = schema_warnings(state, d.application_id).await?;
     Ok(Some(DeploymentView {
         containers: Some(containers),
         builds: Some(builds),
-        warnings: warnings(&d, &directories),
+        warnings: warnings(&d, &directories, &schema),
         ..view(d)
     }))
 }

@@ -38,6 +38,40 @@ pub struct Role {
     /// Creation.
     #[serde(with = "time::serde::rfc3339")]
     pub created_at: OffsetDateTime,
+    /// The application resource whose manifest defines it; only deployments change it then.
+    pub managed_by: Option<ManagedBy>,
+}
+
+/// The sign-in resource of an application whose manifest defines a role, group or profile field
+/// of its directory (ADR-0076 addendum "directory schema").
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct ManagedBy {
+    /// Application id.
+    pub application: Uuid,
+    /// Its `kind: oidc` resource.
+    pub resource: String,
+}
+
+impl ManagedBy {
+    /// From the two columns that store it; `None` unless both are set.
+    pub(crate) fn from_columns(
+        application: Option<String>,
+        resource: Option<String>,
+    ) -> Option<Self> {
+        Some(Self {
+            application: Uuid::parse_str(&application?).ok()?,
+            resource: resource?,
+        })
+    }
+}
+
+/// A group of a directory.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
+pub struct Group {
+    /// Stable name, used in tokens.
+    pub name: String,
+    /// The application resource whose manifest defines it.
+    pub managed_by: Option<ManagedBy>,
 }
 
 /// Settings of a role.
