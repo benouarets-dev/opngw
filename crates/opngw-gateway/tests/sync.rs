@@ -3925,9 +3925,12 @@ fn tenant_only(
     mut state: opngw_proto::storage::StorageState,
 ) -> opngw_proto::storage::StorageState {
     state.buckets.retain(|b| !b.name.starts_with("opngw-"));
-    state
-        .keys
-        .retain(|k| !k.id.starts_with("OGWBACKUPS") && !k.id.starts_with("OGWPGBACKUPS"));
+    // Buckets' signing keys (ADR-0127 addendum) are checked on their own.
+    state.keys.retain(|k| {
+        !k.id.starts_with("OGWBACKUPS")
+            && !k.id.starts_with("OGWPGBACKUPS")
+            && !k.id.starts_with("OGWS")
+    });
     state
 }
 
@@ -4382,8 +4385,17 @@ async fn storage_nodes_receive_buckets_and_access_keys() {
     // The latest state reaches the node with data keys and the secret. States are pushed as the
     // control plane changes, so an earlier one may still be in flight: wait for the final one.
     let state = loop {
-        let state = tenant_only(next_state(&mut stream).await);
-        if state.buckets.len() == 2 && state.keys.len() == 2 {
+        let raw = next_state(&mut stream).await;
+        // Every bucket gets a write key for signed URLs, limited to it (ADR-0127 addendum).
+        let mut signing: Vec<String> = raw
+            .keys
+            .iter()
+            .filter(|k| k.id.starts_with("OGWS") && k.write && !k.all_buckets)
+            .flat_map(|k| k.buckets.clone())
+            .collect();
+        signing.sort();
+        let state = tenant_only(raw);
+        if state.buckets.len() == 2 && state.keys.len() == 2 && signing == ["backups", "media"] {
             // The tenant's console key (ADR-0105) reaches all its buckets; the rest are its own keys.
             let (console, state) = console_key(state);
             if console.all_buckets && console.write && console.buckets.is_empty() {
