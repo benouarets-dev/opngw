@@ -35,7 +35,7 @@
 | [M24 – KV & Queues](#m24--kv--queues) | 🟢 done (4/4) |
 | [M25 – Durable Objects & Workflows](#m25--durable-objects--workflows) | 🟢 done (6/6) |
 | [M26 – Email Routing](#m26--email-routing) | 🟡 in progress (5/6) |
-| [M27 – Realtime & TURN](#m27--realtime--turn) | 🟢 done (4/4) |
+| [M27 – Realtime & TURN](#m27--realtime--turn) | 🟡 in progress (4/5) |
 | [M28 – Browser Run](#m28--browser-run) | 🟢 done (4/4) |
 | [M29 – Global network (v0.2.2)](#m29--global-network-v022) | ⚪ not started (0/8) |
 | [M30 – More platform products](#m30--more-platform-products) | 🟡 in progress (0/3) |
@@ -1154,9 +1154,13 @@ domain onboarding and verification).
 - [x] WebRTC SFU on media nodes: sessions, tracks, simulcast, recording into buckets (ADR-0155)
 - [x] Meetings like RealtimeKit: rooms, participants, roles, web and mobile UI kits, tokens through
   the `realtime` binding (ADR-0156)
+- [ ] Data channels through the SFU like Cloudflare Realtime: `datachannels/new` publishes a
+  session's channel and subscribes others to it (negotiated ids), the media node fans every
+  message out with the channel's ordered/unordered delivery, subscribers close with the publisher
+  (ADR-0155 addendum)
 - [x] **Outcome:** video, voice and data channels in an application without a third-party provider
   (data channels on the clients' own peer connections or the meeting chat; SFU data channels
-  `datachannels/new` answer 501 for now, ADR-0155 addendum)
+  with the item above)
 
 ## M28 – Browser Run
 
