@@ -1094,6 +1094,23 @@ pub struct SignIn {
     pub redirect: String,
     /// API scopes the client may ask for, besides the OpenID Connect ones.
     pub scopes: Vec<String>,
+    /// Whether tokens are for an organization of the person (`org_id`, ADR-0050). Set, every
+    /// deployment keeps the client at it; left out, a new client gets `none` and an existing one
+    /// keeps what the console set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub organizations: Option<SignInOrganizations>,
+}
+
+/// Whether the tokens of a sign-in client are for an organization of the person.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SignInOrganizations {
+    /// Never.
+    None,
+    /// If the person belongs to one (a choice when there are several).
+    Optional,
+    /// Always; people without an organization cannot sign in.
+    Required,
 }
 
 /// Values a sign-in resource provides as variables: the issuer (the directory's sign-in pages),
@@ -2477,6 +2494,7 @@ struct RawResource {
     component: Option<Spanned<String>>,
     redirect: Option<Spanned<String>>,
     scopes: Option<Spanned<Vec<String>>>,
+    organizations: Option<Spanned<SignInOrganizations>>,
     application: Option<Spanned<String>>,
     environment: Option<Spanned<String>>,
     delivery_delay: Option<Spanned<String>>,
@@ -2532,6 +2550,7 @@ struct RawSignIn {
     component: Option<Spanned<String>>,
     redirect: Option<Spanned<String>>,
     scopes: Option<Spanned<Vec<String>>>,
+    organizations: Option<Spanned<SignInOrganizations>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -3055,6 +3074,7 @@ impl Check {
                     component: sign_in_component,
                     redirect: resource.value.redirect,
                     scopes: resource.value.scopes,
+                    organizations: resource.value.organizations,
                 };
                 let sign_in = self.sign_in(&name, kind, (provider, provider_at), raw, application);
                 let queue = self.queue_settings(
@@ -4063,6 +4083,7 @@ impl Check {
                 ("component", raw.component.map(|v| v.referenced)),
                 ("redirect", raw.redirect.map(|v| v.referenced)),
                 ("scopes", raw.scopes.map(|v| v.referenced)),
+                ("organizations", raw.organizations.map(|v| v.referenced)),
             ] {
                 if let Some(at) = at {
                     self.at(
@@ -4137,6 +4158,7 @@ impl Check {
             component: raw.component.map_or_else(String::new, |c| c.value),
             redirect,
             scopes,
+            organizations: raw.organizations.map(|o| o.value),
         })
     }
 

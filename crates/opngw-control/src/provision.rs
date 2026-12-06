@@ -1330,9 +1330,17 @@ async fn update_client(
             }
         }
     }
+    // Only a mode the manifest names is enforced; without one, a setting made in the console stays.
+    if let Some(mode) = spec.organizations.map(organization_mode)
+        && client.organizations != mode
+    {
+        client.organizations = mode;
+        changed = true;
+    }
     if changed {
         let entry = audit("realm.client_update").after(serde_json::json!({
-            "client": client.id, "redirect_uris": client.redirect_uris, "scopes": client.scopes }));
+            "client": client.id, "redirect_uris": client.redirect_uris, "scopes": client.scopes,
+            "organizations": client.organizations }));
         state
             .realms
             .save_realm_client(&client, entry)
@@ -1368,8 +1376,24 @@ fn client_input(
         redirect_uris,
         logout_uris,
         scopes: spec.scopes.clone(),
-        organizations: crate::realm::org::OrganizationMode::default(),
+        organizations: spec.organizations.map_or_else(
+            crate::realm::org::OrganizationMode::default,
+            organization_mode,
+        ),
     })
+}
+
+/// The client setting for a manifest's `organizations`.
+fn organization_mode(
+    mode: opngw_core::manifest::SignInOrganizations,
+) -> crate::realm::org::OrganizationMode {
+    use crate::realm::org::OrganizationMode;
+    use opngw_core::manifest::SignInOrganizations;
+    match mode {
+        SignInOrganizations::None => OrganizationMode::None,
+        SignInOrganizations::Optional => OrganizationMode::Optional,
+        SignInOrganizations::Required => OrganizationMode::Required,
+    }
 }
 
 /// The user directory a sign-in resource names: the tenant's of that name, else a new one on the

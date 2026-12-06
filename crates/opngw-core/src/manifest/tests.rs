@@ -1094,6 +1094,7 @@ fn sign_in_resources_name_a_directory_and_a_component() {
             component: "web".into(),
             redirect: "/auth/callback".into(),
             scopes: Vec::new(),
+            organizations: None,
         }
     );
     assert!(plain.resource_secrets().contains("auth-client-secret"));
@@ -1111,6 +1112,23 @@ fn sign_in_resources_name_a_directory_and_a_component() {
         ("Shop", Some("id.example.com"), "/login/done")
     );
     assert_eq!(sign_in.scopes, ["shop:api"]);
+    assert_eq!(sign_in.organizations, None);
+    for (auth, mode) in [
+        ("none", SignInOrganizations::None),
+        ("optional", SignInOrganizations::Optional),
+        ("required", SignInOrganizations::Required),
+    ] {
+        let manifest = parse(&text(&format!(", organizations: {auth}"))).unwrap();
+        let sign_in = manifest.resources["auth"].sign_in.clone().unwrap();
+        assert_eq!(sign_in.organizations, Some(mode), "{auth}");
+    }
+    let unknown = problems(&text(", organizations: sometimes"));
+    assert!(
+        unknown
+            .iter()
+            .any(|p| p.contains("expected one of none, optional, required")),
+        "{unknown:#?}"
+    );
     for (auth, expected) in [
         (", component: api", "must be a component with a route"),
         (", redirect: done", "a path starting with '/'"),
@@ -1134,15 +1152,18 @@ fn sign_in_resources_name_a_directory_and_a_component() {
             "{auth}: missing {expected:?} in {found:#?}"
         );
     }
-    let bucket = problems(&text("").replace(
-        "auth: { kind: oidc }",
-        "auth: { kind: oidc }\n  files: { kind: bucket, directory: x }",
-    ));
-    assert!(
-        bucket
-            .iter()
-            .any(|p| p.contains("only sign-in resources (kind: oidc) have it"))
-    );
+    for field in ["directory: x", "organizations: optional"] {
+        let bucket = problems(&text("").replace(
+            "auth: { kind: oidc }",
+            &format!("auth: {{ kind: oidc }}\n  files: {{ kind: bucket, {field} }}"),
+        ));
+        assert!(
+            bucket
+                .iter()
+                .any(|p| p.contains("only sign-in resources (kind: oidc) have it")),
+            "{field}: {bucket:#?}"
+        );
+    }
 }
 
 #[test]

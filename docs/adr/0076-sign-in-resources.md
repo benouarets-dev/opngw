@@ -35,3 +35,16 @@
 - Choosing an existing client replaces its secret; other applications using that client need the
   new one (the console says so).
 - Directories and clients outlive the application; removing them stays a decision in the console.
+
+## Addendum (2026-12-06): organizations
+
+A client created for a sign-in resource had `organizations: none`, so its tokens never carried
+`org_id`. An application that picks its tenant from the organization (Manduo) then refused
+everybody until someone changed the client in the console.
+
+- `resources.<r>.organizations: none | optional | required` sets the client's mode (ADR-0050):
+  `optional` adds the person's organization when they belong to one, `required` refuses people
+  without one. Only `kind: oidc` resources have it.
+- A new client gets the manifest's mode, `none` without the key. On every deployment an existing
+  client is put back to the mode the manifest names (audited `realm.client_update`); without the key
+  it keeps what the console set, so manifests written before this addendum change nothing.

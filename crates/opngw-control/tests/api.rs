@@ -7401,6 +7401,45 @@ async fn sign_in_resources_create_a_directory_and_a_client() {
     assert_eq!(again.as_array().unwrap().len(), 1);
     assert_eq!(secret().await, first);
 
+    // Organizations: a new client gets `none`; without the key a deployment keeps what the
+    // console set, with it every deployment puts the client back to the manifest's mode.
+    let client_url = format!("{clients}/{client_id}");
+    let organizations = || async {
+        call(&h.app, "GET", &client_url, Some(&h.admin), None)
+            .await
+            .1["organizations"]
+            .clone()
+    };
+    assert_eq!(organizations().await, "none");
+    let (status, body) = call(
+        &h.app,
+        "PUT",
+        &client_url,
+        Some(&h.admin),
+        Some(json!({ "name": "shop", "kind": "web",
+            "redirect_uris": ["https://shop.example/auth/callback"],
+            "logout_uris": ["https://shop.example/"], "scopes": ["shop:api"],
+            "organizations": "required" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    deploy().await;
+    assert_eq!(organizations().await, "required");
+    let (status, body) = call(
+        &h.app,
+        "PUT",
+        &format!("{base}/{id}"),
+        Some(&h.admin),
+        Some(json!({ "manifest": manifest(
+            "shop",
+            ", directory: Shop, domain: id.shop.example, scopes: [\"shop:api\"], organizations: optional",
+        ) })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    deploy().await;
+    assert_eq!(organizations().await, "optional");
+
     // Choose another directory and an existing client: its secret is replaced, the redirect URI
     // added.
     let other = call(
