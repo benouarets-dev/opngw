@@ -320,6 +320,7 @@ fn login_settings(config: &ControlConfig) -> api::login::LoginSettings {
                     tls: l.upstream_tls,
                     platform_routes: Vec::new(),
                     public_buckets: None,
+                    s3_host: None,
                 },
             });
     settings
@@ -346,6 +347,13 @@ fn login_settings(config: &ControlConfig) -> api::login::LoginSettings {
         .hosting
         .as_ref()
         .and_then(crate::config::HostingConfig::public_buckets);
+    // Buckets' CORS rules ride on the S3 endpoint's platform route (ADR-0127 addendum).
+    settings.upstream.s3_host = config
+        .hosting
+        .as_ref()
+        .and_then(|h| h.storage_endpoint.as_deref())
+        .and_then(|e| e.parse::<hyper::Uri>().ok())
+        .and_then(|u| u.host().map(str::to_ascii_lowercase));
     settings
 }
 

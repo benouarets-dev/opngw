@@ -257,6 +257,7 @@ async fn control_full(
                 tls: false,
                 platform_routes: Vec::new(),
                 public_buckets,
+                s3_host: None,
             },
         },
         mail: None,

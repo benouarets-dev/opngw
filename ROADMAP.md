@@ -39,7 +39,7 @@
 | [M28 – Browser Run](#m28--browser-run) | 🟢 done (4/4) |
 | [M29 – Global network](#m29--global-network) | ⚪ not started (0/8) |
 | [M30 – More platform products](#m30--more-platform-products) | 🟡 in progress (0/3) |
-| [M31 – Database platform (Supabase-style)](#m31--database-platform-supabase-style) | 🟡 in progress (7/13) |
+| [M31 – Database platform (Supabase-style)](#m31--database-platform-supabase-style) | 🟡 in progress (8/13) |
 | [M32 – Vulnerability scanning & SBOM monitoring (v0.2.1)](#m32--vulnerability-scanning--sbom-monitoring-v021) | ⚪ not started (0/9) |
 | [M33 – Consoles, design system & developer sites](#m33--consoles-design-system--developer-sites) | 🟡 in progress (8/11) |
 | [Later](#later) | ⚪ not started (0/1) |
@@ -1231,7 +1231,13 @@ pg_graphql are not adopted.
   `kind: workflow` component (one instance per event, id from the cursor); own cursor per
   webhook, at least once and in order, retries 1 s–5 min, dropped after the retention, history
   and `…/changes/{db}/webhooks/{w}/deliveries|retry` (ADR-0128 §6, migration 0151)
-- [ ] Bucket policies by user and path, signed URLs
+- [x] Bucket policies by user and path, signed URLs: a policy per bucket (`public_prefixes` served
+  by the public hosts, others `404`; `signed_urls` methods, prefixes and longest lifetime; one
+  R2-style CORS rule on the public hosts and the S3 endpoint), signed URLs as presigned S3 requests
+  with a per-bucket signing key derived from the seed (`…/signed-urls`, up to 7 days, audited),
+  revoked all at once by a new key generation (`…/signed-urls/revoke`); per-user paths are signed
+  by the application for its user; `opngw storage policy|sign|revoke-signed` (ADR-0127 addendum,
+  migration 0153)
 - [x] Claims for RLS policies from opngw's user directories (`auth.uid()`-like helpers): schema
   `auth` with `auth.jwt()`, `auth.uid()` (text), `auth.role()` and `auth.has_scope()` in every
   instance opngw runs, reading the transaction's `request.jwt.claims`; the SDKs build the claims

@@ -201,7 +201,9 @@ impl Reject {
             Self::TooManyRequests(_) => StatusCode::TOO_MANY_REQUESTS,
             Self::Bucket(refusal) => match refusal {
                 crate::bucket::Refusal::Method => StatusCode::METHOD_NOT_ALLOWED,
-                crate::bucket::Refusal::Listing => StatusCode::NOT_FOUND,
+                crate::bucket::Refusal::Listing | crate::bucket::Refusal::NotPublic => {
+                    StatusCode::NOT_FOUND
+                }
                 crate::bucket::Refusal::TlsVersion => StatusCode::FORBIDDEN,
             },
             Self::Blocked(status) => match StatusCode::from_u16(status) {
@@ -232,7 +234,7 @@ impl Reject {
             Self::ColdStart(error) => error.code(),
             Self::Bucket(refusal) => match refusal {
                 crate::bucket::Refusal::Method => "method_not_allowed",
-                crate::bucket::Refusal::Listing => "not_found",
+                crate::bucket::Refusal::Listing | crate::bucket::Refusal::NotPublic => "not_found",
                 crate::bucket::Refusal::TlsVersion => "tls_version_too_low",
             },
         }
@@ -2563,7 +2565,16 @@ fn cors(
     request: &Request<InboundBody>,
     trace: &mut Trace,
 ) -> Option<Response<Body>> {
-    let cors = route.cors.as_ref()?;
+    let cors = match &route.cors {
+        Some(cors) => cors,
+        // The S3 endpoint: the rule of the bucket named by the path (`/<bucket>/<key>`).
+        None if !route.bucket_cors.is_empty() => {
+            let bucket = request.uri().path().trim_start_matches('/');
+            let bucket = bucket.split('/').next().unwrap_or_default();
+            route.bucket_cors.get(bucket)?
+        }
+        None => return None,
+    };
     if crate::transform::is_preflight(request.method(), request.headers()) {
         return Some(cors.preflight(request.headers()));
     }
@@ -3166,6 +3177,10 @@ fn public_bucket_request(
     let Some(bucket) = &route.bucket else {
         return Ok(());
     };
+    // A CORS preflight is answered by the route's CORS (the bucket policy's rule).
+    if route.cors.is_some() && crate::transform::is_preflight(request.method(), request.headers()) {
+        return Ok(());
+    }
     let ja4 = request
         .extensions()
         .get::<Arc<opngw_waf::tls::ClientHello>>()

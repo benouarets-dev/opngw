@@ -861,6 +861,19 @@ pub struct RouteConfig {
     /// the gateway for the storage nodes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bucket: Option<PublicBucketConfig>,
+    /// CORS per bucket on the S3 endpoint (path-style `/<bucket>/<key>`; ADR-0127 addendum):
+    /// browsers use presigned URLs only with the bucket's CORS rule. Unused when `cors` is set.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bucket_cors: Vec<BucketCorsConfig>,
+}
+
+/// The CORS rule of one bucket on the S3 endpoint (ADR-0127 addendum).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BucketCorsConfig {
+    /// Bucket name (the first path segment).
+    pub bucket: String,
+    pub cors: crate::transform::CorsConfig,
 }
 
 /// The bucket behind a public host (ADR-0127). The secret of the read key is not part of the
@@ -877,6 +890,10 @@ pub struct PublicBucketConfig {
     /// Lowest TLS version a client must offer (`1.2` or `1.3`); absent: no check.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub min_tls: Option<String>,
+    /// Key prefixes anyone may read (ADR-0127 addendum, the bucket policy's `public_prefixes`);
+    /// empty: every key. Other keys answer 404.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub prefixes: Vec<String>,
 }
 
 /// Maximum decoded size of a single `proxy-wasm` module in bytes (512 KiB).
@@ -1377,6 +1394,14 @@ pub fn validate_routing(
         if let Some(cors) = &route.cors {
             crate::transform::validate_cors(cors)
                 .map_err(|e| ConfigError::Invalid(format!("route {:?}: {e}", route.prefix)))?;
+        }
+        for rule in &route.bucket_cors {
+            crate::transform::validate_cors(&rule.cors).map_err(|e| {
+                ConfigError::Invalid(format!(
+                    "route {:?}, bucket {}: {e}",
+                    route.prefix, rule.bucket
+                ))
+            })?;
         }
         if let Some(waiting_room) = &route.waiting_room {
             validate_waiting_room(waiting_room)

@@ -292,6 +292,53 @@ pub async fn public_secret(
         .collect())
 }
 
+/// Id of a bucket's signing key (ADR-0127 addendum): `OGWS` and 16 characters derived from the
+/// bucket id and the key's generation, so a new generation is a new key.
+#[must_use]
+pub fn signing_key_id(bucket: Uuid, generation: u32) -> String {
+    let digest = ring::digest::digest(
+        &ring::digest::SHA256,
+        format!("signing-key-id:{bucket}:{generation}").as_bytes(),
+    );
+    std::iter::once("OGWS".to_owned())
+        .chain(
+            digest.as_ref().iter().take(16).map(|b| {
+                char::from(KEY_ALPHABET[usize::from(*b) % KEY_ALPHABET.len()]).to_string()
+            }),
+        )
+        .collect()
+}
+
+/// The secret of a bucket's signing key (ADR-0127 addendum), derived from the installation's
+/// seed. Only the control plane signs with it; storage nodes receive it to check signed URLs.
+///
+/// # Errors
+///
+/// The store, the random number generator or the vault failed.
+pub async fn signing_secret(
+    store: &dyn StorageStore,
+    vault: &Vault,
+    bucket: Uuid,
+    generation: u32,
+) -> Result<String, String> {
+    let key = seed_key(store, vault).await?;
+    Ok(signing_secret_from(&key, bucket, generation))
+}
+
+fn signing_secret_from(seed: &ring::hmac::Key, bucket: Uuid, generation: u32) -> String {
+    URL_SAFE_NO_PAD
+        .encode(
+            ring::hmac::sign(
+                seed,
+                format!("signing-key:{bucket}:{generation}").as_bytes(),
+            )
+            .as_ref(),
+        )
+        .chars()
+        .take(40)
+        .collect()
+}
+
 /// The installation's secrets derive from one sealed random seed, created on first use.
 async fn seed_key(store: &dyn StorageStore, vault: &Vault) -> Result<ring::hmac::Key, String> {
     const CONTEXT: &str = "storage-backup";
@@ -524,6 +571,7 @@ pub async fn opened(
             write: false,
         });
     }
+    keys.extend(signing_keys(store, vault, &state.signing, &buckets).await?);
     for kind in [BackupBucket::Databases, BackupBucket::Postgres] {
         let backup = backup_credentials(store, vault, kind)
             .await
@@ -575,6 +623,39 @@ pub async fn opened(
         peers,
         replication_secret: Vec::new(),
     })
+}
+
+/// Signing keys of the buckets whose policy allows signed URLs (ADR-0127 addendum), derived from
+/// the seed opened once.
+async fn signing_keys(
+    store: &dyn StorageStore,
+    vault: &Vault,
+    signing: &[(Uuid, u32)],
+    buckets: &[Bucket],
+) -> Result<Vec<AccessKey>, Status> {
+    if signing.is_empty() {
+        return Ok(Vec::new());
+    }
+    let seed = seed_key(store, vault).await.map_err(|error| {
+        tracing::error!(error, "cannot open the seed of the signing keys");
+        Status::internal("internal error")
+    })?;
+    let by_id: std::collections::HashMap<&str, &Bucket> =
+        buckets.iter().map(|b| (b.id.as_str(), b)).collect();
+    Ok(signing
+        .iter()
+        .filter_map(|(id, generation)| {
+            let bucket = by_id.get(id.to_string().as_str())?;
+            Some(AccessKey {
+                id: signing_key_id(*id, *generation),
+                secret: signing_secret_from(&seed, *id, *generation),
+                tenant: bucket.tenant.clone(),
+                buckets: vec![bucket.name.clone()],
+                all_buckets: false,
+                write: true,
+            })
+        })
+        .collect())
 }
 
 /// The console key of every tenant with buckets (ADR-0105).

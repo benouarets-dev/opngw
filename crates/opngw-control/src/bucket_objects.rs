@@ -667,6 +667,25 @@ pub fn presign(
     key: &str,
     seconds: u64,
 ) -> Option<String> {
+    presign_method(
+        public_endpoint,
+        &Method::GET,
+        (access_key, secret),
+        (bucket, key),
+        seconds.clamp(1, MAX_LINK_SECONDS),
+    )
+}
+
+/// A presigned request (`method`) for an object at the public S3 endpoint, valid for `seconds`
+/// (at most 7 days, the `SigV4` limit): the signed URLs of bucket policies (ADR-0127 addendum).
+#[must_use]
+pub fn presign_method(
+    public_endpoint: &str,
+    method: &Method,
+    (access_key, secret): (&str, &str),
+    (bucket, key): (&str, &str),
+    seconds: u64,
+) -> Option<String> {
     let uri: hyper::Uri = public_endpoint.parse().ok()?;
     let host = uri.authority()?.to_string();
     let path = BucketClient::path(bucket, key);
@@ -676,12 +695,12 @@ pub fn presign(
     let query = sigv4::Signer::new(secret, &now, "auto").presign(
         access_key,
         &sigv4::Request {
-            method: &Method::GET,
+            method,
             path: &path,
             query: "",
             headers: &headers,
         },
-        seconds.clamp(1, MAX_LINK_SECONDS),
+        seconds.clamp(1, u64::from(crate::bucket_policy::MAX_SIGNED_SECONDS)),
     );
     Some(format!(
         "{}{path}?{query}",

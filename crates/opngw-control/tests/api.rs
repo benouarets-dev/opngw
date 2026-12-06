@@ -10090,3 +10090,221 @@ async fn managed_dns_records_check_types_and_name_ownership() {
         assert_eq!(body["error"], "dns_zone_not_found", "{kind}: {body}");
     }
 }
+
+/// Sends `method` to a URL outside the API (a signed URL at the storage node).
+async fn raw_http(method: &str, url: &str, body: &[u8]) -> (StatusCode, Vec<u8>) {
+    let client = hyper_util::client::legacy::Client::builder(hyper_util::rt::TokioExecutor::new())
+        .build_http::<http_body_util::Full<bytes::Bytes>>();
+    let request = hyper::Request::builder()
+        .method(method)
+        .uri(url)
+        .body(http_body_util::Full::new(bytes::Bytes::copy_from_slice(
+            body,
+        )))
+        .unwrap();
+    let response = client.request(request).await.unwrap();
+    let status = response.status();
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    (status, bytes.to_vec())
+}
+
+#[tokio::test]
+async fn bucket_policies_govern_signed_urls_and_revocation() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let h = harness_storage(endpoint).await;
+    storage_node(h.store.clone(), listener).await;
+    let base = format!("/api/v1/tenants/{}/storage/buckets", h.tenant);
+    let (status, _) = call(
+        &h.app,
+        "POST",
+        &base,
+        Some(&h.admin),
+        Some(json!({ "name": "files" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let bucket = format!("{base}/files");
+
+    // The default policy: signed URLs for every method, nothing else.
+    let (status, policy) = call(
+        &h.app,
+        "GET",
+        &format!("{bucket}/policy"),
+        Some(&h.admin),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{policy}");
+    assert_eq!(policy["signing_generation"], 0);
+    assert_eq!(policy["policy"]["signed_urls"]["enabled"], true);
+    assert_eq!(policy["policy"]["public_prefixes"], json!([]));
+    assert!(policy["updated_at"].is_null());
+
+    // A signed PUT uploads without credentials; a signed GET reads it back.
+    let sign = |method: &str, key: &str, seconds: u32| json!({ "method": method, "key": key, "expires_seconds": seconds });
+    let (status, put) = call(
+        &h.app,
+        "POST",
+        &format!("{bucket}/signed-urls"),
+        Some(&h.admin),
+        Some(sign("PUT", "uploads/a.txt", 600)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{put}");
+    let put_url = put["url"].as_str().unwrap().to_owned();
+    assert!(put_url.contains("/files/uploads/a.txt?") && put_url.contains("X-Amz-Credential=OGWS"));
+    // The storage node learns the signing key within moments.
+    eventually(|| async {
+        let (status, body) = raw_http("PUT", &put_url, b"signed").await;
+        if status.is_success() {
+            Ok(())
+        } else {
+            Err(format!("{status}: {}", String::from_utf8_lossy(&body)))
+        }
+    })
+    .await;
+    let (status, get) = call(
+        &h.app,
+        "POST",
+        &format!("{bucket}/signed-urls"),
+        Some(&h.admin),
+        Some(sign("GET", "uploads/a.txt", 60)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{get}");
+    let get_url = get["url"].as_str().unwrap().to_owned();
+    let (status, body) = raw_http("GET", &get_url, b"").await;
+    assert_eq!(
+        (status, body.as_slice()),
+        (StatusCode::OK, b"signed".as_slice())
+    );
+    // Not for another key or with another method.
+    let other = get_url.replace("uploads/a.txt", "uploads/b.txt");
+    assert_eq!(raw_http("GET", &other, b"").await.0, StatusCode::FORBIDDEN);
+    assert_eq!(
+        raw_http("DELETE", &get_url, b"").await.0,
+        StatusCode::FORBIDDEN
+    );
+
+    // A policy narrows what is signed.
+    let (status, policy) = call(
+        &h.app,
+        "PUT",
+        &format!("{bucket}/policy"),
+        Some(&h.admin),
+        Some(json!({
+            "public_prefixes": ["public/"],
+            "signed_urls": { "methods": ["PUT"], "prefixes": ["uploads/"], "max_expires_seconds": 900 },
+            "cors": { "allowed_origins": ["https://app.example.com"], "allowed_methods": ["GET", "PUT"] }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{policy}");
+    assert_eq!(policy["policy"]["signed_urls"]["max_expires_seconds"], 900);
+    assert!(policy["updated_at"].is_string());
+    for (input, code) in [
+        (sign("GET", "uploads/a.txt", 60), StatusCode::FORBIDDEN),
+        (sign("PUT", "other/a.txt", 60), StatusCode::FORBIDDEN),
+        (sign("PUT", "uploads/a.txt", 901), StatusCode::FORBIDDEN),
+        (sign("PATCH", "uploads/a.txt", 60), StatusCode::BAD_REQUEST),
+        (sign("PUT", "", 60), StatusCode::BAD_REQUEST),
+    ] {
+        let (status, body) = call(
+            &h.app,
+            "POST",
+            &format!("{bucket}/signed-urls"),
+            Some(&h.admin),
+            Some(input.clone()),
+        )
+        .await;
+        assert_eq!(status, code, "{input}: {body}");
+    }
+    let (status, _) = call(
+        &h.app,
+        "POST",
+        &format!("{bucket}/signed-urls"),
+        Some(&h.admin),
+        Some(sign("PUT", "uploads/c.txt", 900)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    // Invalid policies are refused.
+    let (status, _) = call(
+        &h.app,
+        "PUT",
+        &format!("{bucket}/policy"),
+        Some(&h.admin),
+        Some(json!({ "cors": { "allowed_origins": ["*"], "allowed_methods": ["PATCH"] } })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // Revoking replaces the signing key: URLs issued before stop working.
+    let (status, revoked) = call(
+        &h.app,
+        "POST",
+        &format!("{bucket}/signed-urls/revoke"),
+        Some(&h.admin),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{revoked}");
+    assert_eq!(revoked["signing_generation"], 1);
+    eventually(|| async {
+        let (status, _) = raw_http("GET", &get_url, b"").await;
+        if status == StatusCode::FORBIDDEN {
+            Ok(())
+        } else {
+            Err(format!("the revoked URL still answers {status}"))
+        }
+    })
+    .await;
+    let (_, policy) = call(
+        &h.app,
+        "GET",
+        &format!("{bucket}/policy"),
+        Some(&h.admin),
+        None,
+    )
+    .await;
+    assert_eq!(policy["signing_generation"], 1);
+    // The policy and the revocation are audited; the URLs themselves are not kept.
+    let (_, audit) = call(
+        &h.app,
+        "GET",
+        &format!("/api/v1/organizations/{}/audit", h.org),
+        Some(&h.admin),
+        None,
+    )
+    .await;
+    let actions: Vec<&str> = audit
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|e| e["action"].as_str())
+        .collect();
+    for action in [
+        "storage.bucket.policy.update",
+        "storage.bucket.signed_url",
+        "storage.bucket.signed_urls.revoke",
+    ] {
+        assert!(actions.contains(&action), "{action} in {actions:?}");
+    }
+    // Another tenant's bucket is not reachable.
+    let (status, _) = call(
+        &h.app,
+        "GET",
+        &format!(
+            "/api/v1/tenants/{}/storage/buckets/files/policy",
+            Uuid::now_v7()
+        ),
+        Some(&h.admin),
+        None,
+    )
+    .await;
+    assert!(
+        status == StatusCode::NOT_FOUND || status == StatusCode::FORBIDDEN,
+        "{status}"
+    );
+}

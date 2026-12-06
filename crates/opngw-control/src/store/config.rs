@@ -599,10 +599,12 @@ async fn snapshot_input(tx: &mut Tx) -> StoreResult<SnapshotInput> {
         .collect::<StoreResult<_>>()?;
     let bindings = super::bindings::routes(tx).await?;
     let public_buckets = super::storage::public_routing(tx).await?;
+    let bucket_cors = super::storage::s3_cors(tx).await?;
     Ok(SnapshotInput {
         applications,
         bindings,
         public_buckets,
+        bucket_cors,
         realms,
         unverified_realms,
         regional_retention,

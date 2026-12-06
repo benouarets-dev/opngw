@@ -20,6 +20,8 @@ pub struct PublicBucket {
     access_key: String,
     secret_id: String,
     tls13: bool,
+    /// Readable key prefixes (ADR-0127 addendum); empty: every key.
+    prefixes: Vec<String>,
 }
 
 /// Why a public bucket request is answered by the gateway itself.
@@ -31,6 +33,8 @@ pub enum Refusal {
     Listing,
     /// The client does not offer the host's minimum TLS version (403).
     TlsVersion,
+    /// The key is outside the bucket policy's public prefixes (404, like a missing object).
+    NotPublic,
 }
 
 impl PublicBucket {
@@ -65,11 +69,20 @@ impl PublicBucket {
             Some("1.3") => true,
             Some(other) => return Err(format!("unknown minimum TLS version {other:?}")),
         };
+        if config.prefixes.len() > 100
+            || config
+                .prefixes
+                .iter()
+                .any(|p| p.is_empty() || p.len() > 1024 || p.chars().any(char::is_control))
+        {
+            return Err("invalid public prefixes".into());
+        }
         Ok(Self {
             name: config.name.clone(),
             access_key: config.access_key.clone(),
             secret_id: config.secret_id.clone(),
             tls13,
+            prefixes: config.prefixes.clone(),
         })
     }
 
@@ -93,8 +106,16 @@ impl PublicBucket {
         if method != Method::GET && method != Method::HEAD {
             return Err(Refusal::Method);
         }
-        if path.trim_start_matches('/').is_empty() {
+        let key = path.strip_prefix('/').unwrap_or(path);
+        if key.is_empty() {
             return Err(Refusal::Listing);
+        }
+        if !self.prefixes.is_empty() {
+            // The key as the storage engine sees it (percent-decoded).
+            let key = percent_decode(key);
+            if !self.prefixes.iter().any(|p| key.starts_with(p.as_bytes())) {
+                return Err(Refusal::NotPublic);
+            }
         }
         Ok(())
     }
@@ -252,8 +273,34 @@ mod tests {
             access_key: "OGWPABCDEFGHJKLMNPQR".into(),
             secret_id: "0a".repeat(16),
             min_tls: min_tls.map(str::to_owned),
+            prefixes: Vec::new(),
         })
         .unwrap()
+    }
+
+    #[test]
+    fn only_public_prefixes_are_readable() {
+        let b = PublicBucket::new(&PublicBucketConfig {
+            name: "assets".into(),
+            access_key: "OGWPABCDEFGHJKLMNPQR".into(),
+            secret_id: "0a".repeat(16),
+            min_tls: None,
+            prefixes: vec!["public/".into(), "img/a b/".into()],
+        })
+        .unwrap();
+        assert_eq!(b.admit(&Method::GET, "/public/a.txt", None), Ok(()));
+        assert_eq!(b.admit(&Method::GET, "/img/a%20b/c.png", None), Ok(()));
+        assert_eq!(
+            b.admit(&Method::GET, "/private/a.txt", None),
+            Err(Refusal::NotPublic)
+        );
+        // Encoded slashes and dots do not escape the prefix: the engine sees the decoded key.
+        assert_eq!(b.admit(&Method::GET, "/publi%63/x", None), Ok(()));
+        assert_eq!(
+            b.admit(&Method::GET, "/xpublic/a", None),
+            Err(Refusal::NotPublic)
+        );
+        assert_eq!(b.admit(&Method::GET, "/", None), Err(Refusal::Listing));
     }
 
     #[test]
@@ -299,6 +346,7 @@ mod tests {
                 access_key: "OGWP1".into(),
                 secret_id: "ab".into(),
                 min_tls: Some("1.0".into()),
+                prefixes: Vec::new(),
             })
             .is_err()
         );

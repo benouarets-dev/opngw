@@ -12,6 +12,7 @@ pub mod branches;
 pub mod browser;
 pub mod browser_live;
 pub mod bucket_objects;
+pub mod bucket_policy;
 pub mod build_output;
 pub mod ca;
 pub mod changes;

@@ -728,6 +728,8 @@ pub struct SnapshotInput {
     pub bindings: Vec<crate::store::BindingRoute>,
     /// Public buckets (ADR-0127): managed URL on, or active custom domains.
     pub public_buckets: Vec<crate::store::PublicBucketRouting>,
+    /// Buckets' CORS rules on the S3 endpoint (ADR-0127 addendum).
+    pub bucket_cors: Vec<opngw_core::config::BucketCorsConfig>,
 }
 
 /// Public `DNSSEC` metadata of an authoritative DNS zone (never contains the private key).
@@ -857,6 +859,9 @@ pub struct LoginUpstream {
     pub platform_routes: Vec<crate::config::PlatformRoute>,
     /// Public buckets, if configured (ADR-0127).
     pub public_buckets: Option<PublicBuckets>,
+    /// Host of the public S3 endpoint (`[hosting] storage_endpoint`): its platform route carries
+    /// the buckets' CORS rules (ADR-0127 addendum).
+    pub s3_host: Option<String>,
 }
 
 /// Where gateways send public bucket requests and how managed URLs look (ADR-0127).
@@ -956,7 +961,7 @@ fn public_bucket_route(
         timeout_ms: Some(300_000),
         retries: None,
         rewrite: None,
-        cors: None,
+        cors: bucket.policy.public_cors(),
         websockets: false,
         region: None,
         waiting_room: None,
@@ -977,7 +982,9 @@ fn public_bucket_route(
             access_key: crate::storage::public_key_id(bucket.id),
             secret_id: crate::storage::public_secret_id(bucket.id),
             min_tls: domain.map(|d| d.min_tls.clone()),
+            prefixes: bucket.policy.public_prefixes.clone(),
         }),
+        bucket_cors: Vec::new(),
     }
 }
 
@@ -1034,6 +1041,7 @@ impl RealmRouting {
             cache: None,
             wasm_plugins: Vec::new(),
             bucket: None,
+            bucket_cors: Vec::new(),
         }
     }
 }
@@ -1044,6 +1052,7 @@ const LOGIN_POOL: &str = "opngw-login";
 /// Routes every platform host (a console) to its service. Tenants cannot route these hosts.
 fn add_platform_routes(
     snapshot: &mut RoutingSnapshot,
+    input: &SnapshotInput,
     login: &LoginUpstream,
 ) -> Result<(), String> {
     for route in &login.platform_routes {
@@ -1078,6 +1087,10 @@ fn add_platform_routes(
             "max_body_bytes": route.max_body_bytes,
             "timeout_ms": route.timeout_ms,
         });
+        if login.s3_host.as_deref() == Some(route.host.as_str()) && !input.bucket_cors.is_empty() {
+            config["bucket_cors"] =
+                serde_json::to_value(&input.bucket_cors).map_err(|e| e.to_string())?;
+        }
         if route.cache {
             // Segments are a few MiB and immutable; manifests say how long they stay.
             config["cache"] = serde_json::json!({
@@ -1418,6 +1431,7 @@ impl TenantRouting {
                     cache: r.cache.clone(),
                     wasm_plugins: r.wasm_plugins.clone(),
                     bucket: None,
+                    bucket_cors: Vec::new(),
                 })
                 .collect(),
             rules: firewall_rules(&draft.rules),
@@ -1772,7 +1786,7 @@ pub fn merge(
             .collect(),
         image_hosts: Vec::new(),
     };
-    add_platform_routes(&mut snapshot, login)?;
+    add_platform_routes(&mut snapshot, input, login)?;
     add_applications(&mut snapshot, input);
     add_realms(&mut snapshot, input, login)?;
     add_public_buckets(&mut snapshot, input, login);
@@ -2083,6 +2097,12 @@ mod application_routing_tests {
                     domain("assets.example.org", true),
                     domain("taken.example.org", false),
                 ],
+                policy: serde_json::from_value(serde_json::json!({
+                    "public_prefixes": ["public/"],
+                    "cors": { "allowed_origins": ["https://app.example.org"],
+                              "allowed_methods": ["GET", "PUT"] }
+                }))
+                .unwrap(),
             }],
             ..SnapshotInput::default()
         };
@@ -2130,6 +2150,9 @@ mod application_routing_tests {
             ("site", Some("1.3"))
         );
         assert_eq!(bucket.access_key, crate::storage::public_key_id(id));
+        // The policy: public prefixes and a read-only CORS rule on the public hosts.
+        assert_eq!(bucket.prefixes, ["public/"]);
+        assert_eq!(custom.cors.as_ref().unwrap().methods, ["GET"]);
         assert!(
             snapshot
                 .routes
@@ -2174,6 +2197,33 @@ mod application_routing_tests {
         assert!(snapshot.routes[0].access.public);
         assert!(snapshot.routes[0].websockets);
         assert_eq!(snapshot.pools[0].targets, ["control:3000"]);
+        assert_eq!(snapshot.routes[0].bucket_cors, Vec::new());
+        // The S3 endpoint carries the buckets' CORS rules (ADR-0127 addendum).
+        let s3 = LoginUpstream {
+            platform_routes: vec![crate::config::PlatformRoute {
+                host: "s3.example.com".into(),
+                upstream: vec!["storage:9000".into()],
+                upstream_tls: false,
+                max_body_bytes: None,
+                timeout_ms: None,
+                cache: false,
+            }],
+            s3_host: Some("s3.example.com".into()),
+            ..LoginUpstream::default()
+        };
+        let rule = opngw_core::config::BucketCorsConfig {
+            bucket: "uploads".into(),
+            cors: serde_json::from_value(serde_json::json!({
+                "origins": ["https://app.example.com"], "methods": ["PUT"]
+            }))
+            .unwrap(),
+        };
+        let input = SnapshotInput {
+            bucket_cors: vec![rule.clone()],
+            ..SnapshotInput::default()
+        };
+        let snapshot = merge(1, &input, &s3).unwrap();
+        assert_eq!(snapshot.routes[0].bucket_cors, [rule]);
         let tenant = SnapshotInput {
             tenants: vec![routing("tenant-pool", "console.example.com")],
             ..SnapshotInput::default()

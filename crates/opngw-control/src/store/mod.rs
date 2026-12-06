@@ -133,7 +133,7 @@ pub use scim::{AccountChange, GroupFilter, ScimAccount, ScimStore, ScimToken, Us
 pub use secrets::SecretStore;
 pub use storage::{
     AppBucket, BucketDomain, BucketPublic, MAX_BUCKET_DOMAINS, PublicBucketRouting, StorageBucket,
-    StorageKey, StorageState, StorageStore,
+    StorageKey, StorageState, StorageStore, StoredBucketPolicy,
 };
 pub use storage_replication::{
     BucketReplication, BucketReportRow, StoragePeerRow, StorageReport, StoredPlacement,

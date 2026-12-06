@@ -275,6 +275,7 @@ mod tests {
                 cache: None,
                 wasm_plugins: Vec::new(),
                 bucket: None,
+                bucket_cors: Vec::new(),
             }],
             api_keys: vec![],
             directories: vec![],

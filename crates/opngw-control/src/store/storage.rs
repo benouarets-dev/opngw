@@ -85,6 +85,19 @@ pub struct StorageState {
     pub placements: BTreeMap<Uuid, super::StoredPlacement>,
     /// Storage nodes with their private addresses (ADR-0139).
     pub peers: Vec<super::StoragePeerRow>,
+    /// Buckets whose policy allows signed URLs, with their signing generation (ADR-0127
+    /// addendum): they get a signing key.
+    pub signing: Vec<(Uuid, u32)>,
+}
+
+/// A bucket's stored policy (ADR-0127 addendum).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredBucketPolicy {
+    /// JSON of [`crate::bucket_policy::BucketPolicy`].
+    pub policy: String,
+    /// The generation of the signing key; raising it revokes every signed URL issued before.
+    pub signing_generation: u32,
+    pub updated_at: OffsetDateTime,
 }
 
 /// Most custom domains of one bucket (ADR-0127).
@@ -134,6 +147,8 @@ pub struct PublicBucketRouting {
     pub name: String,
     pub public_url: bool,
     pub domains: Vec<BucketDomain>,
+    /// The bucket's policy (ADR-0127 addendum): public prefixes and CORS.
+    pub policy: crate::bucket_policy::BucketPolicy,
 }
 
 #[async_trait]
@@ -269,6 +284,20 @@ pub trait StorageStore: Send + Sync + std::fmt::Debug {
         host: &str,
         audit: AuditEntry,
     ) -> StoreResult<()>;
+    /// A bucket's policy, if it ever had one (ADR-0127 addendum).
+    async fn bucket_policy(&self, bucket: Uuid) -> StoreResult<Option<StoredBucketPolicy>>;
+    /// Stores a bucket's policy (checked JSON) and whether it allows signed URLs; storage nodes
+    /// get or lose the bucket's signing key when that changes.
+    async fn set_bucket_policy(
+        &self,
+        bucket: Uuid,
+        policy: &str,
+        signed_urls: bool,
+        audit: AuditEntry,
+    ) -> StoreResult<()>;
+    /// Replaces a bucket's signing key (the next generation), so every signed URL issued before
+    /// stops working; returns the new generation.
+    async fn rotate_bucket_signing(&self, bucket: Uuid, audit: AuditEntry) -> StoreResult<u32>;
     /// Every public bucket with its active custom domains.
     async fn public_buckets(&self) -> StoreResult<Vec<PublicBucketRouting>>;
     /// A bucket if it is public now (the gateways' read key is handed out only then).
@@ -318,16 +347,23 @@ fn domain_row(
 /// Every public bucket (managed URL on, or an active custom domain), by name; suspended
 /// organizations' tenants are left out like their routes.
 pub(super) async fn public_routing(tx: &mut Tx) -> StoreResult<Vec<PublicBucketRouting>> {
-    let buckets: Vec<(String, String, String, crate::store::db::Flag)> =
-        sqlx::query_as(sqlx::AssertSqlSafe(format!(
-            "SELECT b.id, b.tenant_id, b.name, b.public_url FROM storage_buckets b \
+    type PublicRow = (
+        String,
+        String,
+        String,
+        crate::store::db::Flag,
+        Option<String>,
+    );
+    let buckets: Vec<PublicRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT b.id, b.tenant_id, b.name, b.public_url, p.policy FROM storage_buckets b \
+         LEFT JOIN storage_bucket_policies p ON p.bucket_id = b.id \
          WHERE (b.public_url = 1 OR EXISTS (SELECT 1 FROM storage_bucket_domains d \
              WHERE d.bucket_id = b.id AND d.enabled = 1 AND d.verified_at IS NOT NULL)) \
          AND b.tenant_id NOT IN ({}) ORDER BY b.name",
-            super::billing::SUSPENDED_TENANTS
-        )))
-        .fetch_all(&mut **tx)
-        .await?;
+        super::billing::SUSPENDED_TENANTS
+    )))
+    .fetch_all(&mut **tx)
+    .await?;
     let domains: Vec<DomainRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT {DOMAIN_COLUMNS} FROM storage_bucket_domains \
          WHERE enabled = 1 AND verified_at IS NOT NULL ORDER BY host"
@@ -341,7 +377,7 @@ pub(super) async fn public_routing(tx: &mut Tx) -> StoreResult<Vec<PublicBucketR
     }
     buckets
         .into_iter()
-        .map(|(id, tenant, name, public_url)| {
+        .map(|(id, tenant, name, public_url, policy)| {
             let id = uuid(&id)?;
             Ok(PublicBucketRouting {
                 domains: by_bucket.remove(&id).unwrap_or_default(),
@@ -349,9 +385,42 @@ pub(super) async fn public_routing(tx: &mut Tx) -> StoreResult<Vec<PublicBucketR
                 tenant_id: uuid(&tenant)?,
                 name,
                 public_url: public_url.0,
+                policy: crate::bucket_policy::BucketPolicy::parse(policy.as_deref()),
             })
         })
         .collect()
+}
+
+/// The CORS rules of buckets on the S3 endpoint (ADR-0127 addendum), by bucket name; suspended
+/// organizations' tenants are left out.
+pub(super) async fn s3_cors(tx: &mut Tx) -> StoreResult<Vec<opngw_core::config::BucketCorsConfig>> {
+    let rows: Vec<(String, String)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT b.name, p.policy FROM storage_bucket_policies p \
+         JOIN storage_buckets b ON b.id = p.bucket_id \
+         WHERE b.tenant_id NOT IN ({}) ORDER BY b.name",
+        super::billing::SUSPENDED_TENANTS
+    )))
+    .fetch_all(&mut **tx)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .filter_map(|(bucket, policy)| {
+            crate::bucket_policy::BucketPolicy::parse(Some(&policy))
+                .s3_cors()
+                .map(|cors| opngw_core::config::BucketCorsConfig { bucket, cors })
+        })
+        .collect())
+}
+
+fn generation(raw: i64) -> StoreResult<u32> {
+    u32::try_from(raw).map_err(|_| StoreError::Corrupt(format!("signing generation {raw}")))
+}
+
+async fn bump_storage_version(tx: &mut Tx) -> StoreResult<()> {
+    sqlx::query("UPDATE storage_version SET version = version + 1 WHERE id = 1")
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
 }
 
 type BucketRow = (String, String, String, Vec<u8>, String);
@@ -809,7 +878,23 @@ impl StorageStore for SqliteStore {
             .collect();
         let placements = Self::read_storage_placements(&mut tx).await?;
         let peers = Self::read_storage_peers(&mut tx).await?;
+        let policies: BTreeMap<String, (bool, i64)> =
+            sqlx::query_as::<_, (String, crate::store::db::Flag, i64)>(
+                "SELECT bucket_id, signed_urls, signing_generation FROM storage_bucket_policies",
+            )
+            .fetch_all(&mut *tx)
+            .await?
+            .into_iter()
+            .map(|(bucket, signed, generation)| (bucket, (signed.0, generation)))
+            .collect();
         tx.commit().await?;
+        let mut signing = Vec::new();
+        for (id, ..) in &buckets {
+            let (signed, raw) = policies.get(id).copied().unwrap_or((true, 0));
+            if signed {
+                signing.push((uuid(id)?, generation(raw)?));
+            }
+        }
         Ok(StorageState {
             version: version(raw)?,
             buckets: buckets
@@ -823,6 +908,7 @@ impl StorageStore for SqliteStore {
             public,
             placements,
             peers,
+            signing,
         })
     }
 
@@ -998,6 +1084,83 @@ impl StorageStore for SqliteStore {
         append_audit(&mut tx, audit).await?;
         tx.commit().await?;
         Ok(())
+    }
+
+    async fn bucket_policy(&self, bucket: Uuid) -> StoreResult<Option<StoredBucketPolicy>> {
+        let row: Option<(String, i64, String)> = sqlx::query_as(
+            "SELECT policy, signing_generation, updated_at FROM storage_bucket_policies \
+             WHERE bucket_id = ?",
+        )
+        .bind(bucket.to_string())
+        .fetch_optional(&self.pool)
+        .await?;
+        row.map(|(policy, raw, updated)| {
+            Ok(StoredBucketPolicy {
+                policy,
+                signing_generation: generation(raw)?,
+                updated_at: ts(&updated)?,
+            })
+        })
+        .transpose()
+    }
+
+    async fn set_bucket_policy(
+        &self,
+        bucket: Uuid,
+        policy: &str,
+        signed_urls: bool,
+        audit: AuditEntry,
+    ) -> StoreResult<()> {
+        let mut tx = self.pool.begin_write().await?;
+        let before: Option<crate::store::db::Flag> = sqlx::query_scalar(
+            "SELECT signed_urls FROM storage_bucket_policies WHERE bucket_id = ?",
+        )
+        .bind(bucket.to_string())
+        .fetch_optional(&mut *tx)
+        .await?;
+        sqlx::query(
+            "INSERT INTO storage_bucket_policies (bucket_id, policy, signed_urls, updated_at) \
+             VALUES (?, ?, ?, ?) ON CONFLICT (bucket_id) DO UPDATE SET \
+             policy = excluded.policy, signed_urls = excluded.signed_urls, \
+             updated_at = excluded.updated_at",
+        )
+        .bind(bucket.to_string())
+        .bind(policy)
+        .bind(i64::from(signed_urls))
+        .bind(clock::format(clock::now()))
+        .execute(&mut *tx)
+        .await?;
+        // A bucket without a row signs (the default), so only a real change moves the key.
+        if before.is_none_or(|f| f.0) != signed_urls {
+            bump_storage_version(&mut tx).await?;
+        }
+        append_audit(&mut tx, audit).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn rotate_bucket_signing(&self, bucket: Uuid, audit: AuditEntry) -> StoreResult<u32> {
+        let mut tx = self.pool.begin_write().await?;
+        sqlx::query(
+            "INSERT INTO storage_bucket_policies (bucket_id, policy, signing_generation, \
+             updated_at) VALUES (?, '{}', 1, ?) ON CONFLICT (bucket_id) DO UPDATE SET \
+             signing_generation = storage_bucket_policies.signing_generation + 1, \
+             updated_at = excluded.updated_at",
+        )
+        .bind(bucket.to_string())
+        .bind(clock::format(clock::now()))
+        .execute(&mut *tx)
+        .await?;
+        let raw: i64 = sqlx::query_scalar(
+            "SELECT signing_generation FROM storage_bucket_policies WHERE bucket_id = ?",
+        )
+        .bind(bucket.to_string())
+        .fetch_one(&mut *tx)
+        .await?;
+        bump_storage_version(&mut tx).await?;
+        append_audit(&mut tx, audit).await?;
+        tx.commit().await?;
+        generation(raw)
     }
 
     async fn public_buckets(&self) -> StoreResult<Vec<PublicBucketRouting>> {

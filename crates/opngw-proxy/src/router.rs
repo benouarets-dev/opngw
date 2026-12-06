@@ -134,6 +134,8 @@ pub struct Route {
     pub wasm_plugins: Vec<Arc<crate::wasm::CompiledPlugin>>,
     /// Public bucket served on the route's host (ADR-0127).
     pub bucket: Option<crate::bucket::PublicBucket>,
+    /// CORS per bucket on the S3 endpoint (ADR-0127 addendum), by bucket name.
+    pub bucket_cors: std::collections::HashMap<String, Arc<crate::transform::Cors>>,
 }
 
 /// A route chosen for a request.
@@ -270,6 +272,16 @@ impl Router {
                     cache: r.cache.clone(),
                     wasm_plugins,
                     bucket,
+                    bucket_cors: r
+                        .bucket_cors
+                        .iter()
+                        .map(|b| {
+                            (
+                                b.bucket.clone(),
+                                Arc::new(crate::transform::Cors::new(&b.cors)),
+                            )
+                        })
+                        .collect(),
                     host: HostMatch::parse(r.host.as_deref()),
                     prefix: r.prefix.clone(),
                     pool: pool(&r.pool),
@@ -448,6 +460,7 @@ mod tests {
             cache: None,
             wasm_plugins: Vec::new(),
             bucket: None,
+            bucket_cors: Vec::new(),
         }
     }
 

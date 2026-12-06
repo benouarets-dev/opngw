@@ -37,6 +37,7 @@ static ROUTER: LazyLock<Router> = LazyLock::new(|| {
         cache: None,
         wasm_plugins: Vec::new(),
         bucket: None,
+        bucket_cors: Vec::new(),
     };
     let routes = [
         route(None, "/", false),

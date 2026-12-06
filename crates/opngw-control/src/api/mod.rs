@@ -23,6 +23,7 @@ mod browser;
 mod browser_live;
 mod bucket_domains;
 mod bucket_objects;
+mod bucket_policy;
 mod cache;
 mod changes;
 mod cli_login;
@@ -663,6 +664,8 @@ async fn require_api_version(request: Request, next: Next) -> Response {
         bucket_domains::managed, bucket_domains::set_managed, bucket_domains::custom_domains,
         bucket_domains::add_custom_domain, bucket_domains::verify_custom_domain,
         bucket_domains::update_custom_domain, bucket_domains::remove_custom_domain,
+        bucket_policy::policy, bucket_policy::set_policy, bucket_policy::sign,
+        bucket_policy::revoke,
         postgres_upgrades::upgrades, postgres_upgrades::schedule, postgres_upgrades::cancel,
         databases::databases, databases::database, databases::create_database,
         databases::update_database,
@@ -1342,6 +1345,7 @@ pub fn router(state: AppStateRef) -> Router {
         .merge(storage::routes())
         .merge(bucket_objects::routes())
         .merge(bucket_domains::routes())
+        .merge(bucket_policy::routes())
         .merge(postgres_upgrades::routes())
         .merge(databases::routes())
         .merge(email::routes())

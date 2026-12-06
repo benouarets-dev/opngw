@@ -108,3 +108,85 @@ through the control plane's ACME client, rate limit, cache and log.
   failure.
 - Not yet: CORS policies per bucket (R2's bucket CORS), WAF and access rules per custom domain,
   `wrangler r2 bucket dev-url` / `domain` commands, console UI.
+
+## Addendum: bucket policies and signed URLs (2026-12-06)
+
+ROADMAP M31 "Bucket policies by user and path, signed URLs". Public access was all or nothing
+(every key of a public bucket), the console's object links were GET-only and capped at an hour,
+and browsers could not upload from a page because neither the public hosts nor the S3 endpoint
+answered CORS. Cloudflare R2 and S3 are the model: presigned URLs (SigV4 query signatures, up to
+7 days) for reads and uploads, a per-bucket CORS rule, and bucket policies that grant anonymous
+reads on a prefix.
+
+### The policy
+
+`GET`/`PUT …/storage/buckets/{name}/policy` (`config:write`, audited
+`storage.bucket.policy.update`) hold one JSON document per bucket; every field has a default, so
+`{}` is the behaviour before this addendum:
+
+```json
+{
+  "public_prefixes": ["assets/", "img/"],
+  "signed_urls": { "enabled": true, "methods": ["GET", "HEAD", "PUT", "DELETE"],
+                   "prefixes": [], "max_expires_seconds": 604800 },
+  "cors": { "allowed_origins": ["https://app.example.com"], "allowed_methods": ["GET", "PUT"],
+            "allowed_headers": ["content-type"], "expose_headers": ["etag"],
+            "max_age_seconds": 3600 }
+}
+```
+
+- **`public_prefixes`** (at most 100, empty = every key): the managed URL and custom domains serve
+  only keys that start with one of them, compared with the percent-decoded key the storage engine
+  sees; other keys answer `404 not_found`, exactly like a missing object, so a private key's
+  existence does not leak. The gateways enforce it (`PublicBucketConfig.prefixes`); listing and
+  writes stay refused as before.
+- **`signed_urls`**: which signed URLs the control plane issues (methods out of `GET`, `HEAD`,
+  `PUT`, `DELETE`; key prefixes; longest lifetime, 1 s–7 days). `enabled: false` withdraws the
+  bucket's signing key from the storage nodes, so URLs issued before stop working too.
+- **`cors`**: one rule in R2's terms. On the public hosts only its `GET`/`HEAD` part applies (the
+  route's CORS, preflights answered by the gateway before the bucket's method check); on the S3
+  endpoint the whole rule applies to requests whose path names the bucket (`/<bucket>/<key>`), so a
+  page can `PUT` to a signed URL. Credentials are never allowed (`Access-Control-Allow-Credentials`
+  is not sent).
+- Stored in `storage_bucket_policies` (migration 0153: `policy` JSON read in Rust, `signed_urls`
+  0/1 mirroring `signed_urls.enabled`, `signing_generation`, `updated_at`; no JSON functions in
+  SQL, upserts with `ON CONFLICT`). A bucket without a row has the defaults. The store raises the
+  storage state version itself when `signed_urls` or the generation changes (no trigger, ADR-0150).
+
+### Signed URLs
+
+- `POST …/storage/buckets/{name}/signed-urls` with `{"method", "key", "expires_seconds"}`
+  (default `GET` and 3600 s) answers `201 {"url", "method", "key", "expires_at"}`: a presigned
+  S3 request at the installation's public S3 endpoint (`[hosting] storage_endpoint`, `409
+  no_public_endpoint` without one), path-style, `UNSIGNED-PAYLOAD`, region `auto`. The policy
+  decides (`403 policy` with the reason); `GET`/`HEAD` need read access to the tenant, `PUT` and
+  `DELETE` `config:write`. Each issue is audited (`storage.bucket.signed_url` with method, key and
+  lifetime); the URL itself is never stored.
+- **Signing key:** per bucket and *generation*, derived from the installation's seed like the
+  public read key: id `OGWS` + 16 characters from the bucket id and the generation, secret = HMAC
+  of the seed. It is write-capable and limited to its bucket, only the control plane signs with
+  it, and the storage nodes receive it in the ordinary storage state for every bucket whose policy
+  allows signed URLs. Nothing changes in the engine or the agent: the storage engine already
+  verifies presigned requests (expiry, `host` signed, at most 7 days).
+- **Revocation:** `POST …/signed-urls/revoke` raises the generation (audited
+  `storage.bucket.signed_urls.revoke`): the old key leaves the storage state and every URL issued
+  with it answers `403` from the next state on (moments). Single URLs cannot be revoked, as on S3.
+- The console's existing object links (`…/object/link`, ADR-0105, console key, 1 h) stay as they
+  are for the object browser.
+
+### "By user and path"
+
+A path rule per signed-in user belongs to the application that knows the user: it checks its own
+session and issues a signed URL for `users/<id>/…` (through the API, or with its bucket binding's
+access key and any S3 SDK, as with R2), while the policy bounds what may be signed and what is
+public. Rules evaluated by the gateways against the sign-in identity of a request (Supabase's
+storage RLS) are not part of this addendum.
+
+### Consequences
+
+- Browsers upload straight to the storage nodes through the S3 endpoint; the control plane only
+  signs.
+- One more key per bucket in the storage state (an HMAC each time the state is built, from the
+  seed opened once).
+- Not yet: signed URLs from the bindings and SDKs (`createSignedUrl` would need the bindings
+  proxy to ask the control plane), several CORS rules per bucket (R2 allows a list), console UI.
