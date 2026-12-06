@@ -31,7 +31,7 @@
 | [M20 – Enterprise SSO for applications](#m20--enterprise-sso-for-applications) | 🟢 done (7/7) |
 | [M21 – Usage & billing](#m21--usage--billing) | 🟡 in progress (5/7) |
 | [M22 – Managed DNS & Email Sending](#m22--managed-dns--email-sending) | 🟡 in progress (13/14) |
-| [M23 – Bindings & runtime](#m23--bindings--runtime) | 🟡 in progress (14/19) |
+| [M23 – Bindings & runtime](#m23--bindings--runtime) | 🟡 in progress (15/20) |
 | [M24 – KV & Queues](#m24--kv--queues) | 🟢 done (4/4) |
 | [M25 – Durable Objects & Workflows](#m25--durable-objects--workflows) | 🟢 done (6/6) |
 | [M26 – Email Routing](#m26--email-routing) | 🟡 in progress (5/6) |
@@ -1013,9 +1013,13 @@ through bindings, a common SDK and more load per node.
 - [x] Worker Loaders (Wrangler `worker_loaders`; v0.2.0): Workers loaded at run time from code
   given to `env.LOADER.get(id, …)`, isolated like other isolates (workerd's own binding,
   ADR-0135 §1)
-- [ ] Pipelines (Wrangler `pipelines`, Basin-like; v0.2.0): streams written from Workers and
-  HTTP, batched into buckets as Iceberg tables, queried with SQL (designed: ADR-0136 §1, a queue
-  per pipeline whose batches become gzip NDJSON files in a bucket; Iceberg and SQL later)
+- [x] Pipelines (Wrangler `pipelines`, Basin-like; v0.2.0): streams written from Workers,
+  batched into a bucket (ADR-0136 §1 and addendum: a hidden queue per pipeline consumed by the
+  Worker itself, each batch of up to 100 records or 30 s one gzip NDJSON file under
+  `<pipeline>/dt=…/hr=…/` in a hidden bucket, at least once)
+- [ ] Pipelines as tables (v0.2.0): Parquet files and an Iceberg REST catalog on the same layout,
+  SQL over them, Cloudflare's HTTP ingest endpoint and the stream/sink API (ADR-0136 §1
+  follow-up)
 - [x] Tail Workers (Wrangler `tail_consumers`; v0.2.0): a Worker's `tail()` handler fed with the
   trace events (logs, exceptions, outcome, the event in Cloudflare's shape) of the Workers that
   name it, through a service binding per consumer (ADR-0134 §1)

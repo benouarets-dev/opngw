@@ -10,6 +10,7 @@ use serde_json::{Map, Value};
 mod dispatch;
 mod frameworks;
 mod jsonc;
+mod pipelines;
 mod runtime;
 
 pub use frameworks::{Framework, detect as detect_framework};
@@ -189,14 +190,10 @@ const ROADMAP: &str = "https://github.com/benouarets-dev/opngw/blob/main/ROADMAP
 
 /// Bindings without an opngw equivalent yet: what is planned (the ROADMAP item, all v0.2.0) and
 /// what to use until then.
-const UNSUPPORTED: [(&str, &str); 5] = [
+const UNSUPPORTED: [(&str, &str); 4] = [
     (
         "ai",
         "Workers AI comes as an ai binding with an AI gateway to the tenant's own provider keys (Mistral, OpenAI, Anthropic, …; no own GPU inference): ROADMAP M30, v0.2.0 (#m30--more-platform-products). Until then call the provider's HTTP API with a secret",
-    ),
-    (
-        "pipelines",
-        "Pipelines (streams into R2 as Iceberg tables) are planned: ROADMAP M23, v0.2.0 (#m23--bindings--runtime). Until then send to a queue",
     ),
     (
         "containers",
@@ -210,7 +207,8 @@ const UNSUPPORTED: [(&str, &str); 5] = [
 ];
 
 /// Every other top-level key Wrangler knows (handled below).
-const HANDLED: [&str; 38] = [
+const HANDLED: [&str; 39] = [
+    "pipelines",
     "dispatch_namespaces",
     "worker_loaders",
     "tail_consumers",
@@ -1443,15 +1441,23 @@ fn translate_config(
     }
     // Dispatch namespaces (ADR-0135 §2).
     let dispatches = dispatch::dispatch_namespaces(config, out);
-    for d in &dispatches {
-        if all.iter().any(|b| b.name == d.binding)
-            || env.contains_key(&d.binding)
-            || provided.names().iter().any(|(n, _)| *n == d.binding)
+    // Pipelines (ADR-0136 §1).
+    let streams = pipelines::pipelines(config, out);
+    let names: Vec<(String, String)> = dispatches
+        .iter()
+        .map(|d| (d.binding.clone(), d.path.clone()))
+        .chain(streams.iter().map(|p| (p.binding.clone(), p.path.clone())))
+        .collect();
+    for (i, (name, path)) in names.iter().enumerate() {
+        if all.iter().any(|b| b.name == *name)
+            || env.contains_key(name)
+            || provided.names().iter().any(|(n, _)| n == name)
+            || names[..i].iter().any(|(n, _)| n == name)
         {
             out.error(
-                d.path.clone(),
+                path.clone(),
                 "binding_conflict",
-                format!("{} is another binding or a variable as well", d.binding),
+                format!("{name} is another binding or a variable as well"),
             );
         }
     }
@@ -1498,6 +1504,7 @@ fn translate_config(
 
     // Queue consumers.
     let mut consumers = Vec::new();
+    let mut provided_pipelines = None;
     let mut consumed_queues = Vec::new();
     if let Some(list) = config
         .get("queues")
@@ -1600,6 +1607,12 @@ fn translate_config(
     }
 
     let dispatch_env = dispatch::dispatch_resources(&dispatches, &mut resources, &mut taken, out);
+    if let Some((env, queues)) =
+        pipelines::pipeline_resources(&streams, &mut resources, &mut taken, out)
+    {
+        consumers.extend(queues);
+        provided_pipelines = Some(env);
+    }
 
     // Build arguments of the wrangler preset (ADR-0122 §4).
     let mut args: BTreeMap<String, String> = BTreeMap::new();
@@ -1674,6 +1687,9 @@ fn translate_config(
     }
     if let Some(dispatch) = dispatch_env {
         worker_env.insert("OPNGW_DISPATCH".into(), dispatch);
+    }
+    if let Some(pipelines) = provided_pipelines {
+        worker_env.insert("OPNGW_PIPELINES".into(), pipelines);
     }
     if !tails.is_empty() {
         worker_env.insert("OPNGW_TAIL_CONSUMERS".into(), tails.join(","));

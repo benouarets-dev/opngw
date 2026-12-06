@@ -720,3 +720,56 @@ fn dispatch_namespaces_become_hidden_kv_and_outbound_resources() {
         ]
     );
 }
+
+#[test]
+fn pipelines_become_hidden_queues_consumed_into_a_bucket() {
+    let config = r#"{
+      "name": "shop", "main": "src/index.ts", "compatibility_date": "2026-01-01",
+      "r2_buckets": [{ "binding": "FILES", "bucket_name": "pipelines" }],
+      "pipelines": [{ "binding": "CLICKS", "pipeline": "Clicks" }, { "binding": "ALSO", "pipeline": "clicks" }],
+      "env": { "staging": { "pipelines": [{ "binding": "CLICKS", "pipeline": "other" }, { "binding": "ORDERS", "pipeline": "orders-stream" }] } }
+    }"#;
+    let t = translate(&files(&[("wrangler.jsonc", config)]));
+    let m = manifest(&t);
+    let clicks = &m.resources["pipeline-clicks"];
+    assert_eq!(clicks.kind, opngw_core::manifest::ResourceKind::Queue);
+    assert_eq!(clicks.binding.as_deref(), Some("__pipeline_CLICKS"));
+    assert_eq!(
+        m.resources["pipeline-orders-stream"].binding.as_deref(),
+        Some("__pipeline_ORDERS")
+    );
+    assert!(!m.resources.contains_key("pipeline-other"));
+    // The user's bucket keeps its name; the files go to the next free one.
+    assert_eq!(m.resources["pipelines"].binding.as_deref(), Some("FILES"));
+    let sink = &m.resources["pipelines-2"];
+    assert_eq!(sink.kind, opngw_core::manifest::ResourceKind::Bucket);
+    assert_eq!(sink.binding.as_deref(), Some("__pipelines"));
+    let worker = m.components.iter().find(|c| c.name == COMPONENT).unwrap();
+    let pipelines: Value = serde_json::from_str(&worker.env["OPNGW_PIPELINES"]).unwrap();
+    assert_eq!(
+        pipelines["CLICKS"],
+        serde_json::json!({ "queue": "__pipeline_CLICKS", "resource": "pipeline-clicks", "pipeline": "clicks", "bucket": "__pipelines" })
+    );
+    assert_eq!(pipelines["ALSO"]["queue"], "__pipeline_CLICKS");
+    assert_eq!(pipelines["ORDERS"]["resource"], "pipeline-orders-stream");
+    let yaml = t.manifest.as_deref().unwrap();
+    assert!(yaml.contains("queue: pipeline-clicks"), "{yaml}");
+    assert!(yaml.contains("queue: pipeline-orders-stream"), "{yaml}");
+    assert!(!t.diagnostics.iter().any(|d| d.path.contains("pipelines")));
+
+    let bad = r#"{ "name": "x", "main": "i.js", "compatibility_date": "2026-01-01",
+      "kv_namespaces": [{ "binding": "KV", "id": "a" }],
+      "dispatch_namespaces": [{ "binding": "P", "namespace": "n" }],
+      "pipelines": [{ "binding": "KV", "pipeline": "a" }, { "binding": "B" }, { "pipeline": "c" }, { "binding": "P", "pipeline": "p" }] }"#;
+    let t = translate(&files(&[("wrangler.json", bad)]));
+    assert!(!t.ok);
+    assert_eq!(
+        codes(&t, Level::Error),
+        vec![
+            "invalid_config",
+            "invalid_config",
+            "binding_conflict",
+            "binding_conflict"
+        ]
+    );
+}

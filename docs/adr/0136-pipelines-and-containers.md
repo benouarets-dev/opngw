@@ -1,6 +1,6 @@
 # ADR-0136: Pipelines and Containers for Workers projects
 
-- **Status:** proposed (designed; not implemented)
+- **Status:** accepted (§1 implemented, as built in its addendum; §2 designed, not implemented)
 - **Date:** 2026-12-05
 - **Context:** M23 items "Pipelines (Wrangler `pipelines`, Basin-like)" and "Cloudflare
   Containers (Wrangler `containers`)"; ADR-0090 (queues: batches, retries, `max_wait`), ADR-0091
@@ -59,9 +59,35 @@ that run a container per Durable Object class (ADR-0121). What is missing is the
 - **Placement.** Instances run on the runner that holds the environment's objects (they are
   pinned there, ADR-0091); `max_instances` and the runner's capacity bound them.
 
+## Addendum 2026-12-05: pipelines as built
+
+§1 is implemented (opngw-agent 0.1.6 for the runtime), as designed, with these details:
+
+- **Translation.** `pipelines: [{ binding, pipeline }]` (the top level's and every
+  environment's; an environment's entry of a binding the top level has is ignored; at most 8):
+  the queue resource is `pipeline-<pipeline>` (the pipeline's name or id as a label, at most 54
+  characters), its hidden binding `__pipeline_<binding>`; two bindings of one pipeline share it.
+  The bucket is `pipelines`, or `pipelines-2`… when the project has a resource of that name. The
+  Worker consumes each pipeline queue with `batch_size` 100, `max_wait` 30 s, `retries` 5 and no
+  dead-letter queue. `OPNGW_PIPELINES = {"<binding>": {"queue", "resource", "pipeline",
+  "bucket"}}` is one more translated variable.
+- **Write path.** `send(records)` takes an array of JSON objects (not arrays or other values),
+  each at most 128 KiB as JSON (a queue message's limit), at most 1 MiB per call; it sends them
+  with `sendBatch` in batches of at most 100 records and 192 KiB, so a call over that is several
+  batches: when one fails, the earlier ones stay sent.
+- **Sink.** The key is `<pipeline>/dt=YYYY-MM-DD/hr=HH/<first message time ms>-<first message
+  id>.json.gz` (UTC), content type `application/gzip`: a retried batch writes the same object
+  again, so a failed acknowledgement does not leave a second file. Delivery is at least once
+  (a record can be in two files when a batch's messages come back in another batch). Records
+  are newline-delimited JSON as sent. The Worker's own `queue()` never sees a pipeline's batch.
+- **Not in this version:** Parquet, an Iceberg catalog, SQL (R2 SQL) and transformations;
+  Cloudflare's HTTP ingest endpoint and the stream/sink/pipeline objects of the Pipelines API;
+  schemas (records are not validated beyond being JSON objects); a dead-letter queue. The files
+  are read with the bucket's S3 API (DuckDB, Spark, Trino read the Hive-style partitions).
+
 ## Consequences
 
 - Pipelines reuse queues and buckets: no new service, at-least-once delivery, a file per batch.
 - Containers need the filtered container API in opngw-agent and workerd's container support in
   the pinned workerd; until both exist the key stays refused (ROADMAP M23).
-- Neither is implemented by this ADR; the ROADMAP items stay open.
+- Pipelines are implemented (addendum); the Containers item stays open.

@@ -257,7 +257,7 @@ impl Preset {
 /// class of a workflow component, the variables that are JSON values, the Images, version
 /// metadata, rate limiting, Secrets Store, Analytics Engine and mTLS certificate bindings, and
 /// the tail consumers with the Worker's name (ADR-0134) and Worker Loaders (ADR-0135).
-pub const TRANSLATED_VARIABLES: [&str; 12] = [
+pub const TRANSLATED_VARIABLES: [&str; 13] = [
     "OPNGW_WORKFLOW_CLASS",
     "OPNGW_JSON_VARS",
     "OPNGW_IMAGES_BINDING",
@@ -270,6 +270,7 @@ pub const TRANSLATED_VARIABLES: [&str; 12] = [
     "OPNGW_SCRIPT_NAME",
     "OPNGW_WORKER_LOADERS",
     "OPNGW_DISPATCH",
+    "OPNGW_PIPELINES",
 ];
 
 /// Whether `key` is a variable the Wrangler translation sets: one of [`TRANSLATED_VARIABLES`],
