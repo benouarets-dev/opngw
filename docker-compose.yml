@@ -106,6 +106,8 @@ services:
       PORT: "3000"
       OPNGW_CONTROL_URL: http://127.0.0.1:8080
       OPNGW_PUBLIC_ORIGIN: ${CONSOLE_ORIGIN:-http://localhost:3000}
+      # `[hosting.stream] host`: only the Stream pages' CSP allows it (ADR-0131).
+      OPNGW_STREAM_HOST: ${STREAM_HOST:-}
     tmpfs: [/app/.next/cache]
 
   platform:

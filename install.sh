@@ -709,6 +709,9 @@ DOCKER_GID="$(stat -c %g /var/run/docker.sock 2>/dev/null || stat -f %g /var/run
 
 CONSOLE_ORIGIN="https://${CONSOLE_DOMAIN}"
 PLATFORM_ORIGIN="https://${PLATFORM_DOMAIN}"
+# `[hosting.stream] host` (ADR-0131) when set in control.toml: the tenant console's Stream pages
+# allow it in their Content Security Policy. Kept from .env across runs.
+STREAM_HOST="${STREAM_HOST:-$(stored_setting "$ENV_FILE" STREAM_HOST)}"
 
 # The gateway owns 80/443; consoles with Let's Encrypt are platform routes of the gateway.
 GATEWAY_HTTP_BIND="0.0.0.0:80"
@@ -978,6 +981,7 @@ REGISTRY_DOMAIN=${REGISTRY_DOMAIN}
 PUBLIC_BUCKET_DOMAIN=${PUBLIC_BUCKET_DOMAIN}
 CONSOLE_ORIGIN=${CONSOLE_ORIGIN}
 PLATFORM_ORIGIN=${PLATFORM_ORIGIN}
+STREAM_HOST=${STREAM_HOST}
 CONSOLE_LETSENCRYPT=${CONSOLE_LETSENCRYPT}
 PLATFORM_LETSENCRYPT=${PLATFORM_LETSENCRYPT}
 
