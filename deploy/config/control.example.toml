@@ -164,6 +164,13 @@ master_key = "data/pki-master.key"
 # failover_after_secs = 30
 # replace_after_secs = 900
 
+# Analytics Engine (ADR-0140): every tenant's datasets live in one SQLite database on the
+# database nodes; data points older than retention_days (Cloudflare keeps three months) are
+# deleted hourly. max_bytes is the size limit of each tenant's analytics database.
+# [analytics_engine]
+# retention_days = 92
+# max_bytes = 10737418240
+
 # Push notifications to the mobile app (ADR-0078) through the Expo push service. Enabled by
 # default; the app registers devices after its sign-in.
 # [push]

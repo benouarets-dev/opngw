@@ -190,6 +190,7 @@ pub async fn state(config: &ControlConfig) -> Result<States, StartError> {
     let make = |surface: Surface, origin: String, webauthn| {
         Arc::new(AppState {
             realtime: Arc::clone(&realtime),
+            analytics_engine: config.analytics_engine,
             config: store.clone(),
             pki: store.clone(),
             acme: store.clone(),
@@ -617,6 +618,11 @@ fn spawn_jobs(
             stop_rx.clone(),
         )),
         tokio::spawn(crate::export::run(Arc::clone(state), stop_rx.clone())),
+        // Analytics Engine retention (ADR-0140 §5).
+        tokio::spawn(crate::analytics_engine::run_retention(
+            Arc::clone(state),
+            stop_rx.clone(),
+        )),
         // Replica sets of the buckets (ADR-0139).
         tokio::spawn(crate::storage::run_placement(
             Arc::clone(&state.storage),

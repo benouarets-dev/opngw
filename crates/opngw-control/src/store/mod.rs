@@ -9,6 +9,7 @@ mod app_requests;
 mod applications;
 mod apps;
 mod billing;
+pub mod analytics_engine;
 mod bindings;
 mod branches;
 mod browser;
@@ -137,6 +138,7 @@ pub use realm_sso::{
     RealmSsoStore, ScimGroupRow, ScimLookup, ScimPerson, SsoAccount, SsoRequest, SsoSignIn,
     audit_subject as sso_audit_subject,
 };
+pub use analytics_engine::{AnalyticsDataset, DatasetWriter};
 pub use realtime::{RealtimeApp, RealtimeUsageCount, RealtimeUsageDay, TurnKey};
 pub use realtime_kit::{DEFAULT_PRESETS, Meeting, Participant, Preset};
 pub use registry::{RegistryLogin, RegistryStore};

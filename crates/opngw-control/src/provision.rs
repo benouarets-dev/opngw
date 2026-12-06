@@ -31,6 +31,7 @@ pub(crate) async fn resources(
     workflows(state, scope, manifest, present, audit, &mut bindings).await?;
     email_bindings(state, scope, manifest, present, audit, &mut bindings).await?;
     realtime_bindings(state, scope, manifest, present, audit, &mut bindings).await?;
+    analytics_engine(state, scope, manifest, present, audit, &mut bindings).await?;
     vector_indexes(manifest, &mut bindings);
     browsers(manifest, &mut bindings);
     image_bindings(state, manifest, &mut bindings)?;
@@ -452,6 +453,86 @@ async fn kv_and_queues(
                 workload: None,
             });
         }
+    }
+    Ok(())
+}
+
+/// The link of an environment to its tenant's analytics database (ADR-0140 §2) and the secret
+/// of its token, which only the bindings proxy receives.
+pub const ANALYTICS_LINK: &str = "opngw-analytics-engine";
+pub const ANALYTICS_SECRET: &str = "opngw-analytics-engine-token";
+
+/// The Analytics Engine datasets of the manifest (ADR-0140 §2): the tenant's analytics database
+/// (created on first use), linked to the environment with a token of its own, the datasets
+/// registered, and one binding per resource whose target is its dataset.
+async fn analytics_engine(
+    state: &AppState,
+    (tenant, application, environment): (Uuid, Uuid, &str),
+    manifest: &Manifest,
+    present: &BTreeSet<String>,
+    audit: &(dyn Fn(&'static str) -> crate::audit::AuditEntry + Sync),
+    bindings: &mut Vec<crate::store::EnvironmentBinding>,
+) -> Result<(), PrepareError> {
+    let wanted: Vec<(String, String)> = manifest
+        .resources
+        .iter()
+        .filter(|(_, spec)| spec.kind == ResourceKind::AnalyticsEngine)
+        .map(|(name, spec)| (name.clone(), spec.dataset.clone().unwrap_or_else(|| name.clone())))
+        .collect();
+    if wanted.is_empty() {
+        return Ok(());
+    }
+    let config = bindings_config(state).ok_or_else(|| {
+        PrepareError::Refused(
+            "Analytics Engine datasets are written through the bindings proxy; this installation has none ([hosting.bindings])".into(),
+        )
+    })?;
+    let vault = state.vault.as_ref().ok_or(PrepareError::NoVault)?;
+    let database = crate::analytics_engine::ensure_database(state, tenant)
+        .await
+        .map_err(|e| PrepareError::Internal(e.to_string()))?;
+    let linked = state
+        .databases
+        .app_database(application, environment, ANALYTICS_LINK)
+        .await
+        .map_err(|e| PrepareError::Internal(e.to_string()))?;
+    let current = linked
+        .as_ref()
+        .is_some_and(|d| d.database_id == database && d.token_exists)
+        && present.contains(ANALYTICS_SECRET);
+    if !current {
+        let (_, secret) = bind_database(
+            state,
+            (tenant, application, environment, ANALYTICS_LINK),
+            (&manifest.name, "analytics-engine", "sqlite"),
+            Some(database),
+            audit,
+        )
+        .await?;
+        crate::hosting::store_secret(
+            state,
+            vault,
+            (application, environment, ANALYTICS_SECRET),
+            &secret,
+            audit("application.secret.generate"),
+        )
+        .await?;
+        state.database_hub.notify();
+    }
+    let datasets: Vec<String> = wanted.iter().map(|(_, d)| d.clone()).collect();
+    state
+        .databases
+        .register_analytics_datasets(tenant, &datasets)
+        .await
+        .map_err(|e| PrepareError::Internal(e.to_string()))?;
+    for (name, dataset) in wanted {
+        bindings.push(crate::store::EnvironmentBinding {
+            name,
+            kind: "analytics_engine".into(),
+            target: dataset,
+            address: Some(config.database.clone()),
+            workload: None,
+        });
     }
     Ok(())
 }

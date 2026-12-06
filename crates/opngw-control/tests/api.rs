@@ -256,6 +256,7 @@ async fn harness_inner(
         .configure("http://console.test", &Signer::ephemeral());
     let state = |surface: Surface| {
         Arc::new(AppState {
+            analytics_engine: Default::default(),
             realtime: Arc::new(opngw_control::realtime::Realtime::new(
                 opngw_control::realtime::RealtimeConfig {
                     turn: opngw_control::realtime::TurnApiConfig {

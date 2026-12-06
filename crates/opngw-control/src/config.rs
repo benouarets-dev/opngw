@@ -96,6 +96,10 @@ pub struct ControlConfig {
     /// Realtime (M27): the URLs the TURN credentials API answers (ADR-0154).
     #[serde(default)]
     pub realtime: crate::realtime::RealtimeConfig,
+    /// Analytics Engine (M30): retention and size of the tenants' analytics databases
+    /// (ADR-0140).
+    #[serde(default)]
+    pub analytics_engine: crate::analytics_engine::AnalyticsEngineConfig,
 }
 
 /// `[storage]`: replication of buckets over the storage nodes of their region (ADR-0139).
@@ -910,6 +914,7 @@ impl ControlConfig {
     #[allow(clippy::too_many_lines)]
     fn validate(&self) -> Result<(), ConfigError> {
         let invalid = |m: &str| Err(ConfigError::Invalid(m.to_owned()));
+        self.analytics_engine.validate().map_err(ConfigError::Invalid)?;
         if let Some(hosting) = &self.hosting {
             hosting
                 .internal_dns

@@ -229,6 +229,9 @@ pub const TABLES: &[TableSpec] = &[
         "database_id IN (SELECT id FROM databases WHERE tenant_id = ?1)",
     ),
     t("application_databases", APPLICATION),
+    // Analytics Engine (ADR-0140): the tenant's analytics database and its datasets.
+    t("analytics_engine_databases", TENANT),
+    t("analytics_engine_datasets", TENANT),
     TableSpec {
         sealed: &[("sealed_key", "email-dkim:{id}")],
         ..t("email_domains", TENANT)

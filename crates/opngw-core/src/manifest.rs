@@ -481,6 +481,10 @@ pub enum ResourceKind {
     /// Realtime like Cloudflare's TURN service, Realtime SFU and `RealtimeKit` (ADR-0154–0156): TURN
     /// credentials, SFU calls and meetings of the environment through the bindings RPC.
     Realtime,
+    /// Events like Cloudflare Workers Analytics Engine (ADR-0140): `writeDataPoint` into a dataset
+    /// of the tenant's analytics database, queried with the SQL API.
+    #[serde(rename = "analytics_engine")]
+    AnalyticsEngine,
     /// A management API token of the application itself, limited to scopes and to the user
     /// directory of a `kind: oidc` resource, issued after a person approved it (ADR-0138).
     #[serde(rename = "management_access")]
@@ -528,7 +532,8 @@ impl ResourceKind {
             | Self::Images
             | Self::Stream
             | Self::Media
-            | Self::Realtime => &[],
+            | Self::Realtime
+            | Self::AnalyticsEngine => &[],
         }
     }
 
@@ -553,7 +558,8 @@ impl ResourceKind {
             | Self::Images
             | Self::Stream
             | Self::Media
-            | Self::Realtime => &[],
+            | Self::Realtime
+            | Self::AnalyticsEngine => &[],
         }
     }
 }
@@ -620,6 +626,10 @@ pub struct ResourceSpec {
     /// The scopes and directory of a `kind: management_access` resource (ADR-0138).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub management: Option<ManagementAccess>,
+    /// The dataset of a `kind: analytics_engine` resource (ADR-0140 §2); none: the resource's
+    /// name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dataset: Option<String>,
 }
 
 /// What a `kind: management_access` resource asks for (ADR-0138).
@@ -1310,7 +1320,8 @@ impl ResourceSpec {
                 | ResourceKind::Images
                 | ResourceKind::Stream
                 | ResourceKind::Media
-                | ResourceKind::Realtime => true,
+                | ResourceKind::Realtime
+                | ResourceKind::AnalyticsEngine => true,
                 ResourceKind::Postgres => self.database.is_some(),
                 ResourceKind::Mysql
                 | ResourceKind::Oidc
@@ -1690,6 +1701,10 @@ impl Manifest {
                     ResourceKind::Stream => serde_json::json!({ "kind": "stream" }),
                     ResourceKind::Media => serde_json::json!({ "kind": "media" }),
                     ResourceKind::Realtime => serde_json::json!({ "kind": "realtime" }),
+                    ResourceKind::AnalyticsEngine => serde_json::json!({
+                        "kind": "analytics_engine",
+                        "dataset": spec.dataset.clone().unwrap_or_else(|| name.clone()),
+                    }),
                     // The proxy keeps the index in its store (ADR-0126); the SDKs' dev runtimes
                     // apply dimensions and metric.
                     ResourceKind::Vectorize => {
@@ -1810,9 +1825,20 @@ fn external_secrets(
             | ResourceKind::Stream
             | ResourceKind::Media
             | ResourceKind::Realtime
+            | ResourceKind::AnalyticsEngine
             | ResourceKind::ManagementAccess => {}
         }
     }
+}
+
+/// A dataset name of Analytics Engine (ADR-0140 §2): 1–64 ASCII letters, digits, `_` and `-`.
+#[must_use]
+pub fn is_dataset_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
 fn provided_variables(resources: &BTreeMap<String, ResourceSpec>) -> BTreeSet<String> {
@@ -2636,6 +2662,7 @@ struct RawResource {
     metadata_indexes: Option<Spanned<BTreeMap<String, MetadataIndexType>>>,
     changes: Option<Spanned<RawChanges>>,
     origins: Option<Spanned<Vec<String>>>,
+    dataset: Option<Spanned<String>>,
 }
 
 /// `changes: true` or `changes: { tables, retention }` (ADR-0128 §1).
@@ -3109,12 +3136,14 @@ impl Check {
                                 | ResourceKind::Stream
                                 | ResourceKind::Media
                                 | ResourceKind::Realtime
+                                | ResourceKind::AnalyticsEngine
                                 | ResourceKind::ManagementAccess,
                                 ResourceProvider::External,
                             ) => Some(
                                 "KV namespaces, queues, workflows, Durable Objects, email \
-                                 bindings, vector indexes, browsers, images, Stream, media \
-                                 and management access are always opngw's",
+                                 bindings, vector indexes, browsers, images, Stream, media, \
+                                 Analytics Engine datasets and management access are always \
+                                 opngw's",
                             ),
                             _ => None,
                         };
@@ -3338,6 +3367,7 @@ impl Check {
                     stores.push((name.clone(), index.store.clone(), resource.referenced));
                 }
                 let origins = self.image_origins(&name, kind, resource.value.origins);
+                let dataset = self.analytics_dataset(&name, kind, resource.value.dataset);
                 if let Some(m) = &management {
                     directories.push((name.clone(), m.directory.clone(), resource.referenced));
                 }
@@ -3363,6 +3393,7 @@ impl Check {
                         changes,
                         origins,
                         management,
+                        dataset,
                     },
                     binding,
                 )
@@ -3698,6 +3729,35 @@ impl Check {
             scopes: out,
             directory: directory.value.trim().to_owned(),
         })
+    }
+
+    /// The dataset of a `kind: analytics_engine` resource (ADR-0140 §2).
+    fn analytics_dataset(
+        &mut self,
+        name: &str,
+        kind: ResourceKind,
+        dataset: Option<Spanned<String>>,
+    ) -> Option<String> {
+        let path = format!("resources.{name}.dataset");
+        // Resource names are slugs, which are dataset names too.
+        let dataset = dataset?;
+        if kind != ResourceKind::AnalyticsEngine {
+            self.at(
+                &dataset.referenced,
+                path,
+                "only Analytics Engine resources (kind: analytics_engine) have a dataset",
+            );
+            return None;
+        }
+        if !is_dataset_name(&dataset.value) {
+            self.at(
+                &dataset.referenced,
+                path,
+                "a dataset name is 1–64 letters, digits, _ and -",
+            );
+            return None;
+        }
+        Some(dataset.value)
     }
 
     fn image_origins(

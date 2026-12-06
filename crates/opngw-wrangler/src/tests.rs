@@ -424,11 +424,11 @@ fn runtime_bindings_entrypoints_and_renamed_classes() {
         Some("CERT_MTLS_KEY")
     );
     assert!(m.secrets.contains_key("stripe-key"));
-    assert_eq!(
-        m.resources["analytics-events"].binding.as_deref(),
-        Some("__analytics_EVENTS")
-    );
-    assert!(worker.env["OPNGW_ANALYTICS"].contains("\"dataset\":\"events\""));
+    let events = &m.resources["events"];
+    assert_eq!(events.kind, opngw_core::manifest::ResourceKind::AnalyticsEngine);
+    assert_eq!(events.binding.as_deref(), Some("EVENTS"));
+    assert_eq!(events.dataset.as_deref(), Some("events"));
+    assert!(!worker.env.contains_key("OPNGW_ANALYTICS"));
     let admin = m.resources["admin"].service.as_ref().unwrap();
     assert_eq!(admin.entrypoint.as_deref(), Some("AdminApi"));
     let rooms = m.resources["rooms"].durable_object.as_ref().unwrap();

@@ -1060,6 +1060,25 @@ async fn credentials(
                     .await?
                     .unwrap_or_default();
             }
+            // Analytics Engine (ADR-0140 §2): the tenant's analytics database, the environment's
+            // token for it and the dataset.
+            "analytics_engine" => {
+                if let Some(database) = store
+                    .analytics_database(tenant)
+                    .await
+                    .map_err(|e| e.to_string())?
+                {
+                    binding.database_id = database.to_string();
+                }
+                binding.token = bindings
+                    .secret(
+                        hosting.as_ref(),
+                        (scope.0, scope.1, crate::provision::ANALYTICS_SECRET),
+                    )
+                    .await?
+                    .unwrap_or_default();
+                binding.settings = serde_json::json!({ "dataset": b.target }).to_string();
+            }
             _ => {}
         }
     }

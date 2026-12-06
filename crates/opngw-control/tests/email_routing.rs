@@ -222,6 +222,7 @@ async fn harness() -> Harness {
         .unwrap(),
     );
     let state = Arc::new(AppState {
+        analytics_engine: Default::default(),
         realtime: Arc::default(),
         config: store.clone(),
         pki: store.clone(),

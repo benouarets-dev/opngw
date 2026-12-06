@@ -190,6 +190,7 @@ async fn control_full(
     let vault = Arc::new(opngw_pki::vault::Vault::from_key(&[9; 32]).unwrap());
     let dns = Arc::new(opngw_control::domains::StaticDns::default());
     let state = Arc::new(AppState {
+        analytics_engine: Default::default(),
         realtime: Arc::default(),
         trusted_domains: Vec::new(),
         config: store.clone(),

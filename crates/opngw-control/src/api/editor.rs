@@ -387,6 +387,19 @@ pub(super) async fn sqlite_call(
     })
 }
 
+/// A batch on a tenant's analytics database (ADR-0140): the answer, or the HTTP status and the
+/// message for the SQL API (`422` for the database's SQL errors).
+pub(crate) async fn analytics_call(
+    state: &AppStateRef,
+    database: Uuid,
+    body: Value,
+) -> Result<Value, (u16, String)> {
+    sqlite_call(state, database, body).await.map_err(|e| match e {
+        EditorError::Sql { message, .. } => (422, message),
+        EditorError::Api(api) => (api.status.as_u16(), api.message),
+    })
+}
+
 /// The first result of a query API answer: columns, rows and its counters.
 pub(super) fn first_result(answer: &Value) -> (Vec<String>, Vec<Vec<Value>>, u64, f64) {
     let result = &answer["results"][0];
