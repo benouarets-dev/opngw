@@ -22,6 +22,8 @@ pub struct ControlInstance {
     pub version: String,
     /// Internal API address for forwarding (ADR-0153 §3), if known.
     pub address: Option<String>,
+    /// Fingerprint of the settings the instance routes by (migration 0184), once known.
+    pub settings_sha: Option<String>,
 }
 
 /// The candidate of a staged rollout (ADR-0027) shared by all instances.
@@ -45,10 +47,10 @@ impl SqlStore {
     /// Returns the database error.
     pub async fn heartbeat_instance(&self, instance: &ControlInstance) -> StoreResult<()> {
         sqlx::query(
-            "INSERT INTO control_instances (id, name, started_at, last_seen, version, address) \
-             VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (id) DO UPDATE SET \
+            "INSERT INTO control_instances (id, name, started_at, last_seen, version, address, \
+             settings_sha) VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT (id) DO UPDATE SET \
              name = excluded.name, last_seen = excluded.last_seen, version = excluded.version, \
-             address = excluded.address",
+             address = excluded.address, settings_sha = excluded.settings_sha",
         )
         .bind(instance.id.to_string())
         .bind(&instance.name)
@@ -56,6 +58,7 @@ impl SqlStore {
         .bind(clock::format(instance.last_seen))
         .bind(&instance.version)
         .bind(instance.address.as_deref())
+        .bind(instance.settings_sha.as_deref())
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -75,23 +78,35 @@ impl SqlStore {
             .bind(&since)
             .execute(&self.pool)
             .await?;
-        let rows: Vec<(String, String, String, String, String, Option<String>)> = sqlx::query_as(
-            "SELECT id, name, started_at, last_seen, version, address FROM control_instances \
-             ORDER BY started_at DESC, id",
+        #[allow(clippy::type_complexity)]
+        let rows: Vec<(
+            String,
+            String,
+            String,
+            String,
+            String,
+            Option<String>,
+            Option<String>,
+        )> = sqlx::query_as(
+            "SELECT id, name, started_at, last_seen, version, address, settings_sha \
+             FROM control_instances ORDER BY started_at DESC, id",
         )
         .fetch_all(&self.pool)
         .await?;
         rows.into_iter()
-            .map(|(id, name, started, seen, version, address)| {
-                Ok(ControlInstance {
-                    id: Uuid::parse_str(&id).map_err(|e| StoreError::Corrupt(e.to_string()))?,
-                    name,
-                    started_at: time(&started)?,
-                    last_seen: time(&seen)?,
-                    version,
-                    address,
-                })
-            })
+            .map(
+                |(id, name, started, seen, version, address, settings_sha)| {
+                    Ok(ControlInstance {
+                        id: Uuid::parse_str(&id).map_err(|e| StoreError::Corrupt(e.to_string()))?,
+                        name,
+                        started_at: time(&started)?,
+                        last_seen: time(&seen)?,
+                        version,
+                        address,
+                        settings_sha,
+                    })
+                },
+            )
             .collect()
     }
 
@@ -322,6 +337,7 @@ mod tests {
             last_seen: now,
             version: "0.1.0".into(),
             address: None,
+            settings_sha: Some("a".into()),
         };
         store.heartbeat_instance(&instance).await.unwrap();
         let old = ControlInstance {
@@ -336,6 +352,7 @@ mod tests {
             .unwrap();
         assert_eq!(seen.len(), 1);
         assert_eq!(seen[0].id, instance.id);
+        assert_eq!(seen[0].settings_sha.as_deref(), Some("a"));
 
         assert_eq!(store.hub_version("sync").await.unwrap(), 0);
         let mut tx = store.pool.begin_write().await.unwrap();

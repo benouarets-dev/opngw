@@ -35,6 +35,8 @@ pub struct Leader {
     pub started: time::OffsetDateTime,
     held: AtomicBool,
     generation: AtomicI64,
+    /// Fingerprint of the settings this instance routes by, reported with every heartbeat.
+    pub settings: std::sync::OnceLock<String>,
 }
 
 impl Leader {
@@ -47,6 +49,7 @@ impl Leader {
             started: clock::now(),
             held: AtomicBool::new(false),
             generation: AtomicI64::new(0),
+            settings: std::sync::OnceLock::new(),
         })
     }
 
@@ -116,6 +119,7 @@ pub async fn supervise<F>(
             last_seen: clock::now(),
             version: env!("CARGO_PKG_VERSION").to_owned(),
             address: None,
+            settings_sha: leader.settings.get().cloned(),
         };
         if let Err(error) = store.heartbeat_instance(&seen).await {
             tracing::debug!(%error, "instance heartbeat not stored");

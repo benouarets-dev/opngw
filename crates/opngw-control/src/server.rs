@@ -135,8 +135,11 @@ pub async fn state(config: &ControlConfig) -> Result<States, StartError> {
     let signer =
         Arc::new(Signer::load_or_create(&config.signing_key).map_err(StartError::SigningKey)?);
     tracing::info!(public_key = %signer.public_key(), "snapshot signing key loaded");
-    let hub =
-        Arc::new(SyncHub::new(store.latest_snapshot().await?).with_rollout(config.rollout.clone()));
+    let fingerprint = settings_fingerprint(config, &signer)
+        .map_err(|e| StartError::Store(crate::store::StoreError::Invalid(e)))?;
+    let latest =
+        republish_if_settings_changed(store.as_ref(), &signer, config, &fingerprint).await?;
+    let hub = Arc::new(SyncHub::new(latest).with_rollout(config.rollout.clone()));
     let rp_id = rp_id(config)?;
 
     match ensure_setup_token(store.as_ref()).await? {
@@ -250,7 +253,11 @@ pub async fn state(config: &ControlConfig) -> Result<States, StartError> {
     };
     Ok(States {
         sql: (*store).clone(),
-        leader: crate::leader::Leader::new(crate::leader::default_name()),
+        leader: {
+            let leader = crate::leader::Leader::new(crate::leader::default_name());
+            let _ = leader.settings.set(fingerprint);
+            leader
+        },
         tenant: make(
             Surface::Tenant,
             config.origin(),
@@ -306,6 +313,103 @@ pub async fn rotate_setup_token(store: &dyn Store) -> Result<String, crate::stor
     let token = Token::generate();
     store.replace_setup_token(&token.hash).await?;
     Ok(token.secret)
+}
+
+/// Marks an unchanged snapshot in [`republish_if_settings_changed`] (aborts its transaction).
+const UNCHANGED: &str = "snapshot unchanged";
+
+/// Fingerprint of what `config`'s settings contribute to the routing snapshot (platform routes,
+/// `[realtime]`, the sign-in upstream …): the hex SHA-256 of the snapshot of an empty store.
+///
+/// # Errors
+///
+/// Returns the message of an invalid configuration.
+pub fn settings_fingerprint(config: &ControlConfig, signer: &Signer) -> Result<String, String> {
+    let upstream = login_settings(config).upstream;
+    let snapshot = signer.sign(&crate::gateway::merge(
+        0,
+        &crate::gateway::SnapshotInput::default(),
+        &upstream,
+    )?)?;
+    Ok(snapshot.sha256.iter().fold(String::new(), |mut hex, b| {
+        use std::fmt::Write as _;
+        let _ = write!(hex, "{b:02x}");
+        hex
+    }))
+}
+
+/// The latest signed snapshot, republished as a new version when this start's settings change
+/// what it would contain: nodes resume from the version they know, so without a new version they
+/// would keep routing by the previous settings until the next configuration change.
+///
+/// Several instances (ADR-0153) must not take turns: the snapshot is republished only when its
+/// bytes differ and every other live instance reports the same settings fingerprint; otherwise
+/// the instance warns and serves the stored version (the last instance of a rolling change
+/// publishes).
+async fn republish_if_settings_changed(
+    store: &SqliteStore,
+    signer: &Arc<Signer>,
+    config: &ControlConfig,
+    fingerprint: &str,
+) -> Result<Option<crate::gateway::SignedSnapshot>, StartError> {
+    let Some(latest) = store.latest_snapshot().await? else {
+        return Ok(None);
+    };
+    let login = login_settings(config).upstream;
+    let current = signer
+        .sign(
+            &crate::gateway::merge(
+                latest.version,
+                &store.current_snapshot_input().await?,
+                &login,
+            )
+            .map_err(crate::store::StoreError::Invalid)?,
+        )
+        .map_err(crate::store::StoreError::Invalid)?;
+    if current.bytes == latest.bytes {
+        return Ok(Some(latest));
+    }
+    let since = crate::clock::now() - time::Duration::seconds(45);
+    let others: Vec<String> = store
+        .control_instances(since)
+        .await?
+        .into_iter()
+        .filter(|i| i.settings_sha.as_deref().is_some_and(|s| s != fingerprint))
+        .map(|i| i.name)
+        .collect();
+    if !others.is_empty() {
+        tracing::warn!(
+            instances = ?others,
+            "control.toml settings differ from the running control plane instances: the routing \
+             snapshot is not republished; give every instance the same settings"
+        );
+        return Ok(Some(latest));
+    }
+    let key = Arc::clone(signer);
+    let previous = latest.clone();
+    let build = move |version: u64, input: &crate::gateway::SnapshotInput| {
+        // Another instance may have published in between: compare with what is stored now.
+        let same = key.sign(&crate::gateway::merge(previous.version, input, &login)?)?;
+        if same.bytes == previous.bytes {
+            return Err(UNCHANGED.to_owned());
+        }
+        key.sign(&crate::gateway::merge(version, input, &login)?)
+    };
+    match store.publish(&build, None).await {
+        Ok(published) => {
+            tracing::info!(
+                version = published.version,
+                "settings changed the routing snapshot: republished"
+            );
+            Ok(Some(published))
+        }
+        Err(crate::store::StoreError::Invalid(reason)) if reason == UNCHANGED => Ok(Some(latest)),
+        Err(err) => {
+            // The previous version still routes; the next configuration change publishes.
+            tracing::warn!(error = %err, "cannot republish for changed settings");
+            Ok(Some(latest))
+        }
+    }
 }
 
 fn login_settings(config: &ControlConfig) -> api::login::LoginSettings {
@@ -978,4 +1082,98 @@ pub(crate) async fn serve_http(
         });
     }
     let _ = tokio::time::timeout(std::time::Duration::from_secs(30), graceful.shutdown()).await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::clock;
+
+    /// A changed `control.toml` (here a platform route) publishes a new version at the next
+    /// start; unchanged settings do not, and neither do settings that differ from another live
+    /// instance's (ADR-0153; ADR-0155 addendum 2026-12-06).
+    #[tokio::test]
+    async fn changed_settings_republish_the_snapshot() {
+        let base = "public_origin = \"http://localhost:3000\"\nsigning_key = \"k.pk8\"\n[listener]\naddress = \"127.0.0.1:8080\"\n[database]\nurl = \"sqlite::memory:\"\n";
+        let plain = ControlConfig::from_toml(base).unwrap();
+        let routed = ControlConfig::from_toml(&format!(
+            "{base}[[platform_route]]\nhost = \"console.example.com\"\nupstream = [\"control:3000\"]\n"
+        ))
+        .unwrap();
+        let store = SqliteStore::open("sqlite::memory:").await.unwrap();
+        let signer = Arc::new(Signer::ephemeral());
+        let (plain_sha, routed_sha) = (
+            settings_fingerprint(&plain, &signer).unwrap(),
+            settings_fingerprint(&routed, &signer).unwrap(),
+        );
+        assert_ne!(plain_sha, routed_sha);
+        let start = |config: &ControlConfig, sha: &str| {
+            let (store, signer, config, sha) = (
+                store.clone(),
+                Arc::clone(&signer),
+                config.clone(),
+                sha.to_owned(),
+            );
+            async move {
+                republish_if_settings_changed(&store, &signer, &config, &sha)
+                    .await
+                    .unwrap()
+                    .map(|s| s.version)
+            }
+        };
+        assert_eq!(
+            start(&plain, &plain_sha).await,
+            None,
+            "nothing published yet"
+        );
+        let login = login_settings(&plain).upstream;
+        let key = Arc::clone(&signer);
+        let first = store
+            .publish(
+                &move |v, input| key.sign(&crate::gateway::merge(v, input, &login)?),
+                None,
+            )
+            .await
+            .unwrap()
+            .version;
+        // A second instance with the same settings starts: nothing to republish.
+        let instance = |name: &str, sha: &str| crate::store::ControlInstance {
+            id: uuid::Uuid::now_v7(),
+            name: name.into(),
+            started_at: clock::now(),
+            last_seen: clock::now(),
+            version: "0".into(),
+            address: None,
+            settings_sha: Some(sha.into()),
+        };
+        store
+            .heartbeat_instance(&instance("a", &plain_sha))
+            .await
+            .unwrap();
+        assert_eq!(start(&plain, &plain_sha).await, Some(first));
+        // Another instance runs different settings: warn, keep the stored version.
+        assert_eq!(start(&routed, &routed_sha).await, Some(first));
+        // Once every live instance runs the new settings, the last one to start publishes; a
+        // later start with the same settings does not publish again.
+        store
+            .heartbeat_instance(&instance("b", &routed_sha))
+            .await
+            .unwrap();
+        end_instance(&store, "a").await;
+        assert_eq!(start(&routed, &routed_sha).await, Some(first + 1));
+        assert_eq!(start(&routed, &routed_sha).await, Some(first + 1));
+    }
+
+    /// Ends instance `name` (it stopped).
+    async fn end_instance(store: &SqliteStore, name: &str) {
+        let mut ended = store
+            .control_instances(clock::now() - time::Duration::minutes(1))
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|i| i.name == name)
+            .unwrap();
+        ended.last_seen = clock::now() - time::Duration::minutes(5);
+        store.heartbeat_instance(&ended).await.unwrap();
+    }
 }

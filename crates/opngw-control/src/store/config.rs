@@ -634,6 +634,21 @@ async fn check_owned(tx: &mut Tx, route: &Route) -> StoreResult<()> {
     }
 }
 
+impl SqliteStore {
+    /// What the next snapshot is built from, read now (the start-up comparison with the stored
+    /// snapshot, ADR-0155 addendum 2026-12-06).
+    ///
+    /// # Errors
+    ///
+    /// Returns the database error.
+    pub async fn current_snapshot_input(&self) -> StoreResult<SnapshotInput> {
+        let mut tx = self.pool.begin().await?;
+        let input = snapshot_input(&mut tx).await?;
+        tx.commit().await?;
+        Ok(input)
+    }
+}
+
 #[allow(clippy::too_many_lines)]
 async fn snapshot_input(tx: &mut Tx) -> StoreResult<SnapshotInput> {
     let corrupt = |what: &str, e: serde_json::Error| StoreError::Corrupt(format!("{what}: {e}"));

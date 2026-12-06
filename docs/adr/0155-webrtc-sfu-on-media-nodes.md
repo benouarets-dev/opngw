@@ -148,3 +148,13 @@ plane (found on the lab installation; the DEV e2e had called the control plane d
   `upstream = ["control:8090"]`; the single-host compose file publishes the listener on
   `localhost:8090`. Installations from before add the same `[realtime]` section to
   `control.toml` and restart the control plane.
+- **Settings reach running nodes.** Nodes resume from the snapshot version they know, and
+  `control.toml` changes (platform routes, `[realtime]`, the sign-in upstream) did not create a
+  version: a restarted control plane kept serving the stored snapshot. At start the control
+  plane now builds the snapshot from its settings at the stored version and publishes a new
+  version when the bytes differ (found on DEV, where the new `/realtime/v1` route never reached
+  the gateway). With several instances (ADR-0153) every instance reports the fingerprint of its
+  settings with its heartbeat (`control_instances.settings_sha`, migration 0184 with its
+  PostgreSQL mirror); an instance republishes only when every other live instance reports its
+  fingerprint, so the last instance of a rolling change publishes, and instances with differing
+  settings log a warning instead of taking turns.
