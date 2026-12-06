@@ -31,7 +31,7 @@
 | [M20 – Enterprise SSO for applications](#m20--enterprise-sso-for-applications) | 🟢 done (7/7) |
 | [M21 – Usage & billing](#m21--usage--billing) | 🟡 in progress (5/7) |
 | [M22 – Managed DNS & Email Sending](#m22--managed-dns--email-sending) | 🟡 in progress (13/14) |
-| [M23 – Bindings & runtime](#m23--bindings--runtime) | 🟡 in progress (16/21) |
+| [M23 – Bindings & runtime](#m23--bindings--runtime) | 🟡 in progress (17/21) |
 | [M24 – KV & Queues](#m24--kv--queues) | 🟢 done (4/4) |
 | [M25 – Durable Objects & Workflows](#m25--durable-objects--workflows) | 🟢 done (6/6) |
 | [M26 – Email Routing](#m26--email-routing) | 🟡 in progress (5/6) |
@@ -965,7 +965,7 @@ through bindings, a common SDK and more load per node.
 - [x] Database editor for SQLite and PostgreSQL in the console (read-only by default, audited)
 - [x] `@opngw/sdk` for TypeScript (`env.<binding>`), in its own repository `opngw-sdk` with its
   own npm release
-- [ ] `@opngw/sdk` for Go, then Python, Rust, .NET and Java (Go done; Python done: `opngw-sdk` on
+- [x] `@opngw/sdk` for Go, then Python, Rust, .NET and Java (Go done; Python done: `opngw-sdk` on
   PyPI from `python/` in opngw-sdk, sync and async API, `Invocations` for ASGI/WSGI, contract
   tests against the bindings RPC test server; Rust done: crate `opngw-sdk` (library `opngw`) on
   crates.io from `rust/`, async on tokio/hyper, `Invocations` with a tower layer, contract tests
@@ -973,7 +973,12 @@ through bindings, a common SDK and more load per node.
   the gate, strict since every tracked gap is closed: a dev runtime in every language (local
   bindings, queue consumers with retries and DLQ, workflows, cron, a bindings RPC server for
   containers), bucket versions (ADR-0107; proxy route in opngw-agent), the `X-Opngw-Identity`
-  verifier (ADR-0011) and an exact `last_row_id` shared with Strata; .NET and Java open)
+  verifier (ADR-0011) and an exact `last_row_id` shared with Strata; .NET done:
+  `Opngw.Sdk` (net8.0+, Task-based, no dependencies) with `Opngw.Sdk.AspNetCore`,
+  `Opngw.Sdk.Objects` and `Opngw.Sdk.Dev`; Java done: `com.opngw:sdk` (Java 21, blocking calls for
+  virtual threads, own JSON, no dependencies) with `sdk-servlet`, `sdk-objects` and `sdk-dev`
+  (ADR-0132); parity strict in six languages with no known gap, contract tests of both against
+  the bindings RPC test server; NuGet and Maven Central publishing later)
 - [x] Strata, the opngw ORM (`@opngw/strata`): schema as code for SQLite and PostgreSQL, typed
   queries, generated SQL migrations for the release step (`strata generate`/`strata migrate`),
   tenant context for RLS; in its own repository `opngw-strata` with its own npm release
