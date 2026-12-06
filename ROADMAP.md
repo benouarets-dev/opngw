@@ -23,7 +23,7 @@
 | [M12 – Bot management & DDoS](#m12--bot-management--ddos) | 🟢 done (5/5) |
 | [M13 – Edge delivery & programmability](#m13--edge-delivery--programmability) | 🟢 done (8/8) |
 | [M14 – Zero Trust access & DNS (optional)](#m14--zero-trust-access--dns-optional) | 🟢 done (3/3) |
-| [M15 – Infrastructure providers & internal DNS](#m15--infrastructure-providers--internal-dns) | 🟡 in progress (9/14) |
+| [M15 – Infrastructure providers & internal DNS](#m15--infrastructure-providers--internal-dns) | 🟡 in progress (10/14) |
 | ~~[M16 – Kubernetes](#m16--kubernetes)~~ | struck (user decision 2026-12-05) |
 | [M17 – User directory](#m17--user-directory) | 🟢 done (20/20) |
 | [M18 – Application hosting](#m18--application-hosting) | 🟡 in progress (12/24) |
@@ -387,7 +387,9 @@ Builds on M6 (setup keys, images, edge); can follow right after it.
   (ADR-0119 §3–§4: `provisioning.rs`, migration 0142, platform-only
   `/platform/infrastructure/provisioning-jobs`; requested → creating → enrolling → ready |
   failed → cleaned, decommission drains; every provider call audited as `provider.<operation>`)
-- [ ] Console: deploy gateways/edges per click (provider, location, size, region, count), progress
+- [x] Console: deploy gateways/edges per click (provider, location, size, region, count), progress
+  (opngw-platform: Infrastructure → Deployments with each job's state and progress, Deploy nodes
+  as a create flow; drain/cancel per node)
   - [x] Keep node administration and gateway bootstrap instructions platform-only; tenant console shows summarized configuration activation without node details.
 - [x] Reconciliation desired vs. actual, scale down with drain, audit of provider calls
   (ADR-0119 §5–§6: node pools, migration 0143, `/platform/infrastructure/node-pools`; newest nodes
