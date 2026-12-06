@@ -163,7 +163,7 @@ pub use hosting::{
 pub use infrastructure::InfrastructureStore;
 pub use pki::{PkiStore, StoredCa, StoredCert};
 pub use platform_acme::{PlatformAccount, PlatformAcmeStore, PlatformAuthorization, PlatformOrder};
-pub use provisioning::{JobState, ProvisioningJob, ProvisioningStore};
+pub use provisioning::{JobState, NodePool, ProvisioningJob, ProvisioningStore};
 pub use sqlite::SqliteStore;
 pub use sso::{BindTarget, SsoStore};
 pub use updates::UpdateStore;

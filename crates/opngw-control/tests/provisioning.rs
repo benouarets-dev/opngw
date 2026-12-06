@@ -591,3 +591,197 @@ async fn jobs_enroll_nodes_with_single_use_keys_and_clean_up_failures() {
     let log = serde_json::to_string(&actions).unwrap();
     assert!(!log.contains(&bootstrap.env["OPNGW_SETUP_KEY"]));
 }
+
+fn machine(id: &str, owner: Uuid) -> Machine {
+    Machine {
+        id: id.into(),
+        name: id.into(),
+        location: "local".into(),
+        size: "small".into(),
+        status: MachineStatus::Running,
+        public_ipv4: None,
+        private_ipv4: None,
+        labels: [("com.opngw.resource".to_owned(), owner.to_string())].into(),
+    }
+}
+
+async fn pool_jobs(h: &Harness, pool: &str) -> Vec<opngw_control::store::ProvisioningJob> {
+    let (jobs, _) = h.store.provisioning_jobs(0, 100).await.unwrap();
+    jobs.into_iter()
+        .filter(|job| job.pool_id.map(|id| id.to_string()).as_deref() == Some(pool))
+        .collect()
+}
+
+#[tokio::test]
+async fn pools_scale_with_drain_and_reconcile_machines() {
+    let h = harness().await;
+    let provider_id = provider(&h).await;
+    let fake = Arc::new(Fake::default());
+    let providers = FakeProviders(fake.clone());
+    let pool_body = |desired: i64| {
+        json!({
+            "name": "gateways",
+            "provider_id": provider_id,
+            "role": "gateway",
+            "region": "lab",
+            "location": "local",
+            "size": "small",
+            "desired_count": desired,
+            "drain_seconds": 0,
+        })
+    };
+    let (status, pool) = call(
+        &h.platform,
+        "POST",
+        "/api/v1/platform/infrastructure/node-pools",
+        &h.admin,
+        Some(pool_body(2)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{pool}");
+    let pool_id = pool["id"].as_str().unwrap().to_owned();
+    let (status, _) = call(
+        &h.platform,
+        "POST",
+        "/api/v1/platform/infrastructure/node-pools",
+        &h.admin,
+        Some(
+            json!({"name": "too big", "provider_id": provider_id, "role": "edge",
+            "location": "local", "size": "small", "desired_count": 51}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // Scale up: the reconciler requests two jobs and the same pass creates their machines.
+    provisioning::pass(&h.state, &providers).await.unwrap();
+    let specs = fake.specs.lock().unwrap().clone();
+    assert_eq!(specs.len(), 2);
+    for (_, spec) in &specs {
+        enroll(&h, spec).await;
+    }
+    provisioning::pass(&h.state, &providers).await.unwrap();
+    let jobs = pool_jobs(&h, &pool_id).await;
+    assert_eq!(jobs.len(), 2);
+    assert!(jobs.iter().all(|job| job.state == JobState::Ready));
+    // Pool members are removed through the pool, and a pool with nodes cannot be deleted.
+    let (status, _) = call(
+        &h.platform,
+        "DELETE",
+        &format!(
+            "/api/v1/platform/infrastructure/provisioning-jobs/{}",
+            jobs[0].id
+        ),
+        &h.admin,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let (status, _) = call(
+        &h.platform,
+        "DELETE",
+        &format!("/api/v1/platform/infrastructure/node-pools/{pool_id}"),
+        &h.admin,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+
+    // Scale down: the newest node drains (no drain period here) and is removed.
+    let newest = jobs
+        .iter()
+        .max_by_key(|job| job.created_at)
+        .unwrap()
+        .clone();
+    let oldest = jobs
+        .iter()
+        .min_by_key(|job| job.created_at)
+        .unwrap()
+        .clone();
+    let (status, body) = call(
+        &h.platform,
+        "PUT",
+        &format!("/api/v1/platform/infrastructure/node-pools/{pool_id}"),
+        &h.admin,
+        Some(pool_body(1)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    provisioning::pass(&h.state, &providers).await.unwrap();
+    let job = h.store.provisioning_job(newest.id).await.unwrap().unwrap();
+    assert_eq!(job.state, JobState::Cleaned);
+    assert!(
+        h.store
+            .node(newest.node_id.unwrap())
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        *fake.deleted.lock().unwrap(),
+        [newest.machine_id.clone().unwrap()]
+    );
+    let actions = audit_actions(&h).await;
+    assert!(actions.iter().any(|(a, s, _)| a == "node.drain"
+        && *s == format!("node:{}", newest.node_id.unwrap())));
+
+    // Actual vs. desired: a leftover machine of a cleaned job is deleted, an unknown one only
+    // reported, and a ready job whose machine vanished fails and is replaced.
+    let stranger = Uuid::now_v7();
+    {
+        let mut machines = fake.machines.lock().unwrap();
+        machines.push(machine("leftover", newest.id));
+        machines.push(machine("foreign", stranger));
+        machines.retain(|m| Some(&m.id) != oldest.machine_id.as_ref());
+    }
+    provisioning::pass(&h.state, &providers).await.unwrap();
+    let deleted = fake.deleted.lock().unwrap().clone();
+    assert!(deleted.contains(&"leftover".to_owned()));
+    assert!(!deleted.contains(&"foreign".to_owned()));
+    let actions = audit_actions(&h).await;
+    assert!(
+        actions.iter().any(
+            |(a, _, after)| a == "provider.orphan" && after["resource"] == stranger.to_string()
+        )
+    );
+    let job = h.store.provisioning_job(oldest.id).await.unwrap().unwrap();
+    assert_eq!(job.state, JobState::Cleaned);
+    assert!(job.error.as_deref().unwrap().starts_with("machine_missing"));
+    provisioning::pass(&h.state, &providers).await.unwrap();
+    let active: Vec<_> = pool_jobs(&h, &pool_id)
+        .await
+        .into_iter()
+        .filter(|job| job.state.active())
+        .collect();
+    assert_eq!(active.len(), 1);
+    assert_eq!(active[0].state, JobState::Enrolling);
+    assert!(actions.iter().any(|(a, s, _)| a == "provider.list_machines"
+        && *s == format!("infrastructure_provider:{provider_id}")));
+
+    // Down to zero, then the empty pool can go.
+    call(
+        &h.platform,
+        "PUT",
+        &format!("/api/v1/platform/infrastructure/node-pools/{pool_id}"),
+        &h.admin,
+        Some(pool_body(0)),
+    )
+    .await;
+    provisioning::pass(&h.state, &providers).await.unwrap();
+    provisioning::pass(&h.state, &providers).await.unwrap();
+    assert!(
+        pool_jobs(&h, &pool_id)
+            .await
+            .iter()
+            .all(|job| job.state == JobState::Cleaned)
+    );
+    let (status, _) = call(
+        &h.platform,
+        "DELETE",
+        &format!("/api/v1/platform/infrastructure/node-pools/{pool_id}"),
+        &h.admin,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+}

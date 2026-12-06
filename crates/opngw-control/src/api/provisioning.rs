@@ -1,4 +1,5 @@
-//! Platform-only provisioning jobs (ADR-0119 §3): gateways, edges and runners per click.
+//! Platform-only provisioning jobs and node pools (ADR-0119 §3, §5): gateways, edges and runners
+//! per click.
 
 use axum::Json;
 use axum::extract::{Path, Query, State};
@@ -11,7 +12,7 @@ use uuid::Uuid;
 use super::{ApiError, ApiResult, AppStateRef, Authed};
 use crate::audit::AuditEntry;
 use crate::domain::{Permission, Scope};
-use crate::store::{JobState, ProvisioningJob};
+use crate::store::{JobState, NodePool, ProvisioningJob};
 
 /// Most nodes per request.
 const MAX_COUNT: u32 = 20;
@@ -69,7 +70,7 @@ pub(super) fn provider_value(value: &str, what: &str) -> ApiResult<String> {
 }
 
 /// New `requested` jobs; checked like a request.
-pub(crate) fn new_jobs(
+pub(crate) fn new_provisioning_jobs(
     provider_id: Uuid,
     pool_id: Option<Uuid>,
     role: NodeRole,
@@ -149,7 +150,7 @@ pub async fn create(
     let location = provider_value(&input.location, "location")?;
     let size = provider_value(&input.size, "size")?;
     check_target(&state, input.provider_id, input.role).await?;
-    let jobs = new_jobs(
+    let jobs = new_provisioning_jobs(
         input.provider_id,
         None,
         input.role,
@@ -236,4 +237,155 @@ pub async fn delete(
         .await
         .map_err(|message| ApiError::new(StatusCode::CONFLICT, "conflict", message))?;
     Ok((StatusCode::ACCEPTED, Json(job)))
+}
+
+/// A node pool to create or update (ADR-0119 §5).
+#[derive(Debug, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PoolInput {
+    /// Label (1–100 characters).
+    pub name: String,
+    /// Fixed after creation.
+    pub provider_id: Uuid,
+    /// `gateway`, `edge` or `runner`; fixed after creation.
+    #[schema(value_type = String)]
+    pub role: NodeRole,
+    /// Fixed after creation.
+    #[serde(default)]
+    pub region: Option<String>,
+    pub location: String,
+    pub size: String,
+    /// Nodes to keep (0–50).
+    pub desired_count: i64,
+    /// Drain period on scale down (0–86400 seconds, default 300).
+    #[serde(default)]
+    pub drain_seconds: Option<i64>,
+}
+
+fn pool_from(input: &PoolInput, existing: Option<&NodePool>) -> ApiResult<NodePool> {
+    let name = input.name.trim();
+    if name.is_empty() || name.chars().count() > 100 {
+        return Err(ApiError::bad_request("name must be 1–100 characters"));
+    }
+    if !(0..=50).contains(&input.desired_count) {
+        return Err(ApiError::bad_request("desired_count must be 0–50"));
+    }
+    let drain_seconds = input.drain_seconds.unwrap_or(300);
+    if !(0..=86_400).contains(&drain_seconds) {
+        return Err(ApiError::bad_request("drain_seconds must be 0–86400"));
+    }
+    let region = super::nodes::region(input.region.as_deref())?;
+    if let Some(existing) = existing
+        && (existing.provider_id != input.provider_id
+            || existing.role != input.role
+            || existing.region != region)
+    {
+        return Err(ApiError::bad_request(
+            "provider_id, role and region of a pool cannot change",
+        ));
+    }
+    let now = crate::clock::now();
+    Ok(NodePool {
+        id: existing.map_or_else(Uuid::now_v7, |pool| pool.id),
+        name: name.to_owned(),
+        provider_id: input.provider_id,
+        role: input.role,
+        region,
+        location: provider_value(&input.location, "location")?,
+        size: provider_value(&input.size, "size")?,
+        desired_count: input.desired_count,
+        drain_seconds,
+        created_at: existing.map_or(now, |pool| pool.created_at),
+        updated_at: now,
+    })
+}
+
+fn pool_audit(pool: &NodePool) -> serde_json::Value {
+    serde_json::json!({
+        "name": pool.name,
+        "provider": pool.provider_id,
+        "role": pool.role.as_str(),
+        "region": pool.region,
+        "location": pool.location,
+        "size": pool.size,
+        "desired_count": pool.desired_count,
+        "drain_seconds": pool.drain_seconds,
+    })
+}
+
+/// Node pools by name.
+#[utoipa::path(get, path = "/api/v1/platform/infrastructure/node-pools", tag = "platform",
+    responses((status = 200, body = Vec<NodePool>)))]
+pub async fn pools(
+    State(state): State<AppStateRef>,
+    authed: Authed,
+) -> ApiResult<Json<Vec<NodePool>>> {
+    authed.require(Permission::PlatformManage, Scope::Platform)?;
+    Ok(Json(state.infrastructure.node_pools().await?))
+}
+
+/// Creates a node pool; the reconciler creates its nodes.
+#[utoipa::path(post, path = "/api/v1/platform/infrastructure/node-pools", tag = "platform",
+    request_body = PoolInput,
+    responses((status = 201, body = NodePool), (status = 400, body = super::ErrorBody)))]
+pub async fn create_pool(
+    State(state): State<AppStateRef>,
+    authed: Authed,
+    Json(input): Json<PoolInput>,
+) -> ApiResult<(StatusCode, Json<NodePool>)> {
+    authed.require(Permission::PlatformManage, Scope::Platform)?;
+    let pool = pool_from(&input, None)?;
+    check_target(&state, pool.provider_id, pool.role).await?;
+    let audit = AuditEntry::new(
+        Some(authed.actor.user.id),
+        "node_pool.create",
+        format!("node_pool:{}", pool.id),
+    )
+    .after(pool_audit(&pool));
+    state.infrastructure.save_node_pool(&pool, audit).await?;
+    Ok((StatusCode::CREATED, Json(pool)))
+}
+
+/// Changes a pool's size, location, size class, name or drain period.
+#[utoipa::path(put, path = "/api/v1/platform/infrastructure/node-pools/{id}", tag = "platform",
+    params(("id" = Uuid, Path)), request_body = PoolInput,
+    responses((status = 200, body = NodePool), (status = 400, body = super::ErrorBody)))]
+pub async fn update_pool(
+    State(state): State<AppStateRef>,
+    authed: Authed,
+    Path(id): Path<Uuid>,
+    Json(input): Json<PoolInput>,
+) -> ApiResult<Json<NodePool>> {
+    authed.require(Permission::PlatformManage, Scope::Platform)?;
+    let Some(existing) = state.infrastructure.node_pool(id).await? else {
+        return Err(ApiError::not_found());
+    };
+    let pool = pool_from(&input, Some(&existing))?;
+    let audit = AuditEntry::new(
+        Some(authed.actor.user.id),
+        "node_pool.update",
+        format!("node_pool:{id}"),
+    )
+    .before(pool_audit(&existing))
+    .after(pool_audit(&pool));
+    state.infrastructure.save_node_pool(&pool, audit).await?;
+    Ok(Json(pool))
+}
+
+/// Deletes an empty pool (desired count 0 and all its nodes removed).
+#[utoipa::path(delete, path = "/api/v1/platform/infrastructure/node-pools/{id}", tag = "platform",
+    params(("id" = Uuid, Path)), responses((status = 204), (status = 422, body = super::ErrorBody)))]
+pub async fn delete_pool(
+    State(state): State<AppStateRef>,
+    authed: Authed,
+    Path(id): Path<Uuid>,
+) -> ApiResult<StatusCode> {
+    authed.require(Permission::PlatformManage, Scope::Platform)?;
+    let audit = AuditEntry::new(
+        Some(authed.actor.user.id),
+        "node_pool.delete",
+        format!("node_pool:{id}"),
+    );
+    state.infrastructure.delete_node_pool(id, audit).await?;
+    Ok(StatusCode::NO_CONTENT)
 }

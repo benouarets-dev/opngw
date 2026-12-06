@@ -138,6 +138,13 @@ pub trait ProvisioningStore: Send + Sync {
     ) -> StoreResult<bool>;
     /// The node that joined with `setup_key`, and whether it reported since.
     async fn node_joined_with(&self, setup_key: Uuid) -> StoreResult<Option<(Uuid, bool)>>;
+    /// Node pools by name.
+    async fn node_pools(&self) -> StoreResult<Vec<NodePool>>;
+    async fn node_pool(&self, id: Uuid) -> StoreResult<Option<NodePool>>;
+    /// Creates or updates a pool.
+    async fn save_node_pool(&self, pool: &NodePool, audit: AuditEntry) -> StoreResult<()>;
+    /// Deletes a pool without active jobs; `Rejected` while it has some.
+    async fn delete_node_pool(&self, id: Uuid, audit: AuditEntry) -> StoreResult<()>;
     /// Approves or unapproves a node (drain, ADR-0119 §5).
     async fn set_node_approval(
         &self,
@@ -146,6 +153,64 @@ pub trait ProvisioningStore: Send + Sync {
         audit: AuditEntry,
     ) -> StoreResult<()>;
 }
+
+/// Desired state of a group of nodes (ADR-0119 §5).
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct NodePool {
+    pub id: Uuid,
+    pub name: String,
+    pub provider_id: Uuid,
+    #[schema(value_type = String)]
+    pub role: NodeRole,
+    pub region: Option<String>,
+    pub location: String,
+    pub size: String,
+    /// Nodes the reconciler keeps (0–50).
+    pub desired_count: i64,
+    /// How long a node drains before it is removed on scale down.
+    pub drain_seconds: i64,
+    #[serde(with = "time::serde::rfc3339")]
+    pub created_at: OffsetDateTime,
+    #[serde(with = "time::serde::rfc3339")]
+    pub updated_at: OffsetDateTime,
+}
+
+#[derive(FromRow)]
+struct PoolRow {
+    id: String,
+    name: String,
+    provider_id: String,
+    role: String,
+    region: Option<String>,
+    location: String,
+    size: String,
+    desired_count: i64,
+    drain_seconds: i64,
+    created_at: String,
+    updated_at: String,
+}
+
+impl PoolRow {
+    fn into_pool(self) -> StoreResult<NodePool> {
+        Ok(NodePool {
+            id: uuid(&self.id)?,
+            name: self.name,
+            provider_id: uuid(&self.provider_id)?,
+            role: NodeRole::parse(&self.role)
+                .ok_or_else(|| StoreError::Corrupt(format!("role {}", self.role)))?,
+            region: self.region,
+            location: self.location,
+            size: self.size,
+            desired_count: self.desired_count,
+            drain_seconds: self.drain_seconds,
+            created_at: ts(&self.created_at)?,
+            updated_at: ts(&self.updated_at)?,
+        })
+    }
+}
+
+const POOL_COLUMNS: &str = "id, name, provider_id, role, region, location, size, desired_count, \
+     drain_seconds, created_at, updated_at";
 
 #[derive(FromRow)]
 struct JobRow {
@@ -322,6 +387,78 @@ impl ProvisioningStore for SqliteStore {
         .await?;
         row.map(|(id, seen)| Ok((uuid(&id)?, seen.is_some())))
             .transpose()
+    }
+
+    async fn node_pools(&self) -> StoreResult<Vec<NodePool>> {
+        let found: Vec<PoolRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "SELECT {POOL_COLUMNS} FROM node_pools ORDER BY name"
+        )))
+        .fetch_all(&self.pool)
+        .await?;
+        found.into_iter().map(PoolRow::into_pool).collect()
+    }
+
+    async fn node_pool(&self, id: Uuid) -> StoreResult<Option<NodePool>> {
+        let row: Option<PoolRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "SELECT {POOL_COLUMNS} FROM node_pools WHERE id = ?"
+        )))
+        .bind(id.to_string())
+        .fetch_optional(&self.pool)
+        .await?;
+        row.map(PoolRow::into_pool).transpose()
+    }
+
+    async fn save_node_pool(&self, pool: &NodePool, audit: AuditEntry) -> StoreResult<()> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "INSERT INTO node_pools ({POOL_COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
+             ON CONFLICT(id) DO UPDATE SET name = excluded.name, location = excluded.location, \
+             size = excluded.size, desired_count = excluded.desired_count, \
+             drain_seconds = excluded.drain_seconds, updated_at = excluded.updated_at"
+        )))
+        .bind(pool.id.to_string())
+        .bind(&pool.name)
+        .bind(pool.provider_id.to_string())
+        .bind(pool.role.as_str())
+        .bind(pool.region.as_deref())
+        .bind(&pool.location)
+        .bind(&pool.size)
+        .bind(pool.desired_count)
+        .bind(pool.drain_seconds)
+        .bind(clock::format(pool.created_at))
+        .bind(clock::format(pool.updated_at))
+        .execute(&mut *tx)
+        .await
+        .map_err(super::sqlite::map_conflict)?;
+        append_audit(&mut tx, audit).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn delete_node_pool(&self, id: Uuid, audit: AuditEntry) -> StoreResult<()> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let active: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM provisioning_jobs WHERE pool_id = ? AND state <> 'cleaned'",
+        )
+        .bind(id.to_string())
+        .fetch_one(&mut *tx)
+        .await?;
+        if active > 0 {
+            return Err(StoreError::Rejected(
+                "the pool still has nodes; set desired_count to 0 and wait until they are removed",
+            ));
+        }
+        let changed = sqlx::query("DELETE FROM node_pools WHERE id = ?")
+            .bind(id.to_string())
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+        if changed == 0 {
+            return Err(StoreError::NotFound);
+        }
+        append_audit(&mut tx, audit).await?;
+        tx.commit().await?;
+        Ok(())
     }
 
     async fn set_node_approval(

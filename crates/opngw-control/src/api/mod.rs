@@ -17,6 +17,7 @@ mod workflows;
 mod wrangler;
 pub(crate) use config::republish;
 pub(crate) use hosting::redeploy_environment;
+pub(crate) use provisioning::new_provisioning_jobs;
 mod browser;
 mod browser_live;
 mod bucket_domains;
@@ -589,6 +590,7 @@ async fn require_api_version(request: Request, next: Next) -> Response {
         pki::status, pki::setup, pki::root_offline, pki::root_online, pki::ca_pem, pki::crl, pki::ocsp_post, pki::ocsp_get, pki::certificates, pki::issue, pki::revoke,
         infrastructure::list, infrastructure::create, infrastructure::update, infrastructure::delete, infrastructure::catalog,
         provisioning::create, provisioning::list, provisioning::read, provisioning::delete,
+        provisioning::pools, provisioning::create_pool, provisioning::update_pool, provisioning::delete_pool,
         secrets::list, secrets::create, secrets::replace, secrets::delete,
         applications::list, applications::create, applications::validate, applications::read,
         applications::update, applications::remove,
@@ -760,6 +762,14 @@ fn platform_routes() -> Router<AppStateRef> {
         .route(
             "/platform/infrastructure/provisioning-jobs/{id}",
             get(provisioning::read).delete(provisioning::delete),
+        )
+        .route(
+            "/platform/infrastructure/node-pools",
+            get(provisioning::pools).post(provisioning::create_pool),
+        )
+        .route(
+            "/platform/infrastructure/node-pools/{id}",
+            put(provisioning::update_pool).delete(provisioning::delete_pool),
         )
         .route(
             "/platform/secrets",

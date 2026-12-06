@@ -113,12 +113,15 @@ pub async fn run(state: Arc<AppState>, mut stop: watch::Receiver<bool>) {
     }
 }
 
-/// One pass: advances every open job by one step.
+/// One pass: reconciles pools and machines, then advances every open job by one step.
 ///
 /// # Errors
 ///
 /// The jobs cannot be read.
 pub async fn pass(state: &AppState, providers: &dyn Providers) -> Result<(), String> {
+    if let Err(error) = reconcile(state, providers).await {
+        tracing::warn!(%error, "provisioning reconciliation failed");
+    }
     let jobs = state
         .infrastructure
         .open_provisioning_jobs()
@@ -658,4 +661,182 @@ pub async fn decommission(
     } else {
         Err("the job changed meanwhile; try again".into())
     }
+}
+
+/// Desired vs. actual (ADR-0119 §5): pools get jobs up to their size and drain the newest nodes
+/// beyond it; each provider's machines are compared with the jobs.
+///
+/// # Errors
+///
+/// Pools or jobs cannot be read.
+pub async fn reconcile(state: &AppState, providers: &dyn Providers) -> Result<(), String> {
+    let pools = state
+        .infrastructure
+        .node_pools()
+        .await
+        .map_err(|e| e.to_string())?;
+    let jobs = state
+        .infrastructure
+        .open_provisioning_jobs()
+        .await
+        .map_err(|e| e.to_string())?;
+    for pool in &pools {
+        if let Err(error) = scale(state, pool, &jobs).await {
+            tracing::warn!(pool = %pool.name, %error, "node pool reconciliation failed");
+        }
+    }
+    let mut provider_ids: Vec<Uuid> = jobs
+        .iter()
+        .map(|job| job.provider_id)
+        .chain(pools.iter().map(|pool| pool.provider_id))
+        .collect();
+    provider_ids.sort_unstable();
+    provider_ids.dedup();
+    for id in provider_ids {
+        let Some(record) = state
+            .infrastructure
+            .infrastructure_provider(id)
+            .await
+            .map_err(|e| e.to_string())?
+        else {
+            continue;
+        };
+        if record.kind == ProviderKind::Proxmox {
+            continue;
+        }
+        if let Err(error) = compare(state, providers, &record, &jobs).await {
+            tracing::warn!(provider = %record.name, %error, "machine reconciliation failed");
+        }
+    }
+    Ok(())
+}
+
+/// Brings one pool to its desired count.
+async fn scale(
+    state: &AppState,
+    pool: &crate::store::NodePool,
+    jobs: &[ProvisioningJob],
+) -> Result<(), String> {
+    let mut active: Vec<&ProvisioningJob> = jobs
+        .iter()
+        .filter(|job| job.pool_id == Some(pool.id) && job.state.active())
+        .collect();
+    let desired = usize::try_from(pool.desired_count).unwrap_or(0);
+    if active.len() < desired {
+        let missing = u32::try_from(desired - active.len()).unwrap_or(0);
+        let new = crate::api::new_provisioning_jobs(
+            pool.provider_id,
+            Some(pool.id),
+            pool.role,
+            pool.region.as_deref(),
+            &pool.location,
+            &pool.size,
+            missing,
+        );
+        let entry = AuditEntry::new(None, "node_pool.scale_up", format!("node_pool:{}", pool.id))
+            .after(json!({
+                "desired": pool.desired_count,
+                "active": active.len(),
+                "jobs": new.iter().map(|job| job.id).collect::<Vec<_>>(),
+            }));
+        return state
+            .infrastructure
+            .create_provisioning_jobs(&new, entry)
+            .await
+            .map_err(|e| e.to_string());
+    }
+    if active.len() > desired {
+        let excess = active.len() - desired;
+        // Nodes that are not serving yet go first, then the newest ready ones.
+        active.sort_by_key(|job| {
+            (
+                job.state == JobState::Ready,
+                std::cmp::Reverse(job.created_at),
+            )
+        });
+        for job in active.into_iter().take(excess) {
+            decommission(state, job.clone(), None, pool.drain_seconds).await?;
+        }
+    }
+    Ok(())
+}
+
+/// Compares a provider's machines with the jobs: leftovers of cleaned jobs are deleted, unknown
+/// machines only reported, ready jobs without their machine fail.
+async fn compare(
+    state: &AppState,
+    providers: &dyn Providers,
+    record: &ProviderRecord,
+    jobs: &[ProvisioningJob],
+) -> Result<(), String> {
+    let provider = providers
+        .open(state, record)
+        .await
+        .map_err(|e| e.to_string())?;
+    let target = format!("infrastructure_provider:{}", record.id);
+    let machines = audited(
+        state,
+        record,
+        target.clone(),
+        "provider.list_machines",
+        None,
+        provider.list_machines(),
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+    for machine in &machines {
+        let Some(owner) = resource_id(machine) else {
+            continue;
+        };
+        if jobs.iter().any(|job| job.id == owner) {
+            continue;
+        }
+        let known = state
+            .infrastructure
+            .provisioning_job(owner)
+            .await
+            .map_err(|e| e.to_string())?;
+        match known {
+            Some(job) if job.state == JobState::Cleaned && job.provider_id == record.id => {
+                let _ = audited(
+                    state,
+                    record,
+                    format!("provisioning_job:{owner}"),
+                    "provider.delete_machine",
+                    Some(&machine.id),
+                    provider.delete_machine(owner, &machine.id),
+                )
+                .await;
+            }
+            Some(_) => {}
+            None => {
+                let entry = AuditEntry::new(None, "provider.orphan", target.clone()).after(json!({
+                    "provider": record.id,
+                    "machine": machine.id,
+                    "name": machine.name,
+                    "resource": owner,
+                }));
+                if let Err(error) = state.store.record_audit(entry).await {
+                    tracing::error!(%error, "cannot audit an unknown machine");
+                }
+            }
+        }
+    }
+    for job in jobs
+        .iter()
+        .filter(|job| job.provider_id == record.id && job.state == JobState::Ready)
+    {
+        if !machines
+            .iter()
+            .any(|machine| resource_id(machine) == Some(job.id))
+        {
+            fail(
+                state,
+                job.clone(),
+                "machine_missing: the provider no longer has the machine".into(),
+            )
+            .await?;
+        }
+    }
+    Ok(())
 }
