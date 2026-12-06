@@ -85,7 +85,7 @@ services:
       - shared:/shared:ro
       - /var/lib/opngw
     ports:
-      - "8443:8443"
+      - "${OPNGW_HTTPS_PORT:-8443}:8443"
 
 volumes:
   postgres:

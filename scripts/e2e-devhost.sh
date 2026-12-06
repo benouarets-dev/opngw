@@ -52,6 +52,9 @@
 #     bookmark itself (`served_by_primary: false`), forwards a write to the primary and reads it
 #     right after, and reports its lag (in sync after a burst of 200 commits); without a session
 #     the primary answers; the node and the database are removed again;
+#   - highly available control plane (ADR-0151, step ha): deploy/compose/ha with two control
+#     plane instances on PostgreSQL; control-1 stops, control-2 takes the jobs lease over and the
+#     gateway stays ready;
 #   - mail (ADR-0157 §4, step mail): the installation runs with --mail-hostname and Mailpit as its
 #     relay; a lab resolver (dnsmasq) answers the made-up zone mail.<domain> for the control plane
 #     and the gateway. The domain is onboarded (sending and routing), its DNS plan written into the
@@ -122,6 +125,7 @@
 #   E2E_C3_VERSION      create-cloudflare version that creates the step's examples and framework apps
 #   E2E_WORKERS         projects of step workers (default: all; names as in workers_projects)
 #   E2E_KEEP=1          skip `down` at the end of a full run
+#   E2E_REGISTRY        name of the locally built images (default opngw-e2e)
 #
 # `down` removes the compose project, containers, networks and volumes the runner created
 # (label com.opngw.managed), every image that was not on the host before `prepare`, the build
@@ -153,7 +157,7 @@ src="$stage/e2e-src"
 # Where devbuild puts the staged sources and the binaries on the host.
 remote_src=/srv/build/$build_name/e2e-src
 remote_bin=/srv/build/$build_name/target/e2e-src/release
-registry=opngw-e2e
+registry=${E2E_REGISTRY:-opngw-e2e}
 results=${E2E_RESULTS:-$stage/results}
 
 remote() { ssh -o BatchMode=yes "$host" "$@"; }
@@ -796,6 +800,42 @@ step_mail() {
   jq -e .ok "$results/mail.json" >/dev/null || { compose logs --tail 120 control gateway runner >&2; exit 1; }
 }
 
+# Highly available control plane (ADR-0151): deploy/compose/ha from the staged sources with the
+# images of step images; both instances healthy (`opngw-control ready`), control-1 holds the jobs
+# lease, the gateway syncs; control-1 stops, control-2 takes the lease over and the gateway keeps
+# its readiness through control-2. Independent of the installation of step up.
+step_ha() {
+  local ha="$dir/ha" project=opngw-e2e-ha
+  say "ha (ADR-0151): two control plane instances on PostgreSQL (deploy/compose/ha)"
+  remote "set -e; rm -rf '$ha'; mkdir -p '$ha'
+    cp -r $remote_src/opngw/deploy/compose/ha $remote_src/opngw/deploy/compose/cluster '$ha/'
+    openssl rand -hex 32 > '$ha/setup-key'; openssl rand -hex 24 > '$ha/pg-password'"
+  local dc="cd '$ha/ha' && OPNGW_REGISTRY=$registry OPNGW_TAG=local OPNGW_HTTPS_PORT=$((https_port + 100)) OPNGW_SETUP_KEY=\$(cat ../setup-key) POSTGRES_PASSWORD=\$(cat ../pg-password) docker compose -p $project"
+  ha_down() { remote "$dc down -v --remove-orphans >/dev/null 2>&1 || true; rm -rf '$ha'"; }
+  ha_fail() { remote "$dc logs --tail 60 control-1 control-2 gateway" >&2 || true; ha_down; exit 1; }
+  remote "$dc up -d --wait --wait-timeout 240" >&2 || ha_fail
+  gateway_ready() {
+    remote "docker run --rm --network ${project}_default busybox:1.37 wget -qO- -T 3 http://gateway:9090/readyz" >/dev/null 2>&1
+  }
+  lease_taken() { remote "$dc logs $1 2>&1 | grep -q 'jobs lease taken'"; }
+  local i
+  for i in $(seq 1 30); do gateway_ready && break; sleep 2; done
+  gateway_ready || { echo "ha: the gateway did not become ready" >&2; ha_fail; }
+  lease_taken control-1 || { echo "ha: control-1 does not hold the jobs lease" >&2; ha_fail; }
+  if lease_taken control-2; then echo "ha: both instances claim the jobs lease" >&2; ha_fail; fi
+  say "ha: stopping control-1"
+  local stopped=$SECONDS
+  remote "$dc stop control-1" >&2
+  for i in $(seq 1 30); do lease_taken control-2 && break; sleep 2; done
+  lease_taken control-2 || { echo "ha: control-2 did not take the jobs lease over" >&2; ha_fail; }
+  say "ha: control-2 runs the jobs after $((SECONDS - stopped)) s"
+  remote "$dc ps --format '{{.Service}} {{.Health}}' | grep -qx 'control-2 healthy'" || { echo "ha: control-2 is not healthy" >&2; ha_fail; }
+  sleep 10
+  gateway_ready || { echo "ha: the gateway lost its readiness without control-1" >&2; ha_fail; }
+  say "ha: ok (failover through the database lease, gateway ready on control-2)"
+  ha_down
+}
+
 step_reset() {
   say "removing the installation on $host (images stay)"
   uninstall
@@ -827,13 +867,13 @@ steps=("$@")
 with_matrix=0
 if [[ ${#steps[@]} -eq 0 || " ${steps[*]} " == *" matrix "* ]]; then with_matrix=1; fi
 if [[ ${#steps[@]} -eq 0 ]]; then
-  steps=(build prepare images up test kvq objects matrix workers branches replicas previews mail coldstart restore)
+  steps=(build prepare images up test kvq objects matrix workers branches replicas previews mail ha coldstart restore)
   # A full run cleans up after itself, also when a step fails (E2E_KEEP=1 keeps everything).
   if [[ "${E2E_KEEP:-0}" != 1 ]]; then trap step_down EXIT; fi
 fi
 for s in "${steps[@]}"; do
   case "$s" in
-    build | prepare | images | up | setup | test | kvq | objects | matrix | sleep | workers | branches | replicas | previews | mail | coldstart | restore | reset | down) "step_$s" ;;
+    build | prepare | images | up | setup | test | kvq | objects | matrix | sleep | workers | branches | replicas | previews | mail | ha | coldstart | restore | reset | down) "step_$s" ;;
     *) echo "unknown step: $s" >&2; exit 1 ;;
   esac
 done

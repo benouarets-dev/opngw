@@ -14,7 +14,7 @@
 | [M3 – Authentication & identity header](#m3--authentication--identity-header) | 🟢 done (9/9) |
 | [M4 – PKI, mTLS & ACME](#m4--pki-mtls--acme) | 🟢 done (12/12) |
 | [M5 – Protection features & WAF core](#m5--protection-features--waf-core) | 🟢 done (16/16) |
-| [M6 – Cluster, HA & provisioning](#m6--cluster-ha--provisioning) | 🟡 in progress (15/17) |
+| [M6 – Cluster, HA & provisioning](#m6--cluster-ha--provisioning) | 🟡 in progress (16/17) |
 | [M7 – API versioning & traffic management](#m7--api-versioning--traffic-management) | 🟢 done (13/13) |
 | [M8 – Logging, audit & GDPR](#m8--logging-audit--gdpr) | 🟢 done (9/9) |
 | [M9 – Enterprise identity](#m9--enterprise-identity) | 🟢 done (10/10) |
@@ -178,7 +178,7 @@ once those are available.
   tenant console guides pool → API → route → deploy → test request without exposing installation details.
 - [x] Node certificate rotation
 - [x] PostgreSQL as second backend, tests against both backends (ADR-0150: one store over the `Any` driver, mirrored migrations in `migrations/postgres/`, store tests on both engines in `scripts/check.sh`)
-- [ ] Highly available control plane
+- [x] Highly available control plane (ADR-0151: jobs lease in the database, `deploy/compose/ha`; e2e step `ha` of scripts/e2e-devhost.sh)
 - [x] SQLite → PostgreSQL migration tool (ADR-0152: `opngw-control --migrate-to <postgres-url> [--dry-run]`, one transaction, row counts and SHA-256 per table)
 - [x] Staged rollout by region in the sync API (canary regions, bake time, halt on NACK, ADR-0027)
 - [ ] Sync API with multiple control plane instances (needs PostgreSQL, deferred on request)
