@@ -1192,6 +1192,10 @@ domain onboarding and verification).
     playback on the cached Stream host, RS256 signed URLs with signing keys and access rules, the
     webhook, watermarks and captions, the `stream` and `media` bindings in every SDK language,
     Wrangler `stream`/`media`, console pages (ADR-0131 addendum); `/cdn-cgi/media/` URLs open
+  - [x] Stream on single-host installations: the Stream host's own listener
+    (`[hosting.stream] listen`, the management API stays on loopback), `job_ca` for transcoders
+    behind a private CA, `install.sh --stream-host`, `opngw-transcoder` in the lab builds
+    (ADR-0131 addendum 2026-12-06)
   - [ ] Lossy WebP output and AVIF/HEIC input (native codecs)
 - [ ] AI with bring your own key (user decision 2026-12-05, done last in v0.2.0): an `ai` binding and an AI gateway that forward to the tenant's own provider keys (Mistral, OpenAI, Anthropic, …) sealed in the vault, with usage, caching and rate limits; Cloudflare's `ai` binding maps onto it. Own GPU inference is not planned (vector search is pgvector, M31)
 - [ ] Analytics Engine-like event storage, Turnstile-like challenges, Pub/Sub

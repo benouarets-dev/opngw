@@ -1438,6 +1438,29 @@ pub fn router(state: AppStateRef) -> Router {
     stream_play::on_host(router.layer(DefaultBodyLimit::max(64 * 1024)), state)
 }
 
+/// The Stream host's own listener (`[hosting.stream] listen`, ADR-0131 addendum 2026-12-06): its
+/// upload URLs, playback and job API for the gateways, nothing else of the management API. `None`
+/// without `[hosting.stream] host`.
+pub fn stream_host_router(state: AppStateRef) -> Option<Router> {
+    let host = state
+        .hosting_config
+        .as_ref()?
+        .stream
+        .as_ref()?
+        .host
+        .clone()?;
+    let router = Router::new()
+        .nest(
+            "/api/v1",
+            stream_upload::public_routes()
+                .merge(stream_play::public_routes())
+                .merge(stream_jobs::public_routes()),
+        )
+        .layer(DefaultBodyLimit::max(64 * 1024))
+        .with_state(state);
+    Some(stream_play::by_host(router, host))
+}
+
 /// Stream in Cloudflare's paths (ADR-0131 §4), so its SDKs work with another base URL, and its
 /// upload URLs, playback and job API, whose secret or token in the path is the credential.
 fn stream_routes(router: Router<AppStateRef>, state: &AppStateRef) -> Router<AppStateRef> {

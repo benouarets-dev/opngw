@@ -62,6 +62,13 @@
 #     reaches Mailpit and its DKIM signature verifies), mail sent into the gateway's SMTP listener
 #     (STARTTLS, host port E2E_SMTP_PORT) reaches its email() handler, which replies; unknown
 #     recipients get 550 and setReject() a 5xx;
+#   - Stream (ADR-0131 and its addendum of 2026-12-06, step stream): the installation runs with
+#     --stream-host stream.<domain>; a 4 s test video (made with the transcoder image's ffmpeg) is
+#     a direct creator upload through the gateway onto the Stream host's own listener, an
+#     opngw-transcoder container on the runner transcodes it (it reaches the job API on the
+#     bridge's gateway address, job_url), HLS plays through the gateway (manifest, rendition,
+#     init and media segment), then only with a signed URL (unsigned and tampered tokens refused);
+#     the video is deleted;
 #   - backups of Durable Objects and restores (ADR-0092, step restore, after the cold starts: it
 #     replaces the runner): counters written and backed up on request, one more write after the
 #     backup; two restores on the same runner (the first over namespace directories as workerd
@@ -86,7 +93,7 @@
 #   E2E_HOST=opngw-dev E2E_KEEP=1 scripts/e2e-devhost.sh # leave the installation running
 #   E2E_HOST=opngw-dev scripts/e2e-devhost.sh down       # clean up a kept installation
 #   (`sleep` alone reruns the sleeping class host check of step matrix on a kept installation)
-#   steps: build prepare images up test kvq objects matrix workers branches replicas previews mail coldstart restore down (default:
+#   steps: build prepare images up test kvq objects matrix workers branches replicas previews mail stream ha coldstart restore down (default:
 #   all of them in this order);
 #   `reset` removes the installation but keeps the images (then `up test` again); `setup` creates
 #   only the first user (for `up setup workers`)
@@ -261,6 +268,7 @@ step_images() {
     # workerd (ADR-0086): the agent Dockerfile needs only itself and the NOTICE for this target.
     cp agent/Dockerfile agent/NOTICE.workerd workerd/
     docker build -q --target workerd -t $registry/workerd:local workerd >/dev/null
+    docker build -q -t $registry/opngw-transcoder:local opngw/deploy/transcoder >/dev/null
     docker build -q -t e2e/app:local e2e/app >/dev/null
     docker build -q -t e2e/isolate:local e2e/isolate >/dev/null
     if [ $with_matrix = 1 ]; then
@@ -278,7 +286,16 @@ step_up() {
     --no-console-letsencrypt --no-platform-letsencrypt --acme-staging \
     --registry '$registry' --tag local --sync-host '$address' \
     --mail-hostname 'mx.$domain' --email-relay mailpit:1025 --email-relay-tls none \
-    --smtp-bind '0.0.0.0:$smtp_port'" >&2
+    --smtp-bind '0.0.0.0:$smtp_port' --stream-host 'stream.$domain'" >&2
+  # Stream's transcoders run on Docker's default bridge and would reach the job API through the
+  # gateway with a certificate of the made-up domain; here they reach the Stream host's listener
+  # directly on the bridge's gateway address (published only there).
+  local bridge
+  bridge=$(remote "docker network inspect bridge --format '{{(index .IPAM.Config 0).Gateway}}'")
+  remote "set -e; cd '$dir'
+    printf 'services:\n  control:\n    ports:\n      - \"%s:18448:8448\"\n' '$bridge' > docker-compose.override.yml
+    sed -i 's|^listen = \"0.0.0.0:8448\"\$|&\njob_url = \"http://$bridge:18448/api/v1/stream\"|' .opngw/config/control.toml
+    grep -q '^job_url = ' .opngw/config/control.toml" >&2
   # Class hosts of sleeping environments stop soon, so step matrix sees them stop and start.
   remote "printf 'OPNGW_CLASS_HOST_IDLE=%s\n' '${E2E_CLASS_HOST_IDLE:-10s}' >> '$dir/.env'"
   # The host's 80 and 443 belong to the dev servers (Caddy): the gateway publishes elsewhere.
@@ -836,6 +853,21 @@ step_ha() {
   ha_down
 }
 
+# Stream (ADR-0131 and its addendum of 2026-12-06): a 4 s test video made with the transcoder
+# image's ffmpeg, uploaded as a direct creator upload through the gateway onto the Stream host's
+# listener, transcoded by an opngw-transcoder container on the runner, played as HLS through the
+# gateway, then only with a signed URL; deleted afterwards.
+step_stream() {
+  mkdir -p "$results"
+  say "stream: test video, upload, transcode, HLS playback, signed URLs"
+  remote "set -e; docker run --rm --user 0 --entrypoint ffmpeg -v '$dir/.e2e/driver:/out' $registry/opngw-transcoder:local \
+      -loglevel error -y -f lavfi -i testsrc=duration=4:size=320x240:rate=25 -f lavfi -i sine=duration=4 \
+      -c:v libx264 -pix_fmt yuv420p -c:a aac -shortest /out/stream.mp4
+    chown 65532:65532 '$dir/.e2e/driver/stream.mp4'"
+  driver stream | tail -n 1 | tee "$results/stream.json"
+  jq -e .ok "$results/stream.json" >/dev/null || { compose logs --tail 80 control runner >&2; exit 1; }
+}
+
 step_reset() {
   say "removing the installation on $host (images stay)"
   uninstall
@@ -867,13 +899,13 @@ steps=("$@")
 with_matrix=0
 if [[ ${#steps[@]} -eq 0 || " ${steps[*]} " == *" matrix "* ]]; then with_matrix=1; fi
 if [[ ${#steps[@]} -eq 0 ]]; then
-  steps=(build prepare images up test kvq objects matrix workers branches replicas previews mail ha coldstart restore)
+  steps=(build prepare images up test kvq objects matrix workers branches replicas previews mail stream ha coldstart restore)
   # A full run cleans up after itself, also when a step fails (E2E_KEEP=1 keeps everything).
   if [[ "${E2E_KEEP:-0}" != 1 ]]; then trap step_down EXIT; fi
 fi
 for s in "${steps[@]}"; do
   case "$s" in
-    build | prepare | images | up | setup | test | kvq | objects | matrix | sleep | workers | branches | replicas | previews | mail | ha | coldstart | restore | reset | down) "step_$s" ;;
+    build | prepare | images | up | setup | test | kvq | objects | matrix | sleep | workers | branches | replicas | previews | mail | stream | ha | coldstart | restore | reset | down) "step_$s" ;;
     *) echo "unknown step: $s" >&2; exit 1 ;;
   esac
 done

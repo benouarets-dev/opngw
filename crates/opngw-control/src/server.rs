@@ -710,10 +710,13 @@ pub async fn serve(
         "platform",
     )
     .await?;
-    let login_task = spawn_login(config, &states.tenant, &stop_rx).await?;
-    let registry_task = spawn_registry(config, &states.tenant, &stop_rx).await?;
-    let bindings_task = spawn_bindings_api(config, &states.tenant, &stop_rx).await?;
-    let directory_task = spawn_acme_directory(config, &states.tenant, &stop_rx).await?;
+    let surfaces = [
+        spawn_login(config, &states.tenant, &stop_rx).await?,
+        spawn_registry(config, &states.tenant, &stop_rx).await?,
+        spawn_bindings_api(config, &states.tenant, &stop_rx).await?,
+        spawn_stream_host(config, &states.tenant, &stop_rx).await?,
+        spawn_acme_directory(config, &states.tenant, &stop_rx).await?,
+    ];
     let tenant_task = tokio::spawn(serve_http(
         tenant.0,
         tenant.1,
@@ -731,10 +734,7 @@ pub async fn serve(
     let _ = stop_tx.send(true);
     let _ = tenant_task.await;
     let _ = platform_task.await;
-    for task in [login_task, registry_task, bindings_task, directory_task]
-        .into_iter()
-        .flatten()
-    {
+    for task in surfaces.into_iter().flatten() {
         let _ = task.await;
     }
     if let Some(task) = renew_task {
@@ -836,6 +836,33 @@ async fn spawn_bindings_api(
             .merge(api::email_bindings::router(Arc::clone(state)))
             .merge(api::image_bindings::router(Arc::clone(state)))
             .merge(api::stream_bindings::router(Arc::clone(state))),
+        stop_rx.clone(),
+    ))))
+}
+
+/// The Stream host for the gateways (`[hosting.stream] listen`, ADR-0131 addendum 2026-12-06),
+/// if it is configured.
+async fn spawn_stream_host(
+    config: &ControlConfig,
+    state: &Arc<AppState>,
+    stop_rx: &watch::Receiver<bool>,
+) -> Result<Option<tokio::task::JoinHandle<()>>, StartError> {
+    let Some(address) = config
+        .hosting
+        .as_ref()
+        .and_then(|h| h.stream.as_ref())
+        .and_then(|s| s.listen)
+    else {
+        return Ok(None);
+    };
+    let Some(router) = api::stream_host_router(Arc::clone(state)) else {
+        return Ok(None);
+    };
+    let (listener, _) = listen(address, None, "stream").await?;
+    Ok(Some(tokio::spawn(serve_http(
+        listener,
+        None,
+        router,
         stop_rx.clone(),
     ))))
 }

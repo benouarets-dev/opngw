@@ -280,6 +280,7 @@ pub async fn dispatch(state: &Arc<AppState>) {
     };
     queued.sort_by_key(|j| j.kind != "media");
     let base = config.job_base(&state.tenant_origin);
+    let ca = job_ca(&config).await;
     for job in queued.into_iter().take(free) {
         let Some((node, sender)) = hub.pick() else {
             return;
@@ -293,18 +294,22 @@ pub async fn dispatch(state: &Arc<AppState>) {
             continue;
         }
         let input = container_input(&db, &job).await;
+        let mut env = HashMap::from([
+            (
+                "OPNGW_JOB_URL".to_owned(),
+                format!("{base}/jobs/{}", job.id),
+            ),
+            ("OPNGW_JOB_TOKEN".to_owned(), token),
+            ("OPNGW_JOB_KIND".to_owned(), job.kind.clone()),
+            ("OPNGW_JOB_INPUT".to_owned(), input.to_string()),
+        ]);
+        if let Some(ca) = &ca {
+            env.insert("OPNGW_JOB_CA".to_owned(), ca.clone());
+        }
         let message = ContainerJob {
             id: job.id.clone(),
             image: image.clone(),
-            env: HashMap::from([
-                (
-                    "OPNGW_JOB_URL".to_owned(),
-                    format!("{base}/jobs/{}", job.id),
-                ),
-                ("OPNGW_JOB_TOKEN".to_owned(), token),
-                ("OPNGW_JOB_KIND".to_owned(), job.kind.clone()),
-                ("OPNGW_JOB_INPUT".to_owned(), input.to_string()),
-            ]),
+            env,
             timeout_seconds: u32::try_from(timeout_of(&job.kind).whole_seconds()).unwrap_or(3600),
             memory_bytes: 0,
             cpus_milli: 0,
@@ -312,6 +317,23 @@ pub async fn dispatch(state: &Arc<AppState>) {
         tracing::info!(job = %job.id, kind = job.kind, runner = %node, "stream job handed out");
         if sender.send(message).await.is_err() {
             let _ = db.finish_job(&job.id, "queued", None).await;
+        }
+    }
+}
+
+/// The private CA the transcoders trust for the job API (`[hosting.stream] job_ca`), read for
+/// every round so a root written later (`/shared/sync-ca.pem`) is picked up.
+pub async fn job_ca(config: &super::StreamConfig) -> Option<String> {
+    let path = config.job_ca.as_ref()?;
+    match tokio::fs::read_to_string(path).await {
+        Ok(pem) if pem.contains("-----BEGIN CERTIFICATE-----") => Some(pem),
+        Ok(_) => {
+            tracing::warn!(path = %path.display(), "[hosting.stream] job_ca holds no certificate");
+            None
+        }
+        Err(e) => {
+            tracing::warn!(path = %path.display(), error = %e, "cannot read [hosting.stream] job_ca");
+            None
         }
     }
 }

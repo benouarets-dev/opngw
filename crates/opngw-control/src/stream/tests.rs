@@ -96,3 +96,32 @@ fn bucket_names_are_valid_and_hidden() {
     let name = bucket_name(Uuid::max());
     assert!(name.len() <= 63 && name.starts_with("opngw-"));
 }
+
+/// `[hosting.stream] listen` needs a host; `job_ca` is read for the transcoders when it holds a
+/// certificate (ADR-0131 addendum 2026-12-06).
+#[tokio::test]
+async fn the_stream_listener_needs_a_host_and_job_ca_is_read() {
+    let listen: StreamConfig = toml::from_str("listen = \"0.0.0.0:8448\"").unwrap();
+    assert!(listen.validate().unwrap_err().contains("listen needs host"));
+    let host: StreamConfig = toml::from_str(
+        "host = \"stream.example.com\"\nupstream = [\"control:8448\"]\nlisten = \"0.0.0.0:8448\"",
+    )
+    .unwrap();
+    host.validate().unwrap();
+    assert_eq!(host.listen.unwrap().port(), 8448);
+
+    let dir = std::env::temp_dir().join(format!("opngw-job-ca-{}", new_uid()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let pem = "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n";
+    std::fs::write(dir.join("ca.pem"), pem).unwrap();
+    std::fs::write(dir.join("empty.pem"), "").unwrap();
+    let with = |file: &str| StreamConfig {
+        job_ca: Some(dir.join(file)),
+        ..StreamConfig::default()
+    };
+    assert_eq!(jobs::job_ca(&with("ca.pem")).await.as_deref(), Some(pem));
+    assert_eq!(jobs::job_ca(&with("empty.pem")).await, None);
+    assert_eq!(jobs::job_ca(&with("missing.pem")).await, None);
+    assert_eq!(jobs::job_ca(&StreamConfig::default()).await, None);
+    std::fs::remove_dir_all(&dir).unwrap();
+}

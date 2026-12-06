@@ -70,6 +70,12 @@ pub struct StreamConfig {
     /// console's platform route), required with `host`.
     #[serde(default)]
     pub upstream: Vec<String>,
+    /// Where the control plane serves the Stream host for the gateways (e.g. `0.0.0.0:8448`):
+    /// plain HTTP inside the installation, never published, only the Stream host's paths. The
+    /// management API listens on loopback, so an installation whose gateways run in another
+    /// container names this listener in `upstream` (`control:8448`).
+    #[serde(default)]
+    pub listen: Option<std::net::SocketAddr>,
     /// Transcoder containers running at once in the installation (default 2).
     #[serde(default = "default_jobs")]
     pub concurrent_jobs: u32,
@@ -81,6 +87,11 @@ pub struct StreamConfig {
     /// containers call `<job_url>/jobs/<id>/…`.
     #[serde(default)]
     pub job_url: Option<String>,
+    /// PEM file of a private CA the transcoders trust for the job API besides the public roots
+    /// (an installation's own ACME directory, ADR-0114: `/shared/sync-ca.pem`); read for every
+    /// job and passed to the container as `OPNGW_JOB_CA`.
+    #[serde(default)]
+    pub job_ca: Option<std::path::PathBuf>,
     /// Upload by URL and webhooks may reach private addresses (labs and tests only).
     #[serde(default)]
     pub allow_private_addresses: bool,
@@ -95,9 +106,11 @@ impl Default for StreamConfig {
         Self {
             host: None,
             upstream: Vec::new(),
+            listen: None,
             concurrent_jobs: default_jobs(),
             transcoder_image: None,
             job_url: None,
+            job_ca: None,
             allow_private_addresses: false,
         }
     }
@@ -123,6 +136,8 @@ impl StreamConfig {
             if self.upstream.is_empty() {
                 return Err("[hosting.stream] host needs upstream (the management API)".into());
             }
+        } else if self.listen.is_some() {
+            return Err("[hosting.stream] listen needs host".into());
         }
         if !(1..=64).contains(&self.concurrent_jobs) {
             return Err("[hosting.stream] concurrent_jobs must be 1–64".into());

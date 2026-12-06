@@ -209,16 +209,17 @@ def gateway_get(host, path, timeout=60):
     return gateway_request(host, "GET", path, timeout)
 
 
-def gateway_request(host, method, path, timeout=60):
-    """HTTPS request without a body to the gateway's public port."""
+def gateway_request(host, method, path, timeout=60, body=b"", headers=None):
+    """HTTPS request to the gateway's public port (no body unless given)."""
     ctx = ssl.create_default_context()
     ctx.check_hostname = False
     ctx.verify_mode = ssl.CERT_NONE
     started = time.monotonic()
     with socket.create_connection((PUBLIC, HTTPS_PORT), timeout=timeout) as sock:
         with ctx.wrap_socket(sock, server_hostname=host) as tls:
-            tls.sendall(f"{method} {path} HTTP/1.1\r\nHost: {host}\r\nContent-Length: 0\r\n"
-                        f"Connection: close\r\n\r\n".encode())
+            extra = "".join(f"{k}: {v}\r\n" for k, v in (headers or {}).items())
+            tls.sendall(f"{method} {path} HTTP/1.1\r\nHost: {host}\r\nContent-Length: {len(body)}\r\n"
+                        f"{extra}Connection: close\r\n\r\n".encode() + body)
             chunks = []
             while True:
                 chunk = tls.recv(65536)
@@ -1986,6 +1987,75 @@ SMTP_PORT = int(os.environ.get("E2E_SMTP_PORT", "2525"))
 MAILPIT = os.environ.get("E2E_MAILPIT", "http://mailpit:8025")
 
 
+def stream():
+    """Stream (ADR-0131 and its addendum of 2026-12-06): a direct creator upload through the
+    gateway onto the Stream host's own listener, a real transcode by the opngw-transcoder
+    container on the runner, HLS playback (manifest, rendition, init and media segment) through
+    the gateway, then signed URLs; the video is deleted afterwards."""
+    state = load_state()
+    tenant = state["tenant"]
+    host = f"stream.{DOMAIN}"
+    base = f"/tenants/{tenant}/stream"
+    with open("/state/stream.mp4", "rb") as f:
+        video = f.read()
+    direct = tenant_api(state, "POST", f"{base}/direct_upload", {"maxDurationSeconds": 60})["result"]
+    uid, url = direct["uid"], direct["uploadURL"]
+    if not url.startswith(f"https://{host}/upload/"):
+        raise SystemExit(f"upload URL not on the Stream host: {url}")
+    boundary = "e2e-stream"
+    form = (f"--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"e2e.mp4\"\r\n"
+            f"Content-Type: video/mp4\r\n\r\n").encode() + video + f"\r\n--{boundary}--\r\n".encode()
+    status, body, _ = gateway_request(host, "POST", url.split(host, 1)[1], body=form,
+                                      headers={"Content-Type": f"multipart/form-data; boundary={boundary}"})
+    if status != 200:
+        raise SystemExit(f"upload through the Stream host: {status} {body[:300]!r}")
+    started = time.monotonic()
+    while True:
+        view = tenant_api(state, "GET", f"{base}/{uid}")["result"]
+        if view["status"]["state"] in ("ready", "error") or time.monotonic() - started > 600:
+            break
+        time.sleep(3)
+    if view["status"]["state"] != "ready":
+        raise SystemExit(f"transcode: {view['status']}")
+    transcoded = round(time.monotonic() - started, 1)
+
+    def playlist(prefix, name):
+        status, text, _ = gateway_get(host, f"/{prefix}/manifest/{name}")
+        if status != 200 or not text.startswith(b"#EXTM3U"):
+            raise SystemExit(f"{name}: {status} {text[:200]!r}")
+        lines = text.decode().splitlines()
+        uris = [l for l in lines if l and not l.startswith("#")]
+        uris += [l.split('URI="', 1)[1].split('"', 1)[0] for l in lines if 'URI="' in l]
+        return uris
+
+    def fetched(prefix):
+        rendition = playlist(prefix, "video.m3u8")[0]
+        files = playlist(prefix, rendition)
+        sizes = {}
+        for name in files[:1] + files[-1:]:
+            status, data, _ = gateway_get(host, f"/{prefix}/manifest/{name}")
+            if status != 200 or not data:
+                raise SystemExit(f"segment {name}: {status}")
+            sizes[name] = len(data)
+        return rendition, sizes
+
+    rendition, segments = fetched(uid)
+    tenant_api(state, "POST", f"{base}/{uid}", {"requireSignedURLs": True})
+    # The DASH manifest was never asked for, so no cache of the gateways holds it.
+    unsigned, _, _ = gateway_get(host, f"/{uid}/manifest/video.mpd")
+    if unsigned == 200:
+        raise SystemExit("a video with requireSignedURLs played without a token")
+    token = tenant_api(state, "POST", f"{base}/{uid}/token", {})["result"]["token"]
+    _, signed = fetched(token)
+    tampered, _, _ = gateway_get(host, f"/{token[:-2]}xx/manifest/video.m3u8")
+    if tampered == 200:
+        raise SystemExit("a tampered token played")
+    tenant_api(state, "DELETE", f"{base}/{uid}")
+    return {"ok": True, "uid": uid, "transcode_seconds": transcoded, "duration": view.get("duration"),
+            "rendition": rendition, "segments": segments, "signed_segments": signed,
+            "unsigned_status": unsigned, "tampered_status": tampered}
+
+
 def mail_onboard():
     state = load_state()
     tenant = state["tenant"]
@@ -2330,6 +2400,8 @@ if __name__ == "__main__":
         out = workers_translate(sys.argv[2])
     elif step == "workers-deploy":
         out = workers_deploy(sys.argv[2])
+    elif step == "stream":
+        out = stream()
     elif step == "mail-onboard":
         out = mail_onboard()
     elif step == "mail":

@@ -424,3 +424,56 @@ pub(super) fn by_host(router: Router, host: String) -> Router {
         },
     ))
 }
+
+#[cfg(test)]
+mod tests {
+    use axum::body::Body;
+    use axum::extract::Request;
+    use axum::http::header;
+    use axum::routing::any;
+    use http_body_util::BodyExt as _;
+    use tower::ServiceExt as _;
+
+    use super::*;
+
+    /// What the Stream host's listener passes on: playback, upload URLs and the job API under
+    /// `/api/v1/stream`, with the query; other hosts unchanged.
+    #[tokio::test]
+    async fn the_stream_host_is_mapped_onto_the_api_paths() {
+        let echo =
+            Router::new().fallback(any(
+                |request: Request| async move { request.uri().to_string() },
+            ));
+        let app = by_host(echo, "stream.example.com".into());
+        let get = |host: &'static str, path: &'static str| {
+            let app = app.clone();
+            async move {
+                let response = app
+                    .oneshot(
+                        Request::builder()
+                            .uri(path)
+                            .header(header::HOST, host)
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                let bytes = response.into_body().collect().await.unwrap().to_bytes();
+                String::from_utf8(bytes.to_vec()).unwrap()
+            }
+        };
+        assert_eq!(
+            get("stream.example.com", "/abc/manifest/video.m3u8").await,
+            "/api/v1/stream/play/abc/manifest/video.m3u8"
+        );
+        assert_eq!(
+            get("Stream.Example.com:443", "/upload/s3cret").await,
+            "/api/v1/stream/upload/s3cret"
+        );
+        assert_eq!(
+            get("stream.example.com", "/jobs/j1/files/a?x=1").await,
+            "/api/v1/stream/jobs/j1/files/a?x=1"
+        );
+        assert_eq!(get("app.example.com", "/abc").await, "/abc");
+    }
+}

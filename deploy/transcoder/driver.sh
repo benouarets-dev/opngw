@@ -4,6 +4,8 @@
 #   OPNGW_JOB_TOKEN  bearer token of the job (only this container has it)
 #   OPNGW_JOB_KIND   transcode | download | media
 #   OPNGW_JOB_INPUT  the job's JSON (see crates/opngw-control/src/stream/jobs.rs)
+#   OPNGW_JOB_CA     optional: PEM of a private CA the job API's certificate comes from
+#                    ([hosting.stream] job_ca), trusted besides the public roots
 # Every outcome is reported to $OPNGW_JOB_URL/result; the exit code only tells the runner whether
 # the driver itself broke.
 set -eu
@@ -13,6 +15,11 @@ WORK=$(mktemp -d)
 OUT="$WORK/out"
 mkdir -p "$OUT/manifest"
 trap 'rm -rf "$WORK"' EXIT
+if [ -n "${OPNGW_JOB_CA:-}" ]; then
+  cat /etc/ssl/certs/ca-certificates.crt >"$WORK/ca.pem" 2>/dev/null || true
+  printf '%s\n' "$OPNGW_JOB_CA" >>"$WORK/ca.pem"
+  export CURL_CA_BUNDLE="$WORK/ca.pem"
+fi
 
 api() { curl -fsS --retry 3 --retry-delay 2 -H "Authorization: Bearer $OPNGW_JOB_TOKEN" "$@"; }
 input() { printf '%s' "$OPNGW_JOB_INPUT" | jq -r "$1"; }
