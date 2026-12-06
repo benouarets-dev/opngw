@@ -31,6 +31,7 @@ mod cli_login;
 pub(crate) mod config;
 mod databases;
 mod declarative;
+mod dev_bindings;
 mod discovery;
 mod dispatch;
 mod dns;
@@ -698,6 +699,7 @@ async fn require_api_version(request: Request, next: Next) -> Response {
         stream::video, stream::update_video, stream::delete_video, stream::create_token,
         stream::keys, stream::create_key, stream::delete_key, stream::webhook,
         stream::set_webhook, stream::delete_webhook, browser::egress, browser::set_egress, browser_live::sessions, browser_live::close, browser_live::live, browser_live::live_signed, browser_live::live_url,
+        dev_bindings::relay,
         exports::list, exports::create,
         exports::update, exports::delete, live::live, live::live_ws,
         registry::info, registry::repositories, registry::tags, registry::delete_manifest,
@@ -1364,7 +1366,8 @@ pub fn router(state: AppStateRef) -> Router {
         .merge(github::tenant_routes())
         .merge(github_oidc::routes())
         .merge(stream::routes("/tenants/{tenant}/stream"))
-        .merge(grants::routes());
+        .merge(grants::routes())
+        .merge(dev_bindings::routes());
     let platform = state.surface == Surface::Platform;
     if platform {
         api = api

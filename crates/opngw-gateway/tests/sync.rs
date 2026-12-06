@@ -15192,3 +15192,291 @@ async fn durable_object_classes_move_between_applications() {
     assert!(!host.env.contains_key("OPNGW_OBJECTS_IMPORT"));
     assert!(host.env["OPNGW_BINDINGS"].contains(&format!("\"unique_key\":\"{key}\"")));
 }
+
+/// ADR-0124 §10: `opngw dev --remote` sends binding calls to
+/// `…/environments/{env}/bindings/v1/{rest}`; the control plane checks the deploy permission and
+/// `production`'s explicit name, relays each call over the runner's `BindingCalls` stream to the
+/// runner of the live deployment and passes its proxy's answer back (status, headers, body), every
+/// error with its code in `x-opngw-error`, every call audited.
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn dev_remote_binding_calls_reach_the_environments_runner() {
+    use opngw_proto::runner::{BindingCallAnswer, BindingCallsRequest, BindingHeader};
+
+    let dir = temp_dir("devremote");
+    let control = control(&dir).await;
+    let (app, session) = (&control.app, control.session.as_str());
+    let (_stop, stop_rx) = watch::channel(false);
+    tokio::spawn(opngw_control::hosting::run(
+        Arc::clone(&control.state),
+        stop_rx,
+    ));
+    let mut runner = FakeRunner::join(&dir, &control).await;
+
+    let base = format!("/api/tenants/{}/applications", control.tenant);
+    let manifest = format!(
+        "version: 1\nname: shop\nenvironments:\n  staging: {{ branch: staging }}\n  production: {{}}\ncomponents:\n  web:\n    kind: worker\n    image: ghcr.io/acme/web@sha256:{}\n",
+        "e".repeat(64)
+    );
+    let (status, created) = call(
+        app,
+        session,
+        "POST",
+        &format!("{base}?api-version=1"),
+        Some(json!({ "manifest": manifest })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let id = created["id"].as_str().unwrap().to_owned();
+    let application: Uuid = id.parse().unwrap();
+    let (status, first) = call(
+        app,
+        session,
+        "POST",
+        &format!("{base}/{id}/deployments?api-version=1"),
+        Some(json!({ "environment": "staging" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{first}");
+    let services = runner.next().await;
+    assert_eq!(services.len(), 1);
+    runner.report(&services, "running").await;
+    deployment_status(
+        &control,
+        &format!(
+            "{base}/{id}/deployments/{}?api-version=1",
+            first["id"].as_str().unwrap()
+        ),
+        "succeeded",
+    )
+    .await;
+
+    // The CLI's request: `/api/v1/…/bindings/v1/{rest}`, its own headers and body.
+    let relay = format!(
+        "/api/v1/tenants/{}/applications/{id}/environments",
+        control.tenant
+    );
+    let send = |method: &'static str,
+                path: String,
+                headers: Vec<(&'static str, &'static str)>,
+                body: Vec<u8>| {
+        let app = app.clone();
+        let session = session.to_owned();
+        async move {
+            let mut request = Request::builder()
+                .method(method)
+                .uri(path)
+                .header("cookie", format!("{SESSION_COOKIE}={session}"))
+                .header("origin", ORIGIN);
+            for (name, value) in headers {
+                request = request.header(name, value);
+            }
+            let response = app
+                .oneshot(request.body(Body::from(body)).unwrap())
+                .await
+                .unwrap();
+            let status = response.status();
+            let headers = response.headers().clone();
+            let bytes = response.into_body().collect().await.unwrap().to_bytes();
+            (status, headers, bytes)
+        }
+    };
+    let code = |headers: &hyper::HeaderMap| {
+        headers
+            .get("x-opngw-error")
+            .map(|v| v.to_str().unwrap().to_owned())
+    };
+
+    // No runner stream yet: 503 with a code, never a bare 404.
+    let (status, headers, _) = send(
+        "GET",
+        format!("{relay}/staging/bindings/v1/bindings"),
+        vec![],
+        vec![],
+    )
+    .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(code(&headers).as_deref(), Some("runner_unavailable"));
+
+    let mut calls = runner
+        .client
+        .binding_calls(bearer(BindingCallsRequest {}, &runner.token))
+        .await
+        .unwrap()
+        .into_inner();
+    let mut next_call = async || {
+        tokio::time::timeout(Duration::from_secs(10), calls.message())
+            .await
+            .expect("a call in time")
+            .unwrap()
+            .unwrap()
+    };
+
+    // A call goes to the runner with method, path, query (without api-version), headers and
+    // body; the proxy's status, headers and body come back.
+    let pending = tokio::spawn(send(
+        "PUT",
+        format!(
+            "/api/tenants/{}/applications/{id}/environments/staging/bindings/v1/kv/cache/values/a?api-version=1&expiration_ttl=60",
+            control.tenant
+        ),
+        vec![
+            ("content-type", "application/octet-stream"),
+            ("x-opngw-session", "s1"),
+        ],
+        b"hello".to_vec(),
+    ));
+    let relayed = next_call().await;
+    assert_eq!(relayed.application, application.to_string());
+    assert_eq!(relayed.environment, "staging");
+    assert_eq!(relayed.method, "PUT");
+    assert_eq!(relayed.path, "/v1/kv/cache/values/a?expiration_ttl=60");
+    assert_eq!(relayed.body, b"hello");
+    assert!(relayed.timeout_ms >= 30_000);
+    let names: Vec<&str> = relayed.headers.iter().map(|h| h.name.as_str()).collect();
+    assert!(names.contains(&"content-type"), "{names:?}");
+    assert!(names.contains(&"x-opngw-session"), "{names:?}");
+    assert!(!names.contains(&"cookie"), "{names:?}");
+    assert!(!names.contains(&"origin"), "{names:?}");
+    runner
+        .client
+        .binding_call_result(bearer(
+            BindingCallAnswer {
+                id: relayed.id.clone(),
+                status: 201,
+                headers: vec![
+                    BindingHeader {
+                        name: "content-type".into(),
+                        value: "application/json".into(),
+                    },
+                    BindingHeader {
+                        name: "etag".into(),
+                        value: "\"v1\"".into(),
+                    },
+                ],
+                body: br#"{"ok":true}"#.to_vec(),
+                error: String::new(),
+                duration_ms: 1.0,
+            },
+            &runner.token,
+        ))
+        .await
+        .unwrap();
+    let (status, headers, body) = pending.await.unwrap();
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(headers["etag"], "\"v1\"");
+    assert_eq!(headers["content-type"], "application/json");
+    assert_eq!(&body[..], br#"{"ok":true}"#);
+
+    // The runner's errors keep their codes.
+    let pending = tokio::spawn(send(
+        "GET",
+        format!("{relay}/staging/bindings/v1/bindings"),
+        vec![],
+        vec![],
+    ));
+    let relayed = next_call().await;
+    assert_eq!(relayed.path, "/v1/bindings");
+    runner
+        .client
+        .binding_call_result(bearer(
+            BindingCallAnswer {
+                id: relayed.id,
+                error: "not_bound".into(),
+                ..BindingCallAnswer::default()
+            },
+            &runner.token,
+        ))
+        .await
+        .unwrap();
+    let (status, headers, _) = pending.await.unwrap();
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(code(&headers).as_deref(), Some("not_bound"));
+
+    // Durable Objects, containers and the PostgreSQL accessor stay local; bodies have 4 MiB.
+    for rest in ["objects/ROOMS/x", "containers/x", "postgres/db"] {
+        let (status, headers, _) = send(
+            "GET",
+            format!("{relay}/staging/bindings/v1/{rest}"),
+            vec![],
+            vec![],
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_IMPLEMENTED, "{rest}");
+        assert_eq!(code(&headers).as_deref(), Some("not_supported"));
+    }
+    let (status, headers, _) = send(
+        "POST",
+        format!("{relay}/staging/bindings/v1/queue/jobs/messages"),
+        vec![],
+        vec![0; (4 << 20) + 1],
+    )
+    .await;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(code(&headers).as_deref(), Some("too_large"));
+
+    // production only when named; an environment without a live deployment is a conflict; an
+    // unknown application a 404 with a code.
+    let (status, headers, _) = send(
+        "GET",
+        format!("{relay}/production/bindings/v1/bindings"),
+        vec![],
+        vec![],
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(code(&headers).as_deref(), Some("production_not_named"));
+    let (status, headers, _) = send(
+        "GET",
+        format!("{relay}/production/bindings/v1/bindings"),
+        vec![("x-opngw-allow-production", "1")],
+        vec![],
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(code(&headers).as_deref(), Some("not_deployed"));
+    let (status, headers, _) = send(
+        "GET",
+        format!(
+            "/api/v1/tenants/{}/applications/{}/environments/staging/bindings/v1/bindings",
+            control.tenant,
+            Uuid::new_v4()
+        ),
+        vec![],
+        vec![],
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(code(&headers).as_deref(), Some("not_found"));
+    // A console session only from the console's origin, even for GET.
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("{relay}/staging/bindings/v1/bindings"))
+                .header("cookie", format!("{SESSION_COOKIE}={session}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    assert_eq!(code(response.headers()).as_deref(), Some("csrf"));
+
+    // Audited by binding, with the outcome.
+    let (_, audit) = call(
+        app,
+        session,
+        "GET",
+        &format!("/api/v1/tenants/{}/audit", control.tenant),
+        None,
+    )
+    .await;
+    let audit = audit.to_string();
+    assert!(audit.contains("application.binding_call"), "{audit}");
+    assert!(
+        audit.contains(&format!("application:{id}/staging/bindings/kv/cache")),
+        "{audit}"
+    );
+    assert!(!audit.contains("hello"), "{audit}");
+}

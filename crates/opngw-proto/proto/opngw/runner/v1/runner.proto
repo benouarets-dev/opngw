@@ -84,6 +84,13 @@ service Runner {
   // runner without it never opens the stream and gets no jobs.
   rpc ContainerJobs(ContainerJobsRequest) returns (stream ContainerJob);
   rpc ContainerJobResult(ContainerJobReport) returns (ContainerJobReportResponse);
+  // Binding calls of `opngw dev --remote` (ADR-0124 §10): the runner keeps the stream open, sends
+  // each call to its bindings proxy on the environment's socket (as an isolate of the environment
+  // would) and answers with BindingCallResult. Optional: a runner without it never opens the
+  // stream, and the control plane answers the caller `runner_unsupported`.
+  rpc BindingCalls(BindingCallsRequest) returns (stream BindingCall);
+  // The answer to a binding call.
+  rpc BindingCallResult(BindingCallAnswer) returns (BindingCallAnswerResponse);
 }
 
 message ContainerJobsRequest {}
@@ -113,6 +120,50 @@ message ContainerJobReport {
 }
 
 message ContainerJobReportResponse {}
+
+message BindingCallsRequest {}
+
+// One header of a binding call or its answer.
+message BindingHeader {
+  string name = 1;
+  string value = 2;
+}
+
+// One request of the bindings RPC (version 1) for an environment this runner hosts: the runner
+// sends `<method> <path>` with the headers and the body to its bindings proxy on the
+// environment's socket, never anywhere else.
+message BindingCall {
+  string id = 1;
+  string application = 2;
+  string environment = 3;
+  string method = 4;
+  // `/v1/<rest>` with its query string; never `/v1/objects/…` or `/v1/containers/…` (Durable
+  // Objects stay local) nor `/v1/postgres/…` (connection values stay on the runner).
+  string path = 5;
+  // The caller's headers without hop-by-hop headers, `host` and `authorization`.
+  repeated BindingHeader headers = 6;
+  // At most 4 MiB.
+  bytes body = 7;
+  // The longest the call may take; the runner answers `timeout` after it.
+  uint64 timeout_ms = 8;
+}
+
+message BindingCallAnswer {
+  string id = 1;
+  // The proxy's HTTP status; 0 when no answer arrived.
+  uint32 status = 2;
+  // The answer's headers without hop-by-hop headers.
+  repeated BindingHeader headers = 3;
+  // At most 4 MiB; a longer answer is an error (`too_large`), never cut.
+  bytes body = 4;
+  // Why there is no answer: `not_bound` (the environment has no bindings on this runner),
+  // `unsupported` (the runner has no bindings proxy), `timeout`, `too_large`, `unreachable: …`,
+  // or a message.
+  string error = 5;
+  double duration_ms = 6;
+}
+
+message BindingCallAnswerResponse {}
 
 message BrowserSessionsReport {
   repeated BrowserSessionInfo sessions = 1;

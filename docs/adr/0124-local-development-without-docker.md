@@ -208,10 +208,38 @@ sends it to its bindings proxy on the environment's socket; the proxy holds the 
 for every binding call. Bodies are limited to 4 MiB each way; `production` is used only when
 `--remote-env production` names it explicitly.
 
-**Status (2026-12-05):** the CLI side is in place (an installation without the endpoint answers
-`404`, which `opngw dev` reports as `501 not_supported`). The endpoint and the `BindingCalls`
-stream follow once opngw-agent can depend on an `opngw-proto` release that has them (the agent
-pins `opngw-proto` by tag).
+As built (addendum 2026-12-06):
+
+- **CLI.** `--remote-env production` sends `x-opngw-allow-production: 1` (a component's own header
+  of that name is dropped); production reached through `--env` or a default is refused before
+  anything is sent.
+- **Control plane.** The route takes every method (`GET`, `HEAD`, `POST`, `PUT`, `PATCH`,
+  `DELETE`) and needs the deploy permission on the tenant; `production` without the header is
+  `403 production_not_named`. `/v1/objects/…` and `/v1/containers/…` (Durable Objects stay local)
+  and `/v1/postgres/…` (the accessor answers with the environment's own connection values) are
+  `501 not_supported`. `api-version` is dropped from the query; the caller's credentials, cookies,
+  `origin`, `x-forwarded-*` and hop-by-hop headers stay behind (at most 64 headers of 8 KiB). The
+  call goes to the runner of the environment's live deployment (`409 not_deployed` without one)
+  with a timeout of 120 s, and the control plane waits 10 s longer for the answer. Errors are the
+  bindings RPC's `{"error": {"code", "message"}}` with the code in `x-opngw-error`, so a client
+  tells them from an installation without the route: `runner_unavailable` (503: no
+  `BindingCalls` stream, i.e. the runner is not connected or its agent is older),
+  `not_bound` (409: the environment has no bindings on its runner yet), `timeout` (504),
+  `too_large` (413 for the request, 502 for an answer over 4 MiB), `unavailable` (502). Every call
+  is audited `application.binding_call` on `application:<id>/<env>/bindings/<kind>/<name>` with
+  method, path, status, error code and duration (never the body or the query).
+- **Runner.** `BindingCalls`/`BindingCallResult` (`opngw.runner.v1`, opngw-proto
+  `proto-v0.2.0-dev.2`) run next to the bindings sync when the host has a bindings proxy: each call
+  goes to the socket the proxy's configuration names for the environment (`not_bound` when it
+  names none), as `Host: opngw-bindings` over HTTP/1.1, at most 16 at once; the path must be a
+  bindings RPC path other than the local ones above. Answers over 4 MiB are `too_large`, never cut.
+  A control plane without the stream answers `UNIMPLEMENTED` and is asked again after 5 minutes.
+
+**Status (2026-12-06):** the control plane's relay and the `BindingCalls` stream are in place.
+Runners take binding calls from the opngw-agent release that depends on `opngw-proto`
+`proto-v0.2.0-dev.2`; until a runner has it, the relay answers `503 runner_unavailable`. An
+installation without the relay still answers `404` without a code, which `opngw dev` reports as
+`501 not_supported`.
 
 ## Consequences
 

@@ -18,6 +18,9 @@ use opngw_proto::runner::{
     SignedAssignment, WatchRequest,
 };
 use opngw_proto::runner::{
+    BindingCall, BindingCallAnswer, BindingCallAnswerResponse, BindingCallsRequest,
+};
+use opngw_proto::runner::{
     BrowserCommand, BrowserCommandsRequest, BrowserSessionsReport, BrowserSessionsResponse,
     LiveViewMessage, LiveViewUrlRequest, LiveViewUrlResponse,
 };
@@ -58,6 +61,8 @@ pub struct RunnerHub {
     logs: LogRouter,
     queries: CallRouter<Query, QueryAnswer>,
     invocations: CallRouter<Invocation, InvocationAnswer>,
+    /// Binding calls of `opngw dev --remote` (ADR-0124 §10).
+    binding_calls: CallRouter<BindingCall, BindingCallAnswer>,
     /// Wakes the hosting loop (a runner reported, an environment woke; ADR-0085).
     kick: tokio::sync::Notify,
     /// Queue sends that the dispatcher looks at at once (ADR-0090).
@@ -77,6 +82,7 @@ impl Default for RunnerHub {
             logs: LogRouter::default(),
             queries: CallRouter::default(),
             invocations: CallRouter::default(),
+            binding_calls: CallRouter::default(),
             kick: tokio::sync::Notify::new(),
             queues: crate::queues::Signals::default(),
             build_output: crate::build_output::BuildOutputs::default(),
@@ -87,7 +93,7 @@ impl Default for RunnerHub {
 }
 
 /// A call the control plane sends to a runner over a stream and answered by id: the editor's
-/// statements (ADR-0083) and invocations (ADR-0087).
+/// statements (ADR-0083), invocations (ADR-0087) and binding calls (ADR-0124 §10).
 trait Call {
     fn set_id(&mut self, id: String);
 }
@@ -116,6 +122,18 @@ impl Call for Invocation {
 }
 
 impl Answer for InvocationAnswer {
+    fn id(&self) -> &str {
+        &self.id
+    }
+}
+
+impl Call for BindingCall {
+    fn set_id(&mut self, id: String) {
+        self.id = id;
+    }
+}
+
+impl Answer for BindingCallAnswer {
     fn id(&self) -> &str {
         &self.id
     }
@@ -217,6 +235,10 @@ impl<Q: Call, A: Answer> CallRouter<Q, A> {
         result
     }
 }
+
+/// The error of [`RunnerHub::binding_call`] when the runner has no `BindingCalls` stream open.
+pub const BINDING_CALLS_MISSING: &str =
+    "the runner takes no binding calls (an older agent, or not connected)";
 
 /// How long a log query waits for the runner.
 const LOG_TIMEOUT: Duration = Duration::from_secs(10);
@@ -373,6 +395,24 @@ impl RunnerHub {
                 limit,
                 "the runner takes no invocations (an older agent, or not connected)",
             )
+            .await
+    }
+
+    /// Sends a binding call of `opngw dev --remote` (ADR-0124 §10) to the runner of its
+    /// environment and waits up to `limit` for the answer.
+    ///
+    /// # Errors
+    ///
+    /// [`BINDING_CALLS_MISSING`] when the runner takes no binding calls (an older agent, or not
+    /// connected); otherwise the runner went away or did not answer in time.
+    pub async fn binding_call(
+        &self,
+        node: Uuid,
+        call: BindingCall,
+        limit: Duration,
+    ) -> Result<BindingCallAnswer, String> {
+        self.binding_calls
+            .call(node, call, limit, BINDING_CALLS_MISSING)
             .await
     }
 
@@ -1349,6 +1389,40 @@ impl Runner for RunnerService {
     type BrowserCommandsStream = ReceiverStream<Result<BrowserCommand, Status>>;
     type LiveViewStream = ReceiverStream<Result<LiveViewMessage, Status>>;
     type ContainerJobsStream = ReceiverStream<Result<ContainerJob, Status>>;
+    type BindingCallsStream = ReceiverStream<Result<BindingCall, Status>>;
+
+    async fn binding_calls(
+        &self,
+        request: Request<BindingCallsRequest>,
+    ) -> Result<Response<Self::BindingCallsStream>, Status> {
+        let node = self.authenticate(&request).await?;
+        let (tx, mut rx) = mpsc::channel::<BindingCall>(16);
+        let (out_tx, out_rx) = mpsc::channel::<Result<BindingCall, Status>>(16);
+        let generation = self.hub.binding_calls.register(node.id, tx);
+        let hub = Arc::clone(&self.hub);
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    call = rx.recv() => match call {
+                        Some(call) => if out_tx.send(Ok(call)).await.is_err() { break },
+                        None => break,
+                    },
+                    () = out_tx.closed() => break,
+                }
+            }
+            hub.binding_calls.unregister(node.id, generation);
+        });
+        Ok(Response::new(ReceiverStream::new(out_rx)))
+    }
+
+    async fn binding_call_result(
+        &self,
+        request: Request<BindingCallAnswer>,
+    ) -> Result<Response<BindingCallAnswerResponse>, Status> {
+        let node = self.authenticate(&request).await?;
+        self.hub.binding_calls.answer(node.id, request.into_inner());
+        Ok(Response::new(BindingCallAnswerResponse {}))
+    }
 
     async fn container_jobs(
         &self,
