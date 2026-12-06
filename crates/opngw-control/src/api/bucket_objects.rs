@@ -182,7 +182,11 @@ fn key_of(key: &str) -> ApiResult<&str> {
 }
 
 /// The tenant's bucket `name` and a client with the tenant's console key.
-async fn client(state: &AppStateRef, tenant: Uuid, name: &str) -> ApiResult<BucketClient> {
+pub(crate) async fn client(
+    state: &super::AppState,
+    tenant: Uuid,
+    name: &str,
+) -> ApiResult<BucketClient> {
     let (list, _) = state.storage.storage_buckets(tenant, name, 0, 200).await?;
     if !list.iter().any(|b| b.name == name) {
         return Err(ApiError::not_found());
@@ -201,7 +205,7 @@ async fn client(state: &AppStateRef, tenant: Uuid, name: &str) -> ApiResult<Buck
     BucketClient::new(&endpoint, key, secret).map_err(|e| ApiError::internal(&e))
 }
 
-async fn credentials(state: &AppStateRef, tenant: Uuid) -> ApiResult<(String, String)> {
+async fn credentials(state: &super::AppState, tenant: Uuid) -> ApiResult<(String, String)> {
     let vault = state
         .vault
         .as_deref()

@@ -1,0 +1,92 @@
+// Media API between opngw-control and media nodes (M27, ADR-0155).
+syntax = "proto3";
+
+package opngw.media.v1;
+
+// Authenticated like the sync API ("authorization: Bearer <node token>" over TLS) by a node in the
+// role `media`. Enrollment, token rotation and the node certificate use the sync API.
+service Media {
+  // The node opens the stream and says hello; the control plane sends SFU calls, the node answers
+  // each by its id and reports its sessions and use every 10 s.
+  rpc Attach(stream MediaUp) returns (stream MediaDown);
+}
+
+message MediaUp {
+  Hello hello = 1;
+  CallAnswer answer = 2;
+  MediaReport report = 3;
+  RecordingChunk chunk = 4;
+}
+
+// Recorded bytes of one track (ADR-0155 §4); the control plane writes them into the bucket.
+message RecordingChunk {
+  string recording = 1;
+  string track = 2;
+  // `ogg`, `ivf` or `h264`.
+  string extension = 3;
+  bytes data = 4;
+  // The track's last chunk.
+  bool last = 5;
+}
+
+message Hello {
+  // `ip:port` clients reach the SFU at.
+  string public_address = 1;
+  string software_version = 2;
+}
+
+message CallAnswer {
+  string id = 1;
+  // HTTP status of the call.
+  uint32 status = 2;
+  // JSON body in Cloudflare Realtime SFU's shape.
+  string body = 3;
+}
+
+message MediaReport {
+  repeated SessionReport sessions = 1;
+  repeated MediaUsage usage = 2;
+}
+
+message SessionReport {
+  string id = 1;
+  string app = 2;
+  string tenant = 3;
+  int64 created_ms = 4;
+  repeated TrackReport tracks = 5;
+}
+
+message TrackReport {
+  // `local` (pushed) or `remote` (pulled).
+  string location = 1;
+  string mid = 2;
+  string track_name = 3;
+}
+
+// Use of one app since the last report.
+message MediaUsage {
+  string app = 1;
+  string tenant = 2;
+  // UTC day, e.g. 2026-12-06.
+  string day = 3;
+  uint64 sessions = 4;
+  uint64 bytes_in = 5;
+  uint64 bytes_out = 6;
+  uint64 track_seconds = 7;
+}
+
+message MediaDown {
+  Call call = 1;
+}
+
+message Call {
+  string id = 1;
+  string app = 2;
+  string tenant = 3;
+  // `sessions/new`, `tracks/new`, `renegotiate`, `tracks/close`, `tracks/update`, `get`, `close`,
+  // `recordings/start`, `recordings/stop`, `datachannels/new`.
+  string op = 4;
+  string session = 5;
+  // JSON body of the API call.
+  string body = 6;
+}

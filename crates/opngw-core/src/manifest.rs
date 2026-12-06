@@ -478,6 +478,9 @@ pub enum ResourceKind {
     /// Media Transformations like Cloudflare's `media` binding (ADR-0131 §7): resize, clip,
     /// frames, spritesheets and audio from video, run by the transcoder.
     Media,
+    /// Realtime like Cloudflare's TURN service, Realtime SFU and `RealtimeKit` (ADR-0154–0156): TURN
+    /// credentials, SFU calls and meetings of the environment through the bindings RPC.
+    Realtime,
     /// A management API token of the application itself, limited to scopes and to the user
     /// directory of a `kind: oidc` resource, issued after a person approved it (ADR-0138).
     #[serde(rename = "management_access")]
@@ -524,7 +527,8 @@ impl ResourceKind {
             | Self::Browser
             | Self::Images
             | Self::Stream
-            | Self::Media => &[],
+            | Self::Media
+            | Self::Realtime => &[],
         }
     }
 
@@ -548,7 +552,8 @@ impl ResourceKind {
             | Self::Browser
             | Self::Images
             | Self::Stream
-            | Self::Media => &[],
+            | Self::Media
+            | Self::Realtime => &[],
         }
     }
 }
@@ -1230,7 +1235,8 @@ impl ResourceSpec {
                 | ResourceKind::Browser
                 | ResourceKind::Images
                 | ResourceKind::Stream
-                | ResourceKind::Media => true,
+                | ResourceKind::Media
+                | ResourceKind::Realtime => true,
                 ResourceKind::Postgres => self.database.is_some(),
                 ResourceKind::Mysql
                 | ResourceKind::Oidc
@@ -1609,6 +1615,7 @@ impl Manifest {
                     ResourceKind::Images => serde_json::json!({ "kind": "images" }),
                     ResourceKind::Stream => serde_json::json!({ "kind": "stream" }),
                     ResourceKind::Media => serde_json::json!({ "kind": "media" }),
+                    ResourceKind::Realtime => serde_json::json!({ "kind": "realtime" }),
                     // The proxy keeps the index in its store (ADR-0126); the SDKs' dev runtimes
                     // apply dimensions and metric.
                     ResourceKind::Vectorize => {
@@ -1728,6 +1735,7 @@ fn external_secrets(
             | ResourceKind::Images
             | ResourceKind::Stream
             | ResourceKind::Media
+            | ResourceKind::Realtime
             | ResourceKind::ManagementAccess => {}
         }
     }
@@ -3000,6 +3008,7 @@ impl Check {
                                 | ResourceKind::Images
                                 | ResourceKind::Stream
                                 | ResourceKind::Media
+                                | ResourceKind::Realtime
                                 | ResourceKind::ManagementAccess,
                                 ResourceProvider::External,
                             ) => Some(

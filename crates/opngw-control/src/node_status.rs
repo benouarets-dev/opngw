@@ -72,6 +72,8 @@ impl Targets {
                 .map_or(0, |(_, v)| *v),
             NodeRole::Database => self.database,
             NodeRole::Storage => self.storage,
+            // Media nodes have no versioned configuration (ADR-0155).
+            NodeRole::Media => 0,
         }
     }
 }
@@ -135,7 +137,7 @@ pub fn status(node: &Node, target: u64, now: OffsetDateTime) -> (NodeStatus, Opt
     // gateways always receive a snapshot and report it.
     let reported = match node.role {
         NodeRole::Edge | NodeRole::Gateway => node.reported_version,
-        NodeRole::Runner | NodeRole::Database | NodeRole::Storage => {
+        NodeRole::Runner | NodeRole::Database | NodeRole::Storage | NodeRole::Media => {
             Some(node.reported_version.unwrap_or_default())
         }
     };

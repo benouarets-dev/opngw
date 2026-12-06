@@ -36,7 +36,7 @@ media off both, scales on its own and can still share a host with a runner.
   address, as in str0m's `chat` example. Clients that cannot reach it use the edges' TURN
   (ADR-0154), whose peer filter admits media nodes' addresses.
 - **Control stream:** a new service `opngw.media.v1.Media` on the sync listener with one method,
-  `Connect(stream MediaUp) returns (stream MediaDown)`. The node opens it and sends `Hello
+  `Attach(stream MediaUp) returns (stream MediaDown)`. The node opens it and sends `Hello
   {public_address, software_version}`; the control plane sends **calls** `{id, app, tenant, op,
   session, body (JSON)}` and the node answers each with `{id, status, body}`. Every 10 s and on
   session close the node sends **reports**: open sessions per app and `MediaUsage {app, tenant,
@@ -105,3 +105,22 @@ media off both, scales on its own and can still share a host with a runner.
 - Media nodes need a public UDP port; without one, clients reach them over the edges' TURN.
 - An app is bounded by one media node's capacity (some hundred participants) until cascading.
 - Signaling passes through the control plane; it carries SDP only, never media.
+
+## Addendum 2026-12-06: as built
+
+- The media node's SFU uses str0m in frame mode (`rtp_mode` off): pushed frames are written to
+  every puller with the puller's payload type (`Writer::match_params`); keyframe requests are
+  throttled to one per second and track.
+- Session ids are `<first 8 hex digits of the node id><uuid>`; the control plane routes later
+  calls by that prefix. Placement: the tenant's region first, rendezvous hashing over the app id.
+- Data channels through the SFU are not implemented yet: `datachannels/new` answers `501
+  not_implemented`. Clients use a data channel on their own peer connection, or the meeting
+  WebSocket's chat (ADR-0156).
+- Recording: `POST /realtime/v1/apps/{app}/sessions/{session}/recordings {bucket, prefix?,
+  tracks?}` (default prefix `recordings/`) and `DELETE …/recordings/{id}`. The node writes Ogg/Opus
+  for audio, IVF for VP8/VP9/AV1 and an Annex B stream for H.264 and sends the bytes as
+  `RecordingChunk`s (`MediaUp` field 4); the control plane uploads them in 8 MiB parts with the
+  tenant's console key, one object per track, `<prefix><session>/<trackName>-<start>.<ext>`.
+  Needs `[hosting] backup_endpoint` like the bucket browser.
+- The TURN snapshot's `media_peers` stays empty for now: operators add the media nodes' networks
+  to the edges' `allowed_peers` when they are private.

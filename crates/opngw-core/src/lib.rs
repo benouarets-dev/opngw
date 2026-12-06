@@ -39,6 +39,8 @@ pub enum NodeRole {
     Storage,
     /// Serves SQLite databases (M19).
     Database,
+    /// Runs the WebRTC SFU (M27, ADR-0155).
+    Media,
 }
 
 impl NodeRole {
@@ -51,6 +53,7 @@ impl NodeRole {
             Self::Runner => "runner",
             Self::Storage => "storage",
             Self::Database => "database",
+            Self::Media => "media",
         }
     }
 
@@ -70,6 +73,7 @@ impl NodeRole {
             "runner" => Some(Self::Runner),
             "storage" => Some(Self::Storage),
             "database" => Some(Self::Database),
+            "media" => Some(Self::Media),
             _ => None,
         }
     }
@@ -91,6 +95,7 @@ mod tests {
         assert_eq!(NodeRole::parse("runner"), Some(NodeRole::Runner));
         assert_eq!(NodeRole::parse("storage"), Some(NodeRole::Storage));
         assert_eq!(NodeRole::parse("database"), Some(NodeRole::Database));
+        assert_eq!(NodeRole::parse("media"), Some(NodeRole::Media));
         assert!(!NodeRole::Database.is_data_plane());
         assert!(NodeRole::Gateway.is_data_plane() && NodeRole::Edge.is_data_plane());
         assert!(!NodeRole::Runner.is_data_plane() && !NodeRole::Storage.is_data_plane());

@@ -57,12 +57,20 @@ pub const REALM: &str = "opngw";
 #[derive(Debug, Default)]
 pub struct Realtime {
     pub config: RealtimeConfig,
+    /// Connected media nodes (ADR-0155).
+    pub media: std::sync::Arc<crate::media::MediaHub>,
+    /// Joined meeting participants (ADR-0156).
+    pub rooms: crate::kit::SharedRooms,
 }
 
 impl Realtime {
     #[must_use]
     pub fn new(config: RealtimeConfig) -> Self {
-        Self { config }
+        Self {
+            config,
+            media: std::sync::Arc::default(),
+            rooms: std::sync::Arc::default(),
+        }
     }
 }
 

@@ -102,6 +102,11 @@ pub const TABLES: &[TableSpec] = &[
     t("security_events", TENANT),
     t("tenant_retention", TENANT),
     t("tenant_browser_limits", TENANT),
+    // Apps keep their secret hash: clients keep working after a move (ADR-0155).
+    t("realtime_apps", TENANT),
+    t("realtime_meetings", TENANT),
+    t("realtime_presets", TENANT),
+    t("realtime_participants", TENANT),
     TableSpec {
         sealed: &[("secret", "log-export:{id}")],
         reset: &[

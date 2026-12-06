@@ -1497,8 +1497,17 @@ pub async fn serve(
     let mail = service.scale.clone().map(|state| {
         crate::email::service::MailService::new(Arc::clone(&service.store), state).server()
     });
+    // Media nodes' SFU stream (ADR-0155).
+    let media = service.scale.clone().map(|state| {
+        crate::media::MediaService {
+            hub: Arc::clone(&state.realtime.media),
+            store: Arc::clone(&state.config),
+        }
+        .server()
+    });
     tonic::transport::Server::builder()
         .add_service(SyncServer::new(service))
+        .add_optional_service(media)
         .add_optional_service(runner)
         .add_optional_service(storage)
         .add_optional_service(databases)

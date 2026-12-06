@@ -71,6 +71,9 @@ mod realm_scim;
 mod realm_sso;
 pub(crate) mod realms;
 mod realtime;
+pub mod realtime_bindings;
+mod realtime_kit;
+mod realtime_sfu;
 mod registry;
 mod reserved;
 mod retention;
@@ -700,6 +703,12 @@ async fn require_api_version(request: Request, next: Next) -> Response {
         retention::retention, retention::set_retention, browser::limits, browser::set_limits, realtime::keys, realtime::create_key,
         realtime::key, realtime::update_key, realtime::delete_key, realtime::usage,
         realtime::generate_ice_servers, realtime::generate, realtime::revoke,
+        realtime_sfu::apps, realtime_sfu::create_app, realtime_sfu::update_app,
+        realtime_sfu::delete_app, realtime_sfu::sessions, realtime_kit::meetings,
+        realtime_kit::create_meeting, realtime_kit::meeting, realtime_kit::update_meeting,
+        realtime_kit::presets, realtime_kit::put_preset, realtime_kit::delete_preset,
+        realtime_kit::add_participant, realtime_kit::participants, realtime_kit::refresh_token,
+        realtime_kit::delete_participant,
         stream::list, stream::create, stream::copy, stream::direct_upload, stream::clip,
         stream::video, stream::update_video, stream::delete_video, stream::create_token,
         stream::keys, stream::create_key, stream::delete_key, stream::webhook,
@@ -732,7 +741,7 @@ async fn require_api_version(request: Request, next: Next) -> Response {
          (name = "logs", description = "Traffic log, retention periods and log export"),
          (name = "browser", description = "Browser Run: limits of a tenant's browser sessions"),
          (name = "stream", description = "Stream: videos, uploads, signing keys and the webhook (Cloudflare's paths and envelope)"),
-         (name = "realtime", description = "Realtime: TURN keys, credentials and usage"))
+         (name = "realtime", description = "Realtime: TURN keys and credentials, SFU apps and sessions, usage"))
 )]
 pub struct ApiDoc;
 
@@ -1374,7 +1383,9 @@ pub fn router(state: AppStateRef) -> Router {
         .merge(stream::routes("/tenants/{tenant}/stream"))
         .merge(grants::routes())
         .merge(dev_bindings::routes())
-        .merge(realtime::routes());
+        .merge(realtime::routes())
+        .merge(realtime_sfu::routes())
+        .merge(realtime_kit::routes());
     let platform = state.surface == Surface::Platform;
     if platform {
         api = api
@@ -1424,6 +1435,10 @@ pub fn router(state: AppStateRef) -> Router {
         router = router.merge(billing::webhook_router());
         // The TURN credentials API: the key's token authenticates (ADR-0154).
         router = router.merge(realtime::public_router());
+        // The Realtime SFU API, authenticated by the app secret (ADR-0155).
+        router = router.merge(realtime_sfu::public_router());
+        // Meeting participants join with their token (ADR-0156).
+        router = router.merge(realtime_kit::public_router());
         // Optional unauthenticated self-hosted developer portal pages.
         router = router.merge(portal::public_router());
         // The command line tool's device login: no credential, no `Origin` (ADR-0089).

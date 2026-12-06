@@ -239,6 +239,7 @@ const fn kind_name(kind: ResourceKind) -> &'static str {
         ResourceKind::Email => "email",
         ResourceKind::Vectorize => "vectorize",
         ResourceKind::Browser => "browser",
+        ResourceKind::Realtime => "realtime",
         ResourceKind::Images => "images",
         ResourceKind::Stream => "stream",
         ResourceKind::Media => "media",

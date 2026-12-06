@@ -255,6 +255,90 @@ pub trait ConfigStore: Send + Sync + std::fmt::Debug {
         &self,
         entries: &[super::realtime::RealtimeUsageCount],
     ) -> StoreResult<()>;
+    /// The tenant's realtime apps (ADR-0155), newest first, and their number.
+    async fn realtime_apps(
+        &self,
+        tenant: Uuid,
+        offset: i64,
+        limit: i64,
+    ) -> StoreResult<(Vec<super::realtime::RealtimeApp>, i64)>;
+    /// A realtime app by id (of any tenant).
+    async fn realtime_app(&self, id: Uuid) -> StoreResult<Option<super::realtime::RealtimeApp>>;
+    /// The realtime app of an environment's `realtime` binding.
+    async fn environment_realtime_app(
+        &self,
+        application: Uuid,
+        environment: &str,
+    ) -> StoreResult<Option<super::realtime::RealtimeApp>>;
+    /// Stores a new realtime app.
+    async fn create_realtime_app(
+        &self,
+        app: &super::realtime::RealtimeApp,
+        audit: AuditEntry,
+    ) -> StoreResult<()>;
+    /// Renames a realtime app.
+    async fn rename_realtime_app(
+        &self,
+        tenant: Uuid,
+        id: Uuid,
+        name: &str,
+        audit: AuditEntry,
+    ) -> StoreResult<()>;
+    /// Deletes a realtime app.
+    async fn delete_realtime_app(
+        &self,
+        tenant: Uuid,
+        id: Uuid,
+        audit: AuditEntry,
+    ) -> StoreResult<()>;
+    /// Creates an app's default presets unless it has presets (ADR-0156).
+    async fn ensure_kit_presets(&self, app: Uuid, tenant: Uuid) -> StoreResult<()>;
+    /// An app's meetings, newest first, and their number.
+    async fn kit_meetings(
+        &self,
+        app: Uuid,
+        offset: i64,
+        limit: i64,
+    ) -> StoreResult<(Vec<super::realtime_kit::Meeting>, i64)>;
+    /// A meeting by id.
+    async fn kit_meeting(&self, id: &str) -> StoreResult<Option<super::realtime_kit::Meeting>>;
+    /// Stores a new or changed meeting.
+    async fn put_kit_meeting(
+        &self,
+        meeting: &super::realtime_kit::Meeting,
+        audit: AuditEntry,
+    ) -> StoreResult<()>;
+    /// An app's presets by name.
+    async fn kit_presets(&self, app: Uuid) -> StoreResult<Vec<super::realtime_kit::Preset>>;
+    /// Stores a new or changed preset.
+    async fn put_kit_preset(
+        &self,
+        preset: &super::realtime_kit::Preset,
+        audit: AuditEntry,
+    ) -> StoreResult<()>;
+    /// Deletes a preset; `false` if there was none.
+    async fn delete_kit_preset(&self, app: Uuid, id: &str, audit: AuditEntry) -> StoreResult<bool>;
+    /// A meeting's participants and their number.
+    async fn kit_participants(
+        &self,
+        meeting: &str,
+        offset: i64,
+        limit: i64,
+    ) -> StoreResult<(Vec<super::realtime_kit::Participant>, i64)>;
+    /// A participant by id.
+    async fn kit_participant(
+        &self,
+        id: &str,
+    ) -> StoreResult<Option<super::realtime_kit::Participant>>;
+    /// Stores a new participant.
+    async fn add_kit_participant(
+        &self,
+        participant: &super::realtime_kit::Participant,
+    ) -> StoreResult<()>;
+    /// Ends a participant's tokens: answers the new token version.
+    async fn bump_kit_token(&self, id: &str) -> StoreResult<Option<i64>>;
+    /// Deletes a participant; `false` if there was none.
+    async fn delete_kit_participant(&self, id: &str) -> StoreResult<bool>;
     /// A tenant's realtime use from day `since` on.
     async fn realtime_usage(
         &self,
@@ -1953,6 +2037,126 @@ impl ConfigStore for SqliteStore {
         entries: &[super::realtime::RealtimeUsageCount],
     ) -> StoreResult<()> {
         super::realtime::add_usage(&self.pool, entries).await
+    }
+
+    async fn realtime_apps(
+        &self,
+        tenant: Uuid,
+        offset: i64,
+        limit: i64,
+    ) -> StoreResult<(Vec<super::realtime::RealtimeApp>, i64)> {
+        super::realtime::apps(&self.pool, tenant, offset, limit).await
+    }
+
+    async fn realtime_app(&self, id: Uuid) -> StoreResult<Option<super::realtime::RealtimeApp>> {
+        super::realtime::app(&self.pool, id).await
+    }
+
+    async fn environment_realtime_app(
+        &self,
+        application: Uuid,
+        environment: &str,
+    ) -> StoreResult<Option<super::realtime::RealtimeApp>> {
+        super::realtime::environment_app(&self.pool, application, environment).await
+    }
+
+    async fn create_realtime_app(
+        &self,
+        app: &super::realtime::RealtimeApp,
+        audit: AuditEntry,
+    ) -> StoreResult<()> {
+        super::realtime::create_app(&self.pool, app, audit).await
+    }
+
+    async fn rename_realtime_app(
+        &self,
+        tenant: Uuid,
+        id: Uuid,
+        name: &str,
+        audit: AuditEntry,
+    ) -> StoreResult<()> {
+        super::realtime::rename_app(&self.pool, (tenant, id), name, audit).await
+    }
+
+    async fn delete_realtime_app(
+        &self,
+        tenant: Uuid,
+        id: Uuid,
+        audit: AuditEntry,
+    ) -> StoreResult<()> {
+        super::realtime::delete_app(&self.pool, (tenant, id), audit).await
+    }
+
+    async fn ensure_kit_presets(&self, app: Uuid, tenant: Uuid) -> StoreResult<()> {
+        super::realtime_kit::ensure_presets(&self.pool, app, tenant).await
+    }
+
+    async fn kit_meetings(
+        &self,
+        app: Uuid,
+        offset: i64,
+        limit: i64,
+    ) -> StoreResult<(Vec<super::realtime_kit::Meeting>, i64)> {
+        super::realtime_kit::meetings(&self.pool, app, offset, limit).await
+    }
+
+    async fn kit_meeting(&self, id: &str) -> StoreResult<Option<super::realtime_kit::Meeting>> {
+        super::realtime_kit::meeting(&self.pool, id).await
+    }
+
+    async fn put_kit_meeting(
+        &self,
+        meeting: &super::realtime_kit::Meeting,
+        audit: AuditEntry,
+    ) -> StoreResult<()> {
+        super::realtime_kit::put_meeting(&self.pool, meeting, audit).await
+    }
+
+    async fn kit_presets(&self, app: Uuid) -> StoreResult<Vec<super::realtime_kit::Preset>> {
+        super::realtime_kit::presets(&self.pool, app).await
+    }
+
+    async fn put_kit_preset(
+        &self,
+        preset: &super::realtime_kit::Preset,
+        audit: AuditEntry,
+    ) -> StoreResult<()> {
+        super::realtime_kit::put_preset(&self.pool, preset, audit).await
+    }
+
+    async fn delete_kit_preset(&self, app: Uuid, id: &str, audit: AuditEntry) -> StoreResult<bool> {
+        super::realtime_kit::delete_preset(&self.pool, app, id, audit).await
+    }
+
+    async fn kit_participants(
+        &self,
+        meeting: &str,
+        offset: i64,
+        limit: i64,
+    ) -> StoreResult<(Vec<super::realtime_kit::Participant>, i64)> {
+        super::realtime_kit::participants(&self.pool, meeting, offset, limit).await
+    }
+
+    async fn kit_participant(
+        &self,
+        id: &str,
+    ) -> StoreResult<Option<super::realtime_kit::Participant>> {
+        super::realtime_kit::participant(&self.pool, id).await
+    }
+
+    async fn add_kit_participant(
+        &self,
+        participant: &super::realtime_kit::Participant,
+    ) -> StoreResult<()> {
+        super::realtime_kit::add_participant(&self.pool, participant).await
+    }
+
+    async fn bump_kit_token(&self, id: &str) -> StoreResult<Option<i64>> {
+        super::realtime_kit::bump_token(&self.pool, id).await
+    }
+
+    async fn delete_kit_participant(&self, id: &str) -> StoreResult<bool> {
+        super::realtime_kit::delete_participant(&self.pool, id).await
     }
 
     async fn realtime_usage(

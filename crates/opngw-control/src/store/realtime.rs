@@ -355,3 +355,170 @@ pub(super) async fn usage(
     .fetch_all(pool)
     .await?)
 }
+
+/// A realtime app of the SFU (ADR-0155), without its secret.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RealtimeApp {
+    pub id: Uuid,
+    pub tenant_id: Uuid,
+    /// With `environment`: the app of that environment's `realtime` binding.
+    pub application_id: Option<Uuid>,
+    pub environment: Option<String>,
+    pub name: String,
+    pub secret_hash: Vec<u8>,
+    pub created_at: OffsetDateTime,
+    pub updated_at: OffsetDateTime,
+}
+
+#[derive(FromRow)]
+struct AppRow {
+    id: String,
+    tenant_id: String,
+    application_id: Option<String>,
+    environment: Option<String>,
+    name: String,
+    secret_hash: Vec<u8>,
+    created_at: String,
+    updated_at: String,
+}
+
+impl AppRow {
+    fn into_app(self) -> StoreResult<RealtimeApp> {
+        Ok(RealtimeApp {
+            id: uuid(&self.id)?,
+            tenant_id: uuid(&self.tenant_id)?,
+            application_id: self.application_id.as_deref().map(uuid).transpose()?,
+            environment: self.environment,
+            name: self.name,
+            secret_hash: self.secret_hash,
+            created_at: super::sqlite::ts(&self.created_at)?,
+            updated_at: super::sqlite::ts(&self.updated_at)?,
+        })
+    }
+}
+
+const APP_COLUMNS: &str =
+    "id, tenant_id, application_id, environment, name, secret_hash, created_at, updated_at";
+
+/// The tenant's apps, newest first, and how many there are.
+pub(super) async fn apps(
+    pool: &Db,
+    tenant: Uuid,
+    offset: i64,
+    limit: i64,
+) -> StoreResult<(Vec<RealtimeApp>, i64)> {
+    let rows: Vec<AppRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT {APP_COLUMNS} FROM realtime_apps WHERE tenant_id = ? \
+         ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?"
+    )))
+    .bind(tenant.to_string())
+    .bind(limit)
+    .bind(offset)
+    .fetch_all(pool)
+    .await?;
+    let total: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM realtime_apps WHERE tenant_id = ?")
+        .bind(tenant.to_string())
+        .fetch_one(pool)
+        .await?;
+    Ok((
+        rows.into_iter()
+            .map(AppRow::into_app)
+            .collect::<StoreResult<_>>()?,
+        total,
+    ))
+}
+
+/// One app by id (of any tenant).
+pub(super) async fn app(pool: &Db, id: Uuid) -> StoreResult<Option<RealtimeApp>> {
+    let row: Option<AppRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT {APP_COLUMNS} FROM realtime_apps WHERE id = ?"
+    )))
+    .bind(id.to_string())
+    .fetch_optional(pool)
+    .await?;
+    row.map(AppRow::into_app).transpose()
+}
+
+/// The app of an environment's `realtime` binding.
+pub(super) async fn environment_app(
+    pool: &Db,
+    application: Uuid,
+    environment: &str,
+) -> StoreResult<Option<RealtimeApp>> {
+    let row: Option<AppRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT {APP_COLUMNS} FROM realtime_apps WHERE application_id = ? AND environment = ?"
+    )))
+    .bind(application.to_string())
+    .bind(environment)
+    .fetch_optional(pool)
+    .await?;
+    row.map(AppRow::into_app).transpose()
+}
+
+/// Stores a new app.
+pub(super) async fn create_app(pool: &Db, app: &RealtimeApp, audit: AuditEntry) -> StoreResult<()> {
+    let mut tx = pool.begin_write().await?;
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "INSERT INTO realtime_apps ({APP_COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
+    )))
+    .bind(app.id.to_string())
+    .bind(app.tenant_id.to_string())
+    .bind(app.application_id.map(|a| a.to_string()))
+    .bind(&app.environment)
+    .bind(&app.name)
+    .bind(&app.secret_hash)
+    .bind(clock::format(app.created_at))
+    .bind(clock::format(app.updated_at))
+    .execute(&mut *tx)
+    .await?;
+    append_audit(&mut tx, audit).await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+/// Renames an app.
+pub(super) async fn rename_app(
+    pool: &Db,
+    (tenant, id): (Uuid, Uuid),
+    name: &str,
+    audit: AuditEntry,
+) -> StoreResult<()> {
+    let mut tx = pool.begin_write().await?;
+    let n = sqlx::query(
+        "UPDATE realtime_apps SET name = ?, updated_at = ? WHERE id = ? AND tenant_id = ?",
+    )
+    .bind(name)
+    .bind(clock::format(clock::now()))
+    .bind(id.to_string())
+    .bind(tenant.to_string())
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+    if n == 0 {
+        return Err(StoreError::NotFound);
+    }
+    append_audit(&mut tx, audit).await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+/// Deletes an app.
+pub(super) async fn delete_app(
+    pool: &Db,
+    (tenant, id): (Uuid, Uuid),
+    audit: AuditEntry,
+) -> StoreResult<()> {
+    let mut tx = pool.begin_write().await?;
+    let n = sqlx::query("DELETE FROM realtime_apps WHERE id = ? AND tenant_id = ?")
+        .bind(id.to_string())
+        .bind(tenant.to_string())
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+    if n == 0 {
+        return Err(StoreError::NotFound);
+    }
+    append_audit(&mut tx, audit).await?;
+    tx.commit().await?;
+    Ok(())
+}

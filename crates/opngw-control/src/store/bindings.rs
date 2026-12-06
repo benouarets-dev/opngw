@@ -24,6 +24,7 @@ pub const BINDING_KINDS: &[&str] = &[
     "images",
     "vectorize",
     "browser",
+    "realtime",
 ];
 
 /// One binding of an environment.

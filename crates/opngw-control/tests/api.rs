@@ -10635,3 +10635,205 @@ async fn turn_keys_credentials_and_usage() {
     let (status, _) = bearer(&h.tenant_app, "POST", &path, &token, None).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
 }
+
+#[tokio::test]
+async fn realtime_apps_and_the_sfu_api_without_media_nodes() {
+    let h = harness(true).await;
+    let apps = format!("/api/v1/tenants/{}/realtime/apps", h.tenant);
+    let (status, created) = call(
+        &h.app,
+        "POST",
+        &apps,
+        Some(&h.admin),
+        Some(json!({ "name": "calls" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let uid = created["uid"].as_str().unwrap().to_owned();
+    let secret = created["secret"].as_str().unwrap().to_owned();
+    assert!(secret.starts_with("opngw_rtc_"));
+    let (_, page) = call(&h.app, "GET", &apps, Some(&h.admin), None).await;
+    assert_eq!(page["total"], 1);
+    assert!(page["apps"][0].get("secret").is_none());
+
+    let new = format!("/realtime/v1/apps/{uid}/sessions/new");
+    let (status, body) = bearer(&h.tenant_app, "POST", &new, "wrong", None).await;
+    assert_eq!(
+        (status, body["errorCode"].clone()),
+        (StatusCode::UNAUTHORIZED, json!("unauthorized"))
+    );
+    let (status, body) = bearer(&h.tenant_app, "POST", &new, &secret, None).await;
+    assert_eq!(
+        (status, body["errorCode"].clone()),
+        (StatusCode::SERVICE_UNAVAILABLE, json!("no_media_node"))
+    );
+    let tracks = format!("/realtime/v1/apps/{uid}/sessions/0000000000/tracks/new");
+    let (status, _) = bearer(
+        &h.tenant_app,
+        "POST",
+        &tracks,
+        &secret,
+        Some(json!({ "tracks": [] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::GONE);
+    let (status, sessions) = call(
+        &h.app,
+        "GET",
+        &format!("/api/v1/tenants/{}/realtime/sessions", h.tenant),
+        Some(&h.admin),
+        None,
+    )
+    .await;
+    assert_eq!(
+        (status, sessions["total"].clone()),
+        (StatusCode::OK, json!(0))
+    );
+
+    let one = format!("{apps}/{uid}");
+    let (status, renamed) = call(
+        &h.app,
+        "PATCH",
+        &one,
+        Some(&h.admin),
+        Some(json!({ "name": "rooms" })),
+    )
+    .await;
+    assert_eq!(
+        (status, renamed["name"].clone()),
+        (StatusCode::OK, json!("rooms"))
+    );
+    let (status, _) = call(&h.app, "DELETE", &one, Some(&h.admin), None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, _) = bearer(&h.tenant_app, "POST", &new, &secret, None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn realtime_kit_meetings_presets_and_participant_tokens() {
+    let h = harness(true).await;
+    let apps = format!("/api/v1/tenants/{}/realtime/apps", h.tenant);
+    let (_, app) = call(
+        &h.app,
+        "POST",
+        &apps,
+        Some(&h.admin),
+        Some(json!({ "name": "kit" })),
+    )
+    .await;
+    let base = format!(
+        "/api/v1/tenants/{}/realtime/kit/{}",
+        h.tenant,
+        app["uid"].as_str().unwrap()
+    );
+    let (status, presets) = call(
+        &h.app,
+        "GET",
+        &format!("{base}/presets"),
+        Some(&h.admin),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let names: Vec<&str> = presets
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        names,
+        [
+            "group_call_host",
+            "group_call_participant",
+            "webinar_viewer"
+        ]
+    );
+    assert_eq!(presets[2]["permissions"]["can_produce_video"], false);
+    let (status, _) = call(
+        &h.app,
+        "POST",
+        &format!("{base}/presets"),
+        Some(&h.admin),
+        Some(json!({ "name": "bad name", "permissions": {} })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, custom) = call(&h.app, "POST", &format!("{base}/presets"), Some(&h.admin),
+        Some(json!({ "name": "speaker", "permissions": { "can_produce_audio": true, "waiting_room": "skip" } }))).await;
+    assert_eq!(
+        (status, custom["permissions"]["can_produce_audio"].clone()),
+        (StatusCode::CREATED, json!(true))
+    );
+
+    let (status, meeting) = call(
+        &h.app,
+        "POST",
+        &format!("{base}/meetings"),
+        Some(&h.admin),
+        Some(json!({ "title": "Standup" })),
+    )
+    .await;
+    assert_eq!(
+        (status, meeting["status"].clone()),
+        (StatusCode::CREATED, json!("ACTIVE"))
+    );
+    let mid = meeting["id"].as_str().unwrap().to_owned();
+    let participants = format!("{base}/meetings/{mid}/participants");
+    let (status, _) = call(
+        &h.app,
+        "POST",
+        &participants,
+        Some(&h.admin),
+        Some(json!({ "name": "Ada", "preset_name": "nope", "custom_participant_id": "u1" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, ada) = call(&h.app, "POST", &participants, Some(&h.admin),
+        Some(json!({ "name": "Ada", "preset_name": "group_call_host", "custom_participant_id": "u1" }))).await;
+    assert_eq!(status, StatusCode::CREATED, "{ada}");
+    let (_, sealed) = h.store.turn_master().await.unwrap().unwrap();
+    let (id, _) = h.store.turn_master().await.unwrap().unwrap();
+    let vault = opngw_pki::vault::Vault::from_key(&[9; 32]).unwrap();
+    let master = vault.open(&format!("turn:{id}"), &sealed).unwrap();
+    let now = time::OffsetDateTime::now_utc().unix_timestamp();
+    let claims = opngw_control::kit::verify(&master, ada["token"].as_str().unwrap(), now).unwrap();
+    assert_eq!((claims.meeting.as_str(), claims.version), (mid.as_str(), 1));
+    let pid = ada["id"].as_str().unwrap();
+    let (status, fresh) = call(
+        &h.app,
+        "POST",
+        &format!("{participants}/{pid}/token"),
+        Some(&h.admin),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let claims =
+        opngw_control::kit::verify(&master, fresh["token"].as_str().unwrap(), now).unwrap();
+    assert_eq!(claims.version, 2);
+    let (_, list) = call(&h.app, "GET", &participants, Some(&h.admin), None).await;
+    assert_eq!(list["total"], 1);
+    assert!(list["data"][0].get("token").is_none());
+    let (status, ended) = call(
+        &h.app,
+        "PATCH",
+        &format!("{base}/meetings/{mid}"),
+        Some(&h.admin),
+        Some(json!({ "status": "INACTIVE" })),
+    )
+    .await;
+    assert_eq!(
+        (status, ended["status"].clone()),
+        (StatusCode::OK, json!("INACTIVE"))
+    );
+    let (status, _) = call(
+        &h.app,
+        "DELETE",
+        &format!("{participants}/{pid}"),
+        Some(&h.admin),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+}

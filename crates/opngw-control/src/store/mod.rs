@@ -48,6 +48,7 @@ mod realm_federation;
 mod realm_org;
 mod realm_sso;
 mod realtime;
+mod realtime_kit;
 mod registry;
 mod reserved;
 mod retention;
@@ -127,7 +128,8 @@ pub use realm_sso::{
     RealmSsoStore, ScimGroupRow, ScimLookup, ScimPerson, SsoAccount, SsoRequest, SsoSignIn,
     audit_subject as sso_audit_subject,
 };
-pub use realtime::{RealtimeUsageCount, RealtimeUsageDay, TurnKey};
+pub use realtime::{RealtimeApp, RealtimeUsageCount, RealtimeUsageDay, TurnKey};
+pub use realtime_kit::{DEFAULT_PRESETS, Meeting, Participant, Preset};
 pub use registry::{RegistryLogin, RegistryStore};
 pub use reserved::{ClaimedHost, ReservedDomainStore};
 pub use retired::{RETIRED_DAYS, RetiredVolume, RetiredVolumeStore};

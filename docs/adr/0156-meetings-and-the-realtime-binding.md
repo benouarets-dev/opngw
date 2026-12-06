@@ -91,3 +91,24 @@ ADR-0154 and ADR-0155.
   WebSockets and clients rejoin with the same token (the kits reconnect).
 - With several control plane replicas a meeting's WebSockets must reach the same replica; until
   sticky routing follows with HA (M16), one replica serves the realtime API.
+
+## Addendum 2026-12-06: as built
+
+- Participant tokens are JWTs signed with HS256 under a key derived from the installation's
+  realtime master (the vault-sealed TURN master of ADR-0154), not EdDSA: only the control plane
+  verifies them. They carry `app`, `tenant`, `meeting`, `participant`, `version` and `exp`; a new
+  token (`…/participants/{id}/token`) raises the participant's `token_version` and ends the older
+  ones. Meetings, presets and participants are stored in migration 0182.
+- The join WebSocket answers `answer` to `publish`, `offer` (with the pulled tracks' mids) to
+  `subscribe` and expects the client's `answer`; one negotiation at a time per participant. A
+  participant with `can_record` sends `{"type": "record", "bucket"}` to record every session of
+  the meeting (ADR-0155 addendum). The waiting room (`waiting_room: wait`) is stored but not
+  enforced yet.
+- The binding's methods are flat in every SDK: `generateIceServers`, `newSession`, `newTracks`,
+  `renegotiate`, `closeTracks`, `updateTracks`, `getSession`, `createMeeting`, `getMeeting`,
+  `addParticipant`, `refreshParticipantToken` (in each language's casing). The environment's TURN
+  key and SFU app (`realtime_apps.application_id`/`environment`, migration 0181) are created on
+  first use; the environment's token `opngw-realtime-token` authenticates the proxy.
+- Client kits: `@opngw/realtime-kit` (core and Web Components under `/ui`) and
+  `@opngw/realtime-kit-react-native` (`useMeeting`, `ParticipantView` over
+  `react-native-webrtc`) in `opngw-sdk/js`.

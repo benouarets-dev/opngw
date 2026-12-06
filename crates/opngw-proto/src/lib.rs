@@ -55,3 +55,14 @@ pub mod database {
 pub mod mail {
     tonic::include_proto!("opngw.mail.v1");
 }
+
+/// `opngw.media.v1` (media nodes, ADR-0155).
+#[allow(
+    missing_docs,
+    missing_debug_implementations,
+    clippy::pedantic,
+    clippy::all
+)]
+pub mod media {
+    tonic::include_proto!("opngw.media.v1");
+}
