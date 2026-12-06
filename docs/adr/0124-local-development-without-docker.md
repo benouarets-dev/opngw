@@ -235,9 +235,9 @@ As built (addendum 2026-12-06):
   bindings RPC path other than the local ones above. Answers over 4 MiB are `too_large`, never cut.
   A control plane without the stream answers `UNIMPLEMENTED` and is asked again after 5 minutes.
 
-**Status (2026-12-06):** the control plane's relay and the `BindingCalls` stream are in place.
-Runners take binding calls from the opngw-agent release that depends on `opngw-proto`
-`proto-v0.2.0-dev.2`; until a runner has it, the relay answers `503 runner_unavailable`. An
+**Status (2026-12-06):** in place: the control plane's relay and the `BindingCalls` stream
+(opngw-proto `proto-v0.2.0-dev.2`), and the runner side in opngw-agent (a2c3a83). A runner with an
+older agent leaves the relay answering `503 runner_unavailable`. An
 installation without the relay still answers `404` without a code, which `opngw dev` reports as
 `501 not_supported`.
 
