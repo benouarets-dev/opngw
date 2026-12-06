@@ -63,3 +63,25 @@ the control plane is down, and never run configuration that the control plane di
   triggers the same recovery.
 - The node persists the rebuilt full bytes, so restore after a restart is unchanged.
 
+
+## Addendum (2026-12-06): newer control planes, older nodes
+
+Multi-node installations update the control plane first; gateways, edges and runners on other
+hosts follow later. The snapshot types rejected unknown fields like the nodes' TOML files
+(ADR-0008), so the first snapshot with a new section (`turn`, ADR-0154) was rejected by every
+node that had not been updated, and the node kept routing by its previous version until it was
+updated (seen on the DEV installation).
+
+- The types that exist only in snapshots (`RoutingSnapshot`, its node, binding, image host,
+  certificate, ACME and retention entries, and the TURN section) accept unknown fields: a node
+  ignores the sections and fields it does not know.
+- The types shared with the TOML files (pools, routes, directories, firewall rules …) keep
+  `deny_unknown_fields`, as a typo in a file must fail. Their new fields stay optional and are left
+  out of a snapshot while unused (`skip_serializing_if`), so an older node is only affected once
+  an operator uses the feature, as before.
+- `a_newer_control_planes_snapshot_is_accepted` (opngw-core) parses a snapshot with an unknown
+  section and unknown fields in nested snapshot types.
+- A new snapshot section that **restricts** traffic (a firewall or access feature an older node
+  would silently skip) is still sent only to nodes whose version supports it, as runner
+  assignments do: those stay strict on purpose (an ignored workload field could weaken isolation;
+  the control plane gates new fields by agent version, ADR-0120 addendum).

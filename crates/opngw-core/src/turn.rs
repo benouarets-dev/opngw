@@ -22,7 +22,6 @@ pub const DEFAULT_TTL_SECONDS: u64 = 86_400;
 /// The TURN section of a routing snapshot. Left out while no key exists, so older nodes accept
 /// snapshots without it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct TurnSnapshot {
     /// REALM of the long-term credential mechanism.
     pub realm: String,
@@ -42,7 +41,6 @@ pub struct TurnSnapshot {
 
 /// One TURN key.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct TurnKey {
     pub uid: String,
     pub tenant: String,
@@ -50,7 +48,6 @@ pub struct TurnKey {
 
 /// A revoked username, kept until it expires.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct TurnRevoked {
     pub username: String,
     /// Unix seconds.
