@@ -34,6 +34,7 @@ pub(super) fn routes() -> Router<AppStateRef> {
             get(tokens).post(create_token),
         )
         .route("/tenants/{tenant}/databases/{id}/replicas", get(replicas))
+        .route("/tenants/{tenant}/databases/regions", get(regions))
         .route(
             "/tenants/{tenant}/databases/{id}/restore",
             axum::routing::post(restore),
@@ -545,6 +546,65 @@ pub struct ReplicaView {
     pub status: Option<serde_json::Value>,
 }
 
+/// A region with database nodes.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct DatabaseRegion {
+    pub region: String,
+    /// Approved database nodes in it.
+    pub nodes: u64,
+}
+
+/// Where databases can live (ADR-0125 addendum): the regions of the approved database nodes, for
+/// a database's `primary_region` and replica `regions`.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct DatabaseRegions {
+    /// By name.
+    pub regions: Vec<DatabaseRegion>,
+    /// The region of the oldest database node, where a primary without `primary_region` lives.
+    pub default_region: Option<String>,
+    /// Approved database nodes without a region (their setup key named none).
+    pub nodes_without_region: u64,
+}
+
+/// The regions of the approved database nodes: what a database's `primary_region` and
+/// replica `regions` may name (`GET /regions` lists the gateways' regions instead).
+#[utoipa::path(get, path = "/api/v1/tenants/{tenant}/databases/regions", tag = "databases",
+    params(("tenant" = Uuid, Path)),
+    responses((status = 200, body = DatabaseRegions), (status = 404, body = super::ErrorBody)))]
+pub async fn regions(
+    State(state): State<AppStateRef>,
+    authed: Authed,
+    Path(tenant): Path<Uuid>,
+) -> ApiResult<Json<DatabaseRegions>> {
+    let (_, scope) = tenant_scope(&state, &authed, tenant).await?;
+    authed.require(Permission::ConfigRead, scope)?;
+    let nodes = state.databases.database_nodes().await?;
+    Ok(Json(region_list(&nodes)))
+}
+
+/// [`regions`] of the approved database nodes, oldest first.
+fn region_list(nodes: &[crate::store::DatabaseNode]) -> DatabaseRegions {
+    let mut counts: std::collections::BTreeMap<&str, u64> = std::collections::BTreeMap::new();
+    let mut without = 0;
+    for node in nodes {
+        match node.region.as_deref() {
+            Some(region) => *counts.entry(region).or_default() += 1,
+            None => without += 1,
+        }
+    }
+    DatabaseRegions {
+        regions: counts
+            .into_iter()
+            .map(|(region, nodes)| DatabaseRegion {
+                region: region.to_owned(),
+                nodes,
+            })
+            .collect(),
+        default_region: nodes.first().and_then(|n| n.region.clone()),
+        nodes_without_region: without,
+    }
+}
+
 /// The copies of a database, the primary's first.
 #[derive(Debug, Serialize, ToSchema)]
 pub struct ReplicaPage {
@@ -630,4 +690,35 @@ async fn replication_status(url: &str, database: Uuid, token: &str) -> Option<se
         .ok()?
         .to_bytes();
     serde_json::from_slice(&bytes).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn regions_count_the_database_nodes() {
+        let node = |region: Option<&str>| crate::store::DatabaseNode {
+            id: Uuid::new_v4(),
+            software_version: None,
+            url: None,
+            region: region.map(str::to_owned),
+        };
+        let list = region_list(&[
+            node(Some("eu-central")),
+            node(None),
+            node(Some("us-east")),
+            node(Some("eu-central")),
+        ]);
+        let found: Vec<(&str, u64)> = list
+            .regions
+            .iter()
+            .map(|r| (r.region.as_str(), r.nodes))
+            .collect();
+        assert_eq!(found, [("eu-central", 2), ("us-east", 1)]);
+        assert_eq!(list.default_region.as_deref(), Some("eu-central"));
+        assert_eq!(list.nodes_without_region, 1);
+        let empty = region_list(&[]);
+        assert!(empty.regions.is_empty() && empty.default_region.is_none());
+    }
 }

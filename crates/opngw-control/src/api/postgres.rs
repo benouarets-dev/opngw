@@ -992,24 +992,21 @@ fn options(
     Ok((name, version, grants, owner))
 }
 
-/// Creates a standalone PostgreSQL database: it is placed on the runner with the fewest
-/// workloads right away. Applications reach it through a binding (ADR-0083); it has no public
-/// address. Backups, point-in-time restore, export and import work as for application
-/// databases.
-#[utoipa::path(post, path = "/api/v1/tenants/{tenant}/postgres", tag = "databases",
-    request_body = PostgresCreateInput, params(("tenant" = Uuid, Path)),
-    responses((status = 201, body = PostgresInstanceView)))]
-pub async fn create(
-    State(state): State<AppStateRef>,
-    authed: Authed,
-    Path(tenant): Path<Uuid>,
-    Json(input): Json<PostgresCreateInput>,
-) -> ApiResult<(StatusCode, Json<PostgresInstanceView>)> {
+/// A new standalone database, not stored yet: its workload on the runner with the fewest
+/// workloads and its sealed passwords (also a manual branch's instance, ADR-0120 addendum).
+pub(super) async fn new_standalone(
+    state: &AppStateRef,
+    tenant: Uuid,
+    (name, version, grants, owner): (
+        &str,
+        &str,
+        opngw_core::manifest::Grants,
+        opngw_core::manifest::Owner,
+    ),
+    created_by: Option<Uuid>,
+) -> ApiResult<crate::store::PostgresInstance> {
     use opngw_core::manifest::{Grants, Owner};
 
-    let (org, scope) = tenant_scope(&state, &authed, tenant).await?;
-    authed.require(Permission::ConfigWrite, scope)?;
-    let (name, version, grants, owner) = options(input)?;
     let hosting = state.hosting_config.as_ref().ok_or_else(|| {
         ApiError::new(
             StatusCode::CONFLICT,
@@ -1017,7 +1014,7 @@ pub async fn create(
             "hosting is not configured ([hosting])",
         )
     })?;
-    let image = hosting.postgres_images.get(&version).ok_or_else(|| {
+    let image = hosting.postgres_images.get(version).ok_or_else(|| {
         ApiError::new(
             StatusCode::CONFLICT,
             "not_configured",
@@ -1031,17 +1028,17 @@ pub async fn create(
             "the vault is not configured",
         )
     })?;
-    let node = least_loaded_runner(&state).await?;
+    let node = least_loaded_runner(state).await?;
     let id = Uuid::new_v4();
     let spec =
-        crate::postgres::standalone_workload((id, tenant), &name, &version, (grants, owner), image);
+        crate::postgres::standalone_workload((id, tenant), name, version, (grants, owner), image);
     let sealed = crate::postgres::seal_passwords(vault, id, &crate::postgres::new_passwords())
         .map_err(|e| ApiError::internal(&e))?;
-    let created = crate::store::PostgresInstance {
+    Ok(crate::store::PostgresInstance {
         id,
         tenant_id: tenant,
-        name: name.clone(),
-        version: version.clone(),
+        name: name.to_owned(),
+        version: version.to_owned(),
         grants: if grants == Grants::Explicit {
             "explicit"
         } else {
@@ -1060,9 +1057,35 @@ pub async fn create(
         node_id: node,
         spec,
         sealed_secrets: sealed,
-        created_by: Some(authed.actor.user.id),
+        created_by,
         created_at: crate::clock::now(),
-    };
+    })
+}
+
+/// Creates a standalone PostgreSQL database: it is placed on the runner with the fewest
+/// workloads right away. Applications reach it through a binding (ADR-0083); it has no public
+/// address. Backups, point-in-time restore, export and import work as for application
+/// databases.
+#[utoipa::path(post, path = "/api/v1/tenants/{tenant}/postgres", tag = "databases",
+    request_body = PostgresCreateInput, params(("tenant" = Uuid, Path)),
+    responses((status = 201, body = PostgresInstanceView)))]
+pub async fn create(
+    State(state): State<AppStateRef>,
+    authed: Authed,
+    Path(tenant): Path<Uuid>,
+    Json(input): Json<PostgresCreateInput>,
+) -> ApiResult<(StatusCode, Json<PostgresInstanceView>)> {
+    let (org, scope) = tenant_scope(&state, &authed, tenant).await?;
+    authed.require(Permission::ConfigWrite, scope)?;
+    let (name, version, grants, owner) = options(input)?;
+    let created = new_standalone(
+        &state,
+        tenant,
+        (&name, &version, grants, owner),
+        Some(authed.actor.user.id),
+    )
+    .await?;
+    let node = created.node_id;
     let entry = audit(
         &authed,
         org,

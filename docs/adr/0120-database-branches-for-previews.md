@@ -314,3 +314,46 @@ assignment too (ADR-0085), and a database must never lose its volume to a nap.
   backup, workflow instance or volume (with agent 0.1.6 on the runners).
 - Left for later: copying bucket objects in the background beyond the limit; a preview
   directory's own branding.
+
+## Addendum: manual branches without a preview (2026-12-06)
+
+ROADMAP M31 "Manual database branches in the console". Neon and Supabase let a developer branch
+a database by hand to try a migration or a fix; previews only branch at a pull request's first
+deployment. A manual branch reuses this ADR's records and machinery for one database, with no
+deployment and no migration of the store.
+
+- **What it is:** a branch record of the application environment `branch-<name>` (never
+  deployed, never listed as an environment) for the base's resource. `<name>` has 1–30
+  lowercase letters, digits and `-`, starts with a letter, and is unique per application. Modes
+  as in the manifest: `schema` (default), `copy`, `empty`. Only databases of application
+  environments can be branched (the records are keyed by application); a manual branch is not
+  branched again, and standalone databases are copied with an export and an import (ADR-0080).
+- **SQLite:** `POST /tenants/{t}/databases/{id}/branches` records the branch, then makes a new
+  database linked to `branch-<name>` (the record first, so a database node never sees a branch
+  without its base). `copy` is the database node's copy (`branch_of`, agent 0.1.6 or later on
+  every approved node), `schema` the control plane's copy of the schema and migration history
+  through the query API, `empty` is ready at once. The branch is an ordinary database: editor,
+  tokens and bindings by id.
+- **PostgreSQL:** `POST /tenants/{t}/postgres/{instance}/branches` makes a standalone database
+  (ADR-0081) named `<name>` with the base's major version and grants on the runner with the
+  fewest workloads; its id is the record's `target_id`. Once it runs, an export job on the base
+  (`branch_export_script`, `copy` refused above 5 GiB) and an import job into the branch fill
+  it. Its roles are `<name>_owner` and `<name>_app`; the import first creates the base's roles
+  there without login and makes the branch's roles their members, so policies and grants of the
+  dump that name the base's roles apply to the branch's. The branch is reached as any standalone
+  database (editor, `POST …/connection`, a binding `{ kind: postgres, database: <name> }`).
+- **Progress:** the hosting loop drives open manual branches every tick (`branches::manual::step`,
+  with the previews' SQLite step; PostgreSQL waits for the standalone database to run, then for
+  the base). A branch not ready within 10 minutes (SQLite) or 60 minutes (PostgreSQL) fails;
+  removing it and branching again retries.
+- **Listing and removal:** `GET …/branches` lists a base's branches with name, kind, mode,
+  status, message, base, times, copied bytes and the branch's `database_id` (SQLite) or
+  `postgres_instance` and `postgres_database` (PostgreSQL). `DELETE …/branches/{name}` removes the
+  SQLite branch's database (the node deletes the file and its backups) or the standalone database
+  (refused with `409 in_use` while an environment binds it; its backups expire after seven days
+  as for every removed standalone database), then the record.
+- **Limits and rights:** manual branches count against the 10 branched environments of an
+  application (`422 branch_quota`), with the previews. Listing needs `config:read`, creating and
+  removing `config:write` (as creating a database). Creations and removals are audited
+  (`application.database.branch`, `application.database.unbranch`, `postgres.create`,
+  `postgres.delete`), and so are the export and import jobs.

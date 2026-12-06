@@ -20,6 +20,9 @@
 //! the environment once the drop jobs finished and the branch instance's backups afterwards.
 //! [`retire`] deletes the preview's buckets, user directory or client, and records its runner
 //! volumes as retired (the runners remove them).
+//!
+//! [`manual`] makes the same branches of one database without a preview (ADR-0120 addendum
+//! 2026-12-06).
 
 use std::collections::BTreeMap;
 use std::time::Duration;
@@ -35,6 +38,8 @@ use uuid::Uuid;
 use crate::api::AppState;
 use crate::audit::AuditEntry;
 use crate::store::{AppDeployment, ContainerState, DatabaseBranch, PostgresJob, branch_status};
+
+pub mod manual;
 
 /// Most previews of one application with database branches at a time.
 pub const MAX_BRANCHED_PREVIEWS: u64 = 10;
@@ -71,6 +76,8 @@ pub enum PlanError {
     Quota,
     /// The preview is being removed.
     Removing,
+    /// A manual branch of this name exists already.
+    Taken,
     /// Not possible in this installation (old database nodes).
     Unsupported(String),
     Internal(String),
@@ -129,22 +136,7 @@ pub async fn plan(
             && !existing.iter().any(|b| &b.resource == *name)
     });
     if copies_sqlite {
-        let nodes = state.config.nodes().await?;
-        if let Some(old) = nodes.iter().find(|n| {
-            n.role == opngw_core::NodeRole::Database
-                && n.approved
-                && !crate::hosting::version_at_least(
-                    n.software_version.as_deref(),
-                    BRANCH_DATABASE_NODE,
-                )
-        }) {
-            return Err(PlanError::Unsupported(format!(
-                "the database node {} runs agent {}; copies of SQLite databases need agent \
-                 {BRANCH_DATABASE_NODE} or later (branch: schema works)",
-                old.name,
-                old.software_version.as_deref().unwrap_or("unknown")
-            )));
-        }
+        sqlite_copies(state).await?;
     }
     let now = crate::clock::now();
     let mut planned = Vec::new();
@@ -190,6 +182,28 @@ pub async fn plan(
         });
     }
     Ok(state.databases.plan_branches(&planned, audit).await?)
+}
+
+/// Whether every approved database node copies SQLite branches (`branch_of`, agent
+/// [`BRANCH_DATABASE_NODE`]).
+async fn sqlite_copies(state: &AppState) -> Result<(), PlanError> {
+    let nodes = state.config.nodes().await?;
+    if let Some(old) = nodes.iter().find(|n| {
+        n.role == opngw_core::NodeRole::Database
+            && n.approved
+            && !crate::hosting::version_at_least(
+                n.software_version.as_deref(),
+                BRANCH_DATABASE_NODE,
+            )
+    }) {
+        return Err(PlanError::Unsupported(format!(
+            "the database node {} runs agent {}; copies of SQLite databases need agent \
+             {BRANCH_DATABASE_NODE} or later (branch: schema works)",
+            old.name,
+            old.software_version.as_deref().unwrap_or("unknown")
+        )));
+    }
+    Ok(())
 }
 
 /// The kind a branch of a resource of `kind` is recorded as, and its base in `base`: the SQLite
@@ -904,19 +918,19 @@ async fn export(
     Ok(())
 }
 
-/// Copies a finished export to the branch's prefix and queues its import.
-async fn import(
+/// Copies a finished export to the imports of `workload` (through a file in the control
+/// plane's transfer directory) and removes the export's file. Returns the id the import job
+/// must have (its file's name).
+async fn copy_export(
     state: &AppState,
-    d: &AppDeployment,
-    b: &mut DatabaseBranch,
-    branch: &crate::postgres::Instance,
     export: &PostgresJob,
-) -> Result<(), String> {
+    workload: &str,
+) -> Result<Uuid, String> {
     let bucket = crate::postgres::bucket(state)
         .await?
         .ok_or("no PostgreSQL backup bucket is configured ([hosting] backup_endpoint)")?;
     let id = Uuid::new_v4();
-    let target = format!("postgres/{}/imports/{id}", branch.workload_id);
+    let target = format!("postgres/{workload}/imports/{id}");
     // The control plane's writable directory (its root file system is read-only).
     let dir = state.transfer_dir.join(format!("branch-{id}"));
     tokio::fs::create_dir_all(&dir)
@@ -936,6 +950,18 @@ async fn import(
     if bucket.delete(vec![export.key()]).await.is_ok() {
         let _ = state.databases.postgres_file_removed(export.id).await;
     }
+    Ok(id)
+}
+
+/// Copies a finished export to the branch's prefix and queues its import.
+async fn import(
+    state: &AppState,
+    d: &AppDeployment,
+    b: &mut DatabaseBranch,
+    branch: &crate::postgres::Instance,
+    export: &PostgresJob,
+) -> Result<(), String> {
+    let id = copy_export(state, export, &branch.workload_id).await?;
     let job = PostgresJob {
         id,
         tenant_id: d.tenant_id,
@@ -1250,6 +1276,7 @@ fn retired_volumes(
 /// backups. Called by the hosting loop.
 pub async fn maintain(state: &AppState) {
     let now = crate::clock::now();
+    manual::step(state, now).await;
     if let Err(error) = maintain_at(state, now).await {
         tracing::error!(error, "cannot finish removed database branches");
     }

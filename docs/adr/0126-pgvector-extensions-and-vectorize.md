@@ -347,3 +347,63 @@ both features on it and on the catalogs. Nothing changes in the agent or the dat
   statements itself (a later opngw-database release).
 - The console pages are a later step; the table editor, the relation view and the RLS policy
   editor (ROADMAP M31) read the same catalogs through the editor's API.
+
+## Addendum: table, relation and policy editor (2026-12-06)
+
+ROADMAP M31 "Table editor, schema and relation view, RLS policy editor on top of the database
+editor". Supabase's table and policy editors sit on `pg-meta`: a structured view of the catalog
+and generated DDL. The database editor (ADR-0083) only lists tables and columns and runs SQL;
+this addendum adds the structure and the statements, as an API the console (opngw-fd) and the
+CLI use. No migration, no agent or engine change.
+
+### Structure
+
+- `GET /tenants/{t}/postgres/{instance}/editor/schema?schema=public&table=` reads one schema (or
+  one table) in a single read-only catalog statement as the owner role over the runner (as the
+  advisors do): tables, views, materialized, foreign and partitioned tables (at most 500,
+  `truncated` beyond) with columns (type, nullability, default, primary key, identity,
+  generated), indexes (key columns in order, `null` for an expression, unique, primary, partial
+  predicate, method, definition), foreign keys (name, columns, referenced schema/table/columns,
+  `on_delete`/`on_update` as `no_action`, `restrict`, `cascade`, `set_null`, `set_default`,
+  definition), row level security (`enabled` = `relrowsecurity`, `forced` =
+  `relforcerowsecurity`) and policies (name, command `all|select|insert|update|delete`,
+  permissive, roles with `public`, `USING`, `WITH CHECK`), plus the instance's owner and
+  application roles for the policy editor. The relation view is the foreign keys of the schema.
+- `GET /tenants/{t}/databases/{id}/editor/schema` does the same for a SQLite database over the
+  editor's token with the allowed `PRAGMA`s (`table_xinfo`, `foreign_key_list`, `index_list`,
+  `index_info`) in batches of 100: SQLite foreign keys have no names and may refer to the primary
+  key without naming columns; partial predicates come from the index's statement in
+  `sqlite_schema`; `row_security` is `null`.
+
+### Changes
+
+- Indexes: `POST …/editor/indexes` (`table`, `columns`, `unique`, `where`, PostgreSQL `method`
+  `btree|hash|gin|gist|spgist|brin`, a default name `<table>_<columns>_idx|_key`), PostgreSQL
+  `PATCH …/editor/indexes/{schema}/{name}` (rename), `DELETE …/editor/indexes/{schema}/{name}`.
+  pgvector indexes stay with Strata and migrations (they need operator classes).
+- Foreign keys (PostgreSQL): `POST …/editor/foreign-keys`, `PATCH …/foreign-keys/{schema}/
+  {table}/{name}` (PostgreSQL cannot change a constraint's columns or actions: one `ALTER TABLE`
+  drops and adds it), `DELETE`. SQLite cannot add or drop a foreign key of an existing table
+  without rebuilding it (with its indexes, triggers and the views that name it); that stays with
+  migrations, so SQLite has no foreign key routes.
+- Row level security (PostgreSQL): `PUT …/editor/tables/{schema}/{table}/row-security`
+  `{ enabled, forced? }` (`ENABLE|DISABLE`, `FORCE|NO FORCE`).
+- Policies (PostgreSQL): `POST …/editor/policies` (`command`, `permissive`, `roles`, `using`,
+  `with_check`; refused when the command cannot take the expression: insert has only
+  `with_check`, select and delete only `using`), `PATCH …/policies/{schema}/{table}/{name}`
+  (as `pg-meta`: name, roles, `using`, `with_check`; the command needs a new policy), `DELETE`.
+- **Generated, previewable SQL:** identifiers are always quoted; expressions are the caller's
+  SQL in parentheses (who may apply them may run any SQL in the editor anyway). Every change
+  answers `{ sql, statements, dry_run, applied, duration_ms }`; `dry_run: true` (in the body,
+  `?dry_run=true` for `DELETE`) returns the statements without touching the database, so the
+  console shows them first.
+- **Permissions:** reading and dry runs need `config:read`; applying needs `config:deploy`, as the
+  editor's `write`. PostgreSQL changes run as the owner role (the owner of the tables) in the
+  runner's one-statement transaction; several statements become one `DO` block with a dollar tag
+  the statements do not contain, so a change applies wholly or not at all. SQLite changes run as
+  one batch (one transaction).
+- **Audit:** applied changes are audited as `database.schema` and `postgres.schema` with the
+  operation (`index.create`, `foreign_key.alter`, `policy.drop`, …), the statements (first 1 KiB)
+  and whether they succeeded; dry runs are not.
+- Errors: `400 invalid` for input the generator refuses, `400 sql_error` with `sqlstate` and
+  `position` from the database, `403` without `config:deploy`, `409 not_running`.

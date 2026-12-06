@@ -184,3 +184,12 @@ snapshots, last error) read with the editor's token, `null` when a node does not
   node's region. The answer's `meta.served_by_primary` stays as before.
 - Explicitly moving a primary to another region (a planned failover) is not part of this
   addendum.
+
+## Addendum: database regions for the replica picker (2026-12-06)
+
+`GET /regions` lists the gateways' regions (a tenant's data region, ADR-0042); a database's
+`primary_region` and replica `regions` must name regions of database nodes instead.
+`GET /tenants/{t}/databases/regions` (`config:read`) answers the regions of the approved database
+nodes with their node counts, `default_region` (the oldest database node's, where a primary
+without `primary_region` lives) and `nodes_without_region`, so the console offers only regions a
+database can be placed in.

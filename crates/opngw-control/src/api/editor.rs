@@ -32,7 +32,7 @@ const TIMEOUT: Duration = Duration::from_secs(20);
 /// Largest answer read from a database node.
 const MAX_ANSWER: usize = 48 << 20;
 /// Statement text kept in the audit log.
-const AUDITED: usize = 1024;
+pub(super) const AUDITED: usize = 1024;
 
 pub(super) fn routes() -> Router<AppStateRef> {
     Router::new()
@@ -731,8 +731,8 @@ const STATEMENT_TIMEOUT_MS: u32 = 10_000;
 
 /// A PostgreSQL instance of the tenant with the runner that runs it.
 pub(super) struct PgTarget {
-    org: Uuid,
-    scope: crate::domain::Scope,
+    pub(super) org: Uuid,
+    pub(super) scope: crate::domain::Scope,
     pub(super) instance: crate::postgres::Instance,
     node: Uuid,
 }

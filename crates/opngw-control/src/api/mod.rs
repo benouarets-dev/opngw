@@ -29,6 +29,7 @@ mod cache;
 mod changes;
 mod cli_login;
 pub(crate) mod config;
+mod database_branches;
 mod databases;
 mod declarative;
 mod dev_bindings;
@@ -77,6 +78,7 @@ mod realtime_sfu;
 mod registry;
 mod reserved;
 mod retention;
+mod schema;
 mod scim;
 mod scripts;
 mod secrets;
@@ -681,10 +683,18 @@ async fn require_api_version(request: Request, next: Next) -> Response {
         databases::databases, databases::database, databases::create_database,
         databases::update_database,
         databases::delete_database, databases::tokens, databases::create_token,
-        databases::delete_token, databases::restore, databases::replicas, transfer::export, transfer::import,
+        databases::delete_token, databases::restore, databases::replicas, databases::regions, transfer::export, transfer::import,
         editor::sqlite_schemas, editor::sqlite_tables, editor::sqlite_table, editor::sqlite_rows,
         editor::sqlite_query, editor::pg_schemas, editor::pg_tables, editor::pg_table,
         editor::pg_rows, editor::pg_query,
+        schema::sqlite_schema, schema::sqlite_create_index, schema::sqlite_drop_index,
+        schema::pg_schema, schema::pg_create_index, schema::pg_rename_index, schema::pg_drop_index,
+        schema::pg_add_foreign_key, schema::pg_alter_foreign_key, schema::pg_drop_foreign_key,
+        schema::pg_row_security, schema::pg_create_policy, schema::pg_alter_policy,
+        schema::pg_drop_policy,
+        database_branches::sqlite_list, database_branches::sqlite_create,
+        database_branches::sqlite_delete, database_branches::postgres_list,
+        database_branches::postgres_create, database_branches::postgres_delete,
         postgres::list, postgres::read, postgres::jobs, postgres::job, postgres::export,
         postgres::download, postgres::import, postgres::create,
         postgres::remove, postgres::connection, postgres::restore,
@@ -1382,6 +1392,8 @@ pub fn router(state: AppStateRef) -> Router {
         .merge(billing::routes())
         .merge(email_routing::routes())
         .merge(editor::routes())
+        .merge(schema::routes())
+        .merge(database_branches::routes())
         .merge(transfer::routes())
         .merge(github::tenant_routes())
         .merge(github_oidc::routes())

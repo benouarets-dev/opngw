@@ -190,7 +190,10 @@ pub async fn tenant_instances(state: &AppState, tenant: Uuid) -> Result<Vec<Inst
                 branches
                     .iter()
                     .filter(|b| {
-                        b.kind == "postgres" && b.status != crate::store::branch_status::REMOVING
+                        b.kind == "postgres"
+                            && b.status != crate::store::branch_status::REMOVING
+                            // A manual branch is a standalone database (listed above).
+                            && !crate::branches::manual::is_manual(&b.environment)
                     })
                     .filter_map(|b| {
                         environment_instance(app.id, &manifest, &b.environment, &b.resource)
@@ -489,6 +492,44 @@ pub fn import_script(instance: &Instance, format: &str) -> String {
            exit 1\n\
          fi\n\
          admin -c 'DROP DATABASE opngw_previous WITH (FORCE)'\n"
+    )
+}
+
+/// Script of the import of a manual branch (ADR-0120 addendum 2026-12-06): the branch is a
+/// standalone database whose roles are named after it, so the base's roles first exist in its
+/// instance as roles without login that the branch's roles are members of; policies and grants
+/// of the dump naming the base's roles then apply to the branch's. Then [`import_script`].
+#[must_use]
+pub fn branch_import_script(instance: &Instance, format: &str, base: (&str, &str)) -> String {
+    use std::fmt::Write as _;
+
+    let (owner, app) = instance.roles();
+    let pairs: Vec<(&str, &str)> = [(base.0, owner.as_str()), (base.1, app.as_str())]
+        .into_iter()
+        .filter(|(from, to)| from != to)
+        .collect();
+    if pairs.is_empty() {
+        return import_script(instance, format);
+    }
+    let mut sql = String::from("DO $$ BEGIN\n");
+    for (role, _) in &pairs {
+        let _ = writeln!(
+            sql,
+            "IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = '{role}') THEN \
+             CREATE ROLE \"{role}\" NOLOGIN; END IF;"
+        );
+    }
+    sql.push_str("END $$;\n");
+    for (role, member) in &pairs {
+        let _ = writeln!(sql, "GRANT \"{role}\" TO \"{member}\";");
+    }
+    format!(
+        "set -eu\n\
+         psql -X -q -v ON_ERROR_STOP=1 -U postgres -d postgres <<'SQL'\n\
+         {sql}\
+         SQL\n\
+         {}",
+        import_script(instance, format)
     )
 }
 

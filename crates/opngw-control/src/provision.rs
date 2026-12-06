@@ -811,7 +811,7 @@ pub const OBJECT_BINDING: &str = "durable_object";
 /// Creates a new token for a resource's database (and the database, if it has none yet): named
 /// `<application>-<environment>-<label>`, of `kind`, linked under `resource`. Returns the
 /// database id and the token.
-async fn bind_database(
+pub(crate) async fn bind_database(
     state: &AppState,
     (tenant, application, environment, resource): (Uuid, Uuid, &str, &str),
     (app_name, label, kind): (&str, &str, &str),

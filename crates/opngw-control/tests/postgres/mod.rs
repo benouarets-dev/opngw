@@ -1732,3 +1732,262 @@ async fn previews_get_their_own_buckets_and_sign_in() {
     })
     .await;
 }
+
+/// ADR-0120 addendum 2026-12-06: a manual branch of an application's PostgreSQL instance is a
+/// standalone database named after it, filled by an export of the base and an import that keeps
+/// the base's roles for its policies; removing it removes that database.
+#[tokio::test]
+#[allow(clippy::too_many_lines)] // one scenario
+async fn postgres_instances_get_manual_branches() {
+    use opngw_control::storage::BackupBucket;
+    use opngw_control::store::BranchStore as _;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let h = harness_full(true, None, Some(endpoint.clone())).await;
+    storage_node(h.store.clone(), listener).await;
+    let bucket = backup_bucket(&h, &endpoint, BackupBucket::Postgres).await;
+    let base = format!("/api/v1/tenants/{}", h.tenant);
+    let manifest = format!(
+        "version: 1\nname: shop\nenvironments:\n  production: {{}}\nresources:\n  db: {{ kind: postgres }}\n\
+         components:\n  api:\n    kind: worker\n    image: ghcr.io/acme/api@sha256:{}\n    depends_on: [db]\n",
+        "a".repeat(64)
+    );
+    let (status, app) = call(
+        &h.app,
+        "POST",
+        &format!("{base}/applications"),
+        Some(&h.admin),
+        Some(json!({ "manifest": manifest })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{app}");
+    let app_id = Uuid::parse_str(app["id"].as_str().unwrap()).unwrap();
+    let hex = app_id.simple().to_string();
+    let production = format!("{}-production-db", &hex[hex.len() - 12..]);
+    let (_, runner) = call(
+        &h.app,
+        "POST",
+        "/api/v1/nodes",
+        Some(&h.admin),
+        Some(json!({ "name": "runner-1", "role": "runner" })),
+    )
+    .await;
+    let node = Uuid::parse_str(runner["node"]["id"].as_str().unwrap()).unwrap();
+    h.store
+        .approve_node(node, AuditEntry::new(None, "test", "t"))
+        .await
+        .unwrap();
+    let instance = opngw_core::workload::Workload {
+        id: production.clone(),
+        component: "db".into(),
+        postgres_backup: true,
+        ..opngw_core::workload::Workload::default()
+    };
+    let now = clock::now();
+    h.store
+        .create_app_deployment(
+            &AppDeployment {
+                id: Uuid::new_v4(),
+                tenant_id: h.tenant,
+                application_id: app_id,
+                environment: "production".into(),
+                manifest: manifest.clone(),
+                images: std::collections::BTreeMap::new(),
+                releases: Vec::new(),
+                services: vec![instance.clone()],
+                node_id: node,
+                status: DeploymentStatus::Succeeded,
+                message: None,
+                created_by: None,
+                created_at: now,
+                updated_at: now,
+            },
+            &[],
+            AuditEntry::new(None, "test", "t"),
+        )
+        .await
+        .unwrap();
+    h.store
+        .assign(
+            node,
+            h.tenant,
+            app_id,
+            "production",
+            std::slice::from_ref(&instance),
+        )
+        .await
+        .unwrap();
+    let production_print = instance.fingerprint();
+    report_all(&h, node, &[(&production, "healthy", &production_print)]).await;
+
+    let branches = format!("{base}/postgres/{production}/branches");
+    let (status, listed) = call(&h.app, "GET", &branches, Some(&h.admin), None).await;
+    assert_eq!(status, StatusCode::OK, "{listed}");
+    assert_eq!(listed["branches"], json!([]));
+    let (status, made) = call(
+        &h.app,
+        "POST",
+        &branches,
+        Some(&h.admin),
+        Some(json!({ "name": "feature", "mode": "copy" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{made}");
+    assert_eq!(made["kind"], "postgres");
+    assert_eq!(made["mode"], "copy");
+    assert_eq!(made["status"], "pending");
+    assert_eq!(made["source"], production.as_str());
+    assert_eq!(made["postgres_database"], "feature");
+    assert_eq!(made["database_id"], Value::Null);
+    let branch = made["postgres_instance"].as_str().unwrap().to_owned();
+    assert!(branch.starts_with("pg-"), "{made}");
+    // The name is taken in the application and as a standalone database.
+    let (status, _) = call(
+        &h.app,
+        "POST",
+        &branches,
+        Some(&h.admin),
+        Some(json!({ "name": "feature" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+
+    // Its standalone database runs on the runner; then the base is exported ...
+    let (_, assigned) = h.store.assignment(node).await.unwrap();
+    let workload = assigned.iter().find(|w| w.id == branch).unwrap().clone();
+    assert_eq!(workload.environment, "standalone");
+    opngw_control::branches::manual::step(&h.state, clock::now()).await;
+    let (_, waiting) = call(&h.app, "GET", &branches, Some(&h.admin), None).await;
+    assert_eq!(
+        waiting["branches"][0]["message"], "starting the branch's database",
+        "{waiting}"
+    );
+    report_all(
+        &h,
+        node,
+        &[
+            (&production, "healthy", &production_print),
+            (&branch, "healthy", &workload.fingerprint()),
+        ],
+    )
+    .await;
+    opngw_control::branches::manual::step(&h.state, clock::now()).await;
+    let export = h
+        .store
+        .claim_postgres_jobs(node, false)
+        .await
+        .unwrap()
+        .pop()
+        .expect("an export of the base");
+    assert_eq!(export.workload_id, production);
+    assert_eq!(export.kind, "export");
+    assert!(
+        export.script.contains("pg_database_size"),
+        "{}",
+        export.script
+    );
+    bucket
+        .put(&export.key(), b"PGDMP-manual".to_vec())
+        .await
+        .unwrap();
+    assert!(
+        h.store
+            .finish_postgres_job(node, export.id, None, Some(12))
+            .await
+            .unwrap()
+    );
+    // ... and imported into the branch with the base's roles.
+    opngw_control::branches::manual::step(&h.state, clock::now()).await;
+    let import = h
+        .store
+        .claim_postgres_jobs(node, false)
+        .await
+        .unwrap()
+        .pop()
+        .expect("an import into the branch");
+    assert_eq!(import.workload_id, branch);
+    assert_eq!(import.kind, "import");
+    for part in [
+        "CREATE ROLE \"shop_app\" NOLOGIN",
+        "GRANT \"shop_owner\" TO \"feature_owner\"",
+        "GRANT \"shop_app\" TO \"feature_app\"",
+        "pg_restore -U feature_owner -d opngw_import",
+    ] {
+        assert!(import.script.contains(part), "{part}: {}", import.script);
+    }
+    assert_eq!(
+        bucket.get(&import.key()).await.unwrap().as_deref(),
+        Some(&b"PGDMP-manual"[..])
+    );
+    assert_eq!(bucket.get(&export.key()).await.unwrap(), None);
+    assert!(
+        h.store
+            .finish_postgres_job(node, import.id, None, None)
+            .await
+            .unwrap()
+    );
+    opngw_control::branches::manual::step(&h.state, clock::now()).await;
+    let (_, listed) = call(&h.app, "GET", &branches, Some(&h.admin), None).await;
+    let view = &listed["branches"][0];
+    assert_eq!(view["status"], "ready", "{listed}");
+    assert_eq!(view["bytes"], 12);
+    assert!(view["branched_at"].is_string());
+    // The branch is a standalone database of the tenant (editor, connection); no instance of the
+    // branch's environment is made up.
+    let (_, page) = call(
+        &h.app,
+        "GET",
+        &format!("{base}/postgres"),
+        Some(&h.admin),
+        None,
+    )
+    .await;
+    let ids: Vec<&str> = page["instances"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["id"].as_str().unwrap())
+        .collect();
+    assert!(ids.contains(&branch.as_str()), "{page}");
+    assert!(!ids.iter().any(|i| i.contains("branch-feature")), "{page}");
+    let (status, _) = call(
+        &h.app,
+        "GET",
+        &format!("{base}/postgres/{branch}/branches"),
+        Some(&h.admin),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    // Removed with its standalone database.
+    let (status, _) = call(
+        &h.app,
+        "DELETE",
+        &format!("{branches}/feature"),
+        Some(&h.admin),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (_, page) = call(
+        &h.app,
+        "GET",
+        &format!("{base}/postgres"),
+        Some(&h.admin),
+        None,
+    )
+    .await;
+    assert!(
+        !page["instances"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|i| i["id"] == branch.as_str()),
+        "{page}"
+    );
+    assert_eq!(h.store.app_branches(app_id).await.unwrap().len(), 0);
+    let (_, listed) = call(&h.app, "GET", &branches, Some(&h.admin), None).await;
+    assert_eq!(listed["branches"], json!([]));
+}

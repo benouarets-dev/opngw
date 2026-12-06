@@ -1217,6 +1217,12 @@ pg_graphql are not adopted.
   copy (1 GiB, 10,000 objects), own empty user directory by default; runner volumes of removed
   previews removed (ADR-0120 addendum)
 - [ ] Manual database branches in the console (a branch without a preview)
+  - [x] API: `GET|POST …/databases/{id}/branches`, `GET|POST …/postgres/{instance}/branches`,
+    `DELETE …/branches/{name}`; environment `branch-<name>` with `schema|copy|empty`; SQLite as a
+    linked database (node copy or schema copy), PostgreSQL as a standalone database filled by
+    export and import jobs with the base's roles; driven by the hosting loop, counted in the 10
+    branched environments; `opngw db branch` (ADR-0120 addendum 2026-12-06)
+  - [ ] Console page (opngw-fd)
 - [x] pgvector: vector columns and HNSW/IVFFlat indexes, typed in Strata (opngw's vector search):
   pgvector 0.8.7 in opngw's PostgreSQL image, Strata's `vectorIndex` (HNSW default, IVFFlat) and
   distance functions in TypeScript and Go (ADR-0126)
@@ -1228,6 +1234,14 @@ pg_graphql are not adopted.
   PostgreSQL resources run by opngw, 24 extensions created by the superuser at every start;
   opngw's own `postgres:<major>-alpine` image with pgvector and PostGIS per release (ADR-0126)
 - [ ] Table editor, schema and relation view, RLS policy editor on top of the database editor
+  - [x] API: `GET …/editor/schema` (tables, columns, indexes, foreign keys, row level security,
+    policies, roles) for SQLite and PostgreSQL; generated statements with `dry_run` for indexes
+    (create, rename, drop), foreign keys, row level security and policies (create, alter, drop;
+    PostgreSQL), applied with `config:deploy` in one transaction and audited
+    (`database.schema`, `postgres.schema`); `GET …/databases/regions` for the replica region
+    picker (ADR-0125 addendum); `opngw db schema|index|fk|rls|policy` (ADR-0126 addendum
+    2026-12-06)
+  - [ ] Console pages (opngw-fd)
 - [x] Database change streams (PostgreSQL logical replication, SQLite triggers instead of update
   hooks): `changes: true | { tables, retention }` on SQLite and opngw-run PostgreSQL resources;
   events with Supabase's names (`type`, `record`, `old_record` with the primary key,

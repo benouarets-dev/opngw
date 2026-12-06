@@ -694,6 +694,11 @@ async fn open(
             "preview_unsupported",
             message,
         ),
+        crate::branches::PlanError::Taken => ApiError::new(
+            StatusCode::CONFLICT,
+            "conflict",
+            "the preview's branches exist already",
+        ),
         crate::branches::PlanError::Internal(message) => ApiError::internal(&message),
     })?;
     let delivery = match deployer {
