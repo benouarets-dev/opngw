@@ -14,7 +14,7 @@
 | [M3 – Authentication & identity header](#m3--authentication--identity-header) | 🟢 done (9/9) |
 | [M4 – PKI, mTLS & ACME](#m4--pki-mtls--acme) | 🟢 done (12/12) |
 | [M5 – Protection features & WAF core](#m5--protection-features--waf-core) | 🟢 done (16/16) |
-| [M6 – Cluster, HA & provisioning](#m6--cluster-ha--provisioning) | 🟡 in progress (13/17) |
+| [M6 – Cluster, HA & provisioning](#m6--cluster-ha--provisioning) | 🟡 in progress (14/17) |
 | [M7 – API versioning & traffic management](#m7--api-versioning--traffic-management) | 🟢 done (13/13) |
 | [M8 – Logging, audit & GDPR](#m8--logging-audit--gdpr) | 🟢 done (9/9) |
 | [M9 – Enterprise identity](#m9--enterprise-identity) | 🟢 done (10/10) |
@@ -177,7 +177,7 @@ once those are available.
 - [x] Guided setup split by surface: platform console handles CA and first node via setup key;
   tenant console guides pool → API → route → deploy → test request without exposing installation details.
 - [x] Node certificate rotation
-- [ ] PostgreSQL as second backend, tests against both backends
+- [x] PostgreSQL as second backend, tests against both backends (ADR-0150: one store over the `Any` driver, mirrored migrations in `migrations/postgres/`, store tests on both engines in `scripts/check.sh`)
 - [ ] Highly available control plane
 - [ ] SQLite → PostgreSQL migration tool
 - [x] Staged rollout by region in the sync API (canary regions, bake time, halt on NACK, ADR-0027)

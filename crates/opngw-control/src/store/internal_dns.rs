@@ -34,7 +34,7 @@ impl InternalDnsStore for SqliteStore {
     async fn record_node_address(&self, node: Uuid, address: IpAddr) -> StoreResult<()> {
         sqlx::query(
             "UPDATE nodes SET internal_address = ? WHERE id = ? \
-             AND internal_address IS NOT ?",
+             AND internal_address IS DISTINCT FROM ?",
         )
         .bind(address.to_string())
         .bind(node.to_string())

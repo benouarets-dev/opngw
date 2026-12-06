@@ -74,6 +74,7 @@ struct IdpRow {
     name: String,
     config: String,
     sealed_secret: Option<Vec<u8>>,
+    #[sqlx(try_from = "crate::store::db::Flag")]
     enforce_new: bool,
     created_at: String,
     updated_at: String,
@@ -145,7 +146,7 @@ impl SsoStore for SqliteStore {
     ) -> StoreResult<()> {
         let config =
             serde_json::to_string(&idp.config).map_err(|e| StoreError::Corrupt(e.to_string()))?;
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         sqlx::query(
             "INSERT INTO identity_providers (id, tenant_id, name, protocol, config, sealed_secret, enforce_new, created_at, updated_at) \
              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) \
@@ -188,7 +189,7 @@ impl SsoStore for SqliteStore {
     }
 
     async fn delete_idp(&self, id: Uuid, audit: AuditEntry) -> StoreResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         let n = sqlx::query("DELETE FROM identity_providers WHERE id = ?")
             .bind(id.to_string())
             .execute(&mut *tx)
@@ -208,7 +209,7 @@ impl SsoStore for SqliteStore {
         target: BindTarget,
         audit: AuditEntry,
     ) -> StoreResult<BindResult> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         // Candidates: members of the tenant / platform admins, never the super admin.
         let candidates: Vec<(String, String, Option<String>)> = match idp.tenant_id {
             Some(tenant) => {
@@ -272,7 +273,7 @@ impl SsoStore for SqliteStore {
     }
 
     async fn unbind(&self, idp: Uuid, user: Uuid, audit: AuditEntry) -> StoreResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         let n = sqlx::query("UPDATE users SET sso_idp_id = NULL WHERE id = ? AND sso_idp_id = ?")
             .bind(user.to_string())
             .bind(idp.to_string())
@@ -316,7 +317,7 @@ impl SsoStore for SqliteStore {
             String,
             String,
             String,
-            bool,
+            crate::store::db::Flag,
         )> = sqlx::query_as(
             "DELETE FROM sso_requests WHERE state = ? AND expires_at > ? \
                  RETURNING state, idp_id, user_id, email, nonce, verifier, expires_at, persistent",
@@ -335,7 +336,7 @@ impl SsoStore for SqliteStore {
                     nonce,
                     verifier,
                     expires_at: ts(&expires_at)?,
-                    persistent,
+                    persistent: persistent.0,
                 })
             },
         )
@@ -361,7 +362,7 @@ impl SsoStore for SqliteStore {
         roles: &[GroupRole],
         audit: AuditEntry,
     ) -> StoreResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         sqlx::query("DELETE FROM idp_group_roles WHERE idp_id = ?")
             .bind(idp.to_string())
             .execute(&mut *tx)

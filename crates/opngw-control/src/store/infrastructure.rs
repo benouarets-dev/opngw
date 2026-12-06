@@ -97,7 +97,7 @@ impl InfrastructureStore for SqliteStore {
         provider: &ProviderRecord,
         audit: AuditEntry,
     ) -> StoreResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         sqlx::query(
             "INSERT INTO infrastructure_providers \
              (id, name, kind, settings_json, sealed_credentials, created_at, updated_at, credentials_secret_id) \
@@ -122,7 +122,7 @@ impl InfrastructureStore for SqliteStore {
     }
 
     async fn delete_infrastructure_provider(&self, id: Uuid, audit: AuditEntry) -> StoreResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         let result = sqlx::query("DELETE FROM infrastructure_providers WHERE id = ?")
             .bind(id.to_string())
             .execute(&mut *tx)

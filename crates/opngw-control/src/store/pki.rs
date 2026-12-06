@@ -181,7 +181,7 @@ impl PkiStore for SqliteStore {
     }
 
     async fn create_authorities(&self, cas: &[StoredCa], audit: AuditEntry) -> StoreResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         let existing: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM certificate_authorities")
             .fetch_one(&mut *tx)
             .await?;
@@ -210,7 +210,7 @@ impl PkiStore for SqliteStore {
     }
 
     async fn add_authority(&self, ca: &StoredCa, audit: AuditEntry) -> StoreResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         sqlx::query(
             "INSERT INTO certificate_authorities (id, parent_id, cert_der, sealed_key, created_at) VALUES (?, ?, ?, ?, ?)",
         )
@@ -233,7 +233,7 @@ impl PkiStore for SqliteStore {
         crl_der: &[u8],
         audit: AuditEntry,
     ) -> StoreResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         let n = sqlx::query(
             "UPDATE certificate_authorities SET sealed_key = NULL, offline_crl = ? WHERE id = ? AND sealed_key IS NOT NULL",
         )
@@ -256,7 +256,7 @@ impl PkiStore for SqliteStore {
         sealed_key: &[u8],
         audit: AuditEntry,
     ) -> StoreResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         let n = sqlx::query(
             "UPDATE certificate_authorities SET sealed_key = ?, offline_crl = NULL WHERE id = ? AND sealed_key IS NULL",
         )
@@ -281,7 +281,7 @@ impl PkiStore for SqliteStore {
     }
 
     async fn add_certificate(&self, c: &StoredCert, audit: Option<AuditEntry>) -> StoreResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         sqlx::query(
             "INSERT INTO certificates (serial, ca_id, tenant_id, profile, common_name, names, cert_der, not_after, \
              created_at, created_by) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
@@ -329,7 +329,7 @@ impl PkiStore for SqliteStore {
         serial: &str,
         audit: AuditEntry,
     ) -> StoreResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         let n = sqlx::query("UPDATE certificates SET revoked_at = ? WHERE serial = ? AND tenant_id = ? AND revoked_at IS NULL")
             .bind(clock::format(clock::now()))
             .bind(serial)
@@ -351,7 +351,7 @@ impl PkiStore for SqliteStore {
         serial: &str,
         audit: AuditEntry,
     ) -> StoreResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         let n = sqlx::query(
             "UPDATE certificates SET revoked_at = ? WHERE serial = ? AND ca_id = ? \
              AND tenant_id IS NULL AND revoked_at IS NULL",

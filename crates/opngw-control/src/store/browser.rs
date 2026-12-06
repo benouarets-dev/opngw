@@ -1,6 +1,6 @@
 //! Browser limits per tenant (ADR-0130 §4).
 
-use sqlx::SqlitePool;
+use crate::store::db::Db;
 use uuid::Uuid;
 
 use super::StoreResult;
@@ -10,7 +10,7 @@ use crate::browser::BrowserLimits;
 use crate::clock;
 
 /// The tenant's browser limits (defaults without a stored row).
-pub(super) async fn get(pool: &SqlitePool, tenant: Uuid) -> StoreResult<BrowserLimits> {
+pub(super) async fn get(pool: &Db, tenant: Uuid) -> StoreResult<BrowserLimits> {
     let row: Option<(i64, i64, i64, i64)> = sqlx::query_as(
         "SELECT max_concurrent_sessions, new_sessions_per_minute, max_keep_alive_ms, \
          quick_actions_per_minute FROM tenant_browser_limits WHERE tenant_id = ?",
@@ -31,12 +31,12 @@ pub(super) async fn get(pool: &SqlitePool, tenant: Uuid) -> StoreResult<BrowserL
 
 /// Stores the tenant's browser limits.
 pub(super) async fn set(
-    pool: &SqlitePool,
+    pool: &Db,
     tenant: Uuid,
     limits: &BrowserLimits,
     audit: AuditEntry,
 ) -> StoreResult<()> {
-    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let mut tx = pool.begin_write().await?;
     sqlx::query(
         "INSERT INTO tenant_browser_limits (tenant_id, max_concurrent_sessions, \
          new_sessions_per_minute, max_keep_alive_ms, quick_actions_per_minute, updated_at) \
@@ -63,7 +63,7 @@ pub(super) async fn set(
 /// Private networks an environment's browsers may reach (ADR-0130 addendum E1; none without a
 /// row).
 pub(super) async fn egress(
-    pool: &SqlitePool,
+    pool: &Db,
     application: Uuid,
     environment: &str,
 ) -> StoreResult<Vec<String>> {
@@ -82,12 +82,12 @@ pub(super) async fn egress(
 
 /// Stores an environment's private networks (an empty list removes the row).
 pub(super) async fn set_egress(
-    pool: &SqlitePool,
+    pool: &Db,
     (application, environment): (Uuid, &str),
     networks: &[String],
     audit: AuditEntry,
 ) -> StoreResult<()> {
-    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let mut tx = pool.begin_write().await?;
     if networks.is_empty() {
         sqlx::query(
             "DELETE FROM environment_browser_egress WHERE application_id = ? AND environment = ?",

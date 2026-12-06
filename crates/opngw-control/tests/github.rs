@@ -88,7 +88,7 @@ async fn session(store: &SqliteStore, user: Uuid, surface: Surface) -> String {
 }
 
 async fn harness(github: &str) -> Harness {
-    let store = Arc::new(SqliteStore::open("sqlite::memory:").await.unwrap());
+    let store = Arc::new(SqliteStore::open_for_tests().await.unwrap());
     let admin = user("admin@example.com", true);
     let org = Organization {
         id: Uuid::now_v7(),

@@ -1,7 +1,7 @@
 //! Data subject rights (GDPR Art. 15 and 17, ADR-0039): what is stored about an account, erasing an
 //! account and erasing what the gateways recorded for one credential.
 
-use sqlx::SqlitePool;
+use crate::store::db::Db;
 use uuid::Uuid;
 
 use super::sqlite::{AuditRow, append_audit, export_record};
@@ -11,7 +11,7 @@ use crate::clock;
 
 /// Audit records about an account: those it made and those whose subject it is, oldest first.
 pub(super) async fn audit_about_user(
-    pool: &SqlitePool,
+    pool: &Db,
     user: Uuid,
 ) -> StoreResult<Vec<opngw_core::audit::ExportRecord>> {
     let rows: Vec<AuditRow> = sqlx::query_as(
@@ -29,19 +29,16 @@ pub(super) async fn audit_about_user(
 /// (accepted ones too, they carry the address) are deleted; e-mail and name are replaced and the
 /// account is disabled. The id stays, so audit records keep pointing to it (evidence,
 /// Art. 17(3)). The super admin and the only owner of an organization cannot be erased.
-pub(super) async fn erase_user(
-    pool: &SqlitePool,
-    user: Uuid,
-    audit: AuditEntry,
-) -> StoreResult<()> {
+pub(super) async fn erase_user(pool: &Db, user: Uuid, audit: AuditEntry) -> StoreResult<()> {
     let id = user.to_string();
-    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
-    let row: Option<(String, bool)> =
+    let mut tx = pool.begin_write().await?;
+    let row: Option<(String, crate::store::db::Flag)> =
         sqlx::query_as("SELECT email, super_admin FROM users WHERE id = ? AND disabled_at IS NULL")
             .bind(&id)
             .fetch_optional(&mut *tx)
             .await?;
     let (email, super_admin) = row.ok_or(StoreError::NotFound)?;
+    let super_admin = super_admin.0;
     if super_admin {
         return Err(StoreError::Rejected(
             "the super admin cannot be erased; transfer the role first",
@@ -107,13 +104,13 @@ pub struct CredentialErasure {
 /// Erases what the gateways recorded for one API key or OAuth client of a tenant (traffic records,
 /// usage per version, quota counters); the erasure itself is audited with its counts.
 pub(super) async fn erase_credential(
-    pool: &SqlitePool,
+    pool: &Db,
     tenant: Uuid,
     credential: &str,
     audit: AuditEntry,
 ) -> StoreResult<CredentialErasure> {
     let tenant = tenant.to_string();
-    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let mut tx = pool.begin_write().await?;
     let traffic = sqlx::query("DELETE FROM traffic_log WHERE tenant_id = ? AND credential = ?")
         .bind(&tenant)
         .bind(credential)

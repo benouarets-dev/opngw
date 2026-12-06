@@ -1,5 +1,6 @@
 //! Durable workflow instances, their steps and events (ADR-0087).
 
+use crate::store::db::DbConn;
 use async_trait::async_trait;
 use time::OffsetDateTime;
 use uuid::Uuid;
@@ -226,6 +227,8 @@ pub trait WorkflowStore: Send + Sync + std::fmt::Debug {
 /// An in-memory store for the engine's tests: instances without the applications they belong to.
 #[cfg(test)]
 pub(crate) async fn test_store() -> SqliteStore {
+    // SQLite only: the engine's tests switch foreign keys off, which PostgreSQL has no
+    // per-database switch for.
     let store = SqliteStore::open("sqlite::memory:").await.unwrap();
     sqlx::query("PRAGMA foreign_keys = OFF")
         .execute(&store.pool)
@@ -236,7 +239,7 @@ pub(crate) async fn test_store() -> SqliteStore {
 
 /// Appends an entry to an instance's history and drops the oldest beyond [`HISTORY_ENTRIES`].
 async fn append(
-    conn: &mut sqlx::SqliteConnection,
+    conn: &mut DbConn,
     instance: Uuid,
     at: OffsetDateTime,
     (kind, step): (&str, Option<&str>),
@@ -451,7 +454,7 @@ impl WorkflowStore for SqliteStore {
 
     async fn restart_instance(&self, id: Uuid, at: OffsetDateTime) -> StoreResult<Restart> {
         let now = clock::format(at);
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         let lease: Option<(Option<String>,)> =
             sqlx::query_as("SELECT lease_until FROM workflow_instances WHERE id = ?")
                 .bind(id.to_string())
@@ -487,7 +490,7 @@ impl WorkflowStore for SqliteStore {
 
     async fn retry_instance(&self, id: Uuid, at: OffsetDateTime) -> StoreResult<Retry> {
         let now = clock::format(at);
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         let status: Option<String> =
             sqlx::query_scalar("SELECT status FROM workflow_instances WHERE id = ?")
                 .bind(id.to_string())
@@ -697,7 +700,7 @@ impl WorkflowStore for SqliteStore {
     }
 
     async fn record_step(&self, instance: Uuid, step: &WorkflowStep) -> StoreResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         let existing: Option<i64> =
             sqlx::query_scalar("SELECT seq FROM workflow_steps WHERE instance_id = ? AND name = ?")
                 .bind(instance.to_string())
@@ -763,7 +766,7 @@ impl WorkflowStore for SqliteStore {
         let done = sqlx::query(
             "UPDATE workflow_instances SET status = ?, next_at = ?, attempt = ?, wait_step = ?, \
              wait_event = ?, output = COALESCE(?, output), error = ?, lease_until = NULL, \
-             updated_at = ?, finished_at = CASE WHEN ? THEN ? ELSE finished_at END \
+             updated_at = ?, finished_at = CASE WHEN ? = 1 THEN ? ELSE finished_at END \
              WHERE id = ? AND status <> 'terminated'",
         )
         .bind(&u.status)
@@ -830,7 +833,7 @@ impl WorkflowStore for SqliteStore {
         now: OffsetDateTime,
     ) -> StoreResult<Uuid> {
         let id = Uuid::new_v4();
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         sqlx::query(
             "INSERT INTO workflow_events (id, instance_id, type, payload, created_at) \
              VALUES (?, ?, ?, ?, ?)",

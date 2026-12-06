@@ -121,7 +121,7 @@ async fn harness_with(
     email: Option<(EmailConfig, Arc<dyn RawTransport>)>,
     records: Option<Arc<dyn opngw_control::email::autodns::RecordApi>>,
 ) -> Harness {
-    let store = Arc::new(SqliteStore::open("sqlite::memory:").await.unwrap());
+    let store = Arc::new(SqliteStore::open_for_tests().await.unwrap());
     let admin = user("admin@example.com", true);
     let org = Organization {
         id: Uuid::now_v7(),

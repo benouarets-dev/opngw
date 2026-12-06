@@ -163,7 +163,7 @@ fn config() -> EmailConfig {
 }
 
 async fn harness() -> Harness {
-    let store = Arc::new(SqliteStore::open("sqlite::memory:").await.unwrap());
+    let store = Arc::new(SqliteStore::open_for_tests().await.unwrap());
     let admin = user("admin@example.com");
     let org = Organization {
         id: Uuid::now_v7(),

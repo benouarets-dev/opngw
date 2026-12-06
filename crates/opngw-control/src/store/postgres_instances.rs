@@ -2,6 +2,7 @@
 //! assignment (next to the workloads of application deployments) and, with a host, one route of
 //! the gateways' PostgreSQL listener.
 
+use crate::store::db::Tx;
 use async_trait::async_trait;
 use opngw_core::workload::Workload;
 use sqlx::FromRow;
@@ -128,7 +129,7 @@ fn text<T: serde::Serialize>(value: &T) -> StoreResult<String> {
 }
 
 /// Increases a runner's assignment version (it then reads its workloads again).
-async fn bump(tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>, node: Uuid) -> StoreResult<()> {
+async fn bump(tx: &mut Tx, node: Uuid) -> StoreResult<()> {
     let changed = sqlx::query(
         "UPDATE nodes SET assignment_version = assignment_version + 1 \
          WHERE id = ? AND role = 'runner'",
@@ -150,7 +151,7 @@ impl PostgresInstanceStore for SqliteStore {
         instance: &PostgresInstance,
         audit: AuditEntry,
     ) -> StoreResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         sqlx::query(concat!(
             "INSERT INTO postgres_instances (",
             columns!(),
@@ -228,7 +229,7 @@ impl PostgresInstanceStore for SqliteStore {
         instance: &PostgresInstance,
         audit: AuditEntry,
     ) -> StoreResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         let changed = sqlx::query(
             "UPDATE postgres_instances SET allow = ?, spec = ? WHERE tenant_id = ? AND id = ?",
         )
@@ -254,7 +255,7 @@ impl PostgresInstanceStore for SqliteStore {
         id: Uuid,
         audit: AuditEntry,
     ) -> StoreResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         let node: Option<String> = sqlx::query_scalar(
             "DELETE FROM postgres_instances WHERE tenant_id = ? AND id = ? RETURNING node_id",
         )

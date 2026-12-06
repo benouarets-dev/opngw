@@ -206,7 +206,7 @@ impl BranchStore for SqliteStore {
             return Ok(Vec::new());
         };
         let now = clock::format(clock::now());
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         for b in planned {
             let inserted = sqlx::query(
                 "INSERT INTO database_branches (application_id, environment, resource, kind, \
@@ -379,7 +379,7 @@ impl BranchStore for SqliteStore {
         environment: &str,
         audit: AuditEntry,
     ) -> StoreResult<Vec<Uuid>> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         let linked: Vec<(String,)> = sqlx::query_as(
             "SELECT database_id FROM application_databases \
              WHERE application_id = ? AND environment = ?",

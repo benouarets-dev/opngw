@@ -321,7 +321,9 @@ struct DomainRow {
     dns_mode: String,
     dns_provider_id: Option<String>,
     dns_records: Option<String>,
+    #[sqlx(try_from = "crate::store::db::Flag")]
     enabled: bool,
+    #[sqlx(try_from = "crate::store::db::Flag")]
     drop_suppressed_recipients: bool,
     onboarding: Option<String>,
 }
@@ -530,7 +532,7 @@ impl EmailStore for SqliteStore {
         domain: &EmailDomain,
         audit: AuditEntry,
     ) -> StoreResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         sqlx::query(
             "INSERT INTO email_domains (id, tenant_id, domain, zone, selector, public_key, \
              sealed_key, status, survey, created_at, enabled, onboarding) \
@@ -564,11 +566,11 @@ impl EmailStore for SqliteStore {
         at: OffsetDateTime,
         audit: AuditEntry,
     ) -> StoreResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         let at = clock::format(at);
         let result = sqlx::query(
             "UPDATE email_domains SET last_check = ?, survey = ?, checked_at = ?, status = ?, \
-             verified_at = CASE WHEN ? THEN COALESCE(verified_at, ?) ELSE NULL END WHERE id = ?",
+             verified_at = CASE WHEN ? = 1 THEN COALESCE(verified_at, ?) ELSE NULL END WHERE id = ?",
         )
         .bind(json(check)?)
         .bind(json(survey)?)
@@ -594,7 +596,7 @@ impl EmailStore for SqliteStore {
         drop_suppressed_recipients: Option<bool>,
         audit: AuditEntry,
     ) -> StoreResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         let result = sqlx::query(
             "UPDATE email_domains SET enabled = COALESCE(?, enabled), \
              drop_suppressed_recipients = COALESCE(?, drop_suppressed_recipients) WHERE id = ?",
@@ -618,7 +620,7 @@ impl EmailStore for SqliteStore {
         onboarding: &serde_json::Value,
         audit: AuditEntry,
     ) -> StoreResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         let result = sqlx::query("UPDATE email_domains SET onboarding = ? WHERE id = ?")
             .bind(json(onboarding)?)
             .bind(id.to_string())
@@ -638,7 +640,7 @@ impl EmailStore for SqliteStore {
         domain: &str,
         audit: AuditEntry,
     ) -> StoreResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         let result = sqlx::query("DELETE FROM email_domains WHERE tenant_id = ? AND domain = ?")
             .bind(tenant.to_string())
             .bind(domain)
@@ -702,7 +704,7 @@ impl EmailStore for SqliteStore {
     }
 
     async fn create_email_key(&self, key: &EmailKey, audit: AuditEntry) -> StoreResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         if let Some(application) = key.application_id {
             let found: i64 = sqlx::query_scalar(
                 "SELECT COUNT(*) FROM applications WHERE id = ? AND tenant_id = ?",
@@ -738,7 +740,7 @@ impl EmailStore for SqliteStore {
     }
 
     async fn delete_email_key(&self, tenant: Uuid, id: Uuid, audit: AuditEntry) -> StoreResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         let result = sqlx::query("DELETE FROM email_keys WHERE tenant_id = ? AND id = ?")
             .bind(tenant.to_string())
             .bind(id.to_string())
@@ -761,7 +763,7 @@ impl EmailStore for SqliteStore {
         audit: AuditEntry,
     ) -> StoreResult<Enqueued> {
         let tenant = message.tenant_id.to_string();
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         if let Some(key) = &message.idempotency_key {
             // Keys older than the window may be used again.
             sqlx::query(
@@ -934,7 +936,7 @@ impl EmailStore for SqliteStore {
         limit: i64,
     ) -> StoreResult<Vec<ClaimedMessage>> {
         let now = clock::format(now);
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         let ids: Vec<String> = sqlx::query_scalar(
             "SELECT id FROM email_messages WHERE status IN ('queued', 'deferred') \
              AND next_attempt_at <= ? AND (lease_until IS NULL OR lease_until <= ?) \
@@ -1015,7 +1017,7 @@ impl EmailStore for SqliteStore {
             .bind(&at)
             .bind(id.to_string()),
         };
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         let result = query.execute(&mut *tx).await?;
         if result.rows_affected() == 0 {
             return Err(StoreError::NotFound);

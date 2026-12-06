@@ -134,7 +134,7 @@ macro_rules! columns {
 #[async_trait]
 impl AppLoginStore for SqliteStore {
     async fn create_app_login(&self, login: &AppLogin, audit: AuditEntry) -> StoreResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         sqlx::query(
             "INSERT INTO app_logins (id, token_hash, user_id, surface, label, created_at, \
              expires_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
@@ -204,7 +204,7 @@ impl AppLoginStore for SqliteStore {
     }
 
     async fn delete_app_login(&self, user: Uuid, id: Uuid, audit: AuditEntry) -> StoreResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         let n = sqlx::query("DELETE FROM app_logins WHERE user_id = ? AND id = ?")
             .bind(user.to_string())
             .bind(id.to_string())

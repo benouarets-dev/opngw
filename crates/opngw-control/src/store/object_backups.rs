@@ -303,7 +303,7 @@ impl ObjectBackupStore for SqliteStore {
         (id, at): (Uuid, OffsetDateTime),
         audit: AuditEntry,
     ) -> StoreResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         let n = sqlx::query(
             "UPDATE object_storage SET backup_request = ?, backup_requested_at = ? \
              WHERE application_id = ? AND environment = ?",
@@ -363,7 +363,7 @@ impl ObjectBackupStore for SqliteStore {
         outcome: &ObjectBackupOutcome,
         now: OffsetDateTime,
     ) -> StoreResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         let n = sqlx::query(
             "UPDATE object_storage SET backup_checked_at = ?, backup_error = ? \
              WHERE application_id = ? AND environment = ? AND node_id = ?",
@@ -451,7 +451,7 @@ impl ObjectBackupStore for SqliteStore {
         node: Option<Uuid>,
         audit: AuditEntry,
     ) -> StoreResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         let n = sqlx::query(
             "UPDATE object_storage SET restore_id = ?, restore_backup = ?, \
              restore_requested_at = ?, restore_state = ?, restore_error = NULL, \
@@ -498,7 +498,7 @@ impl ObjectBackupStore for SqliteStore {
              restore_finished_at = ? \
              WHERE application_id = ? AND environment = ? AND node_id = ? AND restore_id = ? \
              AND COALESCE(restore_state, 'pending') <> 'applied' \
-             AND (COALESCE(restore_state, 'pending') <> ? OR restore_error IS NOT ?)",
+             AND (COALESCE(restore_state, 'pending') <> ? OR restore_error IS DISTINCT FROM ?)",
         )
         .bind(state.as_str())
         .bind(error)

@@ -121,7 +121,13 @@ fn rp_id(config: &ControlConfig) -> Result<String, StartError> {
 /// Returns an error if the database or the WebAuthn configuration is invalid.
 #[allow(clippy::too_many_lines)]
 pub async fn state(config: &ControlConfig) -> Result<States, StartError> {
-    let store = Arc::new(SqliteStore::open(&config.database.url).await?);
+    let store = Arc::new(
+        SqliteStore::open_with(
+            &config.database.url,
+            config.database.max_connections.unwrap_or(16),
+        )
+        .await?,
+    );
     let signer =
         Arc::new(Signer::load_or_create(&config.signing_key).map_err(StartError::SigningKey)?);
     tracing::info!(public_key = %signer.public_key(), "snapshot signing key loaded");

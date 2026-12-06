@@ -63,7 +63,9 @@ serde-saphyr = { version = "2.1.1", default-features = false, features = ["seria
 similar = { version = "3.2", default-features = false, features = ["std"] }
 regex = { version = "1", default-features = false, features = ["std", "perf", "unicode"] }
 serde_json = "1"
-sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "sqlite", "time", "uuid", "migrate", "derive", "macros"] }
+# Pinned: the control plane store's PostgreSQL shim reads `AnyArguments` values (ADR-0150 §2).
+sqlx = { version = "=0.9.1", default-features = false, features = ["runtime-tokio", "any", "sqlite", "postgres", "time", "uuid", "migrate", "derive", "macros"] }
+sqlx-core = { version = "=0.9.1", default-features = false, features = ["any"] }
 thiserror = "2"
 time = { version = "0.3", features = ["serde", "formatting", "parsing"] }
 tokio = { version = "1", features = ["rt-multi-thread", "net", "macros", "signal", "time", "sync"] }

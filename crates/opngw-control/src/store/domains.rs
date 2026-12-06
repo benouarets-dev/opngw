@@ -1,6 +1,7 @@
 //! Verified domains and just-in-time members (ADR-0043).
 
-use sqlx::{FromRow, SqlitePool};
+use crate::store::db::Db;
+use sqlx::FromRow;
 use uuid::Uuid;
 
 use super::sqlite::{
@@ -47,7 +48,7 @@ impl Row {
 }
 
 /// Domains of an organization.
-pub(super) async fn list(pool: &SqlitePool, org: Uuid) -> StoreResult<Vec<OrgDomain>> {
+pub(super) async fn list(pool: &Db, org: Uuid) -> StoreResult<Vec<OrgDomain>> {
     let rows: Vec<Row> = sqlx::query_as(
         "SELECT organization_id, domain, token, tenant_id, tenant_role, created_at, verified_at \
          FROM org_domains WHERE organization_id = ? ORDER BY domain",
@@ -59,7 +60,7 @@ pub(super) async fn list(pool: &SqlitePool, org: Uuid) -> StoreResult<Vec<OrgDom
 }
 
 /// The organization that verified `domain`, if any.
-pub(super) async fn verified(pool: &SqlitePool, domain: &str) -> StoreResult<Option<OrgDomain>> {
+pub(super) async fn verified(pool: &Db, domain: &str) -> StoreResult<Option<OrgDomain>> {
     let row: Option<Row> = sqlx::query_as(
         "SELECT organization_id, domain, token, tenant_id, tenant_role, created_at, verified_at \
          FROM org_domains WHERE domain = ? AND verified_at IS NOT NULL",
@@ -72,13 +73,13 @@ pub(super) async fn verified(pool: &SqlitePool, domain: &str) -> StoreResult<Opt
 
 /// Adds an unverified domain with its token.
 pub(super) async fn add(
-    pool: &SqlitePool,
+    pool: &Db,
     org: Uuid,
     domain: &str,
     token: &str,
     audit: AuditEntry,
 ) -> StoreResult<()> {
-    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let mut tx = pool.begin_write().await?;
     sqlx::query(
         "INSERT INTO org_domains (organization_id, domain, token, created_at) VALUES (?, ?, ?, ?)",
     )
@@ -95,7 +96,7 @@ pub(super) async fn add(
 }
 
 /// The token of a domain (to look for its record).
-pub(super) async fn token(pool: &SqlitePool, org: Uuid, domain: &str) -> StoreResult<String> {
+pub(super) async fn token(pool: &Db, org: Uuid, domain: &str) -> StoreResult<String> {
     sqlx::query_scalar("SELECT token FROM org_domains WHERE organization_id = ? AND domain = ?")
         .bind(org.to_string())
         .bind(domain)
@@ -106,12 +107,12 @@ pub(super) async fn token(pool: &SqlitePool, org: Uuid, domain: &str) -> StoreRe
 
 /// Marks a domain verified; `Conflict` if another organization verified it first.
 pub(super) async fn verify(
-    pool: &SqlitePool,
+    pool: &Db,
     org: Uuid,
     domain: &str,
     audit: AuditEntry,
 ) -> StoreResult<()> {
-    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let mut tx = pool.begin_write().await?;
     let n = sqlx::query(
         "UPDATE org_domains SET verified_at = ? WHERE organization_id = ? AND domain = ? \
          AND verified_at IS NULL",
@@ -133,13 +134,13 @@ pub(super) async fn verify(
 
 /// Sets or clears the home tenant and role of a verified domain.
 pub(super) async fn set_home(
-    pool: &SqlitePool,
+    pool: &Db,
     org: Uuid,
     domain: &str,
     home: Option<(Uuid, TenantRole)>,
     audit: AuditEntry,
 ) -> StoreResult<()> {
-    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let mut tx = pool.begin_write().await?;
     let role = home.and_then(|(_, r)| {
         serde_json::to_value(r)
             .ok()
@@ -166,12 +167,12 @@ pub(super) async fn set_home(
 
 /// Removes a domain.
 pub(super) async fn delete(
-    pool: &SqlitePool,
+    pool: &Db,
     org: Uuid,
     domain: &str,
     audit: AuditEntry,
 ) -> StoreResult<()> {
-    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let mut tx = pool.begin_write().await?;
     let n = sqlx::query("DELETE FROM org_domains WHERE organization_id = ? AND domain = ?")
         .bind(org.to_string())
         .bind(domain)
@@ -206,11 +207,11 @@ pub struct JitMember {
 /// Creates the account, its memberships, the binding to the IdP and the link of its subject in
 /// one transaction.
 pub(super) async fn create_jit_member(
-    pool: &SqlitePool,
+    pool: &Db,
     member: &JitMember,
     audit: AuditEntry,
 ) -> StoreResult<()> {
-    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let mut tx = pool.begin_write().await?;
     insert_user(&mut tx, &member.user).await?;
     upsert_org_member(
         &mut tx,

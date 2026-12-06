@@ -215,7 +215,7 @@ impl ScaleStore for SqliteStore {
         now: OffsetDateTime,
     ) -> StoreResult<bool> {
         let now_text = clock::format(now);
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         let woken: Option<Option<String>> = sqlx::query_scalar(
             "SELECT woken_at FROM environment_scale WHERE application_id = ? AND environment = ? \
              AND state = ?",
@@ -237,7 +237,7 @@ impl ScaleStore for SqliteStore {
         };
         sqlx::query(
             "UPDATE environment_scale SET state = ?, changed_at = ?, \
-             woken_at = CASE WHEN ? THEN ? ELSE woken_at END, \
+             woken_at = CASE WHEN ? = 1 THEN ? ELSE woken_at END, \
              cold_starts = cold_starts + CASE WHEN ? IS NULL THEN 0 ELSE 1 END, \
              last_cold_start_ms = COALESCE(?, last_cold_start_ms) \
              WHERE application_id = ? AND environment = ?",

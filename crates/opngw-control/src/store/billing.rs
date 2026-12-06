@@ -2,9 +2,10 @@
 //! installation's billing settings, plans, billing accounts of organizations, invoices and
 //! processed webhook events.
 
+use crate::store::db::{Db, Tx};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
-use sqlx::{FromRow, SqlitePool};
+use sqlx::FromRow;
 use time::OffsetDateTime;
 use utoipa::ToSchema;
 use uuid::Uuid;
@@ -403,6 +404,7 @@ fn unsigned(value: i64) -> u64 {
 
 #[derive(FromRow)]
 struct SettingsRow {
+    #[sqlx(try_from = "crate::store::db::Flag")]
     enabled: bool,
     enabled_at: Option<String>,
     currency: String,
@@ -430,7 +432,9 @@ struct PlanRow {
     max_nodes: Option<i64>,
     request_overage_cents_per_million: i64,
     bandwidth_overage_cents_per_gb: i64,
+    #[sqlx(try_from = "crate::store::db::Flag")]
     is_default: bool,
+    #[sqlx(try_from = "crate::store::db::Flag")]
     archived: bool,
     created_at: String,
     updated_at: String,
@@ -469,6 +473,7 @@ struct AccountJoinRow {
     plan_id: Option<String>,
     provider: Option<String>,
     customer_id: Option<String>,
+    #[sqlx(try_from = "crate::store::db::OptFlag")]
     payment_method_ready: Option<bool>,
     state: Option<String>,
     state_since: Option<String>,
@@ -595,10 +600,7 @@ fn random_token() -> String {
     })
 }
 
-async fn ensure_account(
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
-    org: Uuid,
-) -> StoreResult<()> {
+async fn ensure_account(tx: &mut Tx, org: Uuid) -> StoreResult<()> {
     let now = clock::format(clock::now());
     sqlx::query(
         "INSERT INTO billing_accounts (organization_id, state, state_since, updated_at) \
@@ -623,20 +625,17 @@ async fn ensure_account(
 }
 
 /// Adds reported requests and bytes (shared with the sync API through the config store).
-pub(super) async fn add_tenant_usage(
-    pool: &SqlitePool,
-    entries: &[TenantUsageCount],
-) -> StoreResult<()> {
+pub(super) async fn add_tenant_usage(pool: &Db, entries: &[TenantUsageCount]) -> StoreResult<()> {
     if entries.is_empty() {
         return Ok(());
     }
-    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let mut tx = pool.begin_write().await?;
     for e in entries {
         sqlx::query(
             "INSERT INTO tenant_usage (tenant_id, day, requests, bytes_in, bytes_out) \
              SELECT ?, ?, ?, ?, ? WHERE EXISTS (SELECT 1 FROM tenants WHERE id = ?) \
-             ON CONFLICT (tenant_id, day) DO UPDATE SET requests = requests + excluded.requests, \
-             bytes_in = bytes_in + excluded.bytes_in, bytes_out = bytes_out + excluded.bytes_out",
+             ON CONFLICT (tenant_id, day) DO UPDATE SET requests = tenant_usage.requests + excluded.requests, \
+             bytes_in = tenant_usage.bytes_in + excluded.bytes_in, bytes_out = tenant_usage.bytes_out + excluded.bytes_out",
         )
         .bind(&e.tenant)
         .bind(&e.day)
@@ -686,7 +685,7 @@ impl BillingStore for SqliteStore {
         s: &BillingSettings,
         audit: AuditEntry,
     ) -> StoreResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         sqlx::query(
             "UPDATE billing_settings SET enabled = ?, enabled_at = ?, currency = ?, due_days = ?, \
              grace_days = ?, read_only_days = ?, provider = ?, sealed_credentials = ?, \
@@ -734,7 +733,7 @@ impl BillingStore for SqliteStore {
         create: bool,
         audit: AuditEntry,
     ) -> StoreResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         let sql = if create {
             "INSERT INTO billing_plans (name, description, price_cents, included_requests, \
              included_bandwidth_bytes, max_routes, max_nodes, request_overage_cents_per_million, \
@@ -779,7 +778,7 @@ impl BillingStore for SqliteStore {
     }
 
     async fn delete_billing_plan(&self, id: Uuid, audit: AuditEntry) -> StoreResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         let users: i64 =
             sqlx::query_scalar("SELECT COUNT(*) FROM billing_accounts WHERE plan_id = ?")
                 .bind(id.to_string())
@@ -850,7 +849,7 @@ impl BillingStore for SqliteStore {
         plan: Option<Uuid>,
         audit: AuditEntry,
     ) -> StoreResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         ensure_account(&mut tx, org).await?;
         sqlx::query(
             "UPDATE billing_accounts SET plan_id = ?, updated_at = ? WHERE organization_id = ?",
@@ -873,7 +872,7 @@ impl BillingStore for SqliteStore {
         customer: &str,
         audit: AuditEntry,
     ) -> StoreResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         ensure_account(&mut tx, org).await?;
         sqlx::query(
             "UPDATE billing_accounts SET provider = ?, customer_id = ?, payment_method_ready = 0, \
@@ -913,7 +912,7 @@ impl BillingStore for SqliteStore {
         state: DunningState,
         audit: AuditEntry,
     ) -> StoreResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         ensure_account(&mut tx, org).await?;
         let now = clock::format(clock::now());
         sqlx::query(
@@ -932,7 +931,7 @@ impl BillingStore for SqliteStore {
     }
 
     async fn touch_billing_account(&self, org: Uuid, audit: AuditEntry) -> StoreResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         ensure_account(&mut tx, org).await?;
         sqlx::query("UPDATE billing_accounts SET updated_at = ? WHERE organization_id = ?")
             .bind(clock::format(clock::now()))
@@ -973,8 +972,9 @@ impl BillingStore for SqliteStore {
         to: &str,
     ) -> StoreResult<Vec<DailyUsage>> {
         let rows: Vec<DayRow> = sqlx::query_as(
-            "SELECT u.day, SUM(u.requests) AS requests, SUM(u.bytes_in) AS bytes_in, \
-             SUM(u.bytes_out) AS bytes_out FROM tenant_usage u JOIN tenants t ON t.id = u.tenant_id \
+            "SELECT u.day, CAST(SUM(u.requests) AS BIGINT) AS requests, \
+             CAST(SUM(u.bytes_in) AS BIGINT) AS bytes_in, \
+             CAST(SUM(u.bytes_out) AS BIGINT) AS bytes_out FROM tenant_usage u JOIN tenants t ON t.id = u.tenant_id \
              WHERE t.organization_id = ? AND u.day >= ? AND u.day < ? GROUP BY u.day ORDER BY u.day",
         )
         .bind(org.to_string())
@@ -1007,7 +1007,7 @@ impl BillingStore for SqliteStore {
     }
 
     async fn create_invoice(&self, invoice: &Invoice, audit: AuditEntry) -> StoreResult<bool> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         let exists: Option<i64> = sqlx::query_scalar(
             "SELECT 1 FROM billing_invoices WHERE organization_id = ? AND period = ?",
         )
@@ -1135,7 +1135,7 @@ impl BillingStore for SqliteStore {
         at: OffsetDateTime,
         audit: AuditEntry,
     ) -> StoreResult<bool> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         let at = clock::format(at);
         // Paid and void are final; a failure does not undo a payment.
         let done = sqlx::query(
@@ -1159,7 +1159,7 @@ impl BillingStore for SqliteStore {
 
     async fn overdue_since(&self) -> StoreResult<Vec<(Uuid, Option<OffsetDateTime>)>> {
         let rows: Vec<(String, Option<String>)> = sqlx::query_as(
-            "SELECT o.id, (SELECT MIN(MIN(i.due_at, COALESCE(i.failed_at, i.due_at))) \
+            "SELECT o.id, (SELECT MIN(CASE WHEN i.failed_at < i.due_at THEN i.failed_at ELSE i.due_at END) \
                 FROM billing_invoices i WHERE i.organization_id = o.id \
                 AND i.status IN ('open', 'failed')) \
              FROM organizations o ORDER BY o.id",

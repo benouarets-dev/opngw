@@ -317,7 +317,7 @@ impl AcmeStore for SqliteStore {
     }
 
     async fn create_public_cert(&self, cert: &PublicCert, audit: AuditEntry) -> StoreResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         let existing: Vec<String> = sqlx::query_scalar("SELECT hosts FROM public_certificates")
             .fetch_all(&mut *tx)
             .await?;
@@ -356,7 +356,7 @@ impl AcmeStore for SqliteStore {
         id: Uuid,
         audit: AuditEntry,
     ) -> StoreResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         let n = sqlx::query("DELETE FROM public_certificates WHERE id = ? AND tenant_id = ?")
             .bind(id.to_string())
             .bind(tenant.to_string())
@@ -389,7 +389,7 @@ impl AcmeStore for SqliteStore {
         not_after: OffsetDateTime,
         audit: AuditEntry,
     ) -> StoreResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         sqlx::query(
             "UPDATE public_certificates SET status = 'valid', chain_pem = ?, sealed_key = ?, not_before = ?, \
              not_after = ?, last_error = NULL, updated_at = ? WHERE id = ?",
@@ -421,7 +421,7 @@ impl AcmeStore for SqliteStore {
     }
 
     async fn set_challenges(&self, id: Uuid, challenges: &[GatewayChallenge]) -> StoreResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         sqlx::query("DELETE FROM acme_challenges WHERE certificate_id = ?")
             .bind(id.to_string())
             .execute(&mut *tx)
@@ -482,7 +482,7 @@ impl AcmeStore for SqliteStore {
         p: &DnsProviderRecord,
         audit: AuditEntry,
     ) -> StoreResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         sqlx::query(
             "INSERT INTO dns_providers (id, tenant_id, name, kind, settings, sealed_secret, created_at) \
              VALUES (?, ?, ?, ?, ?, ?, ?)",
@@ -508,7 +508,7 @@ impl AcmeStore for SqliteStore {
         id: Uuid,
         audit: AuditEntry,
     ) -> StoreResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         // Checked explicitly for a clear error; the foreign key (RESTRICT) backs it up.
         let used: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM public_certificates WHERE dns_provider_id = ?",
@@ -564,7 +564,7 @@ impl AcmeStore for SqliteStore {
         record: &ManagedDnsRecord,
         audit: AuditEntry,
     ) -> StoreResult<ManagedDnsRecord> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         let existing: Option<ManagedDnsRow> = sqlx::query_as(
             "SELECT id, tenant_id, dns_provider_id, name, kind, content, state, \
              remote_zone_id, remote_record_id, pending_action, pending_content, created_at, purpose FROM managed_dns_records \
@@ -614,7 +614,7 @@ impl AcmeStore for SqliteStore {
         record_id: &str,
         audit: AuditEntry,
     ) -> StoreResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         let n = sqlx::query(
             "UPDATE managed_dns_records SET state = 'active', remote_zone_id = ?, \
              remote_record_id = ?, updated_at = ? WHERE id = ? AND state = 'pending'",
@@ -673,7 +673,7 @@ impl AcmeStore for SqliteStore {
         if !matches!((action, desired), ("update", Some(_)) | ("delete", None)) {
             return Err(StoreError::Conflict);
         }
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         let row: ManagedDnsRow = sqlx::query_as(
             "SELECT id, tenant_id, dns_provider_id, name, kind, content, state, \
              remote_zone_id, remote_record_id, pending_action, pending_content, created_at, purpose \
@@ -721,7 +721,7 @@ impl AcmeStore for SqliteStore {
         desired: &str,
         audit: AuditEntry,
     ) -> StoreResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         let changed = sqlx::query(
             "UPDATE managed_dns_records SET content = ?, pending_action = NULL, \
             pending_content = NULL, updated_at = ? WHERE tenant_id = ? AND id = ? \
@@ -749,7 +749,7 @@ impl AcmeStore for SqliteStore {
         id: Uuid,
         audit: AuditEntry,
     ) -> StoreResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         let changed = sqlx::query(
             "DELETE FROM managed_dns_records WHERE tenant_id = ? AND id = ? \
             AND state = 'active' AND pending_action = 'delete'",

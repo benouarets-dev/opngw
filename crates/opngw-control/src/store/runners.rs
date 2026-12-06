@@ -156,7 +156,7 @@ impl RunnerStore for SqliteStore {
         environment: &str,
         workloads: &[Workload],
     ) -> StoreResult<u64> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         let next: Option<i64> = sqlx::query_scalar(
             "UPDATE nodes SET assignment_version = assignment_version + 1 \
              WHERE id = ? AND role = 'runner' RETURNING assignment_version",
@@ -238,7 +238,7 @@ impl RunnerStore for SqliteStore {
         error: Option<&str>,
         containers: &[ContainerState],
     ) -> StoreResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         let now = clock::format(clock::now());
         sqlx::query(
             "UPDATE nodes SET reported_version = ?, report_ok = ?, report_error = ?, \
@@ -257,9 +257,13 @@ impl RunnerStore for SqliteStore {
             .await?;
         for c in containers {
             sqlx::query(
-                "INSERT OR REPLACE INTO runner_containers (node_id, workload_id, replica, state, \
+                "INSERT INTO runner_containers (node_id, workload_id, replica, state, \
                  fingerprint, address, exit_code, message, updated_at) \
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) \
+                 ON CONFLICT (node_id, workload_id, replica) DO UPDATE SET state = excluded.state, \
+                 fingerprint = excluded.fingerprint, address = excluded.address, \
+                 exit_code = excluded.exit_code, message = excluded.message, \
+                 updated_at = excluded.updated_at",
             )
             .bind(node.to_string())
             .bind(&c.workload_id)

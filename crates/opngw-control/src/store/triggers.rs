@@ -1,6 +1,7 @@
 //! Cron fires, components that run on demand and invocations of sleeping environments
 //! (ADR-0087).
 
+use crate::store::db::DbConn;
 use async_trait::async_trait;
 use time::OffsetDateTime;
 use uuid::Uuid;
@@ -193,7 +194,7 @@ impl TriggerStore for SqliteStore {
         outcome: &CronOutcome,
         now: OffsetDateTime,
     ) -> StoreResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         sqlx::query(
             "UPDATE cron_runs SET status = ?, finished_at = ?, duration_ms = ?, http_status = ?, \
              error = ?, instance_id = ? WHERE application_id = ? AND environment = ? \
@@ -282,7 +283,7 @@ impl TriggerStore for SqliteStore {
         (application, environment, node): (Uuid, &str, Uuid),
         components: &[String],
     ) -> StoreResult<bool> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         let current: Vec<(String, String)> = sqlx::query_as(
             "SELECT component, node_id FROM component_demand WHERE application_id = ? \
              AND environment = ?",
@@ -326,7 +327,7 @@ impl TriggerStore for SqliteStore {
         until: OffsetDateTime,
     ) -> StoreResult<Option<Uuid>> {
         let until = clock::format(until);
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         let row: Option<(String, Option<String>)> = sqlx::query_as(
             "SELECT node_id, until FROM component_demand WHERE application_id = ? \
              AND environment = ? AND component = ?",
@@ -379,7 +380,7 @@ impl TriggerStore for SqliteStore {
     }
 
     async fn expire_demand(&self, now: OffsetDateTime) -> StoreResult<Vec<Uuid>> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         let nodes: Vec<String> = sqlx::query_scalar(
             "UPDATE component_demand SET until = NULL WHERE until IS NOT NULL AND until <= ? \
              RETURNING node_id",
@@ -426,7 +427,7 @@ impl TriggerStore for SqliteStore {
         delta: i64,
     ) -> StoreResult<()> {
         sqlx::query(
-            "UPDATE environment_scale SET invocations = MAX(0, invocations + ?1), \
+            "UPDATE environment_scale SET invocations = CASE WHEN invocations + ?1 < 0 THEN 0 ELSE invocations + ?1 END, \
              invoked_at = CASE WHEN ?1 < 0 THEN ?2 ELSE invoked_at END \
              WHERE application_id = ?3 AND environment = ?4",
         )
@@ -457,7 +458,7 @@ impl TriggerStore for SqliteStore {
     }
 }
 
-async fn bump(conn: &mut sqlx::SqliteConnection, node: &str) -> StoreResult<()> {
+async fn bump(conn: &mut DbConn, node: &str) -> StoreResult<()> {
     sqlx::query(
         "UPDATE nodes SET assignment_version = assignment_version + 1 WHERE id = ? \
          AND role = 'runner'",

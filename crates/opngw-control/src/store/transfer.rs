@@ -8,6 +8,7 @@
 //! builds and deployments, sign-in flows and sessions of user directories, ACME challenges), and
 //! certificates issued by the installation's own CA, which the target does not trust.
 
+use crate::store::db::DbConn;
 use std::collections::BTreeSet;
 
 use async_trait::async_trait;
@@ -476,7 +477,7 @@ fn quoted(name: &str) -> String {
 /// Inserts the rows of one table: organization references become `organization`, account
 /// references `importer`, reset columns their value.
 async fn insert_table(
-    tx: &mut sqlx::SqliteConnection,
+    tx: &mut DbConn,
     spec: &TableSpec,
     rows: &[Row],
     organization: Uuid,
@@ -566,7 +567,7 @@ async fn insert_table(
 
 /// Checks that every imported row lies in the new tenant's scope and refers only to its objects.
 async fn verify_scope(
-    tx: &mut sqlx::SqliteConnection,
+    tx: &mut DbConn,
     tables: &[(String, Vec<Row>)],
     tenant: Uuid,
 ) -> StoreResult<()> {
@@ -629,7 +630,7 @@ async fn verify_scope(
 #[async_trait]
 impl TransferStore for SqliteStore {
     async fn tenant_rows(&self, tenant: Uuid) -> StoreResult<Vec<(String, Vec<Row>)>> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         let mut out = Vec::with_capacity(TABLES.len());
         for spec in TABLES {
             // Table names and conditions are the constants above.
@@ -647,9 +648,14 @@ impl TransferStore for SqliteStore {
                         Value::Null
                     } else {
                         match raw.type_info().name() {
-                            "INTEGER" => Value::from(row.try_get::<i64, _>(i)?),
-                            "REAL" => serde_json::Number::from_f64(row.try_get::<f64, _>(i)?)
-                                .map_or(Value::Null, Value::Number),
+                            // The `Any` driver's kinds (both engines store flags as integers).
+                            "SMALLINT" | "INTEGER" | "BIGINT" | "BOOLEAN" => {
+                                Value::from(row.try_get::<crate::store::db::Int, _>(i)?.0)
+                            }
+                            "REAL" | "DOUBLE" => {
+                                serde_json::Number::from_f64(row.try_get::<f64, _>(i)?)
+                                    .map_or(Value::Null, Value::Number)
+                            }
                             "BLOB" => blob(&row.try_get::<Vec<u8>, _>(i)?),
                             _ => Value::String(row.try_get::<String, _>(i)?),
                         }
@@ -683,7 +689,7 @@ impl TransferStore for SqliteStore {
             .ok_or_else(|| {
                 StoreError::Invalid("the archive must hold exactly one tenant".into())
             })?;
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         for (table, rows) in tables {
             let Some(spec) = TABLES.iter().find(|s| s.name == table) else {
                 return Err(StoreError::Invalid(format!("unknown table {table}")));
@@ -714,7 +720,7 @@ mod tests {
     /// Rows that would attach to another tenant are refused, and nothing is kept.
     #[tokio::test]
     async fn imports_cannot_reach_other_tenants() {
-        let store = SqliteStore::open("sqlite::memory:").await.unwrap();
+        let store = SqliteStore::open_for_tests().await.unwrap();
         let org = Uuid::new_v4();
         let victim = Uuid::new_v4();
         sqlx::query("INSERT INTO organizations (id, name, slug, created_at) VALUES (?1, 'o', 'o', '2026-01-01T00:00:00.000Z')")
@@ -770,9 +776,10 @@ mod tests {
 
         // A key of the new tenant linked to the victim's bucket.
         let bucket = Uuid::new_v4();
-        sqlx::query("INSERT INTO storage_buckets (id, tenant_id, name, sealed_key, created_at) VALUES (?1, ?2, 'victim-files', x'00', '2026-01-01T00:00:00.000Z')")
+        sqlx::query("INSERT INTO storage_buckets (id, tenant_id, name, sealed_key, created_at) VALUES (?1, ?2, 'victim-files', ?3, '2026-01-01T00:00:00.000Z')")
             .bind(bucket.to_string())
             .bind(victim.to_string())
+            .bind(vec![0_u8])
             .execute(&store.pool)
             .await
             .unwrap();
@@ -812,16 +819,23 @@ mod tests {
     /// or excluded with a reason.
     #[tokio::test]
     async fn every_tenant_table_is_placed() {
-        let store = SqliteStore::open("sqlite::memory:").await.unwrap();
-        let tables: Vec<String> = sqlx::query_scalar(
-            "SELECT m.name FROM sqlite_master m WHERE m.type = 'table' AND EXISTS \
-             (SELECT 1 FROM pragma_table_info(m.name) c WHERE c.name IN \
-             ('tenant_id', 'realm_id', 'application_id', 'idp_id', 'pool_id', 'zone_id', \
-              'database_id', 'bucket_id', 'key_id'))",
-        )
-        .fetch_all(&store.pool)
-        .await
-        .unwrap();
+        let store = SqliteStore::open_for_tests().await.unwrap();
+        let columns = "('tenant_id', 'realm_id', 'application_id', 'idp_id', 'pool_id', \
+                       'zone_id', 'database_id', 'bucket_id', 'key_id')";
+        let sql = match store.engine() {
+            crate::store::db::Engine::Sqlite => format!(
+                "SELECT m.name FROM sqlite_master m WHERE m.type = 'table' AND EXISTS \
+                 (SELECT 1 FROM pragma_table_info(m.name) c WHERE c.name IN {columns})"
+            ),
+            crate::store::db::Engine::Postgres => format!(
+                "SELECT DISTINCT table_name::text FROM information_schema.columns \
+                 WHERE table_schema = current_schema() AND column_name IN {columns}"
+            ),
+        };
+        let tables: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+            .fetch_all(&store.pool)
+            .await
+            .unwrap();
         let placed: BTreeSet<&str> = TABLES
             .iter()
             .map(|t| t.name)

@@ -1,6 +1,7 @@
 //! Buckets and access keys of the object storage (M19, ADR-0061). Data keys and secrets are
 //! sealed with the vault; storage nodes receive them opened over the authenticated storage API.
 
+use crate::store::db::Tx;
 use std::collections::BTreeMap;
 
 use async_trait::async_trait;
@@ -252,9 +253,9 @@ type DomainRow = (
     String,
     String,
     Option<String>,
-    bool,
+    crate::store::db::Flag,
     String,
-    bool,
+    crate::store::db::Flag,
     i64,
     i64,
     String,
@@ -274,9 +275,9 @@ fn domain_row(
         bucket_id: uuid(&bucket)?,
         token,
         verified_at: verified.as_deref().map(ts).transpose()?,
-        enabled,
+        enabled: enabled.0,
         min_tls,
-        cache_enabled: cache,
+        cache_enabled: cache.0,
         cache_default_ttl: seconds(ttl)?,
         cache_max_ttl: seconds(max_ttl)?,
         created_at: ts(&created)?,
@@ -285,10 +286,8 @@ fn domain_row(
 
 /// Every public bucket (managed URL on, or an active custom domain), by name; suspended
 /// organizations' tenants are left out like their routes.
-pub(super) async fn public_routing(
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
-) -> StoreResult<Vec<PublicBucketRouting>> {
-    let buckets: Vec<(String, String, String, bool)> =
+pub(super) async fn public_routing(tx: &mut Tx) -> StoreResult<Vec<PublicBucketRouting>> {
+    let buckets: Vec<(String, String, String, crate::store::db::Flag)> =
         sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "SELECT b.id, b.tenant_id, b.name, b.public_url FROM storage_buckets b \
          WHERE (b.public_url = 1 OR EXISTS (SELECT 1 FROM storage_bucket_domains d \
@@ -318,14 +317,22 @@ pub(super) async fn public_routing(
                 id,
                 tenant_id: uuid(&tenant)?,
                 name,
-                public_url,
+                public_url: public_url.0,
             })
         })
         .collect()
 }
 
 type BucketRow = (String, String, String, Vec<u8>, String);
-type KeyRow = (String, String, String, Vec<u8>, bool, bool, String);
+type KeyRow = (
+    String,
+    String,
+    String,
+    Vec<u8>,
+    crate::store::db::Flag,
+    crate::store::db::Flag,
+    String,
+);
 
 fn bucket_row((id, tenant, name, sealed_key, created): BucketRow) -> StoreResult<StorageBucket> {
     Ok(StorageBucket {
@@ -338,7 +345,15 @@ fn bucket_row((id, tenant, name, sealed_key, created): BucketRow) -> StoreResult
 }
 
 fn key_row(
-    (id, tenant, name, sealed_secret, write, all_buckets, created): KeyRow,
+    (
+        id,
+        tenant,
+        name,
+        sealed_secret,
+        crate::store::db::Flag(write),
+        crate::store::db::Flag(all_buckets),
+        created,
+    ): KeyRow,
     buckets: &mut BTreeMap<String, Vec<String>>,
 ) -> StoreResult<StorageKey> {
     Ok(StorageKey {
@@ -412,7 +427,7 @@ impl StorageStore for SqliteStore {
         bucket: &StorageBucket,
         audit: AuditEntry,
     ) -> StoreResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         sqlx::query(
             "INSERT INTO storage_buckets (id, tenant_id, name, sealed_key, created_at) \
              VALUES (?, ?, ?, ?, ?)",
@@ -436,7 +451,7 @@ impl StorageStore for SqliteStore {
         name: &str,
         audit: AuditEntry,
     ) -> StoreResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         let removed = sqlx::query("DELETE FROM storage_buckets WHERE tenant_id = ? AND name = ?")
             .bind(tenant.to_string())
             .bind(name)
@@ -458,7 +473,7 @@ impl StorageStore for SqliteStore {
         offset: i64,
         limit: i64,
     ) -> StoreResult<(Vec<StorageKey>, i64)> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         let rows: Vec<KeyRow> = sqlx::query_as(
             "SELECT id, tenant_id, name, sealed_secret, write, all_buckets, created_at \
              FROM storage_keys WHERE tenant_id = ?1 \
@@ -499,7 +514,7 @@ impl StorageStore for SqliteStore {
     }
 
     async fn create_storage_key(&self, key: &StorageKey, audit: AuditEntry) -> StoreResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         sqlx::query(
             "INSERT INTO storage_keys (id, tenant_id, name, sealed_secret, write, all_buckets, \
              created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
@@ -516,8 +531,9 @@ impl StorageStore for SqliteStore {
         .map_err(map_conflict)?;
         for name in &key.buckets {
             let inserted = sqlx::query(
-                "INSERT OR IGNORE INTO storage_key_buckets (key_id, bucket_id) \
-                 SELECT ?, id FROM storage_buckets WHERE tenant_id = ? AND name = ?",
+                "INSERT INTO storage_key_buckets (key_id, bucket_id) \
+                 SELECT ?, id FROM storage_buckets WHERE tenant_id = ? AND name = ? \
+                 ON CONFLICT DO NOTHING",
             )
             .bind(&key.id)
             .bind(key.tenant_id.to_string())
@@ -540,7 +556,7 @@ impl StorageStore for SqliteStore {
         id: &str,
         audit: AuditEntry,
     ) -> StoreResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         let removed = sqlx::query("DELETE FROM storage_keys WHERE tenant_id = ? AND id = ?")
             .bind(tenant.to_string())
             .bind(id)
@@ -590,7 +606,7 @@ impl StorageStore for SqliteStore {
         key: &StorageKey,
         audit: AuditEntry,
     ) -> StoreResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         if let Some(bucket) = new_bucket {
             sqlx::query(
                 "INSERT INTO storage_buckets (id, tenant_id, name, sealed_key, created_at) \
@@ -666,7 +682,7 @@ impl StorageStore for SqliteStore {
         environment: &str,
         audit: AuditEntry,
     ) -> StoreResult<Vec<String>> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         let linked: Vec<(String, String)> = sqlx::query_as(
             "SELECT bucket_id, key_id FROM application_buckets \
              WHERE application_id = ? AND environment = ?",
@@ -714,10 +730,12 @@ impl StorageStore for SqliteStore {
     }
 
     async fn init_backup_seed(&self, sealed: &[u8]) -> StoreResult<()> {
-        sqlx::query("INSERT OR IGNORE INTO storage_backup (id, sealed_seed) VALUES (1, ?)")
-            .bind(sealed)
-            .execute(&self.pool)
-            .await?;
+        sqlx::query(
+            "INSERT INTO storage_backup (id, sealed_seed) VALUES (1, ?) ON CONFLICT DO NOTHING",
+        )
+        .bind(sealed)
+        .execute(&self.pool)
+        .await?;
         Ok(())
     }
 
@@ -730,7 +748,7 @@ impl StorageStore for SqliteStore {
 
     async fn storage_state(&self) -> StoreResult<StorageState> {
         // One transaction: the version matches the rows read.
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         let raw: i64 = sqlx::query_scalar("SELECT version FROM storage_version WHERE id = 1")
             .fetch_one(&mut *tx)
             .await?;
@@ -774,14 +792,14 @@ impl StorageStore for SqliteStore {
     }
 
     async fn bucket_public(&self, tenant: Uuid, name: &str) -> StoreResult<Option<BucketPublic>> {
-        let row: Option<(String, bool)> = sqlx::query_as(
+        let row: Option<(String, crate::store::db::Flag)> = sqlx::query_as(
             "SELECT id, public_url FROM storage_buckets WHERE tenant_id = ? AND name = ?",
         )
         .bind(tenant.to_string())
         .bind(name)
         .fetch_optional(&self.pool)
         .await?;
-        row.map(|(id, public_url)| {
+        row.map(|(id, crate::store::db::Flag(public_url))| {
             Ok(BucketPublic {
                 id: uuid(&id)?,
                 tenant_id: tenant,
@@ -798,9 +816,9 @@ impl StorageStore for SqliteStore {
         enabled: bool,
         audit: AuditEntry,
     ) -> StoreResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         let changed = sqlx::query(
-            "UPDATE storage_buckets SET public_url = ? WHERE id = ? AND public_url IS NOT ?",
+            "UPDATE storage_buckets SET public_url = ? WHERE id = ? AND public_url IS DISTINCT FROM ?",
         )
         .bind(enabled)
         .bind(bucket.to_string())
@@ -830,7 +848,7 @@ impl StorageStore for SqliteStore {
         domain: &BucketDomain,
         audit: AuditEntry,
     ) -> StoreResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         let count: i64 =
             sqlx::query_scalar("SELECT COUNT(*) FROM storage_bucket_domains WHERE bucket_id = ?")
                 .bind(domain.bucket_id.to_string())
@@ -868,7 +886,7 @@ impl StorageStore for SqliteStore {
         domain: &BucketDomain,
         audit: AuditEntry,
     ) -> StoreResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         let changed = sqlx::query(
             "UPDATE storage_bucket_domains SET verified_at = ?, enabled = ?, min_tls = ?, \
              cache_enabled = ?, cache_default_ttl = ?, cache_max_ttl = ? \
@@ -899,7 +917,7 @@ impl StorageStore for SqliteStore {
         host: &str,
         audit: AuditEntry,
     ) -> StoreResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         let removed =
             sqlx::query("DELETE FROM storage_bucket_domains WHERE host = ? AND bucket_id = ?")
                 .bind(host)

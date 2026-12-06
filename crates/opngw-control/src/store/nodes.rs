@@ -1,7 +1,8 @@
 //! Nodes, setup keys and node token rotation (PLAN §6.5) – SQLite implementation.
 
+use crate::store::db::Db;
 use opngw_core::NodeRole;
-use sqlx::{FromRow, SqlitePool};
+use sqlx::FromRow;
 use uuid::Uuid;
 
 use super::sqlite::{append_audit, map_conflict, opt_ts, ts, uuid};
@@ -28,10 +29,13 @@ pub(super) struct NodeRow {
     last_seen_at: Option<String>,
     software_version: Option<String>,
     reported_version: Option<i64>,
+    #[sqlx(try_from = "crate::store::db::OptFlag")]
     report_ok: Option<bool>,
     report_error: Option<String>,
     region: Option<String>,
+    #[sqlx(try_from = "crate::store::db::Flag")]
     approved: bool,
+    #[sqlx(try_from = "crate::store::db::Flag")]
     rotate_requested: bool,
     token_issued_at: Option<String>,
 }
@@ -60,7 +64,7 @@ impl NodeRow {
 }
 
 /// Resolves a node token. The first use of a rotated token replaces the previous one.
-pub(super) async fn by_token(pool: &SqlitePool, token_hash: &[u8]) -> StoreResult<Option<Node>> {
+pub(super) async fn by_token(pool: &Db, token_hash: &[u8]) -> StoreResult<Option<Node>> {
     sqlx::query(
         "UPDATE nodes SET token_hash = next_token_hash, next_token_hash = NULL, \
          token_issued_at = ? WHERE next_token_hash = ?",
@@ -89,6 +93,7 @@ struct SetupKeyRow {
     expires_at: String,
     max_uses: i64,
     uses: i64,
+    #[sqlx(try_from = "crate::store::db::Flag")]
     requires_approval: bool,
     revoked_at: Option<String>,
     created_at: String,
@@ -119,7 +124,7 @@ macro_rules! setup_key_columns {
     };
 }
 
-pub(super) async fn setup_keys(pool: &SqlitePool) -> StoreResult<Vec<SetupKey>> {
+pub(super) async fn setup_keys(pool: &Db) -> StoreResult<Vec<SetupKey>> {
     let rows: Vec<SetupKeyRow> = sqlx::query_as(concat!(
         "SELECT ",
         setup_key_columns!(),
@@ -131,12 +136,12 @@ pub(super) async fn setup_keys(pool: &SqlitePool) -> StoreResult<Vec<SetupKey>> 
 }
 
 pub(super) async fn create_setup_key(
-    pool: &SqlitePool,
+    pool: &Db,
     key: &SetupKey,
     secret_hash: &[u8],
     audit: AuditEntry,
 ) -> StoreResult<()> {
-    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let mut tx = pool.begin_write().await?;
     sqlx::query(
         "INSERT INTO setup_keys (id, name, role, region, secret_hash, expires_at, max_uses, \
          requires_approval, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
@@ -158,12 +163,8 @@ pub(super) async fn create_setup_key(
     Ok(())
 }
 
-pub(super) async fn revoke_setup_key(
-    pool: &SqlitePool,
-    id: Uuid,
-    audit: AuditEntry,
-) -> StoreResult<()> {
-    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+pub(super) async fn revoke_setup_key(pool: &Db, id: Uuid, audit: AuditEntry) -> StoreResult<()> {
+    let mut tx = pool.begin_write().await?;
     let n = sqlx::query("UPDATE setup_keys SET revoked_at = COALESCE(revoked_at, ?) WHERE id = ?")
         .bind(clock::format(clock::now()))
         .bind(id.to_string())
@@ -179,13 +180,13 @@ pub(super) async fn revoke_setup_key(
 }
 
 pub(super) async fn join(
-    pool: &SqlitePool,
+    pool: &Db,
     secret_hash: &[u8],
     name: &str,
     token_hash: &[u8],
 ) -> StoreResult<Option<Node>> {
     let now = clock::now();
-    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let mut tx = pool.begin_write().await?;
     let row: Option<SetupKeyRow> = sqlx::query_as(concat!(
         "SELECT ",
         setup_key_columns!(),
@@ -205,10 +206,13 @@ pub(super) async fn join(
         .execute(&mut *tx)
         .await?;
     let id = Uuid::now_v7();
-    let taken: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM nodes WHERE name = ?)")
-        .bind(name)
-        .fetch_one(&mut *tx)
-        .await?;
+    let taken: bool = sqlx::query_scalar::<_, crate::store::db::Flag>(
+        "SELECT EXISTS (SELECT 1 FROM nodes WHERE name = ?)",
+    )
+    .bind(name)
+    .fetch_one(&mut *tx)
+    .await?
+    .0;
     // Replicas often share a name prefix; the id's random tail keeps them apart.
     let name = if taken {
         let suffix = id.simple().to_string();
@@ -261,12 +265,12 @@ pub(super) async fn join(
 
 /// Runs a single-node update (`query` binds the id) with its audit entry.
 pub(super) async fn flag(
-    pool: &SqlitePool,
+    pool: &Db,
     id: Uuid,
     query: &'static str,
     audit: AuditEntry,
 ) -> StoreResult<()> {
-    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let mut tx = pool.begin_write().await?;
     let n = sqlx::query(query)
         .bind(id.to_string())
         .execute(&mut *tx)

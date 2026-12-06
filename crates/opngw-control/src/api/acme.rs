@@ -2751,7 +2751,7 @@ mod tests {
     }
 
     async fn setup_store_and_provider() -> (SqliteStore, Vault, Uuid, Uuid, Uuid, Uuid) {
-        let store = SqliteStore::open("sqlite::memory:").await.unwrap();
+        let store = SqliteStore::open_for_tests().await.unwrap();
         let vault = Vault::from_key(&[7u8; 32]).unwrap();
         let now = clock::now();
         let user = User {

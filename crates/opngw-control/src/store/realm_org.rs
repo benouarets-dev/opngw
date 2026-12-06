@@ -1,7 +1,8 @@
 //! Persistence of organizations, roles and permissions of realms (ADR-0050).
 
+use crate::store::db::Tx;
 use async_trait::async_trait;
-use sqlx::{FromRow, Sqlite, Transaction};
+use sqlx::FromRow;
 use uuid::Uuid;
 
 use super::sqlite::{append_audit, map_conflict, ts, uuid};
@@ -121,6 +122,7 @@ struct RoleRow {
     description: String,
     kind: RoleKind,
     permissions: String,
+    #[sqlx(try_from = "crate::store::db::Flag")]
     manage_members: bool,
     created_at: String,
 }
@@ -223,7 +225,7 @@ fn contains(query: &str) -> String {
 }
 
 /// `Rejected` if nobody manages the organization.
-async fn managed(tx: &mut Transaction<'_, Sqlite>, org: Uuid) -> StoreResult<()> {
+async fn managed(tx: &mut Tx, org: Uuid) -> StoreResult<()> {
     let managers: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM realm_org_roles g JOIN realm_roles r ON r.id = g.role_id \
          WHERE g.org_id = ? AND r.manage_members = 1",
@@ -239,7 +241,7 @@ async fn managed(tx: &mut Transaction<'_, Sqlite>, org: Uuid) -> StoreResult<()>
     Ok(())
 }
 
-async fn audited(tx: &mut Transaction<'_, Sqlite>, audit: Option<AuditEntry>) -> StoreResult<()> {
+async fn audited(tx: &mut Tx, audit: Option<AuditEntry>) -> StoreResult<()> {
     match audit {
         Some(entry) => append_audit(tx, entry).await,
         None => Ok(()),
@@ -263,7 +265,7 @@ impl RealmOrgStore for SqliteStore {
         name: &str,
         audit: AuditEntry,
     ) -> StoreResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         let inserted = sqlx::query(
             "INSERT INTO realm_groups (realm_id, name) SELECT ?1, ?2 \
              WHERE (SELECT COUNT(*) FROM realm_groups WHERE realm_id = ?1) < 100",
@@ -288,7 +290,7 @@ impl RealmOrgStore for SqliteStore {
         name: &str,
         audit: AuditEntry,
     ) -> StoreResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         let removed = sqlx::query("DELETE FROM realm_groups WHERE realm_id = ? AND name = ?")
             .bind(realm.to_string())
             .bind(name)
@@ -320,7 +322,7 @@ impl RealmOrgStore for SqliteStore {
         names: &[String],
         audit: AuditEntry,
     ) -> StoreResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         let realm = realm.to_string();
         let user = user.to_string();
         sqlx::query("DELETE FROM realm_user_groups WHERE realm_id = ? AND user_id = ?")
@@ -354,7 +356,7 @@ impl RealmOrgStore for SqliteStore {
     }
 
     async fn save_realm_role(&self, role: &Role, audit: AuditEntry) -> StoreResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         let permissions = serde_json::to_string(&role.permissions)
             .map_err(|e| StoreError::Corrupt(e.to_string()))?;
         sqlx::query(
@@ -387,7 +389,7 @@ impl RealmOrgStore for SqliteStore {
         role: Uuid,
         audit: AuditEntry,
     ) -> StoreResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         let n = sqlx::query("DELETE FROM realm_roles WHERE id = ? AND realm_id = ?")
             .bind(role.to_string())
             .bind(realm.to_string())
@@ -443,7 +445,7 @@ impl RealmOrgStore for SqliteStore {
     }
 
     async fn save_realm_org(&self, org: &Organization, audit: AuditEntry) -> StoreResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         sqlx::query(
             "INSERT INTO realm_orgs (id, realm_id, name, disabled_at, created_at, updated_at) \
              VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (id) DO UPDATE SET name = excluded.name, \
@@ -464,7 +466,7 @@ impl RealmOrgStore for SqliteStore {
     }
 
     async fn delete_realm_org(&self, realm: Uuid, org: Uuid, audit: AuditEntry) -> StoreResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         let n = sqlx::query("DELETE FROM realm_orgs WHERE id = ? AND realm_id = ?")
             .bind(org.to_string())
             .bind(realm.to_string())
@@ -543,7 +545,7 @@ impl RealmOrgStore for SqliteStore {
         keep_manager: bool,
         audit: Option<AuditEntry>,
     ) -> StoreResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         sqlx::query(
             "INSERT INTO realm_org_members (org_id, user_id, created_at) VALUES (?, ?, ?) \
              ON CONFLICT (org_id, user_id) DO NOTHING",
@@ -591,7 +593,7 @@ impl RealmOrgStore for SqliteStore {
         keep_manager: bool,
         audit: Option<AuditEntry>,
     ) -> StoreResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         let n = sqlx::query("DELETE FROM realm_org_members WHERE org_id = ? AND user_id = ?")
             .bind(org.to_string())
             .bind(user.to_string())
@@ -615,7 +617,7 @@ impl RealmOrgStore for SqliteStore {
     }
 
     async fn realm_sole_manager(&self, user: Uuid) -> StoreResult<bool> {
-        Ok(sqlx::query_scalar(
+        Ok(sqlx::query_scalar::<_, crate::store::db::Flag>(
             "SELECT EXISTS (SELECT 1 FROM realm_org_roles g \
              JOIN realm_roles r ON r.id = g.role_id AND r.manage_members = 1 WHERE g.user_id = ?1 \
              AND EXISTS (SELECT 1 FROM realm_org_members m WHERE m.org_id = g.org_id AND m.user_id <> ?1) \
@@ -624,7 +626,8 @@ impl RealmOrgStore for SqliteStore {
         )
         .bind(user.to_string())
         .fetch_one(&self.pool)
-        .await?)
+        .await?
+        .0)
     }
 
     async fn realm_user_roles(&self, user: Uuid) -> StoreResult<Vec<Uuid>> {
@@ -642,7 +645,7 @@ impl RealmOrgStore for SqliteStore {
         roles: &[Uuid],
         audit: AuditEntry,
     ) -> StoreResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         sqlx::query("DELETE FROM realm_user_roles WHERE user_id = ?")
             .bind(user.to_string())
             .execute(&mut *tx)
@@ -670,14 +673,15 @@ impl RealmOrgStore for SqliteStore {
 
     async fn realm_standing(&self, user: Uuid, org: Option<Uuid>) -> StoreResult<Option<Standing>> {
         if let Some(org) = org {
-            let member: bool = sqlx::query_scalar(
+            let member: bool = sqlx::query_scalar::<_, crate::store::db::Flag>(
                 "SELECT EXISTS (SELECT 1 FROM realm_org_members m JOIN realm_orgs o ON o.id = m.org_id \
                  WHERE m.org_id = ? AND m.user_id = ? AND o.disabled_at IS NULL)",
             )
             .bind(org.to_string())
             .bind(user.to_string())
             .fetch_one(&self.pool)
-            .await?;
+            .await?
+            .0;
             if !member {
                 return Ok(None);
             }

@@ -65,13 +65,13 @@ impl RealmAttributeStore for SqliteStore {
         field: &Attribute,
         audit: AuditEntry,
     ) -> StoreResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         let saved = sqlx::query(
             "INSERT INTO realm_attributes (realm_id, key, label, kind) SELECT ?1, ?2, ?3, ?4 \
              WHERE EXISTS (SELECT 1 FROM realm_attributes WHERE realm_id = ?1 AND key = ?2) \
                 OR (SELECT COUNT(*) FROM realm_attributes WHERE realm_id = ?1) < 32 \
              ON CONFLICT (realm_id, key) DO UPDATE SET label = excluded.label \
-             WHERE kind = excluded.kind",
+             WHERE realm_attributes.kind = excluded.kind",
         )
         .bind(realm.to_string())
         .bind(&field.key)
@@ -95,7 +95,7 @@ impl RealmAttributeStore for SqliteStore {
         key: &str,
         audit: AuditEntry,
     ) -> StoreResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         let removed = sqlx::query("DELETE FROM realm_attributes WHERE realm_id = ? AND key = ?")
             .bind(realm.to_string())
             .bind(key)
@@ -133,16 +133,17 @@ impl RealmAttributeStore for SqliteStore {
         values: &AttributeValues,
         audit: AuditEntry,
     ) -> StoreResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         let realm = realm.to_string();
         let user = user.to_string();
-        let exists: bool = sqlx::query_scalar(
+        let exists: bool = sqlx::query_scalar::<_, crate::store::db::Flag>(
             "SELECT EXISTS (SELECT 1 FROM realm_users WHERE realm_id = ? AND id = ?)",
         )
         .bind(&realm)
         .bind(&user)
         .fetch_one(&mut *tx)
-        .await?;
+        .await?
+        .0;
         if !exists {
             return Err(StoreError::NotFound);
         }

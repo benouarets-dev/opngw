@@ -186,7 +186,7 @@ impl ReservedDomainStore for SqliteStore {
         suffixes: Option<&[String]>,
         audit: AuditEntry,
     ) -> StoreResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         match suffixes {
             Some(list) => {
                 let text =
@@ -224,22 +224,24 @@ impl ReservedDomainStore for SqliteStore {
     }
 
     async fn tenant_is_platform(&self, tenant: Uuid) -> StoreResult<bool> {
-        Ok(sqlx::query_scalar(
+        Ok(sqlx::query_scalar::<_, crate::store::db::Flag>(
             "SELECT EXISTS (SELECT 1 FROM tenants t JOIN platform_organizations p \
              ON p.organization_id = t.organization_id WHERE t.id = ?)",
         )
         .bind(tenant.to_string())
         .fetch_one(&self.pool)
-        .await?)
+        .await?
+        .0)
     }
 
     async fn org_is_platform(&self, org: Uuid) -> StoreResult<bool> {
-        Ok(sqlx::query_scalar(
+        Ok(sqlx::query_scalar::<_, crate::store::db::Flag>(
             "SELECT EXISTS (SELECT 1 FROM platform_organizations WHERE organization_id = ?)",
         )
         .bind(org.to_string())
         .fetch_one(&self.pool)
-        .await?)
+        .await?
+        .0)
     }
 
     async fn set_platform_organization(
@@ -249,12 +251,14 @@ impl ReservedDomainStore for SqliteStore {
         by: Uuid,
         audit: AuditEntry,
     ) -> StoreResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        let exists: bool =
-            sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM organizations WHERE id = ?)")
-                .bind(org.to_string())
-                .fetch_one(&mut *tx)
-                .await?;
+        let mut tx = self.pool.begin_write().await?;
+        let exists: bool = sqlx::query_scalar::<_, crate::store::db::Flag>(
+            "SELECT EXISTS (SELECT 1 FROM organizations WHERE id = ?)",
+        )
+        .bind(org.to_string())
+        .fetch_one(&mut *tx)
+        .await?
+        .0;
         if !exists {
             return Err(StoreError::NotFound);
         }
@@ -306,8 +310,13 @@ impl ReservedDomainStore for SqliteStore {
     async fn dns_name_claims(&self) -> StoreResult<Vec<(ClaimedHost, bool)>> {
         let mut out = Vec::new();
         for (kind, sql) in NAME_CLAIMS {
-            let rows: Vec<(String, String, Option<String>, String, bool)> =
-                sqlx::query_as(*sql).fetch_all(&self.pool).await?;
+            let rows: Vec<(
+                String,
+                String,
+                Option<String>,
+                String,
+                crate::store::db::Flag,
+            )> = sqlx::query_as(*sql).fetch_all(&self.pool).await?;
             for (id, org, tenant, host, verified) in rows {
                 out.push((
                     ClaimedHost {
@@ -317,7 +326,7 @@ impl ReservedDomainStore for SqliteStore {
                         tenant_id: opt_uuid(tenant.as_deref())?,
                         host,
                     },
-                    verified,
+                    verified.0,
                 ));
             }
         }
@@ -349,7 +358,7 @@ mod tests {
 
     #[tokio::test]
     async fn suffixes_are_stored_and_reset() {
-        let store = SqliteStore::open("sqlite::memory:").await.unwrap();
+        let store = SqliteStore::open_for_tests().await.unwrap();
         assert_eq!(store.reserved_suffixes().await.unwrap(), None);
         let list = vec!["opngw.com".to_owned(), "opngw.app".to_owned()];
         store

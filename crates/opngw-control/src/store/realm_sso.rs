@@ -1,8 +1,9 @@
 //! Persistence of enterprise SSO for directory organizations (ADR-0109): connections, domains,
 //! linked subjects, pending sign-ins, setup links and SCIM provisioning.
 
+use crate::store::db::Tx;
 use async_trait::async_trait;
-use sqlx::{FromRow, Sqlite, Transaction};
+use sqlx::FromRow;
 use time::OffsetDateTime;
 use uuid::Uuid;
 
@@ -349,8 +350,10 @@ struct ConnectionRow {
     name: String,
     config: String,
     client_secret: Option<Vec<u8>>,
+    #[sqlx(try_from = "crate::store::db::Flag")]
     enabled: bool,
     enforcement: String,
+    #[sqlx(try_from = "crate::store::db::Flag")]
     jit: bool,
     default_roles: String,
     group_roles: String,
@@ -405,6 +408,7 @@ struct RequestRow {
     request_id: Option<String>,
     nonce: String,
     verifier: String,
+    #[sqlx(try_from = "crate::store::db::Flag")]
     test: bool,
     identity: Option<String>,
     expires_at: String,
@@ -429,6 +433,7 @@ struct PersonRow {
     user_id: String,
     user_name: String,
     external_id: Option<String>,
+    #[sqlx(try_from = "crate::store::db::Flag")]
     active: bool,
     email: String,
     display_name: String,
@@ -472,7 +477,7 @@ struct AuditRow {
 }
 
 /// Ends every session, code and refresh token of a person, and their Zero Trust sessions.
-async fn end_everything(tx: &mut Transaction<'_, Sqlite>, user: &str) -> StoreResult<()> {
+async fn end_everything(tx: &mut Tx, user: &str) -> StoreResult<()> {
     super::realm::revoke_zero_trust(tx, user).await?;
     for sql in [
         "DELETE FROM realm_grants WHERE user_id = ?",
@@ -484,12 +489,7 @@ async fn end_everything(tx: &mut Transaction<'_, Sqlite>, user: &str) -> StoreRe
 }
 
 /// Replaces a member's organization roles (organization roles of the directory only).
-async fn set_roles(
-    tx: &mut Transaction<'_, Sqlite>,
-    org: &str,
-    user: &str,
-    roles: &[Uuid],
-) -> StoreResult<()> {
+async fn set_roles(tx: &mut Tx, org: &str, user: &str, roles: &[Uuid]) -> StoreResult<()> {
     sqlx::query("DELETE FROM realm_org_roles WHERE org_id = ? AND user_id = ?")
         .bind(org)
         .bind(user)
@@ -511,7 +511,7 @@ async fn set_roles(
 }
 
 /// Makes a person a member; `true` if they were not one.
-async fn join(tx: &mut Transaction<'_, Sqlite>, org: &str, user: &str) -> StoreResult<bool> {
+async fn join(tx: &mut Tx, org: &str, user: &str) -> StoreResult<bool> {
     Ok(sqlx::query(
         "INSERT INTO realm_org_members (org_id, user_id, created_at) VALUES (?, ?, ?) \
          ON CONFLICT (org_id, user_id) DO NOTHING",
@@ -601,7 +601,7 @@ impl RealmSsoStore for SqliteStore {
         secret: Option<Option<Vec<u8>>>,
         audit: AuditEntry,
     ) -> StoreResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         let old: Option<String> =
             sqlx::query_scalar("SELECT config FROM realm_sso_connections WHERE org_id = ?")
                 .bind(c.org_id.to_string())
@@ -626,7 +626,7 @@ impl RealmSsoStore for SqliteStore {
              enabled, enforcement, jit, default_roles, group_roles, attributes, created_at, updated_at) \
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?13) \
              ON CONFLICT (org_id) DO UPDATE SET name = excluded.name, config = excluded.config, \
-             client_secret = CASE WHEN ?14 THEN realm_sso_connections.client_secret \
+             client_secret = CASE WHEN ?14 = 1 THEN realm_sso_connections.client_secret \
              ELSE excluded.client_secret END, enabled = excluded.enabled, \
              enforcement = excluded.enforcement, jit = excluded.jit, \
              default_roles = excluded.default_roles, group_roles = excluded.group_roles, \
@@ -655,7 +655,7 @@ impl RealmSsoStore for SqliteStore {
     }
 
     async fn delete_sso_connection(&self, org: Uuid, audit: AuditEntry) -> StoreResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         let users: Vec<String> = sqlx::query_scalar(
             "SELECT i.user_id FROM realm_sso_identities i JOIN realm_sso_connections c \
              ON c.id = i.connection_id WHERE c.org_id = ?",
@@ -721,7 +721,7 @@ impl RealmSsoStore for SqliteStore {
         token: &str,
         audit: AuditEntry,
     ) -> StoreResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         let added = sqlx::query(
             "INSERT INTO realm_sso_domains (realm_id, org_id, domain, token, created_at) \
              SELECT ?1, ?2, ?3, ?4, ?5 \
@@ -761,7 +761,7 @@ impl RealmSsoStore for SqliteStore {
         domain: &str,
         audit: AuditEntry,
     ) -> StoreResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         let changed = sqlx::query(
             "UPDATE realm_sso_domains SET verified_at = ? WHERE org_id = ? AND domain = ? \
              AND verified_at IS NULL",
@@ -787,7 +787,7 @@ impl RealmSsoStore for SqliteStore {
         domain: &str,
         audit: AuditEntry,
     ) -> StoreResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         let removed = sqlx::query("DELETE FROM realm_sso_domains WHERE org_id = ? AND domain = ?")
             .bind(org.to_string())
             .bind(domain)
@@ -815,14 +815,15 @@ impl RealmSsoStore for SqliteStore {
     }
 
     async fn sso_owns(&self, org: Uuid, domain: &str) -> StoreResult<bool> {
-        Ok(sqlx::query_scalar(
+        Ok(sqlx::query_scalar::<_, crate::store::db::Flag>(
             "SELECT EXISTS (SELECT 1 FROM realm_sso_domains WHERE org_id = ? AND domain = ? \
              AND verified_at IS NOT NULL)",
         )
         .bind(org.to_string())
         .bind(domain)
         .fetch_one(&self.pool)
-        .await?)
+        .await?
+        .0)
     }
 
     async fn start_sso(
@@ -832,7 +833,7 @@ impl RealmSsoStore for SqliteStore {
         browser_hash: &[u8],
         r: &SsoRequest,
     ) -> StoreResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         sqlx::query("DELETE FROM realm_sso_requests WHERE expires_at <= ?")
             .bind(clock::format(clock::now()))
             .execute(&mut *tx)
@@ -916,7 +917,7 @@ impl RealmSsoStore for SqliteStore {
         s: &SsoSignIn<'_>,
         audit: AuditEntry,
     ) -> StoreResult<Option<SsoAccount>> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         let (realm, org, connection) = (
             s.realm.to_string(),
             s.org.to_string(),
@@ -1048,7 +1049,7 @@ impl RealmSsoStore for SqliteStore {
         created_by: Option<Uuid>,
         audit: AuditEntry,
     ) -> StoreResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         let now = clock::format(clock::now());
         sqlx::query("DELETE FROM realm_sso_setup_links WHERE expires_at <= ?")
             .bind(&now)
@@ -1079,7 +1080,7 @@ impl RealmSsoStore for SqliteStore {
     }
 
     async fn delete_setup_link(&self, org: Uuid, id: Uuid, audit: AuditEntry) -> StoreResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         let removed = sqlx::query("DELETE FROM realm_sso_setup_links WHERE org_id = ? AND id = ?")
             .bind(org.to_string())
             .bind(id.to_string())
@@ -1136,7 +1137,7 @@ impl RealmSsoStore for SqliteStore {
         hash: &[u8],
         audit: AuditEntry,
     ) -> StoreResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         let added = sqlx::query(
             "INSERT INTO realm_scim_tokens (id, realm_id, org_id, name, token_hash, created_at, \
              expires_at) SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7 \
@@ -1169,7 +1170,7 @@ impl RealmSsoStore for SqliteStore {
         id: Uuid,
         audit: AuditEntry,
     ) -> StoreResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         let removed = sqlx::query("DELETE FROM realm_scim_tokens WHERE org_id = ? AND id = ?")
             .bind(org.to_string())
             .bind(id.to_string())
@@ -1250,7 +1251,7 @@ impl RealmSsoStore for SqliteStore {
         roles: &[Uuid],
         audit: AuditEntry,
     ) -> StoreResult<Uuid> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         let (realm, org) = (realm.to_string(), org.to_string());
         let now = clock::format(clock::now());
         let existing: Option<String> =
@@ -1321,7 +1322,7 @@ impl RealmSsoStore for SqliteStore {
         roles: &[Uuid],
         audit: AuditEntry,
     ) -> StoreResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         let (org, user) = (org.to_string(), p.user_id.to_string());
         let now = clock::format(clock::now());
         let changed = sqlx::query(
@@ -1372,7 +1373,7 @@ impl RealmSsoStore for SqliteStore {
         user: Uuid,
         audit: AuditEntry,
     ) -> StoreResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         let (org, user) = (org.to_string(), user.to_string());
         let removed = sqlx::query("DELETE FROM realm_scim_users WHERE org_id = ? AND user_id = ?")
             .bind(&org)
@@ -1487,7 +1488,7 @@ impl RealmSsoStore for SqliteStore {
         g: &ScimGroupRow,
         audit: AuditEntry,
     ) -> StoreResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         let (realm, org, id) = (realm.to_string(), org.to_string(), g.id.to_string());
         let now = clock::format(clock::now());
         sqlx::query(
@@ -1529,7 +1530,7 @@ impl RealmSsoStore for SqliteStore {
     }
 
     async fn delete_scim_group(&self, org: Uuid, id: Uuid, audit: AuditEntry) -> StoreResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         let removed = sqlx::query("DELETE FROM realm_scim_groups WHERE org_id = ? AND id = ?")
             .bind(org.to_string())
             .bind(id.to_string())
@@ -1585,12 +1586,7 @@ impl RealmSsoStore for SqliteStore {
 }
 
 /// Disables an account, takes its roles in the organization and ends everything it holds.
-async fn deactivate(
-    tx: &mut Transaction<'_, Sqlite>,
-    org: &str,
-    user: &str,
-    now: &str,
-) -> StoreResult<()> {
+async fn deactivate(tx: &mut Tx, org: &str, user: &str, now: &str) -> StoreResult<()> {
     sqlx::query("UPDATE realm_users SET disabled_at = COALESCE(disabled_at, ?) WHERE id = ?")
         .bind(now)
         .bind(user)

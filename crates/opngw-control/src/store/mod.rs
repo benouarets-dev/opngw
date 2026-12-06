@@ -14,6 +14,7 @@ mod change_webhooks;
 mod changes;
 mod config;
 mod databases;
+pub mod db;
 mod domains;
 mod email;
 mod email_routing;
@@ -166,7 +167,7 @@ pub use infrastructure::InfrastructureStore;
 pub use pki::{PkiStore, StoredCa, StoredCert};
 pub use platform_acme::{PlatformAccount, PlatformAcmeStore, PlatformAuthorization, PlatformOrder};
 pub use provisioning::{JobState, NodePool, ProvisioningJob, ProvisioningStore};
-pub use sqlite::SqliteStore;
+pub use sqlite::{SqlStore, SqliteStore};
 pub use sso::{BindTarget, SsoStore};
 pub use updates::UpdateStore;
 

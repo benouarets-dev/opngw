@@ -1,7 +1,9 @@
 //! SCIM tokens, people and groups of a tenant's identity provider (ADR-0046).
 
+use crate::store::db::Tx;
 use async_trait::async_trait;
-use sqlx::{FromRow, QueryBuilder, Sqlite, Transaction};
+use sqlx::Any;
+use sqlx::{FromRow, QueryBuilder};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
@@ -210,6 +212,7 @@ struct UserRow {
     email: String,
     external_id: Option<String>,
     display_name: String,
+    #[sqlx(try_from = "crate::store::db::Flag")]
     active: bool,
     created_at: String,
     updated_at: String,
@@ -245,7 +248,7 @@ struct GroupRow {
 const USER_COLUMNS: &str = "SELECT id, user_id, user_name, email, external_id, display_name, active, created_at, updated_at ";
 const GROUP_COLUMNS: &str = "SELECT id, display_name, external_id, created_at, updated_at ";
 
-fn user_where(query: &mut QueryBuilder<Sqlite>, idp: Uuid, filter: Option<&UserFilter>) {
+fn user_where(query: &mut QueryBuilder<Any>, idp: Uuid, filter: Option<&UserFilter>) {
     query
         .push("FROM scim_users WHERE idp_id = ")
         .push_bind(idp.to_string());
@@ -260,7 +263,7 @@ fn user_where(query: &mut QueryBuilder<Sqlite>, idp: Uuid, filter: Option<&UserF
     }
 }
 
-fn group_where(query: &mut QueryBuilder<Sqlite>, idp: Uuid, filter: Option<&GroupFilter>) {
+fn group_where(query: &mut QueryBuilder<Any>, idp: Uuid, filter: Option<&GroupFilter>) {
     query
         .push("FROM scim_groups WHERE idp_id = ")
         .push_bind(idp.to_string());
@@ -279,7 +282,7 @@ fn total(count: i64) -> usize {
 }
 
 /// Member ids of a group.
-async fn members(tx: &mut Transaction<'_, Sqlite>, group: &str) -> StoreResult<Vec<Uuid>> {
+async fn members(tx: &mut Tx, group: &str) -> StoreResult<Vec<Uuid>> {
     let ids: Vec<String> = sqlx::query_scalar(
         "SELECT member_id FROM scim_group_members WHERE group_id = ? ORDER BY member_id",
     )
@@ -290,12 +293,7 @@ async fn members(tx: &mut Transaction<'_, Sqlite>, group: &str) -> StoreResult<V
 }
 
 /// Adds members; each must be a person of the same identity provider.
-async fn add_members(
-    tx: &mut Transaction<'_, Sqlite>,
-    idp: &str,
-    group: &str,
-    ids: &[Uuid],
-) -> StoreResult<()> {
+async fn add_members(tx: &mut Tx, idp: &str, group: &str, ids: &[Uuid]) -> StoreResult<()> {
     for id in ids {
         let known: i64 =
             sqlx::query_scalar("SELECT COUNT(*) FROM scim_users WHERE id = ? AND idp_id = ?")
@@ -306,7 +304,9 @@ async fn add_members(
         if known == 0 {
             return Err(StoreError::Rejected("a member is not a known user"));
         }
-        sqlx::query("INSERT OR IGNORE INTO scim_group_members (group_id, member_id) VALUES (?, ?)")
+        sqlx::query(
+            "INSERT INTO scim_group_members (group_id, member_id) VALUES (?, ?) ON CONFLICT DO NOTHING",
+        )
             .bind(group)
             .bind(id.to_string())
             .execute(&mut **tx)
@@ -345,7 +345,7 @@ impl ScimStore for SqliteStore {
         hash: &[u8],
         audit: AuditEntry,
     ) -> StoreResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         sqlx::query(
             "INSERT INTO scim_tokens (id, idp_id, name, token_hash, created_at, expires_at) \
              VALUES (?, ?, ?, ?, ?, ?)",
@@ -365,7 +365,7 @@ impl ScimStore for SqliteStore {
     }
 
     async fn delete_scim_token(&self, idp: Uuid, id: Uuid, audit: AuditEntry) -> StoreResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         let n = sqlx::query("DELETE FROM scim_tokens WHERE id = ? AND idp_id = ?")
             .bind(id.to_string())
             .bind(idp.to_string())
@@ -447,7 +447,7 @@ impl ScimStore for SqliteStore {
         account: &ScimAccount,
         audit: AuditEntry,
     ) -> StoreResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         let user_id = match account {
             ScimAccount::Existing(user) => *user,
             ScimAccount::New {
@@ -499,7 +499,7 @@ impl ScimStore for SqliteStore {
         account: &AccountChange,
         audit: AuditEntry,
     ) -> StoreResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         let n = sqlx::query(
             "UPDATE scim_users SET user_name = ?, email = ?, external_id = ?, display_name = ?, \
              active = ?, updated_at = ? WHERE id = ? AND idp_id = ?",
@@ -542,7 +542,7 @@ impl ScimStore for SqliteStore {
     }
 
     async fn delete_scim_user(&self, idp: Uuid, id: Uuid, audit: AuditEntry) -> StoreResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         let n = sqlx::query("DELETE FROM scim_users WHERE id = ? AND idp_id = ?")
             .bind(id.to_string())
             .bind(idp.to_string())
@@ -564,7 +564,7 @@ impl ScimStore for SqliteStore {
         offset: i64,
         limit: i64,
     ) -> StoreResult<(Vec<ScimGroup>, usize)> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         let mut count = QueryBuilder::new("SELECT COUNT(*) ");
         group_where(&mut count, idp, filter);
         let count: i64 = count.build_query_scalar().fetch_one(&mut *tx).await?;
@@ -625,7 +625,7 @@ impl ScimStore for SqliteStore {
     ) -> StoreResult<()> {
         let (idp, group) = (idp.to_string(), id.to_string());
         let now = clock::format(clock::now());
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         sqlx::query(
             "INSERT INTO scim_groups (id, idp_id, display_name, external_id, created_at, updated_at) \
              VALUES (?, ?, ?, ?, ?, ?)",
@@ -654,7 +654,7 @@ impl ScimStore for SqliteStore {
         audit: AuditEntry,
     ) -> StoreResult<Vec<Uuid>> {
         let (idp, group) = (idp.to_string(), id.to_string());
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         let n = sqlx::query(
             "UPDATE scim_groups SET display_name = ?, external_id = ?, updated_at = ? \
              WHERE id = ? AND idp_id = ?",
@@ -710,7 +710,7 @@ impl ScimStore for SqliteStore {
         audit: AuditEntry,
     ) -> StoreResult<Vec<Uuid>> {
         let group = id.to_string();
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         let affected = members(&mut tx, &group).await?;
         let n = sqlx::query("DELETE FROM scim_groups WHERE id = ? AND idp_id = ?")
             .bind(&group)

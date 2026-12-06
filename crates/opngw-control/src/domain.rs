@@ -58,9 +58,8 @@ pub struct User {
 }
 
 /// Role within an organization.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema, sqlx::Type)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
-#[sqlx(type_name = "TEXT", rename_all = "snake_case")]
 pub enum OrgRole {
     /// Full control, including other owners.
     Owner,
@@ -73,9 +72,8 @@ pub enum OrgRole {
 }
 
 /// Role within a tenant.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema, sqlx::Type)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
-#[sqlx(type_name = "TEXT", rename_all = "snake_case")]
 pub enum TenantRole {
     /// Everything within the tenant, including members.
     Admin,
@@ -656,3 +654,5 @@ impl Surface {
         }
     }
 }
+
+crate::store::db::text_enum!(OrgRole, TenantRole);

@@ -1,6 +1,7 @@
 //! Bindings of application environments (ADR-0083): which buckets, SQLite databases and
 //! standalone PostgreSQL databases an environment reaches through the bindings proxy.
 
+use crate::store::db::DbConn;
 use async_trait::async_trait;
 use uuid::Uuid;
 
@@ -98,7 +99,7 @@ impl BindingStore for SqliteStore {
         (tenant, application, environment): (Uuid, Uuid, &str),
         bindings: &[EnvironmentBinding],
     ) -> StoreResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         sqlx::query(
             "DELETE FROM environment_bindings WHERE application_id = ? AND environment = ?",
         )
@@ -234,7 +235,7 @@ type RunnerRow = (
     Option<String>,
 );
 
-pub(super) async fn routes(conn: &mut sqlx::SqliteConnection) -> StoreResult<Vec<BindingRoute>> {
+pub(super) async fn routes(conn: &mut DbConn) -> StoreResult<Vec<BindingRoute>> {
     let rows: Vec<RouteRow> = sqlx::query_as(
         "SELECT b.application_id, b.environment, b.name, b.kind, b.address, \
              COALESCE(c.address, s.address) FROM environment_bindings b \
@@ -330,7 +331,7 @@ mod tests {
     /// vectorize or browser bindings failed with "CHECK constraint failed".
     #[tokio::test]
     async fn every_binding_kind_can_be_stored() {
-        let store = SqliteStore::open("sqlite::memory:").await.unwrap();
+        let store = SqliteStore::open_for_tests().await.unwrap();
         let (org, tenant, app) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
         let now = clock::format(clock::now());
         sqlx::query(
@@ -386,19 +387,23 @@ mod tests {
         let mut expected: Vec<String> = BINDING_KINDS.iter().map(|k| (*k).to_owned()).collect();
         expected.sort();
         assert_eq!(stored, expected);
-        let indexes: Vec<String> = sqlx::query_scalar(
-            "SELECT name FROM sqlite_master WHERE type = 'index' \
-             AND tbl_name = 'environment_bindings' AND name NOT LIKE 'sqlite_%' ORDER BY name",
-        )
-        .fetch_all(&store.pool)
-        .await
-        .unwrap();
-        assert_eq!(
-            indexes,
-            [
-                "environment_bindings_target",
-                "environment_bindings_workload"
-            ]
-        );
+        // Index names are compared on SQLite; the PostgreSQL schema is checked against it as a whole
+        // (scripts/pg-schema-compare.py, ADR-0150 §4).
+        if store.engine() == crate::store::db::Engine::Sqlite {
+            let indexes: Vec<String> = sqlx::query_scalar(
+                "SELECT name FROM sqlite_master WHERE type = 'index' \
+                 AND tbl_name = 'environment_bindings' AND name NOT LIKE 'sqlite_%' ORDER BY name",
+            )
+            .fetch_all(&store.pool)
+            .await
+            .unwrap();
+            assert_eq!(
+                indexes,
+                [
+                    "environment_bindings_target",
+                    "environment_bindings_workload"
+                ]
+            );
+        }
     }
 }

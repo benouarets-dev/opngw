@@ -38,7 +38,7 @@ impl UpdateStore for SqliteStore {
     }
 
     async fn set_update_channel(&self, channel: &str, audit: AuditEntry) -> StoreResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         sqlx::query(
             "INSERT INTO platform_updates (id, channel) VALUES (1, ?) \
              ON CONFLICT (id) DO UPDATE SET channel = excluded.channel",
@@ -52,23 +52,23 @@ impl UpdateStore for SqliteStore {
     }
 
     async fn record_update_request(&self, audit: AuditEntry) -> StoreResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         append_audit(&mut tx, audit).await?;
         tx.commit().await?;
         Ok(())
     }
 
     async fn update_auto(&self) -> StoreResult<Option<bool>> {
-        Ok(sqlx::query_scalar::<_, Option<bool>>(
+        Ok(sqlx::query_scalar::<_, crate::store::db::OptFlag>(
             "SELECT auto_update FROM platform_updates WHERE id = 1",
         )
         .fetch_optional(&self.pool)
         .await?
-        .flatten())
+        .and_then(|flag| flag.0))
     }
 
     async fn set_update_auto(&self, enabled: bool, audit: AuditEntry) -> StoreResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         sqlx::query(
             "INSERT INTO platform_updates (id, auto_update) VALUES (1, ?) \
              ON CONFLICT (id) DO UPDATE SET auto_update = excluded.auto_update",
@@ -82,7 +82,7 @@ impl UpdateStore for SqliteStore {
     }
 
     async fn record_update_result(&self, job_id: &str, audit: AuditEntry) -> StoreResult<bool> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         let inserted = sqlx::query(
             "INSERT INTO platform_update_results (job_id, recorded_at) VALUES (?, ?) \
              ON CONFLICT (job_id) DO NOTHING",
@@ -107,7 +107,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_channel_is_stored_once() {
-        let store = SqliteStore::open("sqlite::memory:").await.unwrap();
+        let store = SqliteStore::open_for_tests().await.unwrap();
         assert_eq!(store.update_channel().await.unwrap(), None);
         for channel in ["beta", "final", "beta"] {
             store
@@ -135,7 +135,7 @@ mod tests {
 
     #[tokio::test]
     async fn auto_updates_and_results_are_stored() {
-        let store = SqliteStore::open("sqlite::memory:").await.unwrap();
+        let store = SqliteStore::open_for_tests().await.unwrap();
         assert_eq!(store.update_auto().await.unwrap(), None);
         let audit = || AuditEntry::new(None, "platform.update.auto", "updates");
         store.set_update_auto(true, audit()).await.unwrap();

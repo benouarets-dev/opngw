@@ -274,7 +274,7 @@ impl ProvisioningStore for SqliteStore {
         jobs: &[ProvisioningJob],
         audit: AuditEntry,
     ) -> StoreResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         for job in jobs {
             sqlx::query(sqlx::AssertSqlSafe(format!(
                 "INSERT INTO provisioning_jobs ({COLUMNS}) \
@@ -350,7 +350,7 @@ impl ProvisioningStore for SqliteStore {
         expected: JobState,
         audit: Option<AuditEntry>,
     ) -> StoreResult<bool> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         let changed = sqlx::query(
             "UPDATE provisioning_jobs SET state = ?, setup_key_id = ?, machine_id = ?, \
              node_id = ?, error = ?, attempts = ?, drain_until = ?, updated_at = ? \
@@ -410,7 +410,7 @@ impl ProvisioningStore for SqliteStore {
     }
 
     async fn save_node_pool(&self, pool: &NodePool, audit: AuditEntry) -> StoreResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         sqlx::query(sqlx::AssertSqlSafe(format!(
             "INSERT INTO node_pools ({POOL_COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
              ON CONFLICT(id) DO UPDATE SET name = excluded.name, location = excluded.location, \
@@ -437,7 +437,7 @@ impl ProvisioningStore for SqliteStore {
     }
 
     async fn delete_node_pool(&self, id: Uuid, audit: AuditEntry) -> StoreResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         let active: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM provisioning_jobs WHERE pool_id = ? AND state <> 'cleaned'",
         )
@@ -468,7 +468,7 @@ impl ProvisioningStore for SqliteStore {
         approved: bool,
         audit: AuditEntry,
     ) -> StoreResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         let changed = sqlx::query("UPDATE nodes SET approved = ? WHERE id = ?")
             .bind(approved)
             .bind(node.to_string())

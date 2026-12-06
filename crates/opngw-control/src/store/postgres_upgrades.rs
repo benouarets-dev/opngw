@@ -185,7 +185,7 @@ impl PostgresUpgradeStore for SqliteStore {
         upgrade: &PostgresUpgrade,
         audit: AuditEntry,
     ) -> StoreResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         let (application, environment) = match &upgrade.application {
             Some((id, environment)) => (Some(id.to_string()), Some(environment.as_str())),
             None => (None, None),
@@ -253,7 +253,7 @@ impl PostgresUpgradeStore for SqliteStore {
         from: &str,
         audit: Option<AuditEntry>,
     ) -> StoreResult<bool> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         let changed = sqlx::query(
             "UPDATE postgres_upgrades SET status = ?, backup_job = ?, old_fingerprint = ?, \
              deployment_id = ?, switched_at = ?, finished_at = ?, message = ? \
@@ -289,6 +289,7 @@ mod tests {
 
     #[tokio::test]
     async fn pins_and_one_active_upgrade_per_instance() {
+        // SQLite only: foreign keys are switched off for the fixture.
         let store = SqliteStore::open("sqlite::memory:").await.unwrap();
         let tenant = Uuid::new_v4();
         sqlx::query("PRAGMA foreign_keys = OFF")

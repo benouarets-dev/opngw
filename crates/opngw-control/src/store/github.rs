@@ -182,11 +182,15 @@ impl GitHubStore for SqliteStore {
     }
 
     async fn set_github_app(&self, app: &GitHubApp, audit: AuditEntry) -> StoreResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         sqlx::query(
-            "INSERT OR REPLACE INTO github_app (id, app_id, slug, html_url, client_id, \
+            "INSERT INTO github_app (id, app_id, slug, html_url, client_id, \
              sealed_client_secret, sealed_private_key, sealed_webhook_secret, created_at) \
-             VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?)",
+             VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (id) DO UPDATE SET \
+             app_id = excluded.app_id, slug = excluded.slug, html_url = excluded.html_url, \
+             client_id = excluded.client_id, sealed_client_secret = excluded.sealed_client_secret, \
+             sealed_private_key = excluded.sealed_private_key, \
+             sealed_webhook_secret = excluded.sealed_webhook_secret, created_at = excluded.created_at",
         )
         .bind(app.app_id)
         .bind(&app.slug)
@@ -204,7 +208,7 @@ impl GitHubStore for SqliteStore {
     }
 
     async fn delete_github_app(&self, audit: AuditEntry) -> StoreResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         let removed = sqlx::query("DELETE FROM github_app WHERE id = 1")
             .execute(&mut *tx)
             .await?
@@ -294,7 +298,7 @@ impl GitHubStore for SqliteStore {
         installation: &GitHubInstallation,
         audit: AuditEntry,
     ) -> StoreResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         let current: Option<InstallationRow> = sqlx::query_as(
             "SELECT installation_id, scope, organization_id, user_id, account, created_at \
              FROM github_installations WHERE installation_id = ?",
@@ -341,7 +345,7 @@ impl GitHubStore for SqliteStore {
         owner: Option<InstallationOwner>,
         audit: AuditEntry,
     ) -> StoreResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         let removed = match owner {
             Some(owner) => {
                 sqlx::query(

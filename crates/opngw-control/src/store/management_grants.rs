@@ -332,7 +332,7 @@ impl ManagementGrantStore for SqliteStore {
         let text = |u: Option<Uuid>| u.map(|u| u.to_string());
         let list = |s: &[String]| serde_json::to_string(s).unwrap_or_else(|_| "[]".into());
         let request = g.request.as_ref();
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         // Every column but the key and the creation, replaced by the saved grant.
         let updates = COLUMNS
             .split(", ")
@@ -382,7 +382,7 @@ impl ManagementGrantStore for SqliteStore {
     }
 
     async fn delete_management_grant(&self, id: Uuid, audit: AuditEntry) -> StoreResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         let deleted = sqlx::query("DELETE FROM management_grants WHERE id = ?")
             .bind(id.to_string())
             .execute(&mut *tx)

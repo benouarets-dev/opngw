@@ -120,6 +120,7 @@ struct JobRow {
     started_at: Option<String>,
     finished_at: Option<String>,
     expires_at: Option<String>,
+    #[sqlx(try_from = "crate::store::db::Flag")]
     file_removed: bool,
 }
 
@@ -175,7 +176,7 @@ pub const EXPORT_DAYS: i64 = 7;
 #[async_trait]
 impl PostgresJobStore for SqliteStore {
     async fn create_postgres_job(&self, job: &PostgresJob, audit: AuditEntry) -> StoreResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         let (application, environment, resource) = match &job.application {
             Some((id, environment, resource)) => (
                 Some(id.to_string()),
@@ -272,14 +273,14 @@ impl PostgresJobStore for SqliteStore {
         node: Uuid,
         restart: bool,
     ) -> StoreResult<Vec<PostgresJob>> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         let rows: Vec<JobRow> = sqlx::query_as(concat!(
             "SELECT ",
             columns!(),
             " FROM postgres_jobs WHERE (status = 'pending' AND workload_id IN \
              (SELECT id FROM runner_workloads WHERE node_id = ?1 \
              UNION SELECT workload_id FROM postgres_instances WHERE node_id = ?1)) \
-             OR (?2 AND status = 'running' AND node_id = ?1) ORDER BY created_at, id"
+             OR (?2 = 1 AND status = 'running' AND node_id = ?1) ORDER BY created_at, id"
         ))
         .bind(node.to_string())
         .bind(restart)

@@ -253,7 +253,7 @@ impl DatabaseStore for SqliteStore {
         database: &HostedDatabase,
         audit: AuditEntry,
     ) -> StoreResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         sqlx::query(
             "INSERT INTO databases (id, tenant_id, name, max_bytes, created_at, kind, \
              read_replication) VALUES (?, ?, ?, ?, ?, ?, ?)",
@@ -274,7 +274,7 @@ impl DatabaseStore for SqliteStore {
     }
 
     async fn delete_database(&self, tenant: Uuid, id: Uuid, audit: AuditEntry) -> StoreResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         let removed = sqlx::query("DELETE FROM databases WHERE tenant_id = ? AND id = ?")
             .bind(tenant.to_string())
             .bind(id.to_string())
@@ -296,7 +296,7 @@ impl DatabaseStore for SqliteStore {
         (restore_id, at): (Uuid, OffsetDateTime),
         audit: AuditEntry,
     ) -> StoreResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         let updated = sqlx::query(
             "UPDATE databases SET restore_id = ?, restore_at = ? WHERE tenant_id = ? AND id = ?",
         )
@@ -341,7 +341,7 @@ impl DatabaseStore for SqliteStore {
         hash: &[u8],
         audit: AuditEntry,
     ) -> StoreResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         sqlx::query(
             "INSERT INTO database_tokens (id, database_id, name, token_hash, created_at) \
              VALUES (?, ?, ?, ?, ?)",
@@ -365,7 +365,7 @@ impl DatabaseStore for SqliteStore {
         id: Uuid,
         audit: AuditEntry,
     ) -> StoreResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         let removed = sqlx::query("DELETE FROM database_tokens WHERE database_id = ? AND id = ?")
             .bind(database.to_string())
             .bind(id.to_string())
@@ -414,7 +414,7 @@ impl DatabaseStore for SqliteStore {
         hash: &[u8],
         audit: AuditEntry,
     ) -> StoreResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         if let Some(database) = new_database {
             sqlx::query(
                 "INSERT INTO databases (id, tenant_id, name, max_bytes, created_at, kind) \
@@ -481,7 +481,7 @@ impl DatabaseStore for SqliteStore {
         (id, at): (Uuid, OffsetDateTime),
         audit: AuditEntry,
     ) -> StoreResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         sqlx::query(
             "INSERT INTO application_postgres_restores (application_id, environment, resource, \
              restore_id, restore_at) VALUES (?, ?, ?, ?, ?) \
@@ -528,7 +528,7 @@ impl DatabaseStore for SqliteStore {
 
     async fn database_state(&self) -> StoreResult<DatabaseState> {
         // One transaction: the version matches the rows read.
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         let raw: i64 = sqlx::query_scalar("SELECT version FROM database_version WHERE id = 1")
             .fetch_one(&mut *tx)
             .await?;
@@ -599,7 +599,7 @@ impl DatabaseStore for SqliteStore {
         mode: &str,
         audit: AuditEntry,
     ) -> StoreResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         let changed =
             sqlx::query("UPDATE databases SET read_replication = ? WHERE tenant_id = ? AND id = ?")
                 .bind(mode)

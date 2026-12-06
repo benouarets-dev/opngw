@@ -1,5 +1,6 @@
+use crate::store::db::Tx;
 use async_trait::async_trait;
-use sqlx::{FromRow, Sqlite, Transaction};
+use sqlx::FromRow;
 use time::OffsetDateTime;
 use uuid::Uuid;
 
@@ -110,6 +111,7 @@ struct ProviderRow {
     name: String,
     issuer: String,
     client_id: String,
+    #[sqlx(try_from = "crate::store::db::Flag")]
     sign_up: bool,
     client_secret: Option<Vec<u8>>,
 }
@@ -129,7 +131,7 @@ impl ProviderRow {
     }
 }
 
-async fn end_sessions(tx: &mut Transaction<'_, Sqlite>, user: &str) -> StoreResult<()> {
+async fn end_sessions(tx: &mut Tx, user: &str) -> StoreResult<()> {
     for sql in [
         "DELETE FROM realm_grants WHERE user_id = ? AND method IN ('federated', 'federated_totp')",
         "DELETE FROM realm_sessions WHERE user_id = ? AND method IN ('federated', 'federated_totp')",
@@ -177,7 +179,7 @@ impl RealmFederationStore for SqliteStore {
         sealed: Option<&[u8]>,
         audit: AuditEntry,
     ) -> StoreResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         let count = sqlx::query(
             "INSERT INTO realm_providers (realm_id, id, name, issuer, client_id, sign_up, client_secret) \
              SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7 \
@@ -199,7 +201,7 @@ impl RealmFederationStore for SqliteStore {
         provider: Uuid,
         audit: AuditEntry,
     ) -> StoreResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         let realm = realm.to_string();
         let provider = provider.to_string();
         let users: Vec<String> = sqlx::query_scalar(
@@ -252,7 +254,7 @@ impl RealmFederationStore for SqliteStore {
         link: &Link,
         audit: AuditEntry,
     ) -> StoreResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         let saved = sqlx::query("INSERT INTO realm_federated_identities (realm_id, user_id, provider_id, subject) \
                      VALUES (?, ?, ?, ?) ON CONFLICT (provider_id, subject) DO UPDATE SET user_id = excluded.user_id \
                      WHERE realm_federated_identities.user_id = excluded.user_id")
@@ -273,7 +275,7 @@ impl RealmFederationStore for SqliteStore {
         provider: Uuid,
         audit: AuditEntry,
     ) -> StoreResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         let user = user.to_string();
         let removed = sqlx::query(
             "DELETE FROM realm_federated_identities WHERE realm_id = ? AND user_id = ? AND provider_id = ?",
@@ -294,7 +296,7 @@ impl RealmFederationStore for SqliteStore {
         link: &Link,
         new: Option<(&str, &str)>,
     ) -> StoreResult<Option<Uuid>> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         let realm = realm.to_string();
         let provider = link.provider.to_string();
         let existing: Option<String> = sqlx::query_scalar(
@@ -316,9 +318,9 @@ impl RealmFederationStore for SqliteStore {
         let now = clock::format(clock::now());
         let rows = sqlx::query(
             "INSERT INTO realm_users (realm_id, id, email, email_verified, display_name, created_at, updated_at) \
-             SELECT r.id, ?3, ?4, TRUE, ?5, ?6, ?6 FROM realms r \
+             SELECT r.id, ?3, ?4, 1, ?5, ?6, ?6 FROM realms r \
              JOIN realm_providers p ON p.realm_id = r.id \
-             WHERE r.id = ?1 AND p.id = ?2 AND r.sign_up AND p.sign_up \
+             WHERE r.id = ?1 AND p.id = ?2 AND r.sign_up = 1 AND p.sign_up = 1 \
              ON CONFLICT (realm_id, email) DO NOTHING",
         ).bind(&realm).bind(&provider).bind(user.to_string()).bind(email).bind(name).bind(now)
             .execute(&mut *tx).await?.rows_affected();
@@ -346,7 +348,7 @@ impl RealmFederationStore for SqliteStore {
         browser_hash: &[u8],
         request: &FederationRequest,
     ) -> StoreResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         sqlx::query("DELETE FROM realm_federation_requests WHERE expires_at <= ?")
             .bind(clock::format(clock::now()))
             .execute(&mut *tx)

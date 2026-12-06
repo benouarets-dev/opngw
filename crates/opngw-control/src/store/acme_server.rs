@@ -161,7 +161,7 @@ impl AcmeServerStore for SqliteStore {
     }
 
     async fn create_eab_key(&self, key: &EabKey, audit: AuditEntry) -> StoreResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         sqlx::query(
             "INSERT INTO acme_eab_keys (id, tenant_id, name, sealed_key, created_at, created_by) VALUES (?, ?, ?, ?, ?, ?)",
         )
@@ -180,7 +180,7 @@ impl AcmeServerStore for SqliteStore {
     }
 
     async fn delete_eab_key(&self, tenant: Uuid, id: Uuid, audit: AuditEntry) -> StoreResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         let n = sqlx::query("DELETE FROM acme_eab_keys WHERE id = ? AND tenant_id = ?")
             .bind(id.to_string())
             .bind(tenant.to_string())
@@ -216,7 +216,7 @@ impl AcmeServerStore for SqliteStore {
     }
 
     async fn create_server_account(&self, a: &ServerAccount, audit: AuditEntry) -> StoreResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         sqlx::query(
             "INSERT INTO acme_server_accounts (id, tenant_id, eab_id, thumbprint, jwk, created_at) VALUES (?, ?, ?, ?, ?, ?)",
         )

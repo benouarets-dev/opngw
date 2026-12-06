@@ -123,7 +123,7 @@ impl ApplicationStore for SqliteStore {
     }
 
     async fn create_application(&self, app: &Application, audit: AuditEntry) -> StoreResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         sqlx::query(
             "INSERT INTO applications (id, tenant_id, name, manifest, created_at, updated_at) \
              VALUES (?, ?, ?, ?, ?, ?)",
@@ -143,7 +143,7 @@ impl ApplicationStore for SqliteStore {
     }
 
     async fn update_application(&self, app: &Application, audit: AuditEntry) -> StoreResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         let result = sqlx::query(
             "UPDATE applications SET name = ?, manifest = ?, updated_at = ? \
              WHERE tenant_id = ? AND id = ?",
@@ -170,7 +170,7 @@ impl ApplicationStore for SqliteStore {
         id: Uuid,
         audit: AuditEntry,
     ) -> StoreResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         // Its workloads go with it (foreign key); the runners pick up the change by version.
         sqlx::query(
             "UPDATE nodes SET assignment_version = assignment_version + 1 WHERE id IN \

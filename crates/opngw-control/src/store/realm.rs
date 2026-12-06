@@ -1,7 +1,8 @@
 //! User directories of tenants (ADR-0048).
 
+use crate::store::db::Tx;
 use async_trait::async_trait;
-use sqlx::{FromRow, QueryBuilder, Sqlite, Transaction};
+use sqlx::{FromRow, QueryBuilder};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
@@ -114,8 +115,8 @@ pub struct Grant {
 }
 
 /// Kind of a one-time link.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, sqlx::Type)]
-#[sqlx(type_name = "TEXT", rename_all = "snake_case")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum LinkKind {
     /// Invitation.
     Invite,
@@ -192,6 +193,7 @@ pub struct RealmTotp {
     /// Sealed secret.
     pub secret: Vec<u8>,
     /// Whether a code was entered once.
+    #[sqlx(try_from = "crate::store::db::Flag")]
     pub confirmed: bool,
     /// Last step a code was used of.
     pub last_step: i64,
@@ -464,8 +466,11 @@ struct RealmRow {
     domain_token: String,
     domain_verified_at: Option<String>,
     audience: String,
+    #[sqlx(try_from = "crate::store::db::Flag")]
     sign_up: bool,
+    #[sqlx(try_from = "crate::store::db::Flag")]
     passwords: bool,
+    #[sqlx(try_from = "crate::store::db::Flag")]
     require_mfa: bool,
     branding: String,
     created_at: String,
@@ -510,6 +515,7 @@ struct ClientRow {
     realm_id: String,
     name: String,
     kind: ClientKind,
+    #[sqlx(try_from = "crate::store::db::Flag")]
     has_secret: bool,
     redirect_uris: String,
     logout_uris: String,
@@ -557,10 +563,13 @@ struct UserRow {
     id: String,
     realm_id: String,
     email: String,
+    #[sqlx(try_from = "crate::store::db::Flag")]
     email_verified: bool,
     display_name: String,
+    #[sqlx(try_from = "crate::store::db::Flag")]
     has_password: bool,
     passkeys: i64,
+    #[sqlx(try_from = "crate::store::db::Flag")]
     totp: bool,
     locked_until: Option<String>,
     disabled_at: Option<String>,
@@ -730,11 +739,7 @@ struct PasskeyRow {
 
 // ----------------------------------------------------------------------------- helpers
 
-async fn insert_key(
-    tx: &mut Transaction<'_, Sqlite>,
-    realm: Uuid,
-    key: &RealmKey,
-) -> StoreResult<()> {
+async fn insert_key(tx: &mut Tx, realm: Uuid, key: &RealmKey) -> StoreResult<()> {
     sqlx::query(
         "INSERT INTO realm_keys (kid, realm_id, x, y, sealed_private, created_at) VALUES (?, ?, ?, ?, ?, ?)",
     )
@@ -752,10 +757,7 @@ async fn insert_key(
 
 /// Ends a person's Zero Trust sessions at the gateways with the next published version
 /// (ADR-0112); callers republish.
-pub(super) async fn revoke_zero_trust(
-    tx: &mut Transaction<'_, Sqlite>,
-    user: &str,
-) -> StoreResult<()> {
+pub(super) async fn revoke_zero_trust(tx: &mut Tx, user: &str) -> StoreResult<()> {
     sqlx::query(
         "INSERT INTO realm_revocations (realm_id, user_id, revoked_at) \
          SELECT realm_id, id, ? FROM realm_users WHERE id = ? \
@@ -769,11 +771,7 @@ pub(super) async fn revoke_zero_trust(
 }
 
 /// Ends sessions and grants of a person, except one session and what came from it.
-async fn end_sessions(
-    tx: &mut Transaction<'_, Sqlite>,
-    user: Uuid,
-    keep: Option<Uuid>,
-) -> StoreResult<()> {
+async fn end_sessions(tx: &mut Tx, user: Uuid, keep: Option<Uuid>) -> StoreResult<()> {
     let keep = keep.map_or_else(String::new, |k| k.to_string());
     for sql in [
         "DELETE FROM realm_sessions WHERE user_id = ? AND id <> ?",
@@ -788,7 +786,7 @@ async fn end_sessions(
     Ok(())
 }
 
-async fn insert_link(tx: &mut Transaction<'_, Sqlite>, link: &RealmLink) -> StoreResult<()> {
+async fn insert_link(tx: &mut Tx, link: &RealmLink) -> StoreResult<()> {
     sqlx::query(
         "INSERT INTO realm_links (token_hash, realm_id, kind, email, user_id, client_id, request_id, org_id, roles, created_by, \
          created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, (SELECT id FROM realm_requests WHERE id = ?), ?, ?, ?, ?, ?)",
@@ -811,7 +809,7 @@ async fn insert_link(tx: &mut Transaction<'_, Sqlite>, link: &RealmLink) -> Stor
     Ok(())
 }
 
-async fn audit_opt(tx: &mut Transaction<'_, Sqlite>, audit: Option<AuditEntry>) -> StoreResult<()> {
+async fn audit_opt(tx: &mut Tx, audit: Option<AuditEntry>) -> StoreResult<()> {
     match audit {
         Some(entry) => append_audit(tx, entry).await,
         None => Ok(()),
@@ -872,7 +870,7 @@ impl RealmStore for SqliteStore {
         key: &RealmKey,
         audit: AuditEntry,
     ) -> StoreResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         sqlx::query(
             "INSERT INTO realms (id, tenant_id, name, domain, domain_token, domain_verified_at, audience, \
              sign_up, passwords, require_mfa, branding, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
@@ -905,8 +903,8 @@ impl RealmStore for SqliteStore {
         require_mfa: Option<bool>,
         audit: AuditEntry,
     ) -> StoreResult<bool> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        let current = sqlx::query_scalar(
+        let mut tx = self.pool.begin_write().await?;
+        let current: bool = sqlx::query_scalar::<_, crate::store::db::Flag>(
             "UPDATE realms SET name = ?, audience = ?, sign_up = ?, passwords = ?, \
              require_mfa = COALESCE(?, require_mfa), branding = ?, updated_at = ? WHERE id = ? \
              RETURNING require_mfa",
@@ -922,14 +920,15 @@ impl RealmStore for SqliteStore {
         .fetch_optional(&mut *tx)
         .await
         .map_err(map_conflict)?
-        .ok_or(StoreError::NotFound)?;
+        .ok_or(StoreError::NotFound)?
+        .0;
         append_audit(&mut tx, audit).await?;
         tx.commit().await?;
         Ok(current)
     }
 
     async fn verify_realm_domain(&self, id: Uuid, audit: AuditEntry) -> StoreResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         let n = sqlx::query(
             "UPDATE realms SET domain_verified_at = ? WHERE id = ? AND domain_verified_at IS NULL",
         )
@@ -946,7 +945,7 @@ impl RealmStore for SqliteStore {
     }
 
     async fn delete_realm(&self, id: Uuid, audit: AuditEntry) -> StoreResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         let n = sqlx::query("DELETE FROM realms WHERE id = ?")
             .bind(id.to_string())
             .execute(&mut *tx)
@@ -985,7 +984,7 @@ impl RealmStore for SqliteStore {
         purge: OffsetDateTime,
         audit: AuditEntry,
     ) -> StoreResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         sqlx::query("DELETE FROM realm_keys WHERE realm_id = ? AND retired_at < ?")
             .bind(realm.to_string())
             .bind(clock::format(purge))
@@ -1024,7 +1023,7 @@ impl RealmStore for SqliteStore {
     }
 
     async fn save_realm_client(&self, client: &Client, audit: AuditEntry) -> StoreResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         sqlx::query(
             "INSERT INTO realm_clients (id, realm_id, name, kind, redirect_uris, logout_uris, scopes, home_url, \
              organizations, branding, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
@@ -1069,7 +1068,7 @@ impl RealmStore for SqliteStore {
         hash: &[u8],
         audit: AuditEntry,
     ) -> StoreResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         let n =
             sqlx::query("UPDATE realm_clients SET secret_hash = ? WHERE id = ? AND realm_id = ?")
                 .bind(hash)
@@ -1090,7 +1089,7 @@ impl RealmStore for SqliteStore {
         id: Uuid,
         audit: AuditEntry,
     ) -> StoreResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         let n = sqlx::query("DELETE FROM realm_clients WHERE id = ? AND realm_id = ?")
             .bind(id.to_string())
             .bind(realm.to_string())
@@ -1180,7 +1179,7 @@ impl RealmStore for SqliteStore {
         user: &RealmUser,
         audit: Option<AuditEntry>,
     ) -> StoreResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         sqlx::query(
             "INSERT INTO realm_users (id, realm_id, email, email_verified, display_name, created_at, updated_at) \
              VALUES (?, ?, ?, ?, ?, ?, ?)",
@@ -1205,7 +1204,7 @@ impl RealmStore for SqliteStore {
         user: &RealmUser,
         audit: Option<AuditEntry>,
     ) -> StoreResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         let n = sqlx::query(
             "UPDATE realm_users SET email = ?, email_verified = ?, display_name = ?, updated_at = ? \
              WHERE id = ? AND realm_id = ?",
@@ -1233,7 +1232,7 @@ impl RealmStore for SqliteStore {
         disabled: bool,
         audit: AuditEntry,
     ) -> StoreResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         let n = sqlx::query(
             "UPDATE realm_users SET disabled_at = ?, failed_attempts = 0, locked_until = NULL, \
              updated_at = ? WHERE id = ? AND realm_id = ?",
@@ -1256,7 +1255,7 @@ impl RealmStore for SqliteStore {
     }
 
     async fn delete_realm_user(&self, realm: Uuid, id: Uuid, audit: AuditEntry) -> StoreResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         revoke_zero_trust(&mut tx, &id.to_string()).await?;
         let n = sqlx::query("DELETE FROM realm_users WHERE id = ? AND realm_id = ?")
             .bind(id.to_string())
@@ -1285,7 +1284,7 @@ impl RealmStore for SqliteStore {
         hash: Option<&str>,
         keep_session: Option<Uuid>,
     ) -> StoreResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         let n = sqlx::query(
             "UPDATE realm_users SET password_hash = ?, failed_attempts = 0, locked_until = NULL, \
              updated_at = ? WHERE id = ?",
@@ -1429,7 +1428,7 @@ impl RealmStore for SqliteStore {
     }
 
     async fn delete_realm_totp(&self, user: Uuid, audit: Option<AuditEntry>) -> StoreResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         sqlx::query("DELETE FROM realm_totp WHERE user_id = ?")
             .bind(user.to_string())
             .execute(&mut *tx)
@@ -1440,7 +1439,7 @@ impl RealmStore for SqliteStore {
     }
 
     async fn set_realm_recovery_codes(&self, user: Uuid, hashes: &[Vec<u8>]) -> StoreResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         sqlx::query("DELETE FROM realm_recovery_codes WHERE user_id = ?")
             .bind(user.to_string())
             .execute(&mut *tx)
@@ -1482,7 +1481,7 @@ impl RealmStore for SqliteStore {
         replaces: Option<Uuid>,
         provider: Option<Uuid>,
     ) -> StoreResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         let saved = sqlx::query(
             "INSERT INTO realm_sessions (id, token_hash, user_id, method, auth_time, created_at, last_seen_at, \
              expires_at) SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8 \
@@ -1573,7 +1572,7 @@ impl RealmStore for SqliteStore {
     }
 
     async fn end_realm_session(&self, user: Uuid, id: Uuid) -> StoreResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         for sql in [
             "DELETE FROM realm_sessions WHERE user_id = ? AND id = ?",
             "DELETE FROM realm_grants WHERE user_id = ? AND session_id = ?",
@@ -1589,7 +1588,7 @@ impl RealmStore for SqliteStore {
     }
 
     async fn end_realm_sessions(&self, user: Uuid, audit: Option<AuditEntry>) -> StoreResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         end_sessions(&mut tx, user, None).await?;
         revoke_zero_trust(&mut tx, &user.to_string()).await?;
         audit_opt(&mut tx, audit).await?;
@@ -1694,7 +1693,7 @@ impl RealmStore for SqliteStore {
         token_hash: &[u8],
         now: OffsetDateTime,
     ) -> StoreResult<Option<(Grant, Option<OffsetDateTime>)>> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         let row: Option<GrantRow> = sqlx::query_as(
             "SELECT token_hash, kind, family, client_id, user_id, session_id, method, auth_time, scope, org_id, \
              redirect_uri, nonce, code_challenge, expires_at, family_expires_at, used_at \
@@ -1752,9 +1751,9 @@ impl RealmStore for SqliteStore {
         link: &RealmLink,
         audit: Option<AuditEntry>,
     ) -> StoreResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         sqlx::query(
-            "DELETE FROM realm_links WHERE realm_id = ? AND kind = ? AND email = ? AND org_id IS ?",
+            "DELETE FROM realm_links WHERE realm_id = ? AND kind = ? AND email = ? AND org_id IS NOT DISTINCT FROM ?",
         )
         .bind(link.realm_id.to_string())
         .bind(link.kind)
@@ -1791,7 +1790,7 @@ impl RealmStore for SqliteStore {
         link: &RealmLink,
         since: OffsetDateTime,
     ) -> StoreResult<bool> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         // Writes first, so that concurrent requests for an address wait for each other.
         sqlx::query(
             "DELETE FROM realm_links WHERE realm_id = ? AND kind = ? AND email = ? AND created_at <= ?",
@@ -1802,14 +1801,15 @@ impl RealmStore for SqliteStore {
         .bind(clock::format(since))
         .execute(&mut *tx)
         .await?;
-        let recent: bool = sqlx::query_scalar(
+        let recent: bool = sqlx::query_scalar::<_, crate::store::db::Flag>(
             "SELECT EXISTS (SELECT 1 FROM realm_links WHERE realm_id = ? AND kind = ? AND email = ?)",
         )
         .bind(link.realm_id.to_string())
         .bind(link.kind)
         .bind(&link.email)
         .fetch_one(&mut *tx)
-        .await?;
+        .await?
+        .0;
         if !recent {
             insert_link(&mut tx, link).await?;
         }
@@ -1852,9 +1852,9 @@ impl RealmStore for SqliteStore {
         org: Option<Uuid>,
         audit: Option<AuditEntry>,
     ) -> StoreResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         sqlx::query(
-            "DELETE FROM realm_links WHERE realm_id = ? AND kind = ? AND email = ? AND org_id IS ?",
+            "DELETE FROM realm_links WHERE realm_id = ? AND kind = ? AND email = ? AND org_id IS NOT DISTINCT FROM ?",
         )
         .bind(realm.to_string())
         .bind(kind)
@@ -1875,7 +1875,7 @@ impl RealmStore for SqliteStore {
         asset: Option<&Asset>,
         audit: AuditEntry,
     ) -> StoreResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         sqlx::query("DELETE FROM realm_assets WHERE realm_id = ? AND owner = ? AND kind = ?")
             .bind(realm.to_string())
             .bind(owner.to_string())
@@ -1933,3 +1933,5 @@ impl RealmStore for SqliteStore {
         .await?)
     }
 }
+
+crate::store::db::text_enum!(LinkKind);

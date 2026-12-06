@@ -82,7 +82,7 @@ impl SecretStore for SqliteStore {
         secret: &PlatformSecret,
         audit: AuditEntry,
     ) -> StoreResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         sqlx::query(
             "INSERT INTO platform_secrets \
              (id, name, description, sealed_value, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)",
@@ -108,7 +108,7 @@ impl SecretStore for SqliteStore {
         updated_at: OffsetDateTime,
         audit: AuditEntry,
     ) -> StoreResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         let result = sqlx::query(
             "UPDATE platform_secrets SET sealed_value = ?, updated_at = ? WHERE id = ?",
         )
@@ -126,7 +126,7 @@ impl SecretStore for SqliteStore {
     }
 
     async fn delete_platform_secret(&self, id: Uuid, audit: AuditEntry) -> StoreResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         let references: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM infrastructure_providers WHERE credentials_secret_id = ?",
         )

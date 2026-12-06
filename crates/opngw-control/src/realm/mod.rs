@@ -100,9 +100,8 @@ pub fn normalize_domain(input: &str, allow_localhost: bool) -> Option<String> {
 }
 
 /// Kind of an application.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema, sqlx::Type)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
-#[sqlx(type_name = "TEXT", rename_all = "snake_case")]
 pub enum ClientKind {
     /// With a server that keeps a secret.
     Web,
@@ -346,9 +345,8 @@ pub struct RealmUser {
 }
 
 /// How a person proved who they are.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema, sqlx::Type)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
-#[sqlx(type_name = "TEXT", rename_all = "snake_case")]
 pub enum Method {
     /// Passkey with user verification.
     Passkey,
@@ -511,3 +509,5 @@ mod tests {
         assert_eq!(origin("id.example.com"), "https://id.example.com");
     }
 }
+
+crate::store::db::text_enum!(ClientKind, Method);

@@ -97,7 +97,7 @@ impl RetiredVolumeStore for SqliteStore {
         if entries.is_empty() {
             return Ok(());
         }
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         let mut released = std::collections::BTreeSet::new();
         for e in entries {
             sqlx::query(
@@ -136,7 +136,7 @@ impl RetiredVolumeStore for SqliteStore {
     }
 
     async fn release_volumes(&self, application: Uuid, environment: &str) -> StoreResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         let nodes: Vec<String> = sqlx::query_scalar(
             "UPDATE retired_volumes SET released_at = ? WHERE application_id = ? \
              AND environment = ? AND released_at IS NULL RETURNING node_id",

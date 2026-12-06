@@ -475,6 +475,7 @@ struct SourceRow {
     path: String,
     sealed_token: Option<Vec<u8>>,
     installation_id: Option<i64>,
+    #[sqlx(try_from = "crate::store::db::Flag")]
     auto_deploy: bool,
     updated_at: String,
 }
@@ -598,7 +599,7 @@ impl HostingStore for SqliteStore {
         sealed_value: &[u8],
         audit: AuditEntry,
     ) -> StoreResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         let now = clock::format(clock::now());
         sqlx::query(
             "INSERT INTO application_secrets (application_id, environment, name, sealed_value, \
@@ -626,7 +627,7 @@ impl HostingStore for SqliteStore {
         name: &str,
         audit: AuditEntry,
     ) -> StoreResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         let result = sqlx::query(
             "DELETE FROM application_secrets \
              WHERE application_id = ? AND environment = ? AND name = ?",
@@ -662,7 +663,7 @@ impl HostingStore for SqliteStore {
         value: &str,
         audit: AuditEntry,
     ) -> StoreResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         sqlx::query(
             "INSERT INTO application_variables (application_id, environment, name, value, \
              updated_at) VALUES (?, ?, ?, ?, ?) ON CONFLICT (application_id, environment, name) \
@@ -687,7 +688,7 @@ impl HostingStore for SqliteStore {
         name: &str,
         audit: AuditEntry,
     ) -> StoreResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         let result = sqlx::query(
             "DELETE FROM application_variables \
              WHERE application_id = ? AND environment = ? AND name = ?",
@@ -743,7 +744,7 @@ impl HostingStore for SqliteStore {
     }
 
     async fn set_app_source(&self, source: &AppSource, audit: AuditEntry) -> StoreResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         sqlx::query(
             "INSERT INTO application_sources (application_id, repository, branch, path, \
              sealed_token, installation_id, auto_deploy, updated_at) \
@@ -769,7 +770,7 @@ impl HostingStore for SqliteStore {
     }
 
     async fn delete_app_source(&self, application: Uuid, audit: AuditEntry) -> StoreResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         let result = sqlx::query("DELETE FROM application_sources WHERE application_id = ?")
             .bind(application.to_string())
             .execute(&mut *tx)
@@ -795,7 +796,7 @@ impl HostingStore for SqliteStore {
     }
 
     async fn claim_builds(&self, node: Uuid, restart: bool) -> StoreResult<Vec<AppBuild>> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         let now = clock::format(clock::now());
         if restart {
             sqlx::query(
@@ -910,7 +911,7 @@ impl HostingStore for SqliteStore {
         builds: &[AppBuild],
         audit: AuditEntry,
     ) -> StoreResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         sqlx::query(
             "UPDATE application_deployments SET status = 'superseded', updated_at = ? \
              WHERE application_id = ? AND environment = ? \
@@ -1108,7 +1109,7 @@ impl HostingStore for SqliteStore {
         &self,
         rows: &[(Uuid, String, Uuid, String)],
     ) -> StoreResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         sqlx::query("DELETE FROM application_routing")
             .execute(&mut *tx)
             .await?;
@@ -1135,7 +1136,7 @@ impl HostingStore for SqliteStore {
         message: Option<&str>,
     ) -> StoreResult<bool> {
         let now = clock::format(clock::now());
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         let result = sqlx::query(
             "UPDATE application_deployments SET status = ?, message = ?, updated_at = ? \
              WHERE id = ? AND status IN ('building', 'pending', 'releasing', 'rolling_out')",
@@ -1170,7 +1171,7 @@ impl HostingStore for SqliteStore {
         deployment: Uuid,
         documents: &BTreeMap<String, String>,
     ) -> StoreResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         for (component, document) in documents {
             sqlx::query(
                 "INSERT INTO application_openapi (deployment_id, component, document) \
@@ -1222,7 +1223,7 @@ impl HostingStore for SqliteStore {
         replicas: Option<u32>,
         audit: AuditEntry,
     ) -> StoreResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         if let Some(replicas) = replicas {
             sqlx::query(
                 "INSERT INTO application_replicas (application_id, environment, component, \
@@ -1277,7 +1278,7 @@ impl HostingStore for SqliteStore {
     }
 
     async fn upsert_app_preview(&self, p: &AppPreview, audit: AuditEntry) -> StoreResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         sqlx::query(
             "INSERT INTO application_previews (application_id, number, environment, branch, sha, \
              title, url, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) \
@@ -1307,7 +1308,7 @@ impl HostingStore for SqliteStore {
         environment: &str,
         audit: AuditEntry,
     ) -> StoreResult<Vec<Uuid>> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         let nodes: Vec<String> = sqlx::query_scalar(
             "SELECT DISTINCT node_id FROM application_deployments \
              WHERE application_id = ? AND environment = ?",

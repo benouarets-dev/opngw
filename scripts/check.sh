@@ -73,7 +73,21 @@ if [ -z "${OPNGW_CLI:-}" ] && [ "${OPNGW_SKIP_CLI:-0}" != 1 ]; then
 fi
 
 step "Rust: tests"
-cargo test --workspace --locked
+# SQLite here; the PostgreSQL run of the store tests is the next step.
+env -u OPNGW_TEST_POSTGRES_URL cargo test --workspace --locked
+
+step "Rust: control plane store against PostgreSQL (ADR-0150 §6)"
+if [ -n "${OPNGW_TEST_POSTGRES_URL:-}" ]; then
+  # The store's unit tests and the integration tests that open a store, each test on its own
+  # database opngw_test_<uuid> of that server; the databases are dropped afterwards.
+  status=0
+  OPNGW_TEST_POSTGRES_URL="$OPNGW_TEST_POSTGRES_URL" cargo test -p opngw-control --locked \
+    --lib --test api --test billing --test email --test email_routing --test github --test provisioning || status=$?
+  scripts/pg-test-dbs.sh drop "$OPNGW_TEST_POSTGRES_URL" || true
+  [ "$status" = 0 ] || exit "$status"
+else
+  echo "skipped: OPNGW_TEST_POSTGRES_URL is not set (the dev host and the release gate set it)"
+fi
 
 if [ "${OPNGW_SKIP_SKILLS:-0}" != 1 ]; then
   step "Agent skills: installer and starters"

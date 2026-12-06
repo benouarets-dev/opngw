@@ -1,6 +1,7 @@
 //! Log export destinations and the records they read (ADR-0040).
 
-use sqlx::{FromRow, SqlitePool};
+use crate::store::db::Db;
+use sqlx::FromRow;
 use uuid::Uuid;
 
 use super::sqlite::{append_audit, opt_ts, ts, uuid};
@@ -18,6 +19,7 @@ struct Row {
     kind: String,
     endpoint: String,
     streams: String,
+    #[sqlx(try_from = "crate::store::db::Flag")]
     enabled: bool,
     secret: Option<Vec<u8>>,
     cursors: String,
@@ -54,7 +56,7 @@ fn kind_text(kind: ExportKind) -> String {
 }
 
 /// Destinations of a tenant, oldest first.
-pub(super) async fn list(pool: &SqlitePool, tenant: Uuid) -> StoreResult<Vec<LogExport>> {
+pub(super) async fn list(pool: &Db, tenant: Uuid) -> StoreResult<Vec<LogExport>> {
     let rows: Vec<Row> = sqlx::query_as(
         "SELECT id, tenant_id, name, kind, endpoint, streams, enabled, secret, cursors, created_at, \
          last_success_at, last_error FROM log_exports WHERE tenant_id = ? ORDER BY created_at, id",
@@ -66,7 +68,7 @@ pub(super) async fn list(pool: &SqlitePool, tenant: Uuid) -> StoreResult<Vec<Log
 }
 
 /// All enabled destinations (the export job).
-pub(super) async fn enabled(pool: &SqlitePool) -> StoreResult<Vec<LogExport>> {
+pub(super) async fn enabled(pool: &Db) -> StoreResult<Vec<LogExport>> {
     let rows: Vec<Row> = sqlx::query_as(
         "SELECT id, tenant_id, name, kind, endpoint, streams, enabled, secret, cursors, created_at, \
          last_success_at, last_error FROM log_exports WHERE enabled = 1 ORDER BY id",
@@ -78,12 +80,12 @@ pub(super) async fn enabled(pool: &SqlitePool) -> StoreResult<Vec<LogExport>> {
 
 /// Stores a new destination; its cursors start at the newest records, so only new data is sent.
 pub(super) async fn create(
-    pool: &SqlitePool,
+    pool: &Db,
     export: &LogExport,
     audit: AuditEntry,
 ) -> StoreResult<LogExport> {
     let tenant = export.tenant_id.to_string();
-    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let mut tx = pool.begin_write().await?;
     let newest = |sql: &'static str| sqlx::query_scalar::<_, Option<i64>>(sql).bind(tenant.clone());
     let cursors = Cursors {
         traffic: newest("SELECT max(id) FROM traffic_log WHERE tenant_id = ?")
@@ -125,12 +127,8 @@ pub(super) async fn create(
 }
 
 /// Changes name, streams and whether it is enabled.
-pub(super) async fn update(
-    pool: &SqlitePool,
-    export: &LogExport,
-    audit: AuditEntry,
-) -> StoreResult<()> {
-    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+pub(super) async fn update(pool: &Db, export: &LogExport, audit: AuditEntry) -> StoreResult<()> {
+    let mut tx = pool.begin_write().await?;
     let n = sqlx::query(
         "UPDATE log_exports SET name = ?, streams = ?, enabled = ? WHERE id = ? AND tenant_id = ?",
     )
@@ -152,12 +150,12 @@ pub(super) async fn update(
 
 /// Deletes a destination.
 pub(super) async fn delete(
-    pool: &SqlitePool,
+    pool: &Db,
     tenant: Uuid,
     id: Uuid,
     audit: AuditEntry,
 ) -> StoreResult<()> {
-    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let mut tx = pool.begin_write().await?;
     let n = sqlx::query("DELETE FROM log_exports WHERE id = ? AND tenant_id = ?")
         .bind(id.to_string())
         .bind(tenant.to_string())
@@ -174,7 +172,7 @@ pub(super) async fn delete(
 
 /// Stores the progress of a run: cursors, and the error or the time of success.
 pub(super) async fn record(
-    pool: &SqlitePool,
+    pool: &Db,
     id: Uuid,
     cursors: &Cursors,
     error: Option<&str>,
@@ -196,7 +194,7 @@ pub(super) async fn record(
 
 /// Traffic log entries of a tenant after `after`, oldest first.
 pub(super) async fn traffic_after(
-    pool: &SqlitePool,
+    pool: &Db,
     tenant: Uuid,
     after: i64,
     limit: i64,
@@ -206,7 +204,7 @@ pub(super) async fn traffic_after(
 
 /// Security events of a tenant after `after`, oldest first.
 pub(super) async fn security_events_after(
-    pool: &SqlitePool,
+    pool: &Db,
     tenant: Uuid,
     after: i64,
     limit: i64,

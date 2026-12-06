@@ -1,8 +1,8 @@
 //! Stream's tables (ADR-0131 §4–§7, migrations 0145–0149): videos, unfinished uploads, signing
 //! keys, transcoding jobs, watermarks and the tenant's webhook.
 
+use super::db::{Db, Flag};
 use serde_json::{Map, Value};
-use sqlx::SqlitePool;
 use time::OffsetDateTime;
 use uuid::Uuid;
 
@@ -15,7 +15,7 @@ use crate::stream::Video;
 /// Access to Stream's tables (from [`super::StorageStore::stream`]).
 #[derive(Debug, Clone)]
 pub struct StreamDb {
-    pool: SqlitePool,
+    pool: Db,
 }
 
 /// Filters of the video list (Cloudflare's).
@@ -119,7 +119,7 @@ fn uuid_of(text: &str) -> StoreResult<Uuid> {
     Uuid::parse_str(text).map_err(|e| StoreError::Corrupt(e.to_string()))
 }
 
-fn video_row(row: &sqlx::sqlite::SqliteRow) -> StoreResult<Video> {
+fn video_row(row: &sqlx::any::AnyRow) -> StoreResult<Video> {
     use sqlx::Row;
     let get_s = |c: &str| -> StoreResult<Option<String>> { Ok(row.try_get(c)?) };
     let meta: String = row.try_get("meta")?;
@@ -141,7 +141,7 @@ fn video_row(row: &sqlx::sqlite::SqliteRow) -> StoreResult<Video> {
         duration: row.try_get("duration")?,
         width: row.try_get("input_width")?,
         height: row.try_get("input_height")?,
-        require_signed_urls: row.try_get("require_signed_urls")?,
+        require_signed_urls: row.try_get::<Flag, _>("require_signed_urls")?.0,
         allowed_origins: serde_json::from_str(&origins).unwrap_or_default(),
         thumbnail_pct: row.try_get("thumbnail_pct")?,
         max_duration_seconds: row.try_get("max_duration_seconds")?,
@@ -161,7 +161,7 @@ fn video_row(row: &sqlx::sqlite::SqliteRow) -> StoreResult<Video> {
     })
 }
 
-fn upload_row(row: &sqlx::sqlite::SqliteRow) -> StoreResult<Upload> {
+fn upload_row(row: &sqlx::any::AnyRow) -> StoreResult<Upload> {
     use sqlx::Row;
     let tenant: String = row.try_get("tenant_id")?;
     let parts: String = row.try_get("parts")?;
@@ -180,7 +180,7 @@ fn upload_row(row: &sqlx::sqlite::SqliteRow) -> StoreResult<Upload> {
     })
 }
 
-fn job_row(row: &sqlx::sqlite::SqliteRow) -> StoreResult<Job> {
+fn job_row(row: &sqlx::any::AnyRow) -> StoreResult<Job> {
     use sqlx::Row;
     let tenant: String = row.try_get("tenant_id")?;
     let input: String = row.try_get("input")?;
@@ -200,7 +200,7 @@ fn job_row(row: &sqlx::sqlite::SqliteRow) -> StoreResult<Job> {
     })
 }
 
-fn watermark_row(row: &sqlx::sqlite::SqliteRow) -> StoreResult<Watermark> {
+fn watermark_row(row: &sqlx::any::AnyRow) -> StoreResult<Watermark> {
     use sqlx::Row;
     let tenant: String = row.try_get("tenant_id")?;
     Ok(Watermark {
@@ -221,7 +221,7 @@ fn watermark_row(row: &sqlx::sqlite::SqliteRow) -> StoreResult<Watermark> {
 
 #[allow(clippy::missing_errors_doc)] // every method fails only when the database does
 impl StreamDb {
-    pub(super) const fn new(pool: SqlitePool) -> Self {
+    pub(super) const fn new(pool: Db) -> Self {
         Self { pool }
     }
 
@@ -238,7 +238,7 @@ impl StreamDb {
 
     /// Stores a video (insert or replace all fields).
     pub async fn put_video(&self, video: &Video, audit: Option<AuditEntry>) -> StoreResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         let fmt = |t: Option<OffsetDateTime>| t.map(clock::format);
         // An upsert, not INSERT OR REPLACE: a replace deletes the row first, and its uploads and
         // jobs with it (ON DELETE CASCADE).
@@ -357,7 +357,7 @@ impl StreamDb {
         uid: &str,
         audit: Option<AuditEntry>,
     ) -> StoreResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         let removed = sqlx::query("DELETE FROM stream_videos WHERE uid = ? AND tenant_id = ?")
             .bind(uid)
             .bind(tenant.to_string())
@@ -499,7 +499,7 @@ impl StreamDb {
         sealed: &[u8],
         audit: Option<AuditEntry>,
     ) -> StoreResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         sqlx::query(
             "INSERT INTO stream_signing_keys (id, tenant_id, managed, n, e, sealed_private, \
              created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
@@ -522,7 +522,7 @@ impl StreamDb {
 
     /// Keys of a tenant (managed ones only with `managed`).
     pub async fn keys(&self, tenant: Uuid, managed: bool) -> StoreResult<Vec<SigningKey>> {
-        let rows: Vec<(String, bool, String, String, String)> = sqlx::query_as(
+        let rows: Vec<(String, Flag, String, String, String)> = sqlx::query_as(
             "SELECT id, managed, n, e, created_at FROM stream_signing_keys \
              WHERE tenant_id = ? AND managed = ? ORDER BY created_at",
         )
@@ -535,7 +535,7 @@ impl StreamDb {
                 Ok(SigningKey {
                     id,
                     tenant,
-                    managed,
+                    managed: managed.0,
                     n,
                     e,
                     created_at: time_of(Some(created))?.unwrap_or_else(clock::now),
@@ -546,7 +546,7 @@ impl StreamDb {
 
     /// A key by id (any tenant) with its sealed private part.
     pub async fn key(&self, id: &str) -> StoreResult<Option<(SigningKey, Vec<u8>)>> {
-        let row: Option<(String, bool, String, String, Vec<u8>, String)> = sqlx::query_as(
+        let row: Option<(String, Flag, String, String, Vec<u8>, String)> = sqlx::query_as(
             "SELECT tenant_id, managed, n, e, sealed_private, created_at FROM \
              stream_signing_keys WHERE id = ?",
         )
@@ -558,7 +558,7 @@ impl StreamDb {
                 SigningKey {
                     id: id.to_owned(),
                     tenant: uuid_of(&tenant)?,
-                    managed,
+                    managed: managed.0,
                     n,
                     e,
                     created_at: time_of(Some(created))?.unwrap_or_else(clock::now),
@@ -576,7 +576,7 @@ impl StreamDb {
         id: &str,
         audit: Option<AuditEntry>,
     ) -> StoreResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         let removed = sqlx::query(
             "DELETE FROM stream_signing_keys WHERE id = ? AND tenant_id = ? AND managed = 0",
         )
@@ -703,7 +703,7 @@ impl StreamDb {
         w: &Watermark,
         audit: Option<AuditEntry>,
     ) -> StoreResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         sqlx::query(
             "INSERT INTO stream_watermarks (uid, tenant_id, name, size, width, height, opacity, \
              padding, scale, position, downloaded_from, created_at) \
@@ -759,7 +759,7 @@ impl StreamDb {
         uid: &str,
         audit: Option<AuditEntry>,
     ) -> StoreResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         let removed = sqlx::query("DELETE FROM stream_watermarks WHERE uid = ? AND tenant_id = ?")
             .bind(uid)
             .bind(tenant.to_string())
@@ -803,7 +803,7 @@ impl StreamDb {
 
     /// Sets the tenant's webhook.
     pub async fn set_webhook(&self, hook: &Webhook, audit: AuditEntry) -> StoreResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         sqlx::query(
             "INSERT INTO stream_webhooks (tenant_id, url, sealed_secret, modified_at) \
              VALUES (?, ?, ?, ?) ON CONFLICT (tenant_id) DO UPDATE SET url = excluded.url, \
@@ -823,7 +823,7 @@ impl StreamDb {
 
     /// Removes the tenant's webhook.
     pub async fn delete_webhook(&self, tenant: Uuid, audit: AuditEntry) -> StoreResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         let removed = sqlx::query("DELETE FROM stream_webhooks WHERE tenant_id = ?")
             .bind(tenant.to_string())
             .execute(&mut *tx)

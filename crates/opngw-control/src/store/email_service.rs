@@ -1,8 +1,9 @@
 //! Persistence of the rest of email sending (ADR-0108 addendum 2026-12-05): the suppression list,
 //! delivery events, webhooks and their deliveries, installation keys and automatic DNS state.
 
+use crate::store::db::{Db, Tx};
 use async_trait::async_trait;
-use sqlx::{FromRow, Sqlite, Transaction};
+use sqlx::FromRow;
 use time::OffsetDateTime;
 use uuid::Uuid;
 
@@ -389,11 +390,7 @@ impl SuppressionRow {
 const SUPPRESSION_COLUMNS: &str = "id, tenant_id, address, scope_type, scope_value, reason, note, \
     detail, message_id, created_at, updated_at, expires_at";
 
-async fn suppression_in(
-    tx: &mut Transaction<'_, Sqlite>,
-    tenant: Uuid,
-    id: Uuid,
-) -> StoreResult<Option<Suppression>> {
+async fn suppression_in(tx: &mut Tx, tenant: Uuid, id: Uuid) -> StoreResult<Option<Suppression>> {
     let row: Option<SuppressionRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT {SUPPRESSION_COLUMNS} FROM email_sending_suppressions \
          WHERE tenant_id = ? AND id = ?"
@@ -405,10 +402,7 @@ async fn suppression_in(
     row.map(SuppressionRow::into_suppression).transpose()
 }
 
-async fn suppression_of(
-    tx: &mut Transaction<'_, Sqlite>,
-    s: &Suppression,
-) -> StoreResult<Option<Suppression>> {
+async fn suppression_of(tx: &mut Tx, s: &Suppression) -> StoreResult<Option<Suppression>> {
     let (kind, value) = s.scope.parts();
     let row: Option<SuppressionRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT {SUPPRESSION_COLUMNS} FROM email_sending_suppressions \
@@ -423,7 +417,7 @@ async fn suppression_of(
     row.map(SuppressionRow::into_suppression).transpose()
 }
 
-async fn insert_suppression(tx: &mut Transaction<'_, Sqlite>, s: &Suppression) -> StoreResult<()> {
+async fn insert_suppression(tx: &mut Tx, s: &Suppression) -> StoreResult<()> {
     let (kind, value) = s.scope.parts();
     sqlx::query(sqlx::AssertSqlSafe(format!(
         "INSERT INTO email_sending_suppressions ({SUPPRESSION_COLUMNS}) \
@@ -449,7 +443,7 @@ async fn insert_suppression(tx: &mut Transaction<'_, Sqlite>, s: &Suppression) -
 /// Moves the rows of the old per-address table into `email_sending_suppressions` (ADR-0117 §6,
 /// migration 0126): bounces and complaints take the sending domain of their message, manual and
 /// unsubscribe entries become `manual` `account` entries.
-pub(super) async fn adopt_legacy_suppressions(pool: &sqlx::SqlitePool) -> StoreResult<()> {
+pub(super) async fn adopt_legacy_suppressions(pool: &Db) -> StoreResult<()> {
     #[derive(FromRow)]
     struct Legacy {
         tenant_id: String,
@@ -461,7 +455,7 @@ pub(super) async fn adopt_legacy_suppressions(pool: &sqlx::SqlitePool) -> StoreR
         expires_at: Option<String>,
         from_domain: Option<String>,
     }
-    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let mut tx = pool.begin_write().await?;
     let rows: Vec<Legacy> = sqlx::query_as(
         "SELECT s.tenant_id, s.address, s.reason, s.detail, s.message_id, s.created_at, \
          s.expires_at, m.from_domain FROM email_suppressions s \
@@ -492,9 +486,9 @@ pub(super) async fn adopt_legacy_suppressions(pool: &sqlx::SqlitePool) -> StoreR
         };
         let (kind, value) = scope.parts();
         sqlx::query(
-            "INSERT OR IGNORE INTO email_sending_suppressions (id, tenant_id, address, \
+            "INSERT INTO email_sending_suppressions (id, tenant_id, address, \
              scope_type, scope_value, reason, note, detail, message_id, created_at, updated_at, \
-             expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+             expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING",
         )
         .bind(Uuid::now_v7().to_string())
         .bind(&row.tenant_id)
@@ -589,10 +583,7 @@ const WEBHOOK_COLUMNS: &str = "id, tenant_id, url, events, application_id, descr
     sealed_secret, created_at, last_success_at, last_error, last_error_at";
 
 /// Inserts an event and queues it for every webhook of the tenant that wants it.
-pub(super) async fn insert_event(
-    tx: &mut Transaction<'_, Sqlite>,
-    event: &EmailEvent,
-) -> StoreResult<()> {
+pub(super) async fn insert_event(tx: &mut Tx, event: &EmailEvent) -> StoreResult<()> {
     let at = clock::format(event.created_at);
     sqlx::query(sqlx::AssertSqlSafe(format!(
         "INSERT INTO email_events ({EVENT_COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"
@@ -609,10 +600,10 @@ pub(super) async fn insert_event(
     .execute(&mut **tx)
     .await?;
     sqlx::query(
-        "INSERT OR IGNORE INTO email_webhook_deliveries (webhook_id, event_id, next_at) \
+        "INSERT INTO email_webhook_deliveries (webhook_id, event_id, next_at) \
          SELECT id, ?1, ?2 FROM email_webhooks WHERE tenant_id = ?3 \
          AND EXISTS (SELECT 1 FROM json_each(email_webhooks.events) WHERE json_each.value = ?4) \
-         AND (application_id IS NULL OR application_id = ?5)",
+         AND (application_id IS NULL OR application_id = ?5) ON CONFLICT DO NOTHING",
     )
     .bind(event.id.to_string())
     .bind(&at)
@@ -638,7 +629,7 @@ impl EmailServiceStore for SqliteStore {
             AND (?4 IS NULL OR reason = ?4) AND (?5 IS NULL OR scope_type = ?5) \
             AND (?6 IS NULL OR scope_value = ?6) \
             AND (?7 IS NULL OR address = ?7 \
-                OR (substr(?7, -1) = '@' AND substr(address, 1, length(?7)) = ?7)) \
+                OR (?7 LIKE '%@' AND substr(address, 1, length(?7)) = ?7)) \
             AND (expires_at IS NULL OR expires_at > ?8)";
         let lower = |v: &Option<String>| v.as_deref().map(str::to_ascii_lowercase);
         let (contains, email, search) = (
@@ -719,7 +710,7 @@ impl EmailServiceStore for SqliteStore {
         suppression: &Suppression,
         audit: Option<AuditEntry>,
     ) -> StoreResult<bool> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         let (kind, value) = suppression.scope.parts();
         // An entry is only ever extended: an expired one is replaced, a lasting one stays
         // (ADR-0123 §6); read-only entries stay as they are.
@@ -762,7 +753,7 @@ impl EmailServiceStore for SqliteStore {
         suppression: &Suppression,
         audit: Option<AuditEntry>,
     ) -> StoreResult<PutSuppression> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         let outcome = match suppression_of(&mut tx, suppression).await? {
             Some(existing) if existing.read_only() => {
                 tx.commit().await?;
@@ -807,7 +798,7 @@ impl EmailServiceStore for SqliteStore {
         patch: &SuppressionPatch,
         audit: AuditEntry,
     ) -> StoreResult<Suppression> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         let mut found = suppression_in(&mut tx, tenant, id)
             .await?
             .ok_or(StoreError::NotFound)?;
@@ -842,7 +833,7 @@ impl EmailServiceStore for SqliteStore {
         id: Uuid,
         audit: AuditEntry,
     ) -> StoreResult<Suppression> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         let found = suppression_in(&mut tx, tenant, id)
             .await?
             .ok_or(StoreError::NotFound)?;
@@ -864,7 +855,7 @@ impl EmailServiceStore for SqliteStore {
         address: &str,
         audit: AuditEntry,
     ) -> StoreResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         let result = sqlx::query(
             "DELETE FROM email_sending_suppressions WHERE tenant_id = ? AND address = ? \
              AND reason <> 'policy'",
@@ -885,7 +876,7 @@ impl EmailServiceStore for SqliteStore {
         if events.is_empty() {
             return Ok(());
         }
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         for event in events {
             insert_event(&mut tx, event).await?;
         }
@@ -986,7 +977,7 @@ impl EmailServiceStore for SqliteStore {
         webhook: &EmailWebhook,
         audit: AuditEntry,
     ) -> StoreResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         let count: i64 =
             sqlx::query_scalar("SELECT COUNT(*) FROM email_webhooks WHERE tenant_id = ?")
                 .bind(webhook.tenant_id.to_string())
@@ -1040,7 +1031,7 @@ impl EmailServiceStore for SqliteStore {
         id: Uuid,
         audit: AuditEntry,
     ) -> StoreResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         sqlx::query("DELETE FROM email_webhook_deliveries WHERE webhook_id = ?")
             .bind(id.to_string())
             .execute(&mut *tx)
@@ -1065,7 +1056,7 @@ impl EmailServiceStore for SqliteStore {
         limit: i64,
     ) -> StoreResult<Vec<WebhookDelivery>> {
         let now = clock::format(now);
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         let due: Vec<(String, String, i64)> = sqlx::query_as(
             "SELECT webhook_id, event_id, attempts FROM email_webhook_deliveries \
              WHERE next_at <= ? AND (lease_until IS NULL OR lease_until <= ?) \
@@ -1128,7 +1119,7 @@ impl EmailServiceStore for SqliteStore {
         at: OffsetDateTime,
     ) -> StoreResult<()> {
         let at = clock::format(at);
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         match (&result, retry_at) {
             (Err(error), Some(next)) => {
                 sqlx::query(
@@ -1181,9 +1172,10 @@ impl EmailServiceStore for SqliteStore {
         id: Uuid,
         sealed: &[u8],
     ) -> StoreResult<(Uuid, Vec<u8>)> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         sqlx::query(
-            "INSERT OR IGNORE INTO email_installation_keys (purpose, id, sealed) VALUES (?, ?, ?)",
+            "INSERT INTO email_installation_keys (purpose, id, sealed) VALUES (?, ?, ?) \
+             ON CONFLICT DO NOTHING",
         )
         .bind(purpose)
         .bind(id.to_string())
@@ -1207,7 +1199,7 @@ impl EmailServiceStore for SqliteStore {
         records: Option<&serde_json::Value>,
         audit: Option<AuditEntry>,
     ) -> StoreResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         let records = records
             .map(serde_json::to_string)
             .transpose()

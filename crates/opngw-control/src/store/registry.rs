@@ -79,6 +79,7 @@ struct LoginRow {
     user_id: String,
     management_token_id: Option<String>,
     label: String,
+    #[sqlx(try_from = "crate::store::db::Flag")]
     api: bool,
     created_at: String,
     last_used_at: Option<String>,
@@ -124,7 +125,7 @@ impl RegistryStore for SqliteStore {
         login: &RegistryLogin,
         audit: AuditEntry,
     ) -> StoreResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         sqlx::query(concat!(
             "INSERT INTO registry_logins (",
             columns!(),
@@ -202,7 +203,7 @@ impl RegistryStore for SqliteStore {
         id: Uuid,
         audit: AuditEntry,
     ) -> StoreResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         let n = sqlx::query("DELETE FROM registry_logins WHERE user_id = ? AND id = ?")
             .bind(user.to_string())
             .bind(id.to_string())
@@ -218,7 +219,7 @@ impl RegistryStore for SqliteStore {
     }
 
     async fn record_registry_change(&self, audit: AuditEntry) -> StoreResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         append_audit(&mut tx, audit).await?;
         tx.commit().await?;
         Ok(())
@@ -232,7 +233,7 @@ mod tests {
 
     #[tokio::test]
     async fn logins_beyond_the_limit_make_room() {
-        let store = SqliteStore::open("sqlite::memory:").await.unwrap();
+        let store = SqliteStore::open_for_tests().await.unwrap();
         let now = clock::now();
         let user = crate::domain::User {
             id: Uuid::now_v7(),

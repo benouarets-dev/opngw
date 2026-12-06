@@ -1,6 +1,7 @@
 //! Persistence of firewall rules and named lists (part of the tenant draft) – SQLite.
 
-use sqlx::{FromRow, Sqlite, SqlitePool, Transaction};
+use crate::store::db::{Db, Tx};
+use sqlx::FromRow;
 use uuid::Uuid;
 
 use super::sqlite::{map_conflict, ts, uuid};
@@ -22,6 +23,7 @@ struct RuleRow {
     description: String,
     expression: String,
     action: String,
+    #[sqlx(try_from = "crate::store::db::Flag")]
     enabled: bool,
     updated_at: String,
 }
@@ -62,7 +64,7 @@ impl ListRow {
     }
 }
 
-pub(super) async fn rules(pool: &SqlitePool, tenant: Uuid) -> StoreResult<Vec<Rule>> {
+pub(super) async fn rules(pool: &Db, tenant: Uuid) -> StoreResult<Vec<Rule>> {
     let rows: Vec<RuleRow> = sqlx::query_as(
         "SELECT id, tenant_id, position, description, expression, action, enabled, updated_at \
          FROM firewall_rules WHERE tenant_id = ? ORDER BY position, id",
@@ -73,7 +75,7 @@ pub(super) async fn rules(pool: &SqlitePool, tenant: Uuid) -> StoreResult<Vec<Ru
     rows.into_iter().map(RuleRow::into_rule).collect()
 }
 
-pub(super) async fn lists(pool: &SqlitePool, tenant: Uuid) -> StoreResult<Vec<RuleList>> {
+pub(super) async fn lists(pool: &Db, tenant: Uuid) -> StoreResult<Vec<RuleList>> {
     let rows: Vec<ListRow> = sqlx::query_as(
         "SELECT id, tenant_id, name, items, updated_at FROM rule_lists WHERE tenant_id = ? ORDER BY name",
     )
@@ -84,7 +86,7 @@ pub(super) async fn lists(pool: &SqlitePool, tenant: Uuid) -> StoreResult<Vec<Ru
 }
 
 /// Inserts a rule (also used to restore a draft).
-pub(super) async fn insert_rule(tx: &mut Transaction<'_, Sqlite>, rule: &Rule) -> StoreResult<()> {
+pub(super) async fn insert_rule(tx: &mut Tx, rule: &Rule) -> StoreResult<()> {
     let at = clock::format(rule.updated_at);
     sqlx::query(
         "INSERT INTO firewall_rules (id, tenant_id, position, description, expression, action, enabled, created_at, updated_at) \
@@ -104,7 +106,7 @@ pub(super) async fn insert_rule(tx: &mut Transaction<'_, Sqlite>, rule: &Rule) -
     Ok(())
 }
 
-pub(super) async fn update_rule(tx: &mut Transaction<'_, Sqlite>, rule: &Rule) -> StoreResult<()> {
+pub(super) async fn update_rule(tx: &mut Tx, rule: &Rule) -> StoreResult<()> {
     let n = sqlx::query(
         "UPDATE firewall_rules SET position = ?, description = ?, expression = ?, action = ?, enabled = ?, updated_at = ? \
          WHERE id = ? AND tenant_id = ?",
@@ -127,10 +129,7 @@ pub(super) async fn update_rule(tx: &mut Transaction<'_, Sqlite>, rule: &Rule) -
 }
 
 /// Inserts a list (also used to restore a draft).
-pub(super) async fn insert_list(
-    tx: &mut Transaction<'_, Sqlite>,
-    list: &RuleList,
-) -> StoreResult<()> {
+pub(super) async fn insert_list(tx: &mut Tx, list: &RuleList) -> StoreResult<()> {
     let at = clock::format(list.updated_at);
     sqlx::query(
         "INSERT INTO rule_lists (id, tenant_id, name, items, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)",
@@ -147,10 +146,7 @@ pub(super) async fn insert_list(
     Ok(())
 }
 
-pub(super) async fn update_list(
-    tx: &mut Transaction<'_, Sqlite>,
-    list: &RuleList,
-) -> StoreResult<()> {
+pub(super) async fn update_list(tx: &mut Tx, list: &RuleList) -> StoreResult<()> {
     let n = sqlx::query(
         "UPDATE rule_lists SET name = ?, items = ?, updated_at = ? WHERE id = ? AND tenant_id = ?",
     )
@@ -170,7 +166,7 @@ pub(super) async fn update_list(
 }
 
 pub(super) async fn delete(
-    tx: &mut Transaction<'_, Sqlite>,
+    tx: &mut Tx,
     table: &'static str,
     tenant: Uuid,
     id: Uuid,
@@ -192,7 +188,7 @@ pub(super) async fn delete(
 }
 
 /// Removes all rules and lists of a tenant (restoring a draft).
-pub(super) async fn clear(tx: &mut Transaction<'_, Sqlite>, tenant: &str) -> StoreResult<()> {
+pub(super) async fn clear(tx: &mut Tx, tenant: &str) -> StoreResult<()> {
     for sql in [
         "DELETE FROM firewall_rules WHERE tenant_id = ?",
         "DELETE FROM rule_lists WHERE tenant_id = ?",
@@ -217,7 +213,7 @@ struct WafRow {
     updated_at: String,
 }
 
-pub(super) async fn waf(pool: &SqlitePool, tenant: Uuid) -> StoreResult<Option<WafSettings>> {
+pub(super) async fn waf(pool: &Db, tenant: Uuid) -> StoreResult<Option<WafSettings>> {
     let row: Option<WafRow> = sqlx::query_as(
         "SELECT tenant_id, mode, disabled, exceptions, spam, response, leaked_credentials, sequences, script_monitoring, ddos, updated_at FROM waf_settings WHERE tenant_id = ?",
     )
@@ -244,7 +240,7 @@ pub(super) async fn waf(pool: &SqlitePool, tenant: Uuid) -> StoreResult<Option<W
 
 /// Replaces the settings (`None` removes them: monitor mode).
 pub(super) async fn set_waf(
-    tx: &mut Transaction<'_, Sqlite>,
+    tx: &mut Tx,
     tenant: &str,
     waf: Option<&WafSettings>,
 ) -> StoreResult<()> {
@@ -276,11 +272,11 @@ pub(super) async fn set_waf(
 
 /// Stores reported events (unknown tenants are skipped); the retention job removes expired ones.
 pub(super) async fn add_events(
-    pool: &SqlitePool,
+    pool: &Db,
     node: Uuid,
     events: &[SecurityEvent],
 ) -> StoreResult<usize> {
-    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let mut tx = pool.begin_write().await?;
     let mut stored = 0;
     for e in events {
         let result = sqlx::query(
@@ -307,7 +303,7 @@ pub(super) async fn add_events(
 
 /// Newest events of a tenant, optionally filtered, before an id (paging).
 pub(super) async fn events(
-    pool: &SqlitePool,
+    pool: &Db,
     tenant: Uuid,
     filter: &EventFilter,
 ) -> StoreResult<Vec<SecurityEvent>> {
@@ -348,7 +344,7 @@ fn event(r: EventRow) -> StoreResult<SecurityEvent> {
 
 /// Events of a tenant after id `after`, oldest first (log export).
 pub(super) async fn events_after(
-    pool: &SqlitePool,
+    pool: &Db,
     tenant: Uuid,
     after: i64,
     limit: i64,
@@ -383,18 +379,15 @@ const USAGE_RETENTION: time::Duration = time::Duration::days(62);
 
 /// Adds reported quota usage and returns the new totals of the same entries (unknown tenants are
 /// skipped).
-pub(super) async fn add_usage(
-    pool: &SqlitePool,
-    entries: &[UsageCount],
-) -> StoreResult<Vec<UsageCount>> {
-    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+pub(super) async fn add_usage(pool: &Db, entries: &[UsageCount]) -> StoreResult<Vec<UsageCount>> {
+    let mut tx = pool.begin_write().await?;
     let now = clock::format(clock::now());
     let mut totals = Vec::with_capacity(entries.len());
     for e in entries {
         let total: Option<i64> = sqlx::query_scalar(
             "INSERT INTO quota_usage (quota_id, key, period, tenant_id, count, updated_at) \
              SELECT ?, ?, ?, ?, ?, ? WHERE EXISTS (SELECT 1 FROM tenants WHERE id = ?) \
-             ON CONFLICT (quota_id, key, period) DO UPDATE SET count = count + excluded.count, updated_at = excluded.updated_at \
+             ON CONFLICT (quota_id, key, period) DO UPDATE SET count = quota_usage.count + excluded.count, updated_at = excluded.updated_at \
              RETURNING count",
         )
         .bind(&e.quota)
@@ -423,17 +416,15 @@ pub(super) async fn add_usage(
 
 /// Adds reported requests per API version (entries whose API is not the tenant's are skipped);
 /// the retention job removes old days.
-pub(super) async fn add_version_usage(
-    pool: &SqlitePool,
-    entries: &[VersionUsageCount],
-) -> StoreResult<()> {
-    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+pub(super) async fn add_version_usage(pool: &Db, entries: &[VersionUsageCount]) -> StoreResult<()> {
+    let mut tx = pool.begin_write().await?;
     for e in entries {
         sqlx::query(
             "INSERT INTO version_usage (api_id, version, caller, day, tenant_id, count, last_at) \
              SELECT ?, ?, ?, ?, ?, ?, ? WHERE EXISTS (SELECT 1 FROM apis WHERE id = ? AND tenant_id = ?) \
-             ON CONFLICT (api_id, version, caller, day) DO UPDATE SET count = count + excluded.count, \
-             last_at = max(last_at, excluded.last_at)",
+             ON CONFLICT (api_id, version, caller, day) DO UPDATE SET count = version_usage.count + excluded.count, \
+             last_at = CASE WHEN excluded.last_at > version_usage.last_at \
+             THEN excluded.last_at ELSE version_usage.last_at END",
         )
         .bind(&e.api)
         .bind(&e.version)
@@ -462,7 +453,7 @@ struct VersionUsageRow {
 
 /// Requests per version, caller and day of an API from day `since` on, oldest day first.
 pub(super) async fn version_usage(
-    pool: &SqlitePool,
+    pool: &Db,
     tenant: Uuid,
     api: Uuid,
     since: &str,
@@ -502,7 +493,7 @@ struct TenantUsageRow {
 
 /// All metered requests (versioned and unversioned) across every API of a tenant from day `since`.
 pub(super) async fn tenant_version_usage(
-    pool: &SqlitePool,
+    pool: &Db,
     tenant: Uuid,
     since: &str,
 ) -> StoreResult<Vec<VersionUsageCount>> {
@@ -538,10 +529,7 @@ struct QuotaUsageRow {
 }
 
 /// Active quota usage rows of a tenant, ordered by period descending then count descending.
-pub(super) async fn tenant_quota_usage(
-    pool: &SqlitePool,
-    tenant: Uuid,
-) -> StoreResult<Vec<UsageCount>> {
+pub(super) async fn tenant_quota_usage(pool: &Db, tenant: Uuid) -> StoreResult<Vec<UsageCount>> {
     let rows: Vec<QuotaUsageRow> = sqlx::query_as(
         "SELECT quota_id, key, period, count FROM quota_usage \
          WHERE tenant_id = ? ORDER BY period DESC, count DESC, quota_id, key",

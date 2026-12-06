@@ -1,5 +1,6 @@
 //! Persistence of the gateway configuration ([`ConfigStore`]) – SQLite implementation.
 
+use crate::store::db::Tx;
 use async_trait::async_trait;
 use opngw_core::config::{CrsConfig, HealthCheckConfig, UpstreamProtocol};
 use sqlx::FromRow;
@@ -17,7 +18,7 @@ use crate::gateway::{
     TenantRouting, TrafficEntry, TrafficFilter, UsageCount, VersionUsageCount, WafSettings,
 };
 use opngw_core::auth::IdentityKey;
-use sqlx::{Sqlite, Transaction};
+
 use time::OffsetDateTime;
 
 /// Builds and signs the global snapshot for a version from the deployed configuration of every
@@ -417,7 +418,7 @@ pub trait ConfigStore: Send + Sync + std::fmt::Debug {
 
 /// Loads everything a snapshot is built from, inside the publishing transaction.
 /// Inserts an API (conflict on a duplicate name).
-async fn insert_api(tx: &mut Transaction<'_, Sqlite>, api: &Api) -> StoreResult<()> {
+async fn insert_api(tx: &mut Tx, api: &Api) -> StoreResult<()> {
     sqlx::query(
         "INSERT INTO apis (id, tenant_id, name, schema, created_at, versions) \
          VALUES (?, ?, ?, ?, ?, ?)",
@@ -435,7 +436,7 @@ async fn insert_api(tx: &mut Transaction<'_, Sqlite>, api: &Api) -> StoreResult<
 }
 
 /// Inserts a route (conflict on a duplicate host, prefix and version).
-async fn insert_route(tx: &mut Transaction<'_, Sqlite>, route: &Route) -> StoreResult<()> {
+async fn insert_route(tx: &mut Tx, route: &Route) -> StoreResult<()> {
     let at = clock::format(route.updated_at);
     sqlx::query(
         "INSERT INTO routes (id, tenant_id, api_id, host, prefix, pool_id, strip_prefix, access, rate_limits, \
@@ -472,7 +473,7 @@ async fn insert_route(tx: &mut Transaction<'_, Sqlite>, route: &Route) -> StoreR
 }
 
 /// API and pool of a route must belong to its tenant (foreign keys only check existence).
-async fn check_owned(tx: &mut Transaction<'_, Sqlite>, route: &Route) -> StoreResult<()> {
+async fn check_owned(tx: &mut Tx, route: &Route) -> StoreResult<()> {
     let owned: i64 = sqlx::query_scalar(
         "SELECT (SELECT COUNT(*) FROM apis WHERE id = ? AND tenant_id = ?) + \
                 (SELECT COUNT(*) FROM target_pools WHERE id = ? AND tenant_id = ?)",
@@ -493,7 +494,7 @@ async fn check_owned(tx: &mut Transaction<'_, Sqlite>, route: &Route) -> StoreRe
 }
 
 #[allow(clippy::too_many_lines)]
-async fn snapshot_input(tx: &mut Transaction<'_, Sqlite>) -> StoreResult<SnapshotInput> {
+async fn snapshot_input(tx: &mut Tx) -> StoreResult<SnapshotInput> {
     let corrupt = |what: &str, e: serde_json::Error| StoreError::Corrupt(format!("{what}: {e}"));
     // Tenants of suspended organizations are left out; their deployments stay (ADR-0110).
     let latest: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
@@ -698,9 +699,7 @@ impl DnsZoneRow {
     }
 }
 
-async fn load_snapshot_dns_zones(
-    tx: &mut Transaction<'_, Sqlite>,
-) -> StoreResult<Vec<SnapshotDnsZone>> {
+async fn load_snapshot_dns_zones(tx: &mut Tx) -> StoreResult<Vec<SnapshotDnsZone>> {
     let zone_rows: Vec<DnsZoneRow> = sqlx::query_as(
         "SELECT id, tenant_id, name, ttl, soa_serial, soa_mname, soa_rname, \
                 dnssec_key_tag, dnssec_public_key, dnssec_ds_record, dnssec_sealed_key, \
@@ -760,9 +759,7 @@ async fn load_snapshot_dns_zones(
 }
 
 /// Builds per-tenant consumer mTLS trust from the PKI CA chain and issued client certificates.
-async fn client_trust(
-    tx: &mut Transaction<'_, Sqlite>,
-) -> StoreResult<Vec<opngw_core::snapshot::ClientTrust>> {
+async fn client_trust(tx: &mut Tx) -> StoreResult<Vec<opngw_core::snapshot::ClientTrust>> {
     let ca_ders: Vec<Vec<u8>> = sqlx::query_scalar(
         "SELECT cert_der FROM certificate_authorities WHERE id IN ('root', 'tenant') ORDER BY id",
     )
@@ -806,9 +803,7 @@ async fn client_trust(
 }
 
 /// User directories whose domain is not proven yet (reported when routes need them).
-async fn unverified_realms(
-    tx: &mut Transaction<'_, Sqlite>,
-) -> StoreResult<Vec<crate::gateway::UnverifiedRealm>> {
+async fn unverified_realms(tx: &mut Tx) -> StoreResult<Vec<crate::gateway::UnverifiedRealm>> {
     let rows: Vec<(String, String)> = sqlx::query_as(
         "SELECT id, domain FROM realms WHERE domain_verified_at IS NULL ORDER BY id",
     )
@@ -826,9 +821,7 @@ async fn unverified_realms(
 }
 
 /// User directories with a proven domain, with the keys tokens may still be signed with.
-async fn realm_routing(
-    tx: &mut Transaction<'_, Sqlite>,
-) -> StoreResult<Vec<crate::gateway::RealmRouting>> {
+async fn realm_routing(tx: &mut Tx) -> StoreResult<Vec<crate::gateway::RealmRouting>> {
     let rows: Vec<(String, String, String, String)> = sqlx::query_as(
         "SELECT id, tenant_id, domain, audience FROM realms WHERE domain_verified_at IS NOT NULL ORDER BY id",
     )
@@ -873,9 +866,7 @@ async fn realm_routing(
 }
 
 /// Infrastructure CA and registered nodes, for node-to-node mTLS.
-async fn node_trust(
-    tx: &mut Transaction<'_, Sqlite>,
-) -> StoreResult<Option<opngw_core::snapshot::NodeTrust>> {
+async fn node_trust(tx: &mut Tx) -> StoreResult<Option<opngw_core::snapshot::NodeTrust>> {
     let infra: Option<Vec<u8>> =
         sqlx::query_scalar("SELECT cert_der FROM certificate_authorities WHERE id = 'infra'")
             .fetch_optional(&mut **tx)
@@ -920,7 +911,7 @@ type AcmeSnapshot = (
 );
 
 /// Issued listener certificates and the challenges of running ACME orders.
-async fn acme_snapshot(tx: &mut Transaction<'_, Sqlite>) -> StoreResult<AcmeSnapshot> {
+async fn acme_snapshot(tx: &mut Tx) -> StoreResult<AcmeSnapshot> {
     let certs: Vec<(String, String, String)> = sqlx::query_as(
         "SELECT id, hosts, chain_pem FROM public_certificates WHERE chain_pem IS NOT NULL ORDER BY id",
     )
@@ -1050,6 +1041,7 @@ struct PoolRow {
     tenant_id: String,
     name: String,
     health_check: Option<String>,
+    #[sqlx(try_from = "crate::store::db::Flag")]
     tls: bool,
     circuit_breaker: Option<String>,
     slow_start_ms: Option<i64>,
@@ -1094,6 +1086,7 @@ struct RouteRow {
     host: String,
     prefix: String,
     pool_id: String,
+    #[sqlx(try_from = "crate::store::db::Flag")]
     strip_prefix: bool,
     access: String,
     rate_limits: String,
@@ -1105,6 +1098,7 @@ struct RouteRow {
     retries: Option<String>,
     rewrite: Option<String>,
     cors: Option<String>,
+    #[sqlx(try_from = "crate::store::db::Flag")]
     websockets: bool,
     waiting_room: Option<String>,
     cache: Option<String>,
@@ -1117,7 +1111,7 @@ fn parse_draft(text: &str) -> StoreResult<Draft> {
 }
 
 async fn insert_dns_declarations(
-    tx: &mut Transaction<'_, Sqlite>,
+    tx: &mut Tx,
     tenant: Uuid,
     records: &[DnsDeclaration],
 ) -> StoreResult<()> {
@@ -1184,7 +1178,7 @@ impl ConfigStore for SqliteStore {
     }
 
     async fn save_pool(&self, pool: &Pool, create: bool, audit: AuditEntry) -> StoreResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         let now = clock::format(pool.updated_at);
         let health = health_json(pool.health_check.as_ref())?;
         let breaker = pool.circuit_breaker.as_ref().map(json).transpose()?;
@@ -1248,7 +1242,7 @@ impl ConfigStore for SqliteStore {
     }
 
     async fn delete_pool(&self, tenant: Uuid, id: Uuid, audit: AuditEntry) -> StoreResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         let used: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM routes WHERE pool_id = ?")
             .bind(id.to_string())
             .fetch_one(&mut *tx)
@@ -1297,7 +1291,7 @@ impl ConfigStore for SqliteStore {
     }
 
     async fn create_api(&self, api: &Api, audit: AuditEntry) -> StoreResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         insert_api(&mut tx, api).await?;
         append_audit(&mut tx, audit).await?;
         tx.commit().await?;
@@ -1311,7 +1305,7 @@ impl ConfigStore for SqliteStore {
         schema: Option<&crate::gateway::ApiSchema>,
         audit: AuditEntry,
     ) -> StoreResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         let n = sqlx::query("UPDATE apis SET schema = ? WHERE id = ? AND tenant_id = ?")
             .bind(schema.map(json).transpose()?)
             .bind(id.to_string())
@@ -1334,7 +1328,7 @@ impl ConfigStore for SqliteStore {
         versions: &[crate::gateway::ApiVersion],
         audit: AuditEntry,
     ) -> StoreResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         let n = sqlx::query("UPDATE apis SET versions = ? WHERE id = ? AND tenant_id = ?")
             .bind(json(&versions)?)
             .bind(id.to_string())
@@ -1351,7 +1345,7 @@ impl ConfigStore for SqliteStore {
     }
 
     async fn delete_api(&self, tenant: Uuid, id: Uuid, audit: AuditEntry) -> StoreResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         let n = sqlx::query("DELETE FROM apis WHERE id = ? AND tenant_id = ?")
             .bind(id.to_string())
             .bind(tenant.to_string())
@@ -1373,7 +1367,7 @@ impl ConfigStore for SqliteStore {
         routes: &[Route],
         audit: AuditEntry,
     ) -> StoreResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         if create {
             insert_api(&mut tx, api).await?;
         } else {
@@ -1444,7 +1438,7 @@ impl ConfigStore for SqliteStore {
     }
 
     async fn save_route(&self, route: &Route, create: bool, audit: AuditEntry) -> StoreResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         let now = clock::format(route.updated_at);
         let host = route.host.clone().unwrap_or_default();
         let access =
@@ -1503,7 +1497,7 @@ impl ConfigStore for SqliteStore {
         crs: Option<&CrsConfig>,
         audit: AuditEntry,
     ) -> StoreResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         let rows =
             sqlx::query("UPDATE routes SET crs = ?, updated_at = ? WHERE id = ? AND tenant_id = ?")
                 .bind(crs.map(json).transpose()?)
@@ -1522,7 +1516,7 @@ impl ConfigStore for SqliteStore {
     }
 
     async fn delete_route(&self, tenant: Uuid, id: Uuid, audit: AuditEntry) -> StoreResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         let n = sqlx::query("DELETE FROM routes WHERE id = ? AND tenant_id = ?")
             .bind(id.to_string())
             .bind(tenant.to_string())
@@ -1547,7 +1541,7 @@ impl ConfigStore for SqliteStore {
         audit: AuditEntry,
     ) -> StoreResult<(Deployment, SignedSnapshot)> {
         // IMMEDIATE: take the write lock before reading the version counters.
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         let version: i64 =
             sqlx::query_scalar("SELECT COALESCE(MAX(version), 0) + 1 FROM config_versions")
                 .fetch_one(&mut *tx)
@@ -1625,7 +1619,7 @@ impl ConfigStore for SqliteStore {
     }
 
     async fn save_rule(&self, rule: &Rule, create: bool, audit: AuditEntry) -> StoreResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         if create {
             super::firewall::insert_rule(&mut tx, rule).await?;
         } else {
@@ -1637,7 +1631,7 @@ impl ConfigStore for SqliteStore {
     }
 
     async fn delete_rule(&self, tenant: Uuid, id: Uuid, audit: AuditEntry) -> StoreResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         super::firewall::delete(&mut tx, "firewall_rules", tenant, id).await?;
         append_audit(&mut tx, audit).await?;
         tx.commit().await?;
@@ -1654,7 +1648,7 @@ impl ConfigStore for SqliteStore {
         create: bool,
         audit: AuditEntry,
     ) -> StoreResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         if create {
             super::firewall::insert_list(&mut tx, list).await?;
         } else {
@@ -1666,7 +1660,7 @@ impl ConfigStore for SqliteStore {
     }
 
     async fn delete_rule_list(&self, tenant: Uuid, id: Uuid, audit: AuditEntry) -> StoreResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         super::firewall::delete(&mut tx, "rule_lists", tenant, id).await?;
         append_audit(&mut tx, audit).await?;
         tx.commit().await?;
@@ -1845,10 +1839,13 @@ impl ConfigStore for SqliteStore {
         #[derive(FromRow)]
         struct PortalRow {
             tenant_id: String,
+            #[sqlx(try_from = "crate::store::db::Flag")]
             enabled: bool,
             title: String,
             description: String,
+            #[sqlx(try_from = "crate::store::db::Flag")]
             public_docs: bool,
+            #[sqlx(try_from = "crate::store::db::Flag")]
             self_service_keys: bool,
             allowed_scopes: String,
             max_keys_per_user: i64,
@@ -1883,7 +1880,7 @@ impl ConfigStore for SqliteStore {
     }
 
     async fn save_portal(&self, portal: &PortalSettings, audit: AuditEntry) -> StoreResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         let now = clock::format(portal.updated_at);
         let scopes = json(&portal.allowed_scopes)?;
         sqlx::query(
@@ -1937,7 +1934,7 @@ impl ConfigStore for SqliteStore {
         waf: &WafSettings,
         audit: AuditEntry,
     ) -> StoreResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         super::firewall::set_waf(&mut tx, &tenant.to_string(), Some(waf)).await?;
         append_audit(&mut tx, audit).await?;
         tx.commit().await?;
@@ -2007,7 +2004,7 @@ impl ConfigStore for SqliteStore {
         declarations: &[DnsDeclaration],
         audit: AuditEntry,
     ) -> StoreResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         sqlx::query("DELETE FROM tenant_dns_declarations WHERE tenant_id = ?")
             .bind(tenant.to_string())
             .execute(&mut *tx)
@@ -2047,7 +2044,7 @@ impl ConfigStore for SqliteStore {
         audit: AuditEntry,
     ) -> StoreResult<()> {
         let t = tenant.to_string();
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         sqlx::query("DELETE FROM tenant_dns_declarations WHERE tenant_id = ?")
             .bind(&t)
             .execute(&mut *tx)
@@ -2187,7 +2184,7 @@ impl ConfigStore for SqliteStore {
         token_hash: &[u8],
         audit: AuditEntry,
     ) -> StoreResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         sqlx::query(
             "INSERT INTO nodes (id, name, role, token_hash, created_at, token_issued_at, region) \
              VALUES (?, ?, ?, ?, ?, ?, ?)",
@@ -2208,7 +2205,7 @@ impl ConfigStore for SqliteStore {
     }
 
     async fn delete_node(&self, id: Uuid, audit: AuditEntry) -> StoreResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         let n = sqlx::query("DELETE FROM nodes WHERE id = ?")
             .bind(id.to_string())
             .execute(&mut *tx)
@@ -2317,7 +2314,7 @@ impl ConfigStore for SqliteStore {
 
     async fn set_node_endpoint(&self, id: Uuid, address: Option<&str>) -> StoreResult<bool> {
         let n = sqlx::query(
-            "UPDATE nodes SET edge_endpoint = ? WHERE id = ? AND edge_endpoint IS NOT ?",
+            "UPDATE nodes SET edge_endpoint = ? WHERE id = ? AND edge_endpoint IS DISTINCT FROM ?",
         )
         .bind(address)
         .bind(id.to_string())
@@ -2342,12 +2339,13 @@ impl ConfigStore for SqliteStore {
     }
 
     async fn setup_key_exists(&self, secret_hash: &[u8]) -> StoreResult<bool> {
-        Ok(
-            sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM setup_keys WHERE secret_hash = ?)")
-                .bind(secret_hash)
-                .fetch_one(&self.pool)
-                .await?,
+        Ok(sqlx::query_scalar::<_, crate::store::db::Flag>(
+            "SELECT EXISTS (SELECT 1 FROM setup_keys WHERE secret_hash = ?)",
         )
+        .bind(secret_hash)
+        .fetch_one(&self.pool)
+        .await?
+        .0)
     }
 
     async fn revoke_setup_key(&self, id: Uuid, audit: AuditEntry) -> StoreResult<()> {
@@ -2398,7 +2396,7 @@ impl ConfigStore for SqliteStore {
         build: &SnapshotBuilder,
         audit: Option<AuditEntry>,
     ) -> StoreResult<SignedSnapshot> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         let version: i64 =
             sqlx::query_scalar("SELECT COALESCE(MAX(version), 0) + 1 FROM config_versions")
                 .fetch_one(&mut *tx)
@@ -2433,7 +2431,7 @@ impl ConfigStore for SqliteStore {
     }
 
     async fn create_api_key(&self, key: &ApiKey, audit: AuditEntry) -> StoreResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         sqlx::query(
             "INSERT INTO api_keys (id, tenant_id, name, sha256, scopes, created_at, created_by, expires_at) \
              VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
@@ -2461,7 +2459,7 @@ impl ConfigStore for SqliteStore {
         at: OffsetDateTime,
         audit: AuditEntry,
     ) -> StoreResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         let at = clock::format(at);
         let n = sqlx::query(
             "UPDATE api_keys SET expires_at = ? WHERE id = ? AND tenant_id = ? AND (expires_at IS NULL OR expires_at > ?)",
@@ -2482,7 +2480,7 @@ impl ConfigStore for SqliteStore {
     }
 
     async fn delete_api_key(&self, tenant: Uuid, id: &str, audit: AuditEntry) -> StoreResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         let n = sqlx::query("DELETE FROM api_keys WHERE id = ? AND tenant_id = ?")
             .bind(id)
             .bind(tenant.to_string())
@@ -2516,7 +2514,7 @@ impl ConfigStore for SqliteStore {
         create: bool,
         audit: AuditEntry,
     ) -> StoreResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         let introspection = d.introspection.as_ref();
         let now = clock::format(d.updated_at);
         let result = if create {
@@ -2583,7 +2581,7 @@ impl ConfigStore for SqliteStore {
     }
 
     async fn delete_directory(&self, tenant: Uuid, id: Uuid, audit: AuditEntry) -> StoreResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         let id_text = id.to_string();
         // Draft routes and the newest deployed revision must not reference the directory.
         let pattern = format!("%\"{id_text}\"%");
@@ -2685,7 +2683,7 @@ impl ConfigStore for SqliteStore {
         sealed_dnssec_key: Option<&[u8]>,
         audit: AuditEntry,
     ) -> StoreResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         sqlx::query(
             "INSERT INTO dns_zones \
              (id, tenant_id, name, ttl, soa_serial, soa_mname, soa_rname, \
@@ -2715,7 +2713,7 @@ impl ConfigStore for SqliteStore {
     }
 
     async fn delete_dns_zone(&self, tenant: Uuid, id: Uuid, audit: AuditEntry) -> StoreResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         let n = sqlx::query("DELETE FROM dns_zones WHERE id = ? AND tenant_id = ?")
             .bind(id.to_string())
             .bind(tenant.to_string())
@@ -2737,7 +2735,7 @@ impl ConfigStore for SqliteStore {
         create: bool,
         audit: AuditEntry,
     ) -> StoreResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         let now = clock::format(record.updated_at);
         let owned = sqlx::query(
             "UPDATE dns_zones SET soa_serial = soa_serial + 1, updated_at = ? \
@@ -2799,7 +2797,7 @@ impl ConfigStore for SqliteStore {
         record_id: Uuid,
         audit: AuditEntry,
     ) -> StoreResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         let now = clock::format(clock::now());
         let owned = sqlx::query(
             "UPDATE dns_zones SET soa_serial = soa_serial + 1, updated_at = ? \

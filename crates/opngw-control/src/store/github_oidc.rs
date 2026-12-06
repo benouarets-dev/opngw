@@ -167,7 +167,7 @@ impl GithubTrustStore for SqliteStore {
     }
 
     async fn add_github_trust(&self, t: &GithubTrust, audit: AuditEntry) -> StoreResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         let count: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM github_deploy_trusts WHERE application_id = ?",
         )
@@ -205,7 +205,7 @@ impl GithubTrustStore for SqliteStore {
         id: Uuid,
         audit: AuditEntry,
     ) -> StoreResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         let deleted =
             sqlx::query("DELETE FROM github_deploy_trusts WHERE id = ? AND application_id = ?")
                 .bind(id.to_string())
@@ -227,7 +227,7 @@ impl GithubTrustStore for SqliteStore {
         audit: AuditEntry,
     ) -> StoreResult<Result<(), ExchangeRefusal>> {
         let now = clock::format(clock::now());
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         sqlx::query("DELETE FROM github_oidc_jtis WHERE expires_at < ?")
             .bind(&now)
             .execute(&mut *tx)

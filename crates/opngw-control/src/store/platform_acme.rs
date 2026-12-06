@@ -198,11 +198,11 @@ type AuthzRow = (
     String,
     i64,
     String,
-    bool,
+    crate::store::db::Flag,
     String,
     String,
     Option<String>,
-    bool,
+    crate::store::db::Flag,
     Option<String>,
     Option<String>,
     String,
@@ -234,11 +234,11 @@ fn authorization(row: AuthzRow) -> StoreResult<PlatformAuthorization> {
         order_id: uuid(&order_id)?,
         position,
         name,
-        wildcard,
+        wildcard: wildcard.0,
         token,
         status,
         challenge,
-        processing,
+        processing: processing.0,
         error,
         validated_at: opt_ts(validated_at.as_deref())?,
         expires_at: ts(&expires_at)?,
@@ -279,7 +279,7 @@ impl PlatformAcmeStore for SqliteStore {
         a: &PlatformAccount,
         audit: AuditEntry,
     ) -> StoreResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         sqlx::query(
             "INSERT INTO platform_acme_accounts (id, thumbprint, jwk, contact, status, created_at) \
              VALUES (?, ?, ?, ?, ?, ?)",
@@ -326,7 +326,7 @@ impl PlatformAcmeStore for SqliteStore {
         o: &PlatformOrder,
         authorizations: &[PlatformAuthorization],
     ) -> StoreResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         sqlx::query(
             "INSERT INTO platform_acme_orders (id, account_id, identifiers, status, expires_at, created_at) \
              VALUES (?, ?, ?, ?, ?, ?)",
@@ -436,7 +436,7 @@ impl PlatformAcmeStore for SqliteStore {
     }
 
     async fn finish_platform_validation(&self, id: Uuid, error: Option<&str>) -> StoreResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         let status = if error.is_some() { "invalid" } else { "valid" };
         let order: Option<String> = sqlx::query_scalar(
             "UPDATE platform_acme_authorizations \

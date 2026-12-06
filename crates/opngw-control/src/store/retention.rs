@@ -1,6 +1,6 @@
 //! Retention periods per tenant and the deletion of expired data with evidence (ADR-0038).
 
-use sqlx::SqlitePool;
+use crate::store::db::Db;
 use time::OffsetDateTime;
 use uuid::Uuid;
 
@@ -11,7 +11,7 @@ use crate::clock;
 use crate::gateway::{Retention, RetentionRun};
 
 /// The tenant's retention periods (defaults without a stored row).
-pub(super) async fn get(pool: &SqlitePool, tenant: Uuid) -> StoreResult<Retention> {
+pub(super) async fn get(pool: &Db, tenant: Uuid) -> StoreResult<Retention> {
     let row: Option<(i64, i64, i64)> = sqlx::query_as(
         "SELECT traffic_days, security_event_days, usage_days FROM tenant_retention WHERE tenant_id = ?",
     )
@@ -29,12 +29,12 @@ pub(super) async fn get(pool: &SqlitePool, tenant: Uuid) -> StoreResult<Retentio
 
 /// Stores the tenant's retention periods.
 pub(super) async fn set(
-    pool: &SqlitePool,
+    pool: &Db,
     tenant: Uuid,
     retention: &Retention,
     audit: AuditEntry,
 ) -> StoreResult<()> {
-    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let mut tx = pool.begin_write().await?;
     sqlx::query(
         "INSERT INTO tenant_retention (tenant_id, traffic_days, security_event_days, usage_days, updated_at) \
          VALUES (?, ?, ?, ?, ?) ON CONFLICT (tenant_id) DO UPDATE SET traffic_days = excluded.traffic_days, \
@@ -55,10 +55,7 @@ pub(super) async fn set(
 
 /// Deletes every tenant's data older than its retention allows at `now`. Each deletion that removes
 /// records is recorded in the audit log (action `retention.delete`) in the same transaction.
-pub(super) async fn apply(
-    pool: &SqlitePool,
-    now: OffsetDateTime,
-) -> StoreResult<Vec<RetentionRun>> {
+pub(super) async fn apply(pool: &Db, now: OffsetDateTime) -> StoreResult<Vec<RetentionRun>> {
     let tenants: Vec<(String, String)> =
         sqlx::query_as("SELECT id, organization_id FROM tenants ORDER BY id")
             .fetch_all(pool)
@@ -86,7 +83,7 @@ pub(super) async fn apply(
             ),
         ];
         for (kind, sql, cutoff) in jobs {
-            let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+            let mut tx = pool.begin_write().await?;
             let deleted = sqlx::query(sql)
                 .bind(&id)
                 .bind(&cutoff)

@@ -1320,11 +1320,7 @@ mod tests {
         settings.rate_per_minute = 2;
         let email = Email::new(
             settings,
-            Arc::new(
-                crate::store::SqliteStore::open("sqlite::memory:")
-                    .await
-                    .unwrap(),
-            ),
+            Arc::new(crate::store::SqliteStore::open_for_tests().await.unwrap()),
             Arc::new(Vault::from_key(&[1; 32]).unwrap()),
             Arc::new(crate::domains::StaticDns::default()),
             Arc::new(crate::mail::RawRecorder::default()),

@@ -189,7 +189,7 @@ async fn harness_inner(
     app_buckets: bool,
 ) -> Harness {
     let registry = registry.map(|c| opngw_control::registry::Registry::new(&c).unwrap());
-    let store = Arc::new(SqliteStore::open("sqlite::memory:").await.unwrap());
+    let store = Arc::new(SqliteStore::open_for_tests().await.unwrap());
     let admin = user("admin@example.com", true);
     let org = Organization {
         id: Uuid::now_v7(),

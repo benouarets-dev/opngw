@@ -1,7 +1,8 @@
 //! Traffic log (M8, PLAN §5.10): one record per routed request; the retention job removes expired
 //! records (ADR-0038).
 
-use sqlx::{FromRow, SqlitePool};
+use crate::store::db::Db;
+use sqlx::FromRow;
 use uuid::Uuid;
 
 use super::StoreResult;
@@ -12,11 +13,11 @@ use crate::gateway::{TrafficEntry, TrafficFilter};
 /// Stores `(tenant, entry)` records of a node (unknown tenants are skipped); returns how many were
 /// stored.
 pub(super) async fn add(
-    pool: &SqlitePool,
+    pool: &Db,
     node: Uuid,
     entries: &[(String, TrafficEntry)],
 ) -> StoreResult<usize> {
-    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let mut tx = pool.begin_write().await?;
     let mut stored = 0;
     for (tenant, e) in entries {
         let result = sqlx::query(
@@ -64,11 +65,14 @@ struct Row {
 
 /// Newest entries of a tenant, optionally filtered, before an id (paging).
 pub(super) async fn list(
-    pool: &SqlitePool,
+    pool: &Db,
     tenant: Uuid,
     filter: &TrafficFilter,
 ) -> StoreResult<Vec<TrafficEntry>> {
-    let (from, to) = filter.status.unzip();
+    let (from, to) = filter
+        .status
+        .map(|(from, to)| (i64::from(from), i64::from(to)))
+        .unzip();
     let rows: Vec<Row> = sqlx::query_as(
         "SELECT id, at, request_id, route, version, method, status, duration_us, auth, credential, client, \
          upstream FROM traffic_log \
@@ -116,7 +120,7 @@ fn entry(r: Row) -> StoreResult<TrafficEntry> {
 
 /// Entries of a tenant after id `after`, oldest first (log export).
 pub(super) async fn after(
-    pool: &SqlitePool,
+    pool: &Db,
     tenant: Uuid,
     after: i64,
     limit: i64,

@@ -164,7 +164,7 @@ async fn session(store: &SqliteStore, user: Uuid, surface: Surface) -> String {
 }
 
 async fn harness() -> Harness {
-    let store = Arc::new(SqliteStore::open("sqlite::memory:").await.unwrap());
+    let store = Arc::new(SqliteStore::open_for_tests().await.unwrap());
     let admin = User {
         id: Uuid::now_v7(),
         email: "admin@example.com".into(),

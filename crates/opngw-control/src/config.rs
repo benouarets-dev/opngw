@@ -768,8 +768,12 @@ pub struct TlsFiles {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DatabaseConfig {
-    /// `sqlite://path/to/control.db` (PostgreSQL follows in M6).
+    /// `sqlite://path/to/control.db` (default engine) or `postgres://user@host:5432/db` (ADR-0150;
+    /// the password may come from `OPNGW_DATABASE_PASSWORD`).
     pub url: String,
+    /// Size of the PostgreSQL connection pool (default 16; SQLite uses 8).
+    #[serde(default)]
+    pub max_connections: Option<u32>,
 }
 
 /// Session lifetimes.

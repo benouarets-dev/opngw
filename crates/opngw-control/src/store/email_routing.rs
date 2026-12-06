@@ -287,9 +287,13 @@ struct DomainRow {
     tenant_id: String,
     domain: String,
     subdomain: String,
+    #[sqlx(try_from = "crate::store::db::Flag")]
     takeover_apex: bool,
+    #[sqlx(try_from = "crate::store::db::Flag")]
     enabled: bool,
+    #[sqlx(try_from = "crate::store::db::Flag")]
     subaddressing: bool,
+    #[sqlx(try_from = "crate::store::db::Flag")]
     mx_ok: bool,
     last_check: Option<String>,
     checked_at: Option<String>,
@@ -332,6 +336,7 @@ struct RuleRow {
     kind: String,
     local_part: Option<String>,
     name: String,
+    #[sqlx(try_from = "crate::store::db::Flag")]
     enabled: bool,
     action: String,
     destinations: String,
@@ -428,6 +433,7 @@ struct EventRow {
     dkim: Option<String>,
     dmarc: Option<String>,
     size: i64,
+    #[sqlx(try_from = "crate::store::db::Flag")]
     tls: bool,
     created_at: String,
 }
@@ -573,7 +579,7 @@ impl EmailRoutingStore for SqliteStore {
         domain: &RoutingDomain,
         audit: AuditEntry,
     ) -> StoreResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         let owner: Option<String> =
             sqlx::query_scalar("SELECT tenant_id FROM email_routing_domains WHERE domain = ?")
                 .bind(&domain.domain)
@@ -620,7 +626,7 @@ impl EmailRoutingStore for SqliteStore {
         at: OffsetDateTime,
         audit: AuditEntry,
     ) -> StoreResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         let result = sqlx::query(
             "UPDATE email_routing_domains SET last_check = ?, checked_at = ?, mx_ok = ? \
              WHERE domain_id = ?",
@@ -698,7 +704,7 @@ impl EmailRoutingStore for SqliteStore {
     async fn create_routing_rule(&self, rule: &RoutingRule, audit: AuditEntry) -> StoreResult<()> {
         let (kind, local) = matcher_columns(&rule.matcher);
         let (destinations, application, environment, component) = action_columns(&rule.action)?;
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         sqlx::query(
             "INSERT INTO email_routing_rules (id, tenant_id, domain_id, kind, local_part, name, \
              enabled, action, destinations, application_id, environment, component, created_at, \
@@ -729,7 +735,7 @@ impl EmailRoutingStore for SqliteStore {
     async fn update_routing_rule(&self, rule: &RoutingRule, audit: AuditEntry) -> StoreResult<()> {
         let (kind, local) = matcher_columns(&rule.matcher);
         let (destinations, application, environment, component) = action_columns(&rule.action)?;
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         let result = sqlx::query(
             "UPDATE email_routing_rules SET kind = ?, local_part = ?, name = ?, enabled = ?, \
              action = ?, destinations = ?, application_id = ?, environment = ?, component = ?, \
@@ -764,7 +770,7 @@ impl EmailRoutingStore for SqliteStore {
         id: Uuid,
         audit: AuditEntry,
     ) -> StoreResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         let result = sqlx::query("DELETE FROM email_routing_rules WHERE id = ? AND tenant_id = ?")
             .bind(id.to_string())
             .bind(tenant.to_string())
@@ -838,7 +844,7 @@ impl EmailRoutingStore for SqliteStore {
         token_hash: &[u8],
         audit: AuditEntry,
     ) -> StoreResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         sqlx::query(
             "INSERT INTO email_destinations (id, tenant_id, address, token_hash, token_until, \
              sent_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
@@ -898,7 +904,7 @@ impl EmailRoutingStore for SqliteStore {
         at: OffsetDateTime,
         audit: AuditEntry,
     ) -> StoreResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         let result = sqlx::query(
             "UPDATE email_destinations SET verified_at = ?, token_hash = NULL, token_until = NULL \
              WHERE id = ? AND verified_at IS NULL",
@@ -921,7 +927,7 @@ impl EmailRoutingStore for SqliteStore {
         id: Uuid,
         audit: AuditEntry,
     ) -> StoreResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         let result = sqlx::query("DELETE FROM email_destinations WHERE id = ? AND tenant_id = ?")
             .bind(id.to_string())
             .bind(tenant.to_string())
@@ -1043,7 +1049,7 @@ impl EmailRoutingStore for SqliteStore {
     }
 
     async fn srs_key(&self, id: Uuid, candidate: &[u8]) -> StoreResult<(Uuid, Vec<u8>)> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         let existing: Option<(String, Vec<u8>)> = sqlx::query_as(
             "SELECT id, sealed_key FROM email_srs_keys ORDER BY created_at, id LIMIT 1",
         )

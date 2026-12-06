@@ -1,15 +1,17 @@
-//! SQLite implementation of [`Store`] (WAL mode, one control plane instance until M6).
+//! SQL implementation of [`Store`] on SQLite (WAL mode, default) or PostgreSQL (ADR-0150).
 
 use std::path::Path;
 use std::str::FromStr;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
-use sqlx::{FromRow, Sqlite, SqlitePool, Transaction};
+use sqlx::any::AnyPoolOptions;
+use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqliteSynchronous};
+use sqlx::{ConnectOptions as _, Connection as _, Executor as _, FromRow};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
+use super::db::{Db, Engine, Tx};
 use super::{
     AuditCheckpoint, AuditFilter, AuditScope, Bootstrap, Invitation, ManagementToken, Session,
     Store, StoreError, StoreResult, StoredPasskey,
@@ -21,41 +23,145 @@ use crate::domain::{
 };
 
 static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations/sqlite");
+static PG_MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations/postgres");
 
-/// SQLite-backed store.
+/// Oldest supported PostgreSQL server (`server_version_num`).
+const MIN_POSTGRES: i64 = 140_000;
+
+/// SQL-backed store (SQLite or PostgreSQL, chosen by the URL scheme).
 #[derive(Debug, Clone)]
-pub struct SqliteStore {
-    pub(super) pool: SqlitePool,
+pub struct SqlStore {
+    pub(super) pool: Db,
 }
 
-impl SqliteStore {
-    /// Opens (or creates) the database and runs pending migrations.
+/// The store's historical name; SQLite is no longer the only engine.
+pub type SqliteStore = SqlStore;
+
+impl SqlStore {
+    /// Opens (or creates) the database and runs pending migrations. `sqlite:` URLs open SQLite,
+    /// `postgres://`/`postgresql://` PostgreSQL (16 connections).
     ///
     /// # Errors
     ///
     /// Returns an error if the database cannot be opened or migrated.
     pub async fn open(url: &str) -> StoreResult<Self> {
-        let options = SqliteConnectOptions::from_str(url)?
-            .create_if_missing(true)
-            .journal_mode(SqliteJournalMode::Wal)
-            .synchronous(SqliteSynchronous::Normal)
-            .foreign_keys(true)
-            .busy_timeout(Duration::from_secs(5));
-        // In-memory databases exist per connection; tests use a single one.
-        let max = if url.contains(":memory:") { 1 } else { 8 };
-        let pool = SqlitePoolOptions::new()
-            .max_connections(max)
-            .connect_with(options)
+        Self::open_with(url, 16).await
+    }
+
+    /// [`Self::open`] with the size of the PostgreSQL pool.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the database cannot be opened or migrated.
+    pub async fn open_with(url: &str, max_connections: u32) -> StoreResult<Self> {
+        sqlx::any::install_default_drivers();
+        let engine = Engine::of_url(url).ok_or_else(|| {
+            StoreError::Invalid(
+                "database url must start with sqlite:, postgres:// or postgresql://".into(),
+            )
+        })?;
+        let pool = match engine {
+            Engine::Sqlite => {
+                // Create the file and switch it to WAL once (persistent) with the native driver.
+                let options = SqliteConnectOptions::from_str(url)?
+                    .create_if_missing(true)
+                    .journal_mode(SqliteJournalMode::Wal)
+                    .synchronous(SqliteSynchronous::Normal)
+                    .foreign_keys(true)
+                    .busy_timeout(Duration::from_secs(5));
+                // In-memory databases exist per connection; tests use a single one.
+                let memory = url.contains(":memory:");
+                if !memory {
+                    options.connect().await?.close().await?;
+                }
+                AnyPoolOptions::new()
+                    .max_connections(if memory { 1 } else { 8 })
+                    .after_connect(|conn, _| {
+                        Box::pin(async move {
+                            conn.execute(
+                                "PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON; \
+                                 PRAGMA busy_timeout = 5000",
+                            )
+                            .await?;
+                            Ok(())
+                        })
+                    })
+                    .connect(url)
+                    .await?
+            }
+            Engine::Postgres => {
+                let pool = AnyPoolOptions::new()
+                    .max_connections(max_connections.max(2))
+                    .connect(&postgres_url(url)?)
+                    .await?;
+                let version: String = sqlx::query_scalar("SHOW server_version_num")
+                    .fetch_one(&pool)
+                    .await?;
+                if version.trim().parse::<i64>().unwrap_or(0) < MIN_POSTGRES {
+                    return Err(StoreError::Invalid(format!(
+                        "PostgreSQL {version} is too old; opngw needs PostgreSQL 14 or newer"
+                    )));
+                }
+                pool
+            }
+        };
+        let db = Db::new(pool, engine);
+        db.install_compat().await?;
+        let migrator = match engine {
+            Engine::Sqlite => &MIGRATOR,
+            Engine::Postgres => &PG_MIGRATOR,
+        };
+        migrator.run(db.any()).await.map_err(sqlx::Error::from)?;
+        super::email_service::adopt_legacy_suppressions(&db).await?;
+        Ok(Self { pool: db })
+    }
+
+    /// A fresh, empty store for tests: SQLite in memory, or a new database
+    /// `opngw_test_<uuid>` on the PostgreSQL server of `OPNGW_TEST_POSTGRES_URL` when that is set
+    /// (ADR-0150 §6; `scripts/check.sh` drops those databases after the run).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the database cannot be created, opened or migrated.
+    #[doc(hidden)]
+    pub async fn open_for_tests() -> StoreResult<Self> {
+        let Ok(admin) = std::env::var("OPNGW_TEST_POSTGRES_URL") else {
+            return Self::open("sqlite::memory:").await;
+        };
+        sqlx::any::install_default_drivers();
+        let name = format!("opngw_test_{}", Uuid::now_v7().simple());
+        let mut conn = sqlx::AnyConnection::connect(&admin).await?;
+        conn.execute(sqlx::AssertSqlSafe(format!("CREATE DATABASE {name}")))
             .await?;
-        MIGRATOR.run(&pool).await.map_err(sqlx::Error::from)?;
-        super::email_service::adopt_legacy_suppressions(&pool).await?;
-        Ok(Self { pool })
+        conn.close().await?;
+        let mut url = url::Url::parse(&admin)
+            .map_err(|e| StoreError::Invalid(format!("OPNGW_TEST_POSTGRES_URL: {e}")))?;
+        url.set_path(&name);
+        Self::open_with(url.as_str(), 4).await
+    }
+
+    /// The engine behind the store.
+    #[must_use]
+    pub const fn engine(&self) -> Engine {
+        self.pool.engine()
+    }
+
+    /// The store's connection pool (maintenance tools such as the migration to PostgreSQL).
+    #[must_use]
+    pub const fn db(&self) -> &Db {
+        &self.pool
     }
 
     /// Embedded SQLite migrations in order (used by upgrade-path tests).
     #[must_use]
     pub const fn migrations() -> &'static sqlx::migrate::Migrator {
         &MIGRATOR
+    }
+
+    /// Embedded PostgreSQL migrations in order (the mirror of [`Self::migrations`]).
+    #[must_use]
+    pub const fn postgres_migrations() -> &'static sqlx::migrate::Migrator {
+        &PG_MIGRATOR
     }
 
     /// Creates a consistent, standalone backup copy of the database using SQLite `VACUUM INTO`.
@@ -68,6 +174,11 @@ impl SqliteStore {
     /// Returns an error if `destination` already exists, cannot be represented as UTF-8, or if
     /// SQLite fails to write the backup.
     pub async fn backup(&self, destination: &Path) -> StoreResult<()> {
+        if self.engine() != Engine::Sqlite {
+            return Err(StoreError::Rejected(
+                "backups of a PostgreSQL store are taken with pg_dump or by the database provider",
+            ));
+        }
         if destination.exists() {
             return Err(StoreError::Conflict);
         }
@@ -99,6 +210,9 @@ impl SqliteStore {
     ///
     /// Returns [`StoreError::Corrupt`] if SQLite reports any structural or foreign-key violation.
     pub async fn integrity_check(&self) -> StoreResult<()> {
+        if self.engine() != Engine::Sqlite {
+            return Ok(());
+        }
         let rows: Vec<(String,)> = sqlx::query_as("PRAGMA integrity_check")
             .fetch_all(&self.pool)
             .await?;
@@ -121,6 +235,21 @@ impl SqliteStore {
         }
         Ok(())
     }
+}
+
+/// Adds `OPNGW_DATABASE_PASSWORD` to a PostgreSQL URL without a password (compose secrets).
+fn postgres_url(url: &str) -> StoreResult<String> {
+    let Ok(password) = std::env::var("OPNGW_DATABASE_PASSWORD") else {
+        return Ok(url.to_owned());
+    };
+    let mut parsed =
+        url::Url::parse(url).map_err(|e| StoreError::Invalid(format!("database url: {e}")))?;
+    if parsed.password().is_none() {
+        parsed
+            .set_password(Some(password.trim()))
+            .map_err(|()| StoreError::Invalid("database url cannot take a password".into()))?;
+    }
+    Ok(parsed.into())
 }
 
 // ----------------------------------------------------------------------------- conversions
@@ -154,7 +283,9 @@ struct UserRow {
     id: String,
     email: String,
     display_name: String,
+    #[sqlx(try_from = "crate::store::db::Flag")]
     super_admin: bool,
+    #[sqlx(try_from = "crate::store::db::Flag")]
     platform_admin: bool,
     sso_idp_id: Option<String>,
     created_at: String,
@@ -167,6 +298,7 @@ struct SessionRow {
     expires_at: String,
     last_seen_at: String,
     created_at: String,
+    #[sqlx(try_from = "crate::store::db::Flag")]
     persistent: bool,
     surface: String,
 }
@@ -374,10 +506,7 @@ fn json(text: Option<&str>) -> Option<serde_json::Value> {
 
 /// Appends an audit record. Must run after the transaction's first write, so that the write lock
 /// is already held and the chain cannot fork.
-pub(super) async fn append_audit(
-    tx: &mut Transaction<'_, Sqlite>,
-    entry: AuditEntry,
-) -> StoreResult<()> {
+pub(super) async fn append_audit(tx: &mut Tx, entry: AuditEntry) -> StoreResult<()> {
     let prev: Option<Vec<u8>> =
         sqlx::query_scalar("SELECT hash FROM audit_log ORDER BY seq DESC LIMIT 1")
             .fetch_optional(&mut **tx)
@@ -423,7 +552,7 @@ pub(super) async fn append_audit(
     Ok(())
 }
 
-pub(super) async fn insert_user(tx: &mut Transaction<'_, Sqlite>, user: &User) -> StoreResult<()> {
+pub(super) async fn insert_user(tx: &mut Tx, user: &User) -> StoreResult<()> {
     sqlx::query(
         "INSERT INTO users (id, email, display_name, super_admin, platform_admin, created_at) VALUES (?, ?, ?, ?, ?, ?)",
     )
@@ -439,7 +568,7 @@ pub(super) async fn insert_user(tx: &mut Transaction<'_, Sqlite>, user: &User) -
     Ok(())
 }
 
-async fn insert_passkey(tx: &mut Transaction<'_, Sqlite>, p: &StoredPasskey) -> StoreResult<()> {
+async fn insert_passkey(tx: &mut Tx, p: &StoredPasskey) -> StoreResult<()> {
     sqlx::query(
         "INSERT INTO passkeys (id, user_id, name, credential_id, credential, created_at) \
          VALUES (?, ?, ?, ?, ?, ?)",
@@ -456,7 +585,7 @@ async fn insert_passkey(tx: &mut Transaction<'_, Sqlite>, p: &StoredPasskey) -> 
     Ok(())
 }
 
-async fn insert_org(tx: &mut Transaction<'_, Sqlite>, org: &Organization) -> StoreResult<()> {
+async fn insert_org(tx: &mut Tx, org: &Organization) -> StoreResult<()> {
     sqlx::query("INSERT INTO organizations (id, name, slug, created_at) VALUES (?, ?, ?, ?)")
         .bind(org.id.to_string())
         .bind(&org.name)
@@ -468,7 +597,7 @@ async fn insert_org(tx: &mut Transaction<'_, Sqlite>, org: &Organization) -> Sto
     Ok(())
 }
 
-async fn insert_tenant(tx: &mut Transaction<'_, Sqlite>, t: &Tenant) -> StoreResult<()> {
+async fn insert_tenant(tx: &mut Tx, t: &Tenant) -> StoreResult<()> {
     sqlx::query(
         "INSERT INTO tenants (id, organization_id, name, slug, created_at) VALUES (?, ?, ?, ?, ?)",
     )
@@ -484,7 +613,7 @@ async fn insert_tenant(tx: &mut Transaction<'_, Sqlite>, t: &Tenant) -> StoreRes
 }
 
 pub(super) async fn upsert_org_member(
-    tx: &mut Transaction<'_, Sqlite>,
+    tx: &mut Tx,
     org: Uuid,
     user: Uuid,
     role: OrgRole,
@@ -504,7 +633,7 @@ pub(super) async fn upsert_org_member(
 }
 
 pub(super) async fn upsert_tenant_member(
-    tx: &mut Transaction<'_, Sqlite>,
+    tx: &mut Tx,
     tenant: Uuid,
     user: Uuid,
     role: TenantRole,
@@ -523,11 +652,7 @@ pub(super) async fn upsert_tenant_member(
     Ok(())
 }
 
-async fn current_org_role(
-    tx: &mut Transaction<'_, Sqlite>,
-    org: Uuid,
-    user: Uuid,
-) -> StoreResult<Option<OrgRole>> {
+async fn current_org_role(tx: &mut Tx, org: Uuid, user: Uuid) -> StoreResult<Option<OrgRole>> {
     Ok(sqlx::query_scalar(
         "SELECT role FROM org_memberships WHERE organization_id = ? AND user_id = ?",
     )
@@ -548,7 +673,7 @@ impl Store for SqliteStore {
     }
 
     async fn bootstrap(&self, data: &Bootstrap) -> StoreResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         insert_user(&mut tx, &data.user).await?;
         // Another setup may have won the race between the check and this transaction.
         let users: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM users")
@@ -587,7 +712,7 @@ impl Store for SqliteStore {
     }
 
     async fn replace_setup_token(&self, hash: &[u8]) -> StoreResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         let users: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM users")
             .fetch_one(&mut *tx)
             .await?;
@@ -637,7 +762,7 @@ impl Store for SqliteStore {
         admin: bool,
         audit: AuditEntry,
     ) -> StoreResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         let n = sqlx::query(
             "UPDATE users SET platform_admin = ? WHERE id = ? AND super_admin = 0 AND disabled_at IS NULL",
         )
@@ -662,7 +787,7 @@ impl Store for SqliteStore {
         to: Uuid,
         audit: AuditEntry,
     ) -> StoreResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         let passkeys: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM passkeys p JOIN users u ON u.id = p.user_id \
              WHERE p.user_id = ? AND u.disabled_at IS NULL",
@@ -769,7 +894,7 @@ impl Store for SqliteStore {
     }
 
     async fn add_passkey(&self, passkey: &StoredPasskey, audit: AuditEntry) -> StoreResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         insert_passkey(&mut tx, passkey).await?;
         append_audit(&mut tx, audit).await?;
         tx.commit().await?;
@@ -777,7 +902,7 @@ impl Store for SqliteStore {
     }
 
     async fn delete_passkey(&self, user: Uuid, id: Uuid, audit: AuditEntry) -> StoreResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         let deleted = sqlx::query("DELETE FROM passkeys WHERE id = ? AND user_id = ?")
             .bind(id.to_string())
             .bind(user.to_string())
@@ -816,7 +941,7 @@ impl Store for SqliteStore {
 
     async fn create_session(&self, session: &Session, audit: AuditEntry) -> StoreResult<()> {
         let now = clock::format(clock::now());
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         sqlx::query(
             "INSERT INTO sessions (token_hash, user_id, created_at, expires_at, last_seen_at, persistent, surface) \
              VALUES (?, ?, ?, ?, ?, ?, ?)",
@@ -868,7 +993,7 @@ impl Store for SqliteStore {
         token_hash: &[u8],
         audit: AuditEntry,
     ) -> StoreResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         let n = sqlx::query("DELETE FROM sessions WHERE user_id = ? AND token_hash = ?")
             .bind(user.to_string())
             .bind(token_hash)
@@ -907,7 +1032,7 @@ impl Store for SqliteStore {
     ) -> StoreResult<()> {
         let scopes = serde_json::to_string(&token.scopes)
             .map_err(|e| StoreError::Corrupt(format!("token scopes: {e}")))?;
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         sqlx::query(
             "INSERT INTO management_tokens (id, token_hash, user_id, tenant_id, name, scopes, created_at, expires_at, last_used_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL)",
         )
@@ -963,7 +1088,7 @@ impl Store for SqliteStore {
         id: Uuid,
         audit: AuditEntry,
     ) -> StoreResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         let n = sqlx::query("DELETE FROM management_tokens WHERE user_id = ? AND id = ?")
             .bind(user.to_string())
             .bind(id.to_string())
@@ -979,7 +1104,7 @@ impl Store for SqliteStore {
     }
 
     async fn delete_user_sessions(&self, user: Uuid, audit: AuditEntry) -> StoreResult<u64> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         let n = sqlx::query("DELETE FROM sessions WHERE user_id = ?")
             .bind(user.to_string())
             .execute(&mut *tx)
@@ -996,7 +1121,7 @@ impl Store for SqliteStore {
         hashes: &[Vec<u8>],
         audit: AuditEntry,
     ) -> StoreResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         sqlx::query("DELETE FROM recovery_codes WHERE user_id = ?")
             .bind(user.to_string())
             .execute(&mut *tx)
@@ -1032,7 +1157,7 @@ impl Store for SqliteStore {
         hash: &[u8],
         audit: AuditEntry,
     ) -> StoreResult<bool> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         let n = sqlx::query(
             "UPDATE recovery_codes SET used_at = ? WHERE user_id = ? AND code_hash = ? AND used_at IS NULL",
         )
@@ -1073,7 +1198,7 @@ impl Store for SqliteStore {
         owner: Uuid,
         audit: AuditEntry,
     ) -> StoreResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         insert_org(&mut tx, org).await?;
         upsert_org_member(&mut tx, org.id, owner, OrgRole::Owner).await?;
         append_audit(&mut tx, audit).await?;
@@ -1087,7 +1212,7 @@ impl Store for SqliteStore {
         name: &str,
         audit: AuditEntry,
     ) -> StoreResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         let n = sqlx::query("UPDATE organizations SET name = ? WHERE id = ?")
             .bind(name)
             .bind(id.to_string())
@@ -1124,7 +1249,7 @@ impl Store for SqliteStore {
     }
 
     async fn create_tenant(&self, tenant: &Tenant, audit: AuditEntry) -> StoreResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         insert_tenant(&mut tx, tenant).await?;
         append_audit(&mut tx, audit).await?;
         tx.commit().await?;
@@ -1153,7 +1278,7 @@ impl Store for SqliteStore {
         role: OrgRole,
         audit: AuditEntry,
     ) -> StoreResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         upsert_org_member(&mut tx, org, user, role).await?;
         if role != OrgRole::Owner {
             let owners: i64 = sqlx::query_scalar(
@@ -1174,7 +1299,7 @@ impl Store for SqliteStore {
     }
 
     async fn remove_org_member(&self, org: Uuid, user: Uuid, audit: AuditEntry) -> StoreResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         let n =
             sqlx::query("DELETE FROM org_memberships WHERE organization_id = ? AND user_id = ?")
                 .bind(org.to_string())
@@ -1231,7 +1356,7 @@ impl Store for SqliteStore {
         role: TenantRole,
         audit: AuditEntry,
     ) -> StoreResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         upsert_tenant_member(&mut tx, tenant, user, role).await?;
         let in_org: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM org_memberships m JOIN tenants t ON t.organization_id = m.organization_id \
@@ -1257,7 +1382,7 @@ impl Store for SqliteStore {
         user: Uuid,
         audit: AuditEntry,
     ) -> StoreResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         let n = sqlx::query("DELETE FROM tenant_memberships WHERE tenant_id = ? AND user_id = ?")
             .bind(tenant.to_string())
             .bind(user.to_string())
@@ -1273,7 +1398,7 @@ impl Store for SqliteStore {
     }
 
     async fn create_invitation(&self, inv: &Invitation, audit: AuditEntry) -> StoreResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         sqlx::query(
             "INSERT INTO invitations (token_hash, email, organization_id, org_role, tenant_id, \
              tenant_role, invited_by, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
@@ -1328,7 +1453,7 @@ impl Store for SqliteStore {
         new_user: Option<(&User, &StoredPasskey)>,
         audit: AuditEntry,
     ) -> StoreResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         let now = clock::now();
         let n = sqlx::query(
             "UPDATE invitations SET accepted_at = ? WHERE token_hash = ? AND accepted_at IS NULL AND expires_at > ?",
@@ -1425,7 +1550,7 @@ impl Store for SqliteStore {
     }
 
     async fn record_audit(&self, audit: AuditEntry) -> StoreResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         append_audit(&mut tx, audit).await?;
         tx.commit().await?;
         Ok(())
@@ -1530,7 +1655,7 @@ impl Store for SqliteStore {
         region: &str,
         audit: AuditEntry,
     ) -> StoreResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_write().await?;
         let updated = sqlx::query("UPDATE tenants SET region = ? WHERE id = ? AND region IS NULL")
             .bind(region)
             .bind(tenant.to_string())
@@ -1661,7 +1786,7 @@ mod tests {
     use super::*;
 
     async fn store() -> SqliteStore {
-        SqliteStore::open("sqlite::memory:").await.unwrap()
+        SqliteStore::open_for_tests().await.unwrap()
     }
 
     fn user(email: &str) -> User {
