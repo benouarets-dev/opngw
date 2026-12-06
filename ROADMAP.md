@@ -37,7 +37,7 @@
 | [M26 – Email Routing](#m26--email-routing) | 🟡 in progress (5/6) |
 | [M27 – Realtime & TURN](#m27--realtime--turn) | 🟢 done (4/4) |
 | [M28 – Browser Run](#m28--browser-run) | 🟢 done (4/4) |
-| [M29 – Global network](#m29--global-network) | ⚪ not started (0/8) |
+| [M29 – Global network (v0.2.2)](#m29--global-network-v022) | ⚪ not started (0/8) |
 | [M30 – More platform products](#m30--more-platform-products) | 🟡 in progress (0/3) |
 | [M31 – Database platform (Supabase-style)](#m31--database-platform-supabase-style) | 🟡 in progress (12/13) |
 | [M32 – Vulnerability scanning & SBOM monitoring (v0.2.1)](#m32--vulnerability-scanning--sbom-monitoring-v021) | ⚪ not started (0/9) |
@@ -50,7 +50,8 @@ struck items (`~~…~~`, superseded or redundant) are left out.
 ## Scope of v0.2.0
 
 v0.2.0 ships every open item of this roadmap that is not struck through, except the items marked
-`(target: 1.0, not 0.2.0)` and milestone M32, which is the scope of v0.2.1. Items marked
+`(target: 1.0, not 0.2.0)`, milestone M32, which is the scope of v0.2.1, and milestone M29, which
+is the scope of v0.2.2 (user decision 2026-12-06). Items marked
 `(needs: …)` depend on resources outside the code (servers, accounts, a cluster) and are verified
 once those are available.
 
@@ -1167,7 +1168,9 @@ domain onboarding and verification).
 - [x] **Outcome:** rendering, PDFs and automation from an application without its own browser
   fleet
 
-## M29 – Global network
+## M29 – Global network (v0.2.2)
+
+Moved out of v0.2.0 to v0.2.2 (user decision 2026-12-06).
 
 - [ ] Anycast for edge PoPs (BGP through BIRD or the provider's anycast, DNS geo fallback)
   (needs: own ASN and IP space or a provider's anycast, several locations)
