@@ -246,3 +246,26 @@ do not deploy.
 - **Not yet:** `/cdn-cgi/media/` URL transformations on the gateways (the binding only),
   thumbnails at another `time` than the stored one, live inputs, audio tracks, signed thumbnails
   without a token through the `thumbnail` field.
+
+## Addendum (2026-12-06): Stream on a single-host installation
+
+The lab installations (install.sh) showed two gaps between the configuration above and a real
+installation:
+
+- **The Stream host needs its own listener.** The management API listens on loopback only (the
+  consoles share the control plane's network namespace); `control:3000` is the tenant console,
+  whose `/api/v1` proxy passes bearer requests of at most 1 MiB and nothing else, so neither
+  playback nor upload URLs nor the job API work through it. `[hosting.stream] listen` (e.g.
+  `0.0.0.0:8448`) makes the control plane serve the Stream host's paths (`/<id>/…`, `/upload/…`,
+  `/jobs/…`) on a plain HTTP listener inside the installation, like the bindings API
+  (`control_listen`); `upstream` names it (`control:8448`). That listener serves nothing else.
+- **Transcoders must trust a private CA.** The transcoder containers reach the job API through
+  the gateways over HTTPS. An installation whose certificates come from its own ACME directory
+  (ADR-0114) or another private CA sets `[hosting.stream] job_ca` (a PEM file the control plane
+  reads, e.g. `/shared/sync-ca.pem`); the control plane passes it to each container as
+  `OPNGW_JOB_CA`, and the driver adds it to the system roots for its requests.
+- **install.sh** writes `[hosting.stream]` with `--stream-host <fqdn>` (kept across updates in
+  `.env`): `host`, `listen = "0.0.0.0:8448"`, `upstream = ["control:8448"]`, `transcoder_image =
+  <registry>/opngw-transcoder:<tag>` of the installed release, and `job_ca` when the ACME client
+  trusts a private root. The host needs a DNS record pointing at the gateways (a wildcard record
+  of the base domain covers it).
