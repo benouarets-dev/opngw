@@ -23,7 +23,7 @@
 | [M12 – Bot management & DDoS](#m12--bot-management--ddos) | 🟢 done (5/5) |
 | [M13 – Edge delivery & programmability](#m13--edge-delivery--programmability) | 🟢 done (8/8) |
 | [M14 – Zero Trust access & DNS (optional)](#m14--zero-trust-access--dns-optional) | 🟢 done (3/3) |
-| [M15 – Infrastructure providers & internal DNS](#m15--infrastructure-providers--internal-dns) | 🟡 in progress (10/14) |
+| [M15 – Infrastructure providers & internal DNS](#m15--infrastructure-providers--internal-dns) | 🟡 in progress (11/15) |
 | ~~[M16 – Kubernetes](#m16--kubernetes)~~ | struck (user decision 2026-12-05) |
 | [M17 – User directory](#m17--user-directory) | 🟢 done (20/20) |
 | [M18 – Application hosting](#m18--application-hosting) | 🟡 in progress (13/25) |
@@ -406,6 +406,12 @@ Builds on M6 (setup keys, images, edge); can follow right after it.
   answers from the file the runner writes from the persisted signed assignment, a tenant view per
   network with the peer checked against its subnet, forwarding byte for byte (DNSSEC passthrough),
   `.internal`/`.opngw` and single-label names never forwarded, nothing published on the host)
+- [x] Internal DNS is the resolver of every runner workload, Cloudflare upstreams by default
+  (ADR-0118 addendum 2026-12-06: tenant view at `.254` for app/database/storage containers, class
+  hosts and container instances; a shared view (services only) for isolate hosts and container
+  jobs on the bridge address, build steps on the build network's `.254` and the browsers' egress;
+  upstreams `1.1.1.1`/`1.0.0.1` and their IPv6 addresses unless configured, `["system"]` for the
+  host's, UDP with TCP fallback; `install.sh --dns-upstreams`/`--no-internal-dns` kept in `.env`)
 - [ ] Reuse tenant DNS-provider credentials beyond ACME DNS-01 through a provider-neutral record
   API; start with Cloudflare, then add Hetzner DNS and a portable RFC 2136 or operator-approved
   webhook adapter. List, create and update by stable provider record ID; keep secrets write-only.

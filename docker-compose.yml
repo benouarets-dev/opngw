@@ -215,6 +215,9 @@ services:
       # runner writes its file to (agent 0.1.6 on; older agents ignore both).
       OPNGW_DNS_CONTAINER: opngw-dns
       OPNGW_DNS_DIR: /var/lib/opngw-dns
+      # Isolate hosts and container jobs reach the resolver's shared view on the publish address
+      # (the `dns` service publishes it there; ADR-0118 addendum 2026-12-06).
+      OPNGW_DNS_SHARED_ADDRESS: ${OPNGW_BRIDGE_ADDRESS:-10.233.0.1}
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
       - shared:/shared:ro
@@ -226,13 +229,14 @@ services:
 
   # Internal DNS (ADR-0118): `<component>.<environment>.<application>.internal` and `smtp.opngw`
   # for the containers the runner creates; every other name is forwarded. The runner attaches it
-  # to the application networks at their .254 and writes its file; nothing is published on the
-  # host.
+  # to the application networks at their .254 and writes its file. The shared view for workloads
+  # outside application networks (isolate hosts, container jobs) is published on the bridge
+  # address only and answers only the runner's shared networks (ADR-0118 addendum 2026-12-06).
   dns:
     image: ${OPNGW_REGISTRY:-opngw}/agent:${OPNGW_TAG:-local}
     build:
       context: https://github.com/benouarets-dev/opngw-agent.git#${OPNGW_AGENT_REF:-v0.1.5}
-    command: ["dns"]
+    command: ["dns", "--shared-listen", "0.0.0.0:5353"]
     container_name: opngw-dns
     read_only: true
     restart: unless-stopped
@@ -242,6 +246,9 @@ services:
     sysctls:
       net.ipv4.ip_unprivileged_port_start: "0"
     networks: [opngw]
+    ports:
+      - "${OPNGW_BRIDGE_ADDRESS:-10.233.0.1}:53:5353/udp"
+      - "${OPNGW_BRIDGE_ADDRESS:-10.233.0.1}:53:5353/tcp"
     volumes:
       - dns:/var/lib/opngw-dns:ro
 

@@ -25,6 +25,16 @@ pub const SMTP_NAME: &str = "smtp.opngw";
 pub const COMPONENT_TTL: u32 = 5;
 /// Most upstream resolvers.
 const MAX_UPSTREAMS: usize = 4;
+/// Upstreams without configured ones (ADR-0118 addendum 2026-12-06): Cloudflare's resolvers; the
+/// runner's resolver skips the IPv6 ones at once on hosts without an IPv6 route.
+pub const DEFAULT_UPSTREAMS: [&str; 4] = [
+    "1.1.1.1",
+    "1.0.0.1",
+    "2606:4700:4700::1111",
+    "2606:4700:4700::1001",
+];
+/// The upstream entry that keeps the runner host's own resolvers.
+pub const SYSTEM_UPSTREAMS: &str = "system";
 
 const fn default_enabled() -> bool {
     true
@@ -40,8 +50,9 @@ pub struct InternalDnsConfig {
     /// Whether runners serve the internal zone (default `true`).
     #[serde(default = "default_enabled")]
     pub enabled: bool,
-    /// Resolvers runners forward every other name to, `ip` or `ip:port` (at most 4); empty: the
-    /// runner host's `/etc/resolv.conf` without loopback entries.
+    /// Resolvers runners forward every other name to, `ip` or `ip:port` (at most 4); empty:
+    /// Cloudflare's ([`DEFAULT_UPSTREAMS`]); `["system"]`: the resolver container's own, i.e. the
+    /// runner host's.
     #[serde(default)]
     pub upstreams: Vec<String>,
     /// Addresses under which containers reach the control plane's own services (`smtp.opngw`).
@@ -64,7 +75,8 @@ impl Default for InternalDnsConfig {
 }
 
 impl InternalDnsConfig {
-    /// The upstreams as socket addresses (port 53 unless given); invalid entries are reported.
+    /// The upstreams as socket addresses (port 53 unless given): Cloudflare's without configured
+    /// ones, none (the runner host's) for `["system"]`; invalid entries are reported.
     ///
     /// # Errors
     ///
@@ -73,9 +85,22 @@ impl InternalDnsConfig {
         if self.upstreams.len() > MAX_UPSTREAMS {
             return Err(format!("at most {MAX_UPSTREAMS} upstreams"));
         }
-        self.upstreams
-            .iter()
-            .map(|text| {
+        if self.upstreams.iter().any(|u| u.trim() == SYSTEM_UPSTREAMS) {
+            if self.upstreams.len() > 1 {
+                return Err(format!(
+                    "upstream {SYSTEM_UPSTREAMS:?} cannot be combined with addresses"
+                ));
+            }
+            return Ok(Vec::new());
+        }
+        let configured: Vec<&str> = if self.upstreams.is_empty() {
+            DEFAULT_UPSTREAMS.to_vec()
+        } else {
+            self.upstreams.iter().map(|u| u.trim()).collect()
+        };
+        configured
+            .into_iter()
+            .map(|text: &str| {
                 text.parse::<SocketAddr>()
                     .or_else(|_| text.parse::<IpAddr>().map(|ip| SocketAddr::new(ip, 53)))
                     .map_err(|_| format!("upstream {text:?} is not an address"))
@@ -296,6 +321,36 @@ mod tests {
     }
 
     #[test]
+    fn upstreams_default_to_cloudflare_and_system_keeps_the_hosts() {
+        let config = InternalDnsConfig::default();
+        let expected: Vec<SocketAddr> = [
+            "1.1.1.1:53",
+            "1.0.0.1:53",
+            "[2606:4700:4700::1111]:53",
+            "[2606:4700:4700::1001]:53",
+        ]
+        .iter()
+        .map(|a| a.parse().unwrap())
+        .collect();
+        assert_eq!(config.upstream_addresses().unwrap(), expected);
+        let zone = runner_zone(&config, false, &[], &HashMap::new(), &[]);
+        assert_eq!(zone.upstreams, expected);
+        let system = InternalDnsConfig {
+            upstreams: vec!["system".into()],
+            ..InternalDnsConfig::default()
+        };
+        assert_eq!(system.upstream_addresses().unwrap(), Vec::new());
+        let lan = InternalDnsConfig {
+            upstreams: vec!["10.0.0.10".into()],
+            ..InternalDnsConfig::default()
+        };
+        assert_eq!(
+            lan.upstream_addresses().unwrap(),
+            ["10.0.0.10:53".parse::<SocketAddr>().unwrap()]
+        );
+    }
+
+    #[test]
     fn upstreams_are_validated() {
         let mut config = InternalDnsConfig {
             upstreams: vec!["resolver.example".into()],
@@ -306,6 +361,8 @@ mod tests {
         assert!(config.validate().is_err());
         config.upstreams = vec!["1.1.1.1:5353".into()];
         assert!(config.validate().is_ok());
+        config.upstreams = vec!["system".into(), "1.1.1.1".into()];
+        assert!(config.validate().is_err());
         config.ttl_seconds = 0;
         assert!(config.validate().is_err());
     }

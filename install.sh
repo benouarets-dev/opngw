@@ -183,6 +183,7 @@ SETTINGS=(BASE_DOMAIN CONSOLE_DOMAIN PLATFORM_DOMAIN STORAGE_DOMAIN DATABASE_DOM
   BUILDKIT_MODE OPNGW_RELEASES_API OPNGW_REPO_URL
   ACME_DIRECTORY_URL INTERNAL_ACME INTERNAL_ACME_DOMAINS INTERNAL_ACME_RESOLVER INTERNAL_ACME_BIND
   AUTO_UPDATES AUTO_UPDATE_INTERVAL PUBLIC_BUCKET_DOMAIN TRUSTED_DOMAINS TECHNITIUM_URLS
+  DNS_UPSTREAMS INTERNAL_DNS
   MAIL_HOSTNAME EMAIL_RELAY EMAIL_RELAY_TLS EMAIL_SPF SMTP_BIND
   CONTROL_DATABASE_URL CONTROL_POSTGRES CONTROL_REPLICAS)
 if [[ -f "$ENV_FILE" ]]; then
@@ -271,6 +272,11 @@ TRUSTED_DOMAINS="${TRUSTED_DOMAINS:-}"
 # Technitium DNS Servers tenants may use as DNS provider (ADR-0116): comma-separated base URL
 # prefixes for [dns.technitium] allowed_urls; empty: Technitium providers are refused.
 TECHNITIUM_URLS="${TECHNITIUM_URLS:-}"
+# Internal DNS (ADR-0118 addendum 2026-12-06): the resolver every workload of the runner uses
+# forwards to these (comma separated, `ip` or `ip:port`); empty: Cloudflare (1.1.1.1, 1.0.0.1 and
+# their IPv6 addresses); `system`: the host's resolvers. INTERNAL_DNS=false turns it off.
+DNS_UPSTREAMS="${DNS_UPSTREAMS:-}"
+INTERNAL_DNS="${INTERNAL_DNS:-true}"
 # Control plane database (ADR-0150/0151): SQLite by default; an external PostgreSQL URL or a
 # bundled postgres:17 service; several control plane instances need PostgreSQL.
 CONTROL_DATABASE_URL="${CONTROL_DATABASE_URL:-}"
@@ -364,6 +370,12 @@ Options:
   --technitium-urls <list>        Technitium DNS Servers tenants may use as DNS provider, comma
                                   separated base URLs (e.g. http://10.0.0.10:5380/); kept by
                                   later runs. Without it Technitium providers are refused
+  --dns-upstreams <list|system>   Resolvers the internal DNS forwards to, comma separated ip or
+                                  ip:port (at most 4; e.g. a LAN resolver 10.0.0.10); `system`
+                                  for the host's; default Cloudflare 1.1.1.1/1.0.0.1; kept
+  --no-internal-dns               No internal DNS resolver for the runner's workloads (they use
+                                  Docker's and the host's resolvers); kept by later runs
+  --internal-dns                  Turn the internal DNS on again after --no-internal-dns
   --install-docker                Install Docker Engine (Ubuntu/Debian) without asking
   --allow-registries <list>       Image repositories the runner may pull from, comma separated
                                   (default: localhost:5000,docker.io/library)
@@ -428,6 +440,9 @@ while [[ $# -gt 0 ]]; do
     --internal-acme-bind) INTERNAL_ACME_BIND="$2"; shift 2 ;;
     --trusted-domains) TRUSTED_DOMAINS="$2"; shift 2 ;;
     --technitium-urls) TECHNITIUM_URLS="$2"; shift 2 ;;
+    --dns-upstreams) DNS_UPSTREAMS="$2"; shift 2 ;;
+    --no-internal-dns) INTERNAL_DNS="false"; shift ;;
+    --internal-dns) INTERNAL_DNS="true"; shift ;;
     --database-url) CONTROL_DATABASE_URL="$2"; shift 2 ;;
     --postgres) CONTROL_POSTGRES="true"; shift ;;
     --control-replicas) CONTROL_REPLICAS="$2"; shift 2 ;;
@@ -523,6 +538,26 @@ if [[ -n "$TECHNITIUM_URLS" ]]; then
     TECHNITIUM_SECTION+="allowed_urls = [${technitium_toml%, }]"$'\n'
   fi
 fi
+# Internal DNS upstreams (ADR-0118 addendum 2026-12-06).
+DNS_UPSTREAMS_LINE='# upstreams = ["10.0.0.10"]   # default: Cloudflare; ["system"]: the host'"'"'s resolvers'
+if [[ -n "$DNS_UPSTREAMS" ]]; then
+  upstreams_toml=""
+  IFS=',' read -r -a dns_upstreams <<<"$DNS_UPSTREAMS"
+  for upstream in "${dns_upstreams[@]}"; do
+    upstream="${upstream// /}"
+    [[ -z "$upstream" ]] && continue
+    if [[ "$upstream" != "system" && ! "$upstream" =~ ^([0-9.]+(:[0-9]+)?|[0-9a-fA-F:]+|\[[0-9a-fA-F:]+\]:[0-9]+)$ ]]; then
+      echo "Error: --dns-upstreams takes ip or ip:port entries, or system (e.g. 10.0.0.10)." >&2
+      exit 1
+    fi
+    upstreams_toml+="\"${upstream}\", "
+  done
+  [[ -n "$upstreams_toml" ]] && DNS_UPSTREAMS_LINE="upstreams = [${upstreams_toml%, }]"
+fi
+case "$INTERNAL_DNS" in
+  true|false) ;;
+  *) echo "Error: INTERNAL_DNS must be true or false." >&2; exit 1 ;;
+esac
 if [[ -n "$INTERNAL_ACME_RESOLVER" && ! "$INTERNAL_ACME_RESOLVER" =~ ^(\[[0-9a-fA-F:]+\]|[0-9.]+):[0-9]+$ ]]; then
   echo "Error: --internal-acme-resolver takes ip:port (e.g. 10.0.0.10:53)." >&2
   exit 1
@@ -970,6 +1005,8 @@ CONTROL_DATABASE_URL=${CONTROL_DATABASE_URL}
 CONTROL_POSTGRES=${CONTROL_POSTGRES}
 CONTROL_REPLICAS=${CONTROL_REPLICAS}
 TECHNITIUM_URLS=${TECHNITIUM_URLS}
+DNS_UPSTREAMS=${DNS_UPSTREAMS}
+INTERNAL_DNS=${INTERNAL_DNS}
 REGION=${REGION}
 SYNC_HOST=${SYNC_HOST}
 
@@ -1135,9 +1172,11 @@ control = "control:8447"
 control_listen = "0.0.0.0:8447"
 
 # Internal DNS (ADR-0118): the runner's resolver answers <component>.<environment>.<app>.internal
-# and smtp.opngw and forwards every other name, by default to the host's resolvers.
+# and smtp.opngw for every workload of the runner and forwards every other name, by default to
+# Cloudflare (--dns-upstreams, --no-internal-dns).
 [hosting.internal_dns]
-# upstreams = ["9.9.9.9", "149.112.112.112"]
+enabled = ${INTERNAL_DNS}
+${DNS_UPSTREAMS_LINE}
 # Where applications reach the control plane's own services (smtp.opngw), if they can:
 # service_addresses = ["10.0.0.2"]
 
@@ -1280,6 +1319,13 @@ cat >"$BUILDKIT_DIR/buildkitd.toml" <<EOT
 [registry."registry:5000"]
   ca = ["/etc/buildkit/certs/ca.crt"]
 EOT
+# Build steps resolve through the internal DNS (ADR-0118 addendum 2026-12-06): the runner attaches
+# the resolver to the build network at its last host address.
+if [[ "$INTERNAL_DNS" == "true" ]]; then
+  build_subnet="${OPNGW_BUILD_SUBNET:-10.234.255.0/24}"
+  build_base="${build_subnet%/*}"
+  printf '\n[dns]\n  nameservers = ["%s.254"]\n' "${build_base%.*}" >>"$BUILDKIT_DIR/buildkitd.toml"
+fi
 chmod 600 "$BUILDKIT_DIR/buildkit.key"
 # The directories as well: they are created under umask 077 (root only), and the containers run
 # as these users, so they could not even open them.
