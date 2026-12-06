@@ -840,7 +840,7 @@ the platform console.
   - [x] Requests per tenant, API and caller from the gateways, CSV/JSON export (M13 usage metering)
   - [x] Bytes, aggregation per billing period (`UsageReport.tenants`, `tenant_usage`, calendar months
     in UTC; `GET /tenants/{tenant}/billing`, `…/billing/usage`)
-- [ ] Payment provider per installation: Mollie or Stripe (credentials sealed), checkout, customer
+- [ ] (target: 1.0, not 0.2.0; user decision 2026-12-06) Payment provider per installation: Mollie or Stripe (credentials sealed), checkout, customer
   portal, signed webhooks (needs: Mollie/Stripe test accounts)
   - [x] `billing::PaymentProvider` with Stripe and Mollie, credentials sealed with the vault, hosted
     checkout and portal, webhooks at `/api/billing/webhook/{token}` with Stripe signatures and
@@ -852,7 +852,7 @@ the platform console.
   tenants left out of the snapshot, manual paid/void)
 - [x] Tenant console: Settings → Usage & billing (current period, quotas used, plan, invoices,
   payment method via the provider's hosted pages)
-- [ ] **Outcome:** an operator sells plans; tenants see their usage and pay via Mollie or Stripe
+- [ ] (target: 1.0, not 0.2.0; user decision 2026-12-06) **Outcome:** an operator sells plans; tenants see their usage and pay via Mollie or Stripe
   without card data touching opngw
 
 ## M22 – Managed DNS & Email Sending
