@@ -8084,9 +8084,21 @@ async fn storage_node(store: Arc<SqliteStore>, listener: tokio::net::TcpListener
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         }
     });
+    // The node's directory goes with the test's runtime (it drops the serving task).
+    let dir = RemoveOnDrop(dir);
     tokio::spawn(async move {
+        let _dir = dir;
         let _ = axum::serve(listener, opngw_storage::s3::router(storage)).await;
     });
+}
+
+/// Removes a test directory when dropped.
+struct RemoveOnDrop(std::path::PathBuf);
+
+impl Drop for RemoveOnDrop {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
 }
 
 fn s3(endpoint: &str, bucket: &str, key: &str, secret: &str) -> opngw_database::s3::S3Store {
