@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, HashMap};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
-use super::db::DbConn;
+use super::db::{DbConn, Flag};
 use super::sqlite::{opt_ts, ts, uuid};
 use super::{SqliteStore, StoreResult};
 use crate::clock;
@@ -68,7 +68,7 @@ pub struct BucketReplication {
     pub placement: Option<StoredPlacement>,
 }
 
-type ReplicaRow = (String, String, i64, i64, i64, Option<String>);
+type ReplicaRow = (String, String, i64, Flag, Flag, Option<String>);
 
 fn group_replicas(
     epochs: Vec<(String, i64)>,
@@ -97,8 +97,8 @@ fn group_replicas(
         }
         placement.replicas.push(StoredReplica {
             node_id: uuid(&node)?,
-            ready: ready == 1,
-            in_sync: in_sync == 1,
+            ready: ready.0,
+            in_sync: in_sync.0,
             reported_at: opt_ts(reported.as_deref())?,
         });
     }
@@ -236,9 +236,11 @@ impl SqliteStore {
             .await?;
             for (follower, in_sync) in &bucket.replicas {
                 sqlx::query(
-                    "UPDATE storage_replicas SET in_sync = ? WHERE bucket_id = ? AND node_id = ?",
+                    "UPDATE storage_replicas SET in_sync = ?, reported_at = ? \
+                     WHERE bucket_id = ? AND node_id = ?",
                 )
                 .bind(i64::from(*in_sync))
+                .bind(&at)
                 .bind(id)
                 .bind(follower.to_string())
                 .execute(&mut *tx)
@@ -331,6 +333,14 @@ impl SqliteStore {
             })
             .collect();
         let desired = plan(&buckets, &nodes, &current, params, now);
+        // Replica sets that lost a member with its node (rows removed by the cascade) are
+        // written again, so the storage nodes hear of it.
+        let gapped: Vec<String> = sqlx::query_scalar(
+            "SELECT bucket_id FROM storage_replicas GROUP BY bucket_id \
+             HAVING COUNT(*) <> MAX(position) + 1",
+        )
+        .fetch_all(&mut *tx)
+        .await?;
         let mut changed = false;
         for id in current.keys().filter(|id| !desired.contains_key(id)) {
             sqlx::query("DELETE FROM storage_replicas WHERE bucket_id = ?")
@@ -345,7 +355,7 @@ impl SqliteStore {
         }
         let at = clock::format(now);
         for (id, placement) in &desired {
-            if current.get(id) == Some(placement) {
+            if current.get(id) == Some(placement) && !gapped.contains(&id.to_string()) {
                 continue;
             }
             changed = true;
@@ -432,5 +442,157 @@ impl SqliteStore {
             })
             .collect();
         Ok((page, total))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use opngw_core::NodeRole;
+
+    use super::*;
+    use crate::audit::AuditEntry;
+    use crate::store::{ConfigStore, StorageStore};
+
+    /// Reports, placement, failover and the API view, on SQLite and (with
+    /// `OPNGW_TEST_POSTGRES_URL`) on PostgreSQL.
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn placements_follow_reports() {
+        let store = SqliteStore::open_for_tests().await.unwrap();
+        let now = clock::now();
+        let mut ids = Vec::new();
+        for n in 0..3u8 {
+            let node = crate::gateway::Node {
+                id: Uuid::now_v7(),
+                name: format!("storage-{n}"),
+                role: NodeRole::Storage,
+                created_at: now,
+                last_seen_at: None,
+                software_version: None,
+                reported_version: None,
+                report_ok: None,
+                report_error: None,
+                region: None,
+                approved: true,
+                rotate_requested: false,
+                token_issued_at: now,
+            };
+            store
+                .create_node(
+                    &node,
+                    &[n; 32],
+                    AuditEntry::new(None, "node.create", "test"),
+                )
+                .await
+                .unwrap();
+            ids.push(node.id);
+        }
+        let bucket = Uuid::from_u128(9);
+        let platform = [("opngw-backups".to_owned(), bucket)];
+        let report = |n: usize, buckets: Vec<BucketReportRow>| StorageReport {
+            s3_url: format!("http://10.0.0.{n}:9000"),
+            replication_url: format!("http://10.0.0.{n}:9001"),
+            buckets,
+        };
+        for (n, id) in ids.iter().enumerate() {
+            assert!(
+                store
+                    .storage_report(*id, &report(n, Vec::new()), &platform, now)
+                    .await
+                    .unwrap()
+            );
+        }
+        // The same addresses again change nothing.
+        assert!(
+            !store
+                .storage_report(ids[0], &report(0, Vec::new()), &platform, now)
+                .await
+                .unwrap()
+        );
+        let params = PlacementParams::default();
+        assert!(
+            store
+                .reconcile_storage_placements(params, &[bucket], now)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !store
+                .reconcile_storage_placements(params, &[bucket], now)
+                .await
+                .unwrap()
+        );
+        let state = store.storage_state().await.unwrap();
+        assert_eq!(state.peers.len(), 3);
+        let placement = &state.placements[&bucket];
+        assert_eq!(placement.epoch, 1);
+        assert!(placement.replicas.iter().all(|r| r.ready && !r.in_sync));
+        let primary = placement.replicas[0].node_id;
+        let followers: Vec<Uuid> = placement.replicas[1..].iter().map(|r| r.node_id).collect();
+        let index = |id: Uuid| ids.iter().position(|n| *n == id).unwrap();
+
+        let health = BucketReportRow {
+            bucket: "opngw-backups".to_owned(),
+            epoch: 1,
+            primary: true,
+            active: true,
+            replicas: followers.iter().map(|f| (*f, true)).collect(),
+        };
+        store
+            .storage_report(
+                primary,
+                &report(index(primary), vec![health]),
+                &platform,
+                now,
+            )
+            .await
+            .unwrap();
+        let (page, total) = store
+            .bucket_replication(None, None, &platform, 0, 10)
+            .await
+            .unwrap();
+        assert_eq!(total, 1);
+        let shown = page[0].placement.as_ref().unwrap();
+        assert!(
+            shown
+                .replicas
+                .iter()
+                .all(|r| r.in_sync && r.reported_at.is_some())
+        );
+
+        // The primary falls silent: a follower takes over under a new epoch.
+        let later = now + std::time::Duration::from_secs(60);
+        for id in &followers {
+            store
+                .storage_report(*id, &report(index(*id), Vec::new()), &platform, later)
+                .await
+                .unwrap();
+        }
+        assert!(
+            store
+                .reconcile_storage_placements(params, &[bucket], later)
+                .await
+                .unwrap()
+        );
+        let state = store.storage_state().await.unwrap();
+        let placement = &state.placements[&bucket];
+        assert_eq!(placement.epoch, 2);
+        assert_ne!(placement.replicas[0].node_id, primary);
+        assert_eq!(placement.replicas.len(), 3);
+
+        // A removed node leaves the sets on the next pass.
+        store
+            .delete_node(primary, AuditEntry::new(None, "node.delete", "test"))
+            .await
+            .unwrap();
+        assert!(
+            store
+                .reconcile_storage_placements(params, &[bucket], later)
+                .await
+                .unwrap()
+        );
+        let state = store.storage_state().await.unwrap();
+        assert_eq!(state.placements[&bucket].replicas.len(), 2);
+        assert_eq!(state.peers.len(), 2);
     }
 }
