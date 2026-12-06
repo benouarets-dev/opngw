@@ -242,7 +242,7 @@ pub async fn delete(
 /// A node pool to create or update (ADR-0119 §5).
 #[derive(Debug, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
-pub struct PoolInput {
+pub struct NodePoolInput {
     /// Label (1–100 characters).
     pub name: String,
     /// Fixed after creation.
@@ -262,7 +262,7 @@ pub struct PoolInput {
     pub drain_seconds: Option<i64>,
 }
 
-fn pool_from(input: &PoolInput, existing: Option<&NodePool>) -> ApiResult<NodePool> {
+fn pool_from(input: &NodePoolInput, existing: Option<&NodePool>) -> ApiResult<NodePool> {
     let name = input.name.trim();
     if name.is_empty() || name.chars().count() > 100 {
         return Err(ApiError::bad_request("name must be 1–100 characters"));
@@ -326,12 +326,12 @@ pub async fn pools(
 
 /// Creates a node pool; the reconciler creates its nodes.
 #[utoipa::path(post, path = "/api/v1/platform/infrastructure/node-pools", tag = "platform",
-    request_body = PoolInput,
+    request_body = NodePoolInput,
     responses((status = 201, body = NodePool), (status = 400, body = super::ErrorBody)))]
 pub async fn create_pool(
     State(state): State<AppStateRef>,
     authed: Authed,
-    Json(input): Json<PoolInput>,
+    Json(input): Json<NodePoolInput>,
 ) -> ApiResult<(StatusCode, Json<NodePool>)> {
     authed.require(Permission::PlatformManage, Scope::Platform)?;
     let pool = pool_from(&input, None)?;
@@ -348,13 +348,13 @@ pub async fn create_pool(
 
 /// Changes a pool's size, location, size class, name or drain period.
 #[utoipa::path(put, path = "/api/v1/platform/infrastructure/node-pools/{id}", tag = "platform",
-    params(("id" = Uuid, Path)), request_body = PoolInput,
+    params(("id" = Uuid, Path)), request_body = NodePoolInput,
     responses((status = 200, body = NodePool), (status = 400, body = super::ErrorBody)))]
 pub async fn update_pool(
     State(state): State<AppStateRef>,
     authed: Authed,
     Path(id): Path<Uuid>,
-    Json(input): Json<PoolInput>,
+    Json(input): Json<NodePoolInput>,
 ) -> ApiResult<Json<NodePool>> {
     authed.require(Permission::PlatformManage, Scope::Platform)?;
     let Some(existing) = state.infrastructure.node_pool(id).await? else {

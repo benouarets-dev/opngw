@@ -231,6 +231,10 @@ pub const TABLES: &[TableSpec] = &[
 /// table has to be placed in [`TABLES`] or here).
 pub const EXCLUDED: &[(&str, &str)] = &[
     (
+        "provisioning_jobs",
+        "platform infrastructure (ADR-0119): `pool_id` is a node pool, not a tenant resource",
+    ),
+    (
         "audit_log",
         "exported as audit.jsonl for reading; the target's hash chain is its own",
     ),

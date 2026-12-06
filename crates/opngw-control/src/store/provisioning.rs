@@ -16,6 +16,7 @@ use crate::clock;
 /// State of a provisioning job.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
+#[schema(as = ProvisioningJobState)]
 pub enum JobState {
     Requested,
     Creating,
