@@ -90,6 +90,58 @@ pub struct ControlConfig {
     /// In-dashboard updates through the updater container (ADR-0079); without it the platform
     /// console reports updates as not available.
     pub updates: Option<UpdatesConfig>,
+    /// Object storage replication (ADR-0139).
+    #[serde(default)]
+    pub storage: StorageConfig,
+}
+
+/// `[storage]`: replication of buckets over the storage nodes of their region (ADR-0139).
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StorageConfig {
+    /// Replicas per bucket (fewer while the region has fewer storage nodes).
+    #[serde(default = "default_replication_factor")]
+    pub replication_factor: u32,
+    /// A primary silent for this long is replaced by a ready follower.
+    #[serde(default = "default_failover_after")]
+    pub failover_after_secs: u64,
+    /// A replica silent for this long is replaced by another storage node.
+    #[serde(default = "default_replace_after")]
+    pub replace_after_secs: u64,
+}
+
+const fn default_replication_factor() -> u32 {
+    3
+}
+
+const fn default_failover_after() -> u64 {
+    30
+}
+
+const fn default_replace_after() -> u64 {
+    900
+}
+
+impl Default for StorageConfig {
+    fn default() -> Self {
+        Self {
+            replication_factor: default_replication_factor(),
+            failover_after_secs: default_failover_after(),
+            replace_after_secs: default_replace_after(),
+        }
+    }
+}
+
+impl StorageConfig {
+    /// The planning parameters.
+    #[must_use]
+    pub fn params(&self) -> crate::storage_placement::PlacementParams {
+        crate::storage_placement::PlacementParams {
+            factor: usize::try_from(self.replication_factor.max(1)).unwrap_or(1),
+            failover_after: std::time::Duration::from_secs(self.failover_after_secs.max(10)),
+            replace_after: std::time::Duration::from_secs(self.replace_after_secs.max(60)),
+        }
+    }
 }
 
 /// In-dashboard updates (ADR-0079): the directory shared with the updater container and where

@@ -9,7 +9,10 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use opngw_core::NodeRole;
 use opngw_pki::vault::Vault;
 use opngw_proto::storage::storage_server::Storage;
-use opngw_proto::storage::{AccessKey, Bucket, StorageState, WatchRequest};
+use opngw_proto::storage::{
+    AccessKey, Bucket, Placement, PlacementReplica, ReplicaReport, ReportReply, StoragePeer,
+    StorageState, WatchRequest,
+};
 use ring::rand::{SecureRandom, SystemRandom};
 use tokio::sync::{mpsc, watch};
 use tokio_stream::wrappers::ReceiverStream;
@@ -19,7 +22,8 @@ use uuid::Uuid;
 use crate::auth::hash_token;
 use crate::gateway::Node;
 use crate::node_status::Heartbeat;
-use crate::store::{ConfigStore, StorageStore};
+use crate::storage_placement::PlacementParams;
+use crate::store::{BucketReportRow, ConfigStore, StorageReport, StorageStore};
 
 /// Without a change notification the version is still read this often, so a change made by
 /// another control-plane instance (or a removed tenant) arrives as well.
@@ -313,21 +317,60 @@ async fn seed_key(store: &dyn StorageStore, vault: &Vault) -> Result<ring::hmac:
     Ok(ring::hmac::Key::new(ring::hmac::HMAC_SHA256, &seed))
 }
 
-/// Wakes the connected storage nodes when buckets or keys change.
+/// The platform buckets by name and id (they get placements like tenant buckets, ADR-0139).
+#[must_use]
+pub fn platform_buckets() -> Vec<(String, Uuid)> {
+    [BackupBucket::Databases, BackupBucket::Postgres]
+        .into_iter()
+        .map(|kind| (kind.names().0.to_owned(), kind.id()))
+        .collect()
+}
+
+/// The secret that signs calls between storage nodes (ADR-0139), derived from the seed.
+///
+/// # Errors
+///
+/// The store, the random number generator or the vault failed.
+pub async fn replication_secret(
+    store: &dyn StorageStore,
+    vault: &Vault,
+) -> Result<Vec<u8>, String> {
+    let key = seed_key(store, vault).await?;
+    Ok(ring::hmac::sign(&key, b"storage-replication")
+        .as_ref()
+        .to_vec())
+}
+
+/// Wakes the connected storage nodes when buckets or keys change, and holds the replication
+/// defaults (`[storage]`, ADR-0139).
 #[derive(Debug)]
 pub struct StorageHub {
     changed: watch::Sender<u64>,
+    params: PlacementParams,
 }
 
 impl Default for StorageHub {
     fn default() -> Self {
-        Self {
-            changed: watch::channel(0).0,
-        }
+        Self::new(PlacementParams::default())
     }
 }
 
 impl StorageHub {
+    /// A hub with these replication defaults.
+    #[must_use]
+    pub fn new(params: PlacementParams) -> Self {
+        Self {
+            changed: watch::channel(0).0,
+            params,
+        }
+    }
+
+    /// The replication defaults.
+    #[must_use]
+    pub const fn params(&self) -> PlacementParams {
+        self.params
+    }
+
     /// Tells every connected storage node to check the version.
     pub fn notify(&self) {
         self.changed.send_modify(|n| *n = n.wrapping_add(1));
@@ -400,6 +443,7 @@ impl StorageService {
 /// # Errors
 ///
 /// The store failed or a sealed value could not be opened.
+#[allow(clippy::too_many_lines)]
 pub async fn opened(
     store: &dyn StorageStore,
     vault: &Vault,
@@ -413,6 +457,19 @@ pub async fn opened(
         tracing::error!(error = %err, "cannot open a sealed storage secret");
         Status::internal("internal error")
     };
+    let placement = |id: Uuid| {
+        state.placements.get(&id).map(|p| Placement {
+            epoch: u64::try_from(p.epoch).unwrap_or(0),
+            replicas: p
+                .replicas
+                .iter()
+                .map(|r| PlacementReplica {
+                    node_id: r.node_id.to_string(),
+                    ready: r.ready,
+                })
+                .collect(),
+        })
+    };
     let buckets = state
         .buckets
         .into_iter()
@@ -421,6 +478,7 @@ pub async fn opened(
                 data_key: vault
                     .open(&bucket_context(b.id), &b.sealed_key)
                     .map_err(sealed)?,
+                placement: placement(b.id),
                 id: b.id.to_string(),
                 name: b.name,
                 tenant: b.tenant_id.to_string(),
@@ -479,6 +537,7 @@ pub async fn opened(
             name: bucket.to_owned(),
             tenant: Uuid::nil().to_string(),
             data_key: backup.data_key,
+            placement: placement(kind.id()),
         });
         keys.push(AccessKey {
             id: key.to_owned(),
@@ -497,11 +556,24 @@ pub async fn opened(
             .map(|b| (b.tenant.clone(), bytes))
             .collect()
     });
+    // This node's id and the replication secret are added per stream.
+    let peers = state
+        .peers
+        .iter()
+        .map(|p| StoragePeer {
+            id: p.node_id.to_string(),
+            s3_url: p.s3_url.clone(),
+            replication_url: p.replication_url.clone(),
+        })
+        .collect();
     Ok(StorageState {
         version: state.version,
         buckets,
         keys,
         quotas,
+        node_id: String::new(),
+        peers,
+        replication_secret: Vec::new(),
     })
 }
 
@@ -578,7 +650,22 @@ impl Storage for StorageService {
                 }
                 match store.storage_version().await {
                     Ok(version) if sent.is_none_or(|sent| version > sent) => {
-                        match opened(store.as_ref(), &vault, quota).await {
+                        let state = match opened(store.as_ref(), &vault, quota).await {
+                            Ok(mut state) => match replication_secret(store.as_ref(), &vault).await
+                            {
+                                Ok(secret) => {
+                                    state.node_id = node.id.to_string();
+                                    state.replication_secret = secret;
+                                    Ok(state)
+                                }
+                                Err(error) => {
+                                    tracing::error!(error, "cannot derive the replication secret");
+                                    Err(Status::internal("internal error"))
+                                }
+                            },
+                            Err(status) => Err(status),
+                        };
+                        match state {
                             Ok(state) => {
                                 let version = state.version;
                                 if tx.send(Ok(state)).await.is_err() {
@@ -606,6 +693,83 @@ impl Storage for StorageService {
             }
         });
         Ok(Response::new(ReceiverStream::new(rx)))
+    }
+
+    async fn report(
+        &self,
+        request: Request<ReplicaReport>,
+    ) -> Result<Response<ReportReply>, Status> {
+        let node = self.authenticate(&request).await?;
+        let report = request.into_inner();
+        let valid_url = |url: &str| {
+            url.len() <= 200 && (url.starts_with("http://") || url.starts_with("https://"))
+        };
+        if !valid_url(&report.s3_url) || !valid_url(&report.replication_url) {
+            return Err(Status::invalid_argument(
+                "s3_url and replication_url must be http(s) URLs",
+            ));
+        }
+        let _ = self
+            .nodes
+            .node_seen(node.id, &report.software_version)
+            .await;
+        let row = StorageReport {
+            s3_url: report.s3_url,
+            replication_url: report.replication_url,
+            buckets: report
+                .buckets
+                .into_iter()
+                .take(100_000)
+                .map(|b| BucketReportRow {
+                    bucket: b.bucket,
+                    epoch: i64::try_from(b.epoch).unwrap_or(i64::MAX),
+                    primary: b.primary,
+                    active: b.active,
+                    replicas: b
+                        .replicas
+                        .into_iter()
+                        .filter_map(|r| Some((Uuid::parse_str(&r.node_id).ok()?, r.in_sync)))
+                        .collect(),
+                })
+                .collect(),
+        };
+        let changed = self
+            .store
+            .storage_report(node.id, &row, &platform_buckets(), crate::clock::now())
+            .await
+            .map_err(|err| {
+                tracing::error!(error = %err, "cannot record a storage report");
+                Status::internal("internal error")
+            })?;
+        if changed {
+            self.hub.notify();
+        }
+        Ok(Response::new(ReportReply {}))
+    }
+}
+
+/// Keeps the buckets' replica sets in line with the storage nodes (ADR-0139): placement of new
+/// buckets, failover, replacement. The holder of the jobs lease runs it (ADR-0151); the store
+/// serializes the changes.
+pub async fn run_placement(
+    store: Arc<dyn StorageStore>,
+    hub: Arc<StorageHub>,
+    mut stop: watch::Receiver<bool>,
+) {
+    let platform: Vec<Uuid> = platform_buckets().into_iter().map(|(_, id)| id).collect();
+    loop {
+        match store
+            .reconcile_storage_placements(hub.params(), &platform, crate::clock::now())
+            .await
+        {
+            Ok(true) => hub.notify(),
+            Ok(false) => {}
+            Err(err) => tracing::warn!(error = %err, "storage placement failed"),
+        }
+        tokio::select! {
+            () = tokio::time::sleep(Duration::from_secs(10)) => {}
+            _ = stop.changed() => return,
+        }
     }
 }
 

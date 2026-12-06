@@ -3982,6 +3982,243 @@ async fn next_state(
         .unwrap()
 }
 
+/// ADR-0139: storage nodes report their private addresses, receive every bucket's replica set
+/// with the peers and the replication secret, a primary's report makes a replacement ready, and
+/// the API shows the replicas.
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn storage_nodes_receive_placements_and_report_replicas() {
+    use opngw_control::storage_placement::PlacementParams;
+    use opngw_proto::storage::storage_client::StorageClient;
+    use opngw_proto::storage::{BucketReport, ReplicaHealth, ReplicaReport, WatchRequest};
+
+    let dir = temp_dir("storage-replication");
+    let control = control(&dir).await;
+    let (app, session) = (&control.app, control.session.as_str());
+    let (status, created) = call(
+        app,
+        session,
+        "POST",
+        "/api/v1/setup-keys",
+        Some(json!({ "name": "storage", "role": "storage", "ttl_hours": 1, "max_uses": 4 })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let mut client = sync_client(&dir, &control).await;
+    let mut nodes = Vec::new();
+    for _ in 0..4 {
+        let joined = join(&mut client, created["secret"].as_str().unwrap())
+            .await
+            .unwrap();
+        nodes.push((joined.node_id, joined.token));
+    }
+    let mut storage = StorageClient::new(storage_channel(&dir, &control).await);
+    let report = |n: usize, buckets: Vec<BucketReport>| ReplicaReport {
+        s3_url: format!("http://10.0.0.{n}:9000"),
+        replication_url: format!("http://10.0.0.{n}:9001"),
+        buckets,
+        software_version: "test".into(),
+    };
+    // Addresses must be URLs.
+    let mut bad = report(0, Vec::new());
+    bad.s3_url = "10.0.0.1:9000".into();
+    let denied = storage.report(bearer(bad, &nodes[0].1)).await.unwrap_err();
+    assert_eq!(denied.code(), tonic::Code::InvalidArgument);
+    // Three nodes report; the fourth stays silent for now.
+    for (n, (_, token)) in nodes.iter().enumerate().take(3) {
+        storage
+            .report(bearer(report(n, Vec::new()), token))
+            .await
+            .unwrap();
+    }
+    let (status, body) = call(
+        app,
+        session,
+        "POST",
+        &format!("/api/v1/tenants/{}/storage/buckets", control.tenant),
+        Some(json!({ "name": "media" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let path = format!(
+        "/api/v1/tenants/{}/storage/buckets/media/replication",
+        control.tenant
+    );
+    let (status, view) = call(app, session, "GET", &path, None).await;
+    assert_eq!(status, StatusCode::OK, "{view}");
+    assert_eq!(view["status"], "unplaced");
+
+    let store = Arc::clone(&control.state.storage);
+    let platform: Vec<Uuid> = opngw_control::storage::platform_buckets()
+        .into_iter()
+        .map(|(_, id)| id)
+        .collect();
+    let params = PlacementParams::default();
+    let now = opngw_control::clock::now();
+    assert!(
+        store
+            .reconcile_storage_placements(params, &platform, now)
+            .await
+            .unwrap()
+    );
+    // Settled: a second pass changes nothing.
+    assert!(
+        !store
+            .reconcile_storage_placements(params, &platform, now)
+            .await
+            .unwrap()
+    );
+    let mut stream = storage
+        .watch(bearer(
+            WatchRequest {
+                known_version: 0,
+                software_version: "test".into(),
+            },
+            &nodes[1].1,
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    let state = next_state(&mut stream).await;
+    assert_eq!(state.node_id, nodes[1].0);
+    assert_eq!(state.replication_secret.len(), 32);
+    assert_eq!(state.peers.len(), 3);
+    assert!(
+        state
+            .peers
+            .iter()
+            .all(|p| p.replication_url.ends_with(":9001"))
+    );
+    // Every bucket, the platform's included, has three ready replicas.
+    assert_eq!(state.buckets.len(), 3);
+    let media = state.buckets.iter().find(|b| b.name == "media").unwrap();
+    let placement = media.placement.as_ref().unwrap();
+    assert_eq!(placement.epoch, 1);
+    assert_eq!(placement.replicas.len(), 3);
+    assert!(placement.replicas.iter().all(|r| r.ready));
+    let primary = placement.replicas[0].node_id.clone();
+    let token_of = |id: &str| nodes.iter().find(|(n, _)| n == id).unwrap().1.clone();
+    let index_of = |id: &str| nodes.iter().position(|(n, _)| n == id).unwrap();
+
+    // The primary reports itself serving and its followers in sync.
+    let followers: Vec<String> = placement.replicas[1..]
+        .iter()
+        .map(|r| r.node_id.clone())
+        .collect();
+    let primary_report = |followers: &[String]| BucketReport {
+        bucket: "media".into(),
+        epoch: 1,
+        primary: true,
+        active: true,
+        replicas: followers
+            .iter()
+            .map(|f| ReplicaHealth {
+                node_id: f.clone(),
+                in_sync: true,
+                last_contact_ms: Some(100),
+            })
+            .collect(),
+    };
+    storage
+        .report(bearer(
+            report(index_of(&primary), vec![primary_report(&followers)]),
+            &token_of(&primary),
+        ))
+        .await
+        .unwrap();
+    let (_, view) = call(app, session, "GET", &path, None).await;
+    assert_eq!(view["status"], "replicated", "{view}");
+    assert_eq!(view["replication_factor"], 3);
+    assert_eq!(view["replicas"][0]["role"], "primary");
+    let (status, page) = call(app, session, "GET", "/api/v1/storage/replication", None).await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    assert_eq!(page["total"], 3);
+
+    // The fourth node reports; a follower goes silent past `replace_after`: the fourth replaces
+    // it as filling, and the primary's report makes it ready.
+    let silent = followers[0].clone();
+    let fourth = nodes[3].0.clone();
+    let later = now + Duration::from_secs(1000);
+    for (n, (id, _)) in nodes.iter().enumerate() {
+        if *id != silent {
+            // Reports at `later`: through the store, as the clock cannot be moved.
+            let row = opngw_control::store::StorageReport {
+                s3_url: format!("http://10.0.0.{n}:9000"),
+                replication_url: format!("http://10.0.0.{n}:9001"),
+                buckets: Vec::new(),
+            };
+            store
+                .storage_report(
+                    Uuid::parse_str(id).unwrap(),
+                    &row,
+                    &opngw_control::storage::platform_buckets(),
+                    later,
+                )
+                .await
+                .unwrap();
+        }
+    }
+    assert!(
+        store
+            .reconcile_storage_placements(params, &platform, later)
+            .await
+            .unwrap()
+    );
+    let (_, view) = call(app, session, "GET", &path, None).await;
+    assert_eq!(view["status"], "degraded", "{view}");
+    let replicas = view["replicas"].as_array().unwrap();
+    assert!(replicas.iter().all(|r| r["node_id"] != silent.as_str()));
+    let filling = replicas
+        .iter()
+        .find(|r| r["node_id"] == fourth.as_str())
+        .unwrap();
+    assert_eq!(filling["ready"], false);
+    let now_followers: Vec<String> = replicas[1..]
+        .iter()
+        .map(|r| r["node_id"].as_str().unwrap().to_owned())
+        .collect();
+    storage
+        .report(bearer(
+            report(index_of(&primary), vec![primary_report(&now_followers)]),
+            &token_of(&primary),
+        ))
+        .await
+        .unwrap();
+    let (_, view) = call(app, session, "GET", &path, None).await;
+    assert_eq!(view["status"], "replicated", "{view}");
+
+    // The primary goes silent past `failover_after`: a ready follower takes over under a new
+    // epoch.
+    let much_later = later + Duration::from_secs(60);
+    for (n, (id, _)) in nodes.iter().enumerate() {
+        if *id != silent && *id != primary {
+            let row = opngw_control::store::StorageReport {
+                s3_url: format!("http://10.0.0.{n}:9000"),
+                replication_url: format!("http://10.0.0.{n}:9001"),
+                buckets: Vec::new(),
+            };
+            store
+                .storage_report(
+                    Uuid::parse_str(id).unwrap(),
+                    &row,
+                    &opngw_control::storage::platform_buckets(),
+                    much_later,
+                )
+                .await
+                .unwrap();
+        }
+    }
+    assert!(
+        store
+            .reconcile_storage_placements(params, &platform, much_later)
+            .await
+            .unwrap()
+    );
+    let (_, view) = call(app, session, "GET", &path, None).await;
+    assert_eq!(view["epoch"], 2, "{view}");
+    assert_ne!(view["replicas"][0]["node_id"], primary.as_str());
+}
+
 /// M19: storage nodes receive buckets with their data keys and access keys with their secrets
 /// over the storage API, and nothing of the data plane.
 #[tokio::test]

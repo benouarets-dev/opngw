@@ -56,6 +56,7 @@ mod secrets;
 mod sqlite;
 mod sso;
 mod storage;
+mod storage_replication;
 pub mod stream;
 mod triggers;
 mod workflows;
@@ -132,6 +133,10 @@ pub use secrets::SecretStore;
 pub use storage::{
     AppBucket, BucketDomain, BucketPublic, MAX_BUCKET_DOMAINS, PublicBucketRouting, StorageBucket,
     StorageKey, StorageState, StorageStore,
+};
+pub use storage_replication::{
+    BucketReplication, BucketReportRow, StoragePeerRow, StorageReport, StoredPlacement,
+    StoredReplica,
 };
 pub use transfer::{
     EXCLUDED as TRANSFER_EXCLUDED, Row as TransferRow, TABLES as TRANSFER_TABLES, TableSpec,

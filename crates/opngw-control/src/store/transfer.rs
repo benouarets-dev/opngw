@@ -252,6 +252,14 @@ pub const EXCLUDED: &[(&str, &str)] = &[
         "custom domains of buckets are proven again in the target installation (ADR-0127)",
     ),
     (
+        "storage_placements",
+        "replica sets belong to the storage nodes of the source installation (ADR-0139)",
+    ),
+    (
+        "storage_replicas",
+        "replica sets belong to the storage nodes of the source installation (ADR-0139)",
+    ),
+    (
         "deployment_dns_declarations",
         "deployed again from the imported draft",
     ),

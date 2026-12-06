@@ -11,6 +11,9 @@ service Storage {
   // version. Buckets the state no longer lists are deleted with their objects. Data keys and
   // secrets travel only over this stream; the node keeps them in memory.
   rpc Watch(WatchRequest) returns (stream StorageState);
+  // Replication (ADR-0139): the node's private addresses and the health of the buckets it holds,
+  // every 10 seconds. It is also the node's liveness signal for failover and replacement.
+  rpc Report(ReplicaReport) returns (ReportReply);
 }
 
 message WatchRequest {
@@ -25,7 +28,58 @@ message StorageState {
   // Bytes each tenant (by id) may store, objects and unfinished uploads together; tenants not
   // listed have no limit.
   map<string, uint64> quotas = 4;
+  // Replication (ADR-0139): this node's id, every storage node with its private addresses, and
+  // the secret that signs calls between them. Without peers the node serves every bucket alone.
+  string node_id = 5;
+  repeated StoragePeer peers = 6;
+  bytes replication_secret = 7;
 }
+
+message StoragePeer {
+  string id = 1;
+  // Base URLs, e.g. "http://10.0.0.5:9000" and "http://10.0.0.5:9001".
+  string s3_url = 2;
+  string replication_url = 3;
+}
+
+// Where a bucket is kept (ADR-0139): the first replica is the primary; the epoch increases
+// whenever the primary changes.
+message Placement {
+  uint64 epoch = 1;
+  repeated PlacementReplica replicas = 2;
+}
+
+message PlacementReplica {
+  string node_id = 1;
+  // False while a replacement copies the bucket.
+  bool ready = 2;
+}
+
+message ReplicaReport {
+  string s3_url = 1;
+  string replication_url = 2;
+  repeated BucketReport buckets = 3;
+  string software_version = 4;
+}
+
+message BucketReport {
+  string bucket = 1;
+  uint64 epoch = 2;
+  // Whether the reporting node is the primary.
+  bool primary = 3;
+  // Primary: serving. Follower: holding a read lease.
+  bool active = 4;
+  // Primary only: the followers as it sees them.
+  repeated ReplicaHealth replicas = 5;
+}
+
+message ReplicaHealth {
+  string node_id = 1;
+  bool in_sync = 2;
+  optional uint64 last_contact_ms = 3;
+}
+
+message ReportReply {}
 
 message Bucket {
   // Changes when a bucket is removed and created again under the same name.
@@ -34,6 +88,8 @@ message Bucket {
   string tenant = 3;
   // 32 bytes; encrypts the bucket's objects.
   bytes data_key = 4;
+  // Unset: no replication for this bucket (no storage node reported addresses yet).
+  Placement placement = 5;
 }
 
 message AccessKey {

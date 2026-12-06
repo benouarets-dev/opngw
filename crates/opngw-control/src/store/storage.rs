@@ -81,6 +81,10 @@ pub struct StorageState {
     pub keys: Vec<StorageKey>,
     /// Buckets that are public now (ADR-0127): they get a read-only public key.
     pub public: Vec<Uuid>,
+    /// Replica sets by bucket id (ADR-0139).
+    pub placements: BTreeMap<Uuid, super::StoredPlacement>,
+    /// Storage nodes with their private addresses (ADR-0139).
+    pub peers: Vec<super::StoragePeerRow>,
 }
 
 /// Most custom domains of one bucket (ADR-0127).
@@ -207,6 +211,33 @@ pub trait StorageStore: Send + Sync + std::fmt::Debug {
     async fn storage_version(&self) -> StoreResult<u64>;
     /// Every bucket and access key, read consistently with their version.
     async fn storage_state(&self) -> StoreResult<StorageState>;
+    /// Records a storage node's replica report (ADR-0139); returns whether the storage state
+    /// changed (new addresses, a replacement became ready).
+    async fn storage_report(
+        &self,
+        node: Uuid,
+        report: &super::StorageReport,
+        platform: &[(String, Uuid)],
+        now: OffsetDateTime,
+    ) -> StoreResult<bool>;
+    /// Brings the buckets' replica sets in line with the plan (ADR-0139); returns whether
+    /// anything changed. `platform` are the platform buckets' ids.
+    async fn reconcile_storage_placements(
+        &self,
+        params: crate::storage_placement::PlacementParams,
+        platform: &[Uuid],
+        now: OffsetDateTime,
+    ) -> StoreResult<bool>;
+    /// Replication of one bucket of a tenant, a tenant's buckets, or every bucket (with the
+    /// platform buckets), paged by name (ADR-0139).
+    async fn bucket_replication(
+        &self,
+        tenant: Option<Uuid>,
+        bucket: Option<&str>,
+        platform: &[(String, Uuid)],
+        offset: i64,
+        limit: i64,
+    ) -> StoreResult<(Vec<super::BucketReplication>, i64)>;
     /// A tenant's bucket with its public access settings.
     async fn bucket_public(&self, tenant: Uuid, name: &str) -> StoreResult<Option<BucketPublic>>;
     /// Turns the managed URL of a bucket on or off.
@@ -776,6 +807,8 @@ impl StorageStore for SqliteStore {
             .into_iter()
             .map(|b| b.id)
             .collect();
+        let placements = Self::read_storage_placements(&mut tx).await?;
+        let peers = Self::read_storage_peers(&mut tx).await?;
         tx.commit().await?;
         Ok(StorageState {
             version: version(raw)?,
@@ -788,7 +821,41 @@ impl StorageStore for SqliteStore {
                 .map(|row| key_row(row, &mut names))
                 .collect::<StoreResult<_>>()?,
             public,
+            placements,
+            peers,
         })
+    }
+
+    async fn storage_report(
+        &self,
+        node: Uuid,
+        report: &super::StorageReport,
+        platform: &[(String, Uuid)],
+        now: OffsetDateTime,
+    ) -> StoreResult<bool> {
+        self.record_storage_report(node, report, platform, now)
+            .await
+    }
+
+    async fn reconcile_storage_placements(
+        &self,
+        params: crate::storage_placement::PlacementParams,
+        platform: &[Uuid],
+        now: OffsetDateTime,
+    ) -> StoreResult<bool> {
+        self.reconcile_placements(params, platform, now).await
+    }
+
+    async fn bucket_replication(
+        &self,
+        tenant: Option<Uuid>,
+        bucket: Option<&str>,
+        platform: &[(String, Uuid)],
+        offset: i64,
+        limit: i64,
+    ) -> StoreResult<(Vec<super::BucketReplication>, i64)> {
+        self.read_bucket_replication(tenant, bucket, platform, offset, limit)
+            .await
     }
 
     async fn bucket_public(&self, tenant: Uuid, name: &str) -> StoreResult<Option<BucketPublic>> {

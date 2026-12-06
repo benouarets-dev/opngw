@@ -155,6 +155,15 @@ master_key = "data/pki-master.key"
 # upstream_password_env = "OPNGW_REGISTRY_PASSWORD"   # or upstream_password_file
 # token_seconds = 300
 
+# Object storage replication (ADR-0139): every bucket is kept on this many storage nodes of its
+# region (storage nodes started with --advertise-url). A primary that stops reporting is replaced
+# by a ready replica after failover_after_secs, a silent replica by another node after
+# replace_after_secs.
+# [storage]
+# replication_factor = 3
+# failover_after_secs = 30
+# replace_after_secs = 900
+
 # Push notifications to the mobile app (ADR-0078) through the Expo push service. Enabled by
 # default; the app registers devices after its sign-in.
 # [push]

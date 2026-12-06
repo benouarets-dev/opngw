@@ -169,7 +169,7 @@ pub async fn state(config: &ControlConfig) -> Result<States, StartError> {
     // One hub each for both surfaces: the tenant API wakes the nodes the sync API serves.
     let runner_hub = Arc::<crate::runner::RunnerHub>::default();
     runner_hub.browsers.configure(&config.origin(), &signer);
-    let storage_hub = Arc::<crate::storage::StorageHub>::default();
+    let storage_hub = Arc::new(crate::storage::StorageHub::new(config.storage.params()));
     let database_hub = Arc::<crate::databases::DatabaseHub>::default();
     let registry = config
         .registry
@@ -470,6 +470,12 @@ fn spawn_jobs(
             stop_rx.clone(),
         )),
         tokio::spawn(crate::export::run(Arc::clone(state), stop_rx.clone())),
+        // Replica sets of the buckets (ADR-0139).
+        tokio::spawn(crate::storage::run_placement(
+            Arc::clone(&state.storage),
+            Arc::clone(&state.storage_hub),
+            stop_rx.clone(),
+        )),
         tokio::spawn(crate::hosting::run(Arc::clone(state), stop_rx.clone())),
         tokio::spawn(crate::apps::run(Arc::clone(state), stop_rx.clone())),
         tokio::spawn(crate::billing::run(Arc::clone(state), stop_rx.clone())),

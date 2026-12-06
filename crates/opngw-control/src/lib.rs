@@ -52,6 +52,7 @@ pub mod secrets;
 pub mod server;
 pub mod sso;
 pub mod storage;
+pub mod storage_placement;
 pub mod store;
 pub mod stream;
 pub mod sync;

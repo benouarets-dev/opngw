@@ -708,6 +708,16 @@ managed PostgreSQL instances via `containerd`/Docker — for hosted applications
     (signed `Host` preserved, uploads beyond the node body limit) (ADR-0062)
 - [ ] Object storage engine: content-addressed chunks with checksums, replication within a region,
   repair, metadata per bucket shard in SQLite
+  - [x] Replication within a region and repair: a replica set per bucket placed by the control
+    plane (`[storage] replication_factor`, default 3), writes acknowledged by a majority, repair
+    by anti-entropy, read leases and quorum reads, failover with epoch fencing, replacement of lost
+    nodes, replica health in the API; storage nodes need opngw-storage v0.2.0 and an agent built
+    with it (ADR-0139)
+  - [x] Checksums: every 64 KiB chunk is authenticated (AES-256-GCM, ADR-0060) and checked again
+    whenever a replica copies a blob
+  - [ ] Content-addressed chunks and metadata shards per bucket — deferred: deduplication only
+    within a bucket (data key per bucket), one SQLite database per node suffices for now
+    (ADR-0139)
 - [x] Encryption at rest, versioning, lifecycle rules, quotas; public buckets and custom domains via
   the gateways
   - [x] Encryption at rest: AES-256-GCM per blob, key from the bucket's data key (ADR-0060)

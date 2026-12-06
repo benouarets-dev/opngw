@@ -12,8 +12,8 @@ use uuid::Uuid;
 use super::config::{audit, tenant_scope};
 use super::realms::PageQuery;
 use super::{ApiError, ApiResult, AppStateRef, Authed};
-use crate::domain::Permission;
-use crate::store::{StorageBucket, StorageKey};
+use crate::domain::{Permission, Scope};
+use crate::store::{BucketReplication, StorageBucket, StorageKey};
 
 /// Most buckets one access key may list.
 const MAX_KEY_BUCKETS: usize = 100;
@@ -28,6 +28,11 @@ pub(super) fn routes() -> Router<AppStateRef> {
             "/tenants/{tenant}/storage/buckets/{name}",
             delete(delete_bucket),
         )
+        .route(
+            "/tenants/{tenant}/storage/buckets/{name}/replication",
+            get(bucket_replication),
+        )
+        .route("/storage/replication", get(replication))
         .route("/tenants/{tenant}/storage/keys", get(keys).post(create_key))
         .route("/tenants/{tenant}/storage/keys/{id}", delete(delete_key))
 }
@@ -105,6 +110,138 @@ impl std::fmt::Debug for CreatedKey {
             .field("key", &self.key)
             .finish_non_exhaustive()
     }
+}
+
+/// A replica of a bucket (ADR-0139).
+#[derive(Debug, Serialize, ToSchema)]
+pub struct ReplicaView {
+    /// The storage node.
+    pub node_id: Uuid,
+    /// `primary` or `follower`.
+    pub role: String,
+    /// `false` while a replacement copies the bucket.
+    pub ready: bool,
+    /// From the latest report: the primary serves, a follower has every acknowledged write.
+    pub in_sync: bool,
+    /// When the primary (or the follower itself) last reported it.
+    pub reported_at: Option<String>,
+}
+
+/// Where a bucket is kept and how its replicas are doing (ADR-0139).
+#[derive(Debug, Serialize, ToSchema)]
+pub struct BucketReplicationView {
+    pub bucket_id: Uuid,
+    pub name: String,
+    /// `None` for the platform's backup buckets.
+    pub tenant_id: Option<Uuid>,
+    /// `replicated` (as many replicas as the factor asks, all ready and in sync), `degraded`
+    /// (fewer, or one filling or behind), `unavailable` (the primary does not serve) or
+    /// `unplaced` (no storage node with replication yet: served by a single node).
+    pub status: String,
+    /// Replicas the installation asks for (`[storage] replication_factor`).
+    pub replication_factor: u32,
+    /// Increases whenever the primary changes.
+    pub epoch: Option<i64>,
+    /// The replica set, primary first.
+    pub replicas: Vec<ReplicaView>,
+}
+
+/// A page of buckets with their replication.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct ReplicationPage {
+    pub buckets: Vec<BucketReplicationView>,
+    pub total: i64,
+}
+
+fn replication_view(b: BucketReplication, factor: usize) -> BucketReplicationView {
+    let (status, epoch, replicas) = match b.placement {
+        None => ("unplaced", None, Vec::new()),
+        Some(placement) => {
+            let primary_serves = placement.replicas.first().is_some_and(|r| r.in_sync);
+            let healthy = placement.replicas.len() >= factor
+                && placement.replicas.iter().all(|r| r.ready && r.in_sync);
+            let status = if !primary_serves {
+                "unavailable"
+            } else if healthy {
+                "replicated"
+            } else {
+                "degraded"
+            };
+            let replicas = placement
+                .replicas
+                .into_iter()
+                .enumerate()
+                .map(|(i, r)| ReplicaView {
+                    node_id: r.node_id,
+                    role: if i == 0 { "primary" } else { "follower" }.to_owned(),
+                    ready: r.ready,
+                    in_sync: r.in_sync,
+                    reported_at: r.reported_at.map(crate::clock::format),
+                })
+                .collect();
+            (status, Some(placement.epoch), replicas)
+        }
+    };
+    BucketReplicationView {
+        bucket_id: b.bucket_id,
+        name: b.name,
+        tenant_id: b.tenant_id,
+        status: status.to_owned(),
+        replication_factor: u32::try_from(factor).unwrap_or(u32::MAX),
+        epoch,
+        replicas,
+    }
+}
+
+/// Where a bucket is kept and how its replicas are doing (ADR-0139).
+#[utoipa::path(get, path = "/api/v1/tenants/{tenant}/storage/buckets/{name}/replication",
+    tag = "storage", params(("tenant" = Uuid, Path), ("name" = String, Path)),
+    responses((status = 200, body = BucketReplicationView), (status = 404)))]
+pub async fn bucket_replication(
+    State(state): State<AppStateRef>,
+    authed: Authed,
+    Path((tenant, name)): Path<(Uuid, String)>,
+) -> ApiResult<Json<BucketReplicationView>> {
+    tenant_scope(&state, &authed, tenant).await?;
+    let (mut list, _) = state
+        .storage
+        .bucket_replication(Some(tenant), Some(&name), &[], 0, 1)
+        .await?;
+    let bucket = list.pop().ok_or_else(ApiError::not_found)?;
+    Ok(Json(replication_view(
+        bucket,
+        state.storage_hub.params().factor,
+    )))
+}
+
+/// Replication of every bucket, the platform's backup buckets included (ADR-0139); paged by name.
+#[utoipa::path(get, path = "/api/v1/storage/replication", tag = "storage", params(PageQuery),
+    responses((status = 200, body = ReplicationPage)))]
+pub async fn replication(
+    State(state): State<AppStateRef>,
+    authed: Authed,
+    Query(query): Query<PageQuery>,
+) -> ApiResult<Json<ReplicationPage>> {
+    authed.require(Permission::PlatformManage, Scope::Platform)?;
+    let (offset, limit) = query.range();
+    let (list, total) = state
+        .storage
+        .bucket_replication(
+            None,
+            None,
+            &crate::storage::platform_buckets(),
+            offset,
+            limit,
+        )
+        .await?;
+    let factor = state.storage_hub.params().factor;
+    Ok(Json(ReplicationPage {
+        buckets: list
+            .into_iter()
+            .map(|b| replication_view(b, factor))
+            .collect(),
+        total,
+    }))
 }
 
 fn bucket_view(b: StorageBucket) -> BucketView {
