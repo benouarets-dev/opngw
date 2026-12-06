@@ -4,7 +4,7 @@
 > Tick an item (`[x]`) in the same commit that completes it. A milestone is done when all items and its
 > outcome are ticked and `scripts/check.sh` passes.
 >
-> Last updated: 2026-12-05
+> Last updated: 2026-12-06
 
 | Milestone | Status |
 |---|---|
@@ -18,7 +18,7 @@
 | [M7 – API versioning & traffic management](#m7--api-versioning--traffic-management) | 🟢 done (13/13) |
 | [M8 – Logging, audit & GDPR](#m8--logging-audit--gdpr) | 🟢 done (9/9) |
 | [M9 – Enterprise identity](#m9--enterprise-identity) | 🟢 done (10/10) |
-| [M10 – Hardening & release 1.0](#m10--hardening--release-10) | 🟡 in progress (9/11) |
+| [M10 – Hardening & release 1.0](#m10--hardening--release-10) | 🟡 in progress (10/12) |
 | [M11 – Advanced WAF & API protection](#m11--advanced-waf--api-protection) | 🟢 done (8/8) |
 | [M12 – Bot management & DDoS](#m12--bot-management--ddos) | 🟢 done (5/5) |
 | [M13 – Edge delivery & programmability](#m13--edge-delivery--programmability) | 🟢 done (8/8) |
@@ -1151,6 +1151,8 @@ domain onboarding and verification).
 - [x] Meetings like RealtimeKit: rooms, participants, roles, web and mobile UI kits, tokens through
   the `realtime` binding (ADR-0156)
 - [x] **Outcome:** video, voice and data channels in an application without a third-party provider
+  (data channels on the clients' own peer connections or the meeting chat; SFU data channels
+  `datachannels/new` answer 501 for now, ADR-0155 addendum)
 
 ## M28 – Browser Run
 
@@ -1229,7 +1231,7 @@ pg_graphql are not adopted.
   - [x] A Vectorize-compatible binding on pgvector (Wrangler `vectorize`: `insert`, `upsert`,
     `query` with filters, `getByIds`, `deleteByIds`, metadata indexes; ADR-0122 addendum):
     `kind: vectorize` in the app's PostgreSQL resource, run by the bindings proxy (agent 0.1.6),
-    Cloudflare's API in TypeScript and the same calls in Go, Python and Rust (ADR-0126)
+    Cloudflare's API in TypeScript and the same calls in Go, Python, Rust, C# and Java (ADR-0126)
 - [x] Extensions allow-list (PostGIS, pg_trgm, …) through the manifest: `extensions: [...]` on
   PostgreSQL resources run by opngw, 24 extensions created by the superuser at every start;
   opngw's own `postgres:<major>-alpine` image with pgvector and PostGIS per release (ADR-0126)
