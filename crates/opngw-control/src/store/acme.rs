@@ -89,6 +89,10 @@ pub struct ManagedDnsRecord {
     pub pending_action: Option<String>,
     pub pending_content: Option<String>,
     pub created_at: OffsetDateTime,
+    /// Why opngw owns the record (ADR-0115): `None` for route records and deployment
+    /// declarations, `record` for the records API, `verification:<claim>` for a domain
+    /// verification record opngw published itself.
+    pub purpose: Option<String>,
 }
 
 /// A public listener certificate.
@@ -195,6 +199,12 @@ pub trait AcmeStore: Send + Sync + std::fmt::Debug {
     ) -> StoreResult<()>;
     /// Lists the tenant's opngw-owned DNS records, including recoverable pending intents.
     async fn managed_dns_records(&self, tenant: Uuid) -> StoreResult<Vec<ManagedDnsRecord>>;
+    /// Active domain verification records opngw published (ADR-0115), of every tenant, newest
+    /// first, created after `since`.
+    async fn verification_dns_records(
+        &self,
+        since: OffsetDateTime,
+    ) -> StoreResult<Vec<ManagedDnsRecord>>;
     async fn begin_managed_dns_mutation(
         &self,
         tenant: Uuid,
@@ -557,12 +567,15 @@ impl AcmeStore for SqliteStore {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let existing: Option<ManagedDnsRow> = sqlx::query_as(
             "SELECT id, tenant_id, dns_provider_id, name, kind, content, state, \
-             remote_zone_id, remote_record_id, pending_action, pending_content, created_at FROM managed_dns_records \
-             WHERE dns_provider_id = ? AND name = ? AND kind = ?",
+             remote_zone_id, remote_record_id, pending_action, pending_content, created_at, purpose FROM managed_dns_records \
+             WHERE dns_provider_id = ? AND name = ? AND kind = ? AND (? = 0 OR content = ?)",
         )
         .bind(record.dns_provider_id.to_string())
         .bind(&record.name)
         .bind(&record.kind)
+        // Record-set types (ADR-0115) hold several values; A/AAAA/CNAME one per name and type.
+        .bind(i64::from(crate::dns::rdata::is_set_kind(&record.kind)))
+        .bind(&record.content)
         .fetch_optional(&mut *tx)
         .await?;
         if let Some(existing) = existing {
@@ -574,7 +587,8 @@ impl AcmeStore for SqliteStore {
         }
         sqlx::query(
             "INSERT INTO managed_dns_records (id, tenant_id, dns_provider_id, name, kind, \
-             content, state, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?)",
+             content, state, created_at, updated_at, purpose) \
+             VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?)",
         )
         .bind(record.id.to_string())
         .bind(record.tenant_id.to_string())
@@ -584,6 +598,7 @@ impl AcmeStore for SqliteStore {
         .bind(&record.content)
         .bind(clock::format(record.created_at))
         .bind(clock::format(record.created_at))
+        .bind(record.purpose.as_deref())
         .execute(&mut *tx)
         .await
         .map_err(map_conflict)?;
@@ -622,10 +637,26 @@ impl AcmeStore for SqliteStore {
     async fn managed_dns_records(&self, tenant: Uuid) -> StoreResult<Vec<ManagedDnsRecord>> {
         let rows: Vec<ManagedDnsRow> = sqlx::query_as(
             "SELECT id, tenant_id, dns_provider_id, name, kind, content, state, \
-             remote_zone_id, remote_record_id, pending_action, pending_content, created_at FROM managed_dns_records \
+             remote_zone_id, remote_record_id, pending_action, pending_content, created_at, purpose FROM managed_dns_records \
              WHERE tenant_id = ? ORDER BY name, kind",
         )
         .bind(tenant.to_string())
+        .fetch_all(&self.pool)
+        .await?;
+        rows.into_iter().map(ManagedDnsRow::into_record).collect()
+    }
+
+    async fn verification_dns_records(
+        &self,
+        since: OffsetDateTime,
+    ) -> StoreResult<Vec<ManagedDnsRecord>> {
+        let rows: Vec<ManagedDnsRow> = sqlx::query_as(
+            "SELECT id, tenant_id, dns_provider_id, name, kind, content, state, \
+             remote_zone_id, remote_record_id, pending_action, pending_content, created_at, purpose \
+             FROM managed_dns_records WHERE purpose LIKE 'verification:%' AND state = 'active' \
+             AND created_at >= ? ORDER BY created_at DESC LIMIT 500",
+        )
+        .bind(clock::format(since))
         .fetch_all(&self.pool)
         .await?;
         rows.into_iter().map(ManagedDnsRow::into_record).collect()
@@ -645,7 +676,7 @@ impl AcmeStore for SqliteStore {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let row: ManagedDnsRow = sqlx::query_as(
             "SELECT id, tenant_id, dns_provider_id, name, kind, content, state, \
-             remote_zone_id, remote_record_id, pending_action, pending_content, created_at \
+             remote_zone_id, remote_record_id, pending_action, pending_content, created_at, purpose \
              FROM managed_dns_records WHERE tenant_id = ? AND id = ?",
         )
         .bind(tenant.to_string())
@@ -751,6 +782,7 @@ struct ManagedDnsRow {
     pending_action: Option<String>,
     pending_content: Option<String>,
     created_at: String,
+    purpose: Option<String>,
 }
 
 impl ManagedDnsRow {
@@ -768,6 +800,7 @@ impl ManagedDnsRow {
             pending_action: self.pending_action,
             pending_content: self.pending_content,
             created_at: ts(&self.created_at)?,
+            purpose: self.purpose,
         })
     }
 }

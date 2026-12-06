@@ -15,7 +15,9 @@
 use serde_json::Value;
 use uuid::Uuid;
 
-use super::{Client, ExternalRecord, ManagedMutationError, PreviewAction, preview_action};
+use super::{
+    Client, ExternalRecord, ManagedMutationError, PreviewAction, preview_action_in, rdata, split_mx,
+};
 
 /// TTL of the records opngw creates (the Cloudflare adapter uses the same).
 const TTL: &str = "60";
@@ -46,6 +48,7 @@ impl Raw {
             kind: self.kind.clone(),
             content: self.content.clone(),
             comment: self.comment.clone(),
+            priority: self.preference,
         }
     }
 }
@@ -80,10 +83,34 @@ fn value_fields(
         "A" | "AAAA" => vec![("ipAddress", value.to_owned())],
         "CNAME" => vec![("cname", value.to_owned())],
         "TXT" => vec![("text", value.to_owned()), ("splitText", "false".into())],
-        "MX" => vec![
-            ("exchange", value.to_owned()),
-            ("preference", preference.unwrap_or(10).to_string()),
-        ],
+        "MX" => {
+            let (pref, exchange) = split_mx(value);
+            vec![
+                ("exchange", exchange),
+                ("preference", mx_preference(pref, preference)?.to_string()),
+            ]
+        }
+        "NS" => vec![("nameServer", value.to_owned())],
+        "SRV" => match rdata::parse("SRV", value)? {
+            rdata::Value::Srv {
+                priority,
+                weight,
+                port,
+                target,
+            } => vec![
+                ("priority", priority.to_string()),
+                ("weight", weight.to_string()),
+                ("port", port.to_string()),
+                ("target", target),
+            ],
+            _ => return Err("invalid SRV value".into()),
+        },
+        "CAA" => match rdata::parse("CAA", value)? {
+            rdata::Value::Caa { flags, tag, value } => {
+                vec![("flags", flags.to_string()), ("tag", tag), ("value", value)]
+            }
+            _ => return Err("invalid CAA value".into()),
+        },
         other => {
             return Err(format!(
                 "Technitium records of type {other} are not managed by opngw"
@@ -92,22 +119,49 @@ fn value_fields(
     })
 }
 
-/// The fields that give an `update` its new value.
+/// The MX preference: the canonical form's (ADR-0115), else the separate one (email), else 10.
+fn mx_preference(canonical: Option<&str>, separate: Option<u16>) -> Result<u16, String> {
+    canonical.map_or(Ok(separate.unwrap_or(10)), |p| {
+        p.parse::<u16>()
+            .map_err(|_| "invalid MX preference".to_owned())
+    })
+}
+
+/// The fields that give an `update` its new value: the `add` fields renamed `new…`.
 fn new_value_fields(
     kind: &str,
     value: &str,
     preference: Option<u16>,
 ) -> Vec<(&'static str, String)> {
-    match kind {
-        "A" | "AAAA" => vec![("newIpAddress", value.to_owned())],
-        "TXT" => vec![("newText", value.to_owned())],
-        "MX" => vec![
-            ("newExchange", value.to_owned()),
-            ("newPreference", preference.unwrap_or(10).to_string()),
-        ],
+    if kind == "CNAME" {
         // CNAME is a single record: `cname` is the new target, set by the caller.
-        _ => Vec::new(),
+        return Vec::new();
     }
+    let renamed = |key: &str| -> &'static str {
+        match key {
+            "ipAddress" => "newIpAddress",
+            "text" => "newText",
+            "exchange" => "newExchange",
+            "preference" => "newPreference",
+            "nameServer" => "newNameServer",
+            "priority" => "newPriority",
+            "weight" => "newWeight",
+            "port" => "newPort",
+            "target" => "newTarget",
+            "flags" => "newFlags",
+            "tag" => "newTag",
+            "value" => "newValue",
+            _ => "",
+        }
+    };
+    value_fields(kind, value, preference)
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|(key, v)| {
+            let key = renamed(key);
+            (!key.is_empty()).then_some((key, v))
+        })
+        .collect()
 }
 
 /// A short, token-free message from a Technitium answer.
@@ -224,6 +278,25 @@ impl<'a> Api<'a> {
                     let server = field("nameServer").unwrap_or_default();
                     (server.clone(), server)
                 }
+                "SRV" => {
+                    let srv = format!(
+                        "{} {} {} {}",
+                        data["priority"].as_u64().unwrap_or_default(),
+                        data["weight"].as_u64().unwrap_or_default(),
+                        data["port"].as_u64().unwrap_or_default(),
+                        field("target").unwrap_or_default().trim_end_matches('.')
+                    );
+                    (srv.clone(), srv)
+                }
+                "CAA" => {
+                    let caa = format!(
+                        "{} {} \"{}\"",
+                        data["flags"].as_u64().unwrap_or_default(),
+                        field("tag").unwrap_or_default(),
+                        field("value").unwrap_or_default()
+                    );
+                    (caa.clone(), caa)
+                }
                 _ => (data.to_string(), data.to_string()),
             };
             records.push(Raw {
@@ -262,6 +335,7 @@ impl<'a> Api<'a> {
         content: &str,
         priority: Option<u16>,
         operation_id: Uuid,
+        sets: bool,
     ) -> Result<(String, String), String> {
         let fields = value_fields(kind, content, priority)?;
         let zone = self.zone_for_name(name).await?;
@@ -273,7 +347,7 @@ impl<'a> Api<'a> {
             .find(|record| record.comment.as_deref() == Some(&marker))
         {
             if record.kind != kind
-                || preview_action(kind, content, &records) != PreviewAction::Exists
+                || preview_action_in(kind, content, &records, sets) != PreviewAction::Exists
             {
                 return Err("the marked DNS record differs from the requested value".into());
             }
@@ -283,7 +357,7 @@ impl<'a> Api<'a> {
                 .ok_or("the marked DNS record has an invalid ID")?;
             return Ok((zone, id));
         }
-        if preview_action(kind, content, &records) != PreviewAction::Create {
+        if preview_action_in(kind, content, &records, sets) != PreviewAction::Create {
             return Err("a DNS record already exists at this name or type".into());
         }
         let mut form = vec![
@@ -317,6 +391,7 @@ impl<'a> Api<'a> {
         operation_id: Uuid,
         zone_id: &str,
         record_id: &str,
+        sets: bool,
     ) -> Result<(), ManagedMutationError> {
         let marker = format!("{MARKER}{operation_id}");
         if !valid_zone(zone_id) || self::record_id(kind, &marker).as_deref() != Some(record_id) {
@@ -347,8 +422,9 @@ impl<'a> Api<'a> {
         if owned.comment.as_deref() != Some(marker.as_str()) || owned.kind != kind {
             return Err(ManagedMutationError::Conflict);
         }
+        let owned_record = owned.external();
         let content_matches =
-            |candidate: &str| super::record_value_matches(kind, candidate, &owned.content);
+            |candidate: &str| super::content_matches(kind, candidate, &owned_record);
         let base = |path: &str| {
             let mut form = vec![
                 ("zone", actual_zone.clone()),
@@ -372,7 +448,7 @@ impl<'a> Api<'a> {
                 .filter(|record| record.id().as_deref() != Some(record_id))
                 .map(Raw::external)
                 .collect();
-            if preview_action(kind, desired, &others) != PreviewAction::Create {
+            if preview_action_in(kind, desired, &others, sets) != PreviewAction::Create {
                 return Err(ManagedMutationError::Conflict);
             }
             let mut form = base("zones/records/update");

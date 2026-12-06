@@ -468,6 +468,8 @@ fn spawn_jobs(
             Arc::clone(state),
             stop_rx.clone(),
         )),
+        // Domain verification records opngw published (ADR-0115).
+        tokio::spawn(api::dns_records::run(Arc::clone(state), stop_rx.clone())),
         tokio::spawn(crate::updates::run(
             Arc::clone(&state.updates),
             stop_rx.clone(),

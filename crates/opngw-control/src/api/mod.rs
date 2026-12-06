@@ -31,6 +31,7 @@ mod databases;
 mod declarative;
 mod discovery;
 mod dns;
+pub(crate) mod dns_records;
 pub(crate) mod domain_trust;
 mod domains;
 mod editor;

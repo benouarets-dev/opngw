@@ -18,6 +18,8 @@
 //! Cloudflare and Technitium manage records (`records_at`, `ensure_managed_record`,
 //! `mutate_managed_record`); webhooks only present and clean up DNS-01 challenges.
 
+pub mod ownership;
+pub mod rdata;
 mod technitium;
 
 use std::time::Duration;
@@ -39,6 +41,8 @@ pub struct ExternalRecord {
     pub kind: String,
     pub content: String,
     pub comment: Option<String>,
+    /// MX preference when the provider returns it apart from the exchange (`content`).
+    pub priority: Option<u16>,
 }
 
 /// Safe result of comparing one desired record with the provider's current records.
@@ -108,7 +112,7 @@ pub fn deployment_dns_removal_action(
     };
     if remote.kind != kind
         || remote.comment.as_deref() != Some(&format!("opngw-managed:{}", owned.id))
-        || !record_value_matches(kind, owned.content, &remote.content)
+        || !record_value_matches(kind, owned.content, &comparable(remote))
     {
         return DeploymentDnsAction::Conflict;
     }
@@ -213,7 +217,7 @@ pub fn classify_managed_drift(
     if remote.comment.as_deref() != Some(expected_marker.as_str()) || remote.kind != owned.kind {
         return ManagedDnsDriftStatus::DriftedMarker;
     }
-    if !record_value_matches(owned.kind, owned.content, &remote.content) {
+    if !record_value_matches(owned.kind, owned.content, &comparable(remote)) {
         return ManagedDnsDriftStatus::DriftedValue;
     }
     let Some(desired) = deployed_content else {
@@ -224,7 +228,9 @@ pub fn classify_managed_drift(
         .filter(|record| record.id.as_deref() != Some(record_id))
         .cloned()
         .collect();
-    if preview_action(owned.kind, desired, &others) != PreviewAction::Create {
+    if preview_action_in(owned.kind, desired, &others, rdata::is_set_kind(owned.kind))
+        != PreviewAction::Create
+    {
         return ManagedDnsDriftStatus::Conflict;
     }
     if record_value_matches(owned.kind, desired, owned.content) {
@@ -269,7 +275,7 @@ pub fn deployment_dns_action(
     };
     if remote.comment.as_deref() != Some(&format!("opngw-managed:{}", owned.id))
         || remote.kind != kind
-        || !record_value_matches(kind, owned.content, &remote.content)
+        || !record_value_matches(kind, owned.content, &comparable(remote))
     {
         return DeploymentDnsAction::Conflict;
     }
@@ -297,6 +303,7 @@ fn record_value_matches(kind: &str, expected: &str, actual: &str) -> bool {
             kind: kind.into(),
             content: actual.into(),
             comment: None,
+            priority: None,
         }],
     ) == PreviewAction::Exists
 }
@@ -315,41 +322,116 @@ impl PreviewAction {
 /// Never suggests overwriting an existing record, including mail records.
 #[must_use]
 pub fn preview_action(kind: &str, content: &str, records: &[ExternalRecord]) -> PreviewAction {
-    let matches_content = |record: &ExternalRecord| {
-        if kind == "AAAA" {
-            return match (
-                record.content.parse::<std::net::Ipv6Addr>(),
-                content.parse::<std::net::Ipv6Addr>(),
-            ) {
-                (Ok(actual), Ok(desired)) => actual == desired,
-                _ => false,
-            };
+    preview_action_in(kind, content, records, false)
+}
+
+/// The comparable form of a provider record: canonical (ADR-0115), with the MX preference in front
+/// of the exchange when the provider returned it apart.
+#[must_use]
+pub fn comparable(record: &ExternalRecord) -> String {
+    match (record.kind.as_str(), record.priority) {
+        ("MX", Some(priority)) if !record.content.trim().contains(char::is_whitespace) => {
+            format!(
+                "{priority} {}",
+                record
+                    .content
+                    .trim()
+                    .trim_end_matches('.')
+                    .to_ascii_lowercase()
+            )
         }
-        let actual = if kind == "CNAME" {
-            record.content.trim_end_matches('.')
-        } else {
-            &record.content
-        };
-        actual.eq_ignore_ascii_case(content)
+        (kind, _) => rdata::canonical_or_raw(kind, &record.content),
+    }
+}
+
+fn split_mx(content: &str) -> (Option<&str>, String) {
+    let content = content.trim();
+    let (preference, exchange) = match content.split_once(char::is_whitespace) {
+        Some((preference, exchange)) => (Some(preference), exchange.trim()),
+        None => (None, content),
     };
+    (
+        preference,
+        exchange.trim_end_matches('.').to_ascii_lowercase(),
+    )
+}
+
+/// Whether `record` holds the value `content` of `kind`.
+fn content_matches(kind: &str, content: &str, record: &ExternalRecord) -> bool {
+    match kind {
+        "AAAA" => match (
+            record.content.parse::<std::net::Ipv6Addr>(),
+            content.parse::<std::net::Ipv6Addr>(),
+        ) {
+            (Ok(actual), Ok(desired)) => actual == desired,
+            _ => false,
+        },
+        "CNAME" => record
+            .content
+            .trim_end_matches('.')
+            .eq_ignore_ascii_case(content.trim_end_matches('.')),
+        // The email code passes the exchange alone; managed records the canonical form.
+        "MX" => {
+            let (want_pref, want) = split_mx(content);
+            let actual = comparable(record);
+            let (have_pref, have) = split_mx(&actual);
+            want == have && (want_pref.is_none() || have_pref.is_none() || want_pref == have_pref)
+        }
+        "SRV" | "CAA" | "NS" => {
+            rdata::canonical_or_raw(kind, content).eq_ignore_ascii_case(&comparable(record))
+        }
+        _ => record.content.eq_ignore_ascii_case(content),
+    }
+}
+
+/// [`preview_action`]; with `sets`, values of the record-set types (TXT, MX, SRV, CAA, NS, ADR-0115)
+/// may sit next to other values of their type, except a second TXT policy record (`v=spf1`, …).
+#[must_use]
+pub fn preview_action_in(
+    kind: &str,
+    content: &str,
+    records: &[ExternalRecord],
+    sets: bool,
+) -> PreviewAction {
     let same = records
         .iter()
-        .any(|record| record.kind == kind && matches_content(record));
+        .any(|record| record.kind == kind && content_matches(kind, content, record));
     if kind == "CNAME" {
-        if records.is_empty() {
+        return if records.is_empty() {
             PreviewAction::Create
         } else if same
             && records
                 .iter()
-                .all(|record| record.kind == "CNAME" && matches_content(record))
+                .all(|record| record.kind == "CNAME" && content_matches(kind, content, record))
         {
             PreviewAction::Exists
         } else {
             PreviewAction::Conflict
-        }
-    } else if records.iter().any(|record| {
-        record.kind == kind && !matches_content(record)
-            || matches!(record.kind.as_str(), "CNAME" | "NS")
+        };
+    }
+    let blocking_type =
+        |record: &ExternalRecord| record.kind == "CNAME" || (record.kind == "NS" && kind != "NS");
+    if (sets && rdata::is_set_kind(kind)) || matches!(kind, "SRV" | "CAA" | "NS") {
+        let policy = (kind == "TXT")
+            .then(|| rdata::txt_policy_tag(content))
+            .flatten();
+        let clash = records.iter().any(|record| {
+            blocking_type(record)
+                || (record.kind == kind
+                    && policy.is_some()
+                    && rdata::txt_policy_tag(&record.content) == policy
+                    && !content_matches(kind, content, record))
+        });
+        return if clash {
+            PreviewAction::Conflict
+        } else if same {
+            PreviewAction::Exists
+        } else {
+            PreviewAction::Create
+        };
+    }
+    if records.iter().any(|record| {
+        record.kind == kind && !content_matches(kind, content, record) || blocking_type(record)
     }) {
         PreviewAction::Conflict
     } else if same {
@@ -599,12 +681,11 @@ impl Provider {
                 records.push(ExternalRecord {
                     id: item["id"].as_str().map(str::to_owned),
                     kind: kind.to_owned(),
-                    content: if kind == "TXT" {
-                        txt_content(content)
-                    } else {
-                        content.to_owned()
-                    },
+                    content: cloudflare_content(kind, content, &item["data"]),
                     comment: item["comment"].as_str().map(str::to_owned),
+                    priority: item["priority"]
+                        .as_u64()
+                        .and_then(|p| u16::try_from(p).ok()),
                 });
             }
             if items.len() < 100 {
@@ -646,11 +727,59 @@ impl Provider {
         priority: Option<u16>,
         operation_id: uuid::Uuid,
     ) -> Result<(String, String), String> {
+        self.ensure_inner(
+            client,
+            name,
+            kind,
+            content,
+            priority,
+            operation_id,
+            rdata::is_set_kind(kind),
+        )
+        .await
+    }
+
+    /// Creates one value of any managed type (ADR-0115) in its canonical form; values of the
+    /// record-set types may join other values of their type at the name.
+    ///
+    /// # Errors
+    ///
+    /// Returns a message if the provider is unsupported, the name is taken or the request fails.
+    pub async fn ensure_record(
+        &self,
+        client: &Client,
+        name: &str,
+        value: &rdata::Value,
+        operation_id: uuid::Uuid,
+    ) -> Result<(String, String), String> {
+        self.ensure_inner(
+            client,
+            name,
+            value.kind(),
+            &value.canonical(),
+            None,
+            operation_id,
+            true,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn ensure_inner(
+        &self,
+        client: &Client,
+        name: &str,
+        kind: &str,
+        content: &str,
+        priority: Option<u16>,
+        operation_id: uuid::Uuid,
+        sets: bool,
+    ) -> Result<(String, String), String> {
         let (api, token) = match self {
             Self::Cloudflare { api, token } => (api, token),
             Self::Technitium { url, token } => {
                 return technitium::Api::new(client, url, token)
-                    .ensure_managed_record(name, kind, content, priority, operation_id)
+                    .ensure_managed_record(name, kind, content, priority, operation_id, sets)
                     .await;
             }
             Self::Webhook { .. } => {
@@ -664,7 +793,7 @@ impl Provider {
             .find(|record| record.comment.as_deref() == Some(&marker))
         {
             if record.kind != kind
-                || preview_action(kind, content, &records) != PreviewAction::Exists
+                || preview_action_in(kind, content, &records, sets) != PreviewAction::Exists
             {
                 return Err("the marked DNS record differs from the requested value".into());
             }
@@ -679,26 +808,17 @@ impl Provider {
             }
             return Ok((zone, id.to_owned()));
         }
-        if preview_action(kind, content, &records) != PreviewAction::Create {
+        if preview_action_in(kind, content, &records, sets) != PreviewAction::Create {
             return Err("a DNS record already exists at this name or type".into());
         }
         let zone = cloudflare_zone(client, api, token, name).await?;
         if !valid_provider_id(&zone) {
             return Err("the DNS zone has an invalid ID".into());
         }
-        let mut body = json!({
-            "type": kind, "name": name, "content": content, "ttl": 60,
-            "proxied": false, "comment": marker,
-        });
-        if let Some(priority) = priority {
-            body["priority"] = json!(priority);
-        }
-        if kind == "MX" || kind == "TXT" {
-            // Only A/AAAA/CNAME can be proxied.
-            if let Some(map) = body.as_object_mut() {
-                map.remove("proxied");
-            }
-        }
+        let mut body = cloudflare_body(kind, content, priority)?;
+        body["name"] = json!(name);
+        body["ttl"] = json!(60);
+        body["comment"] = json!(marker);
         let response = client
             .call(
                 Method::POST,
@@ -724,7 +844,7 @@ impl Provider {
     ///
     /// Returns [`ManagedMutationError::Conflict`] if the record changed outside opngw and
     /// [`ManagedMutationError::Unavailable`] if the provider cannot be reached or is unsupported.
-    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    #[allow(clippy::too_many_arguments)]
     pub async fn mutate_managed_record(
         &self,
         client: &Client,
@@ -735,6 +855,34 @@ impl Provider {
         operation_id: uuid::Uuid,
         zone_id: &str,
         record_id: &str,
+    ) -> Result<(), ManagedMutationError> {
+        // Managed records (ADR-0115) store canonical values; the record-set types may sit next to
+        // other values of their type. A/AAAA/CNAME keep the single-value rule.
+        let sets = rdata::is_set_kind(kind);
+        self.mutate_inner(
+            client,
+            name,
+            kind,
+            old_content,
+            desired,
+            operation_id,
+            (zone_id, record_id),
+            sets,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    async fn mutate_inner(
+        &self,
+        client: &Client,
+        name: &str,
+        kind: &str,
+        old_content: &str,
+        desired: Option<&str>,
+        operation_id: uuid::Uuid,
+        (zone_id, record_id): (&str, &str),
+        sets: bool,
     ) -> Result<(), ManagedMutationError> {
         let (api, token) = match self {
             Self::Cloudflare { api, token } => (api, token),
@@ -748,6 +896,7 @@ impl Provider {
                         operation_id,
                         zone_id,
                         record_id,
+                        sets,
                     )
                     .await;
             }
@@ -782,31 +931,26 @@ impl Provider {
         {
             return Err(ManagedMutationError::Conflict);
         }
-        let content_matches = |candidate: &str| {
-            let candidate_record = ExternalRecord {
-                id: None,
-                kind: kind.into(),
-                content: candidate.into(),
-                comment: None,
-            };
-            preview_action(kind, &owned.content, &[candidate_record]) == PreviewAction::Exists
-        };
+        let matches = |candidate: &str| content_matches(kind, candidate, owned);
         if let Some(desired) = desired {
-            if content_matches(desired) {
+            if matches(desired) {
                 return Ok(());
             }
-            if !content_matches(old_content) {
+            if !matches(old_content) {
                 return Err(ManagedMutationError::Conflict);
             }
             let others: Vec<_> = records
-                .into_iter()
+                .iter()
                 .filter(|record| record.id.as_deref() != Some(record_id))
+                .cloned()
                 .collect();
-            if preview_action(kind, desired, &others) != PreviewAction::Create {
+            if preview_action_in(kind, desired, &others, sets) != PreviewAction::Create {
                 return Err(ManagedMutationError::Conflict);
             }
-            let body = json!({ "name": name, "type": kind, "content": desired,
-                "comment": format!("opngw-managed:{operation_id}") });
+            let mut body =
+                cloudflare_body(kind, desired, None).map_err(|_| ManagedMutationError::Conflict)?;
+            body["name"] = json!(name);
+            body["comment"] = json!(format!("opngw-managed:{operation_id}"));
             let response = client
                 .call(
                     Method::PATCH,
@@ -821,7 +965,7 @@ impl Provider {
                 return Err(ManagedMutationError::Unavailable);
             }
         } else {
-            if !content_matches(old_content) {
+            if !matches(old_content) {
                 return Err(ManagedMutationError::Conflict);
             }
             let response = client
@@ -972,6 +1116,70 @@ impl Provider {
 }
 
 /// Zone id for a name: the longest suffix (at least two labels) Cloudflare knows.
+/// A Cloudflare record's content in opngw's comparable form: TXT joined, SRV and CAA canonical
+/// from the structured `data` (Cloudflare's `content` leaves the SRV priority out).
+fn cloudflare_content(kind: &str, content: &str, data: &Value) -> String {
+    match kind {
+        "TXT" => txt_content(content),
+        "SRV" if data.is_object() => format!(
+            "{} {} {} {}",
+            data["priority"].as_u64().unwrap_or_default(),
+            data["weight"].as_u64().unwrap_or_default(),
+            data["port"].as_u64().unwrap_or_default(),
+            data["target"]
+                .as_str()
+                .unwrap_or_default()
+                .trim_end_matches('.')
+        ),
+        "CAA" if data.is_object() => format!(
+            "{} {} \"{}\"",
+            data["flags"].as_u64().unwrap_or_default(),
+            data["tag"].as_str().unwrap_or_default(),
+            data["value"].as_str().unwrap_or_default()
+        ),
+        _ => content.to_owned(),
+    }
+}
+
+/// The type and value fields of a Cloudflare create or update. `content` is the canonical form
+/// (ADR-0115), or for MX also the exchange alone with `priority` (the email code).
+fn cloudflare_body(kind: &str, content: &str, priority: Option<u16>) -> Result<Value, String> {
+    let mut body = json!({ "type": kind });
+    match kind {
+        "MX" => {
+            let (preference, exchange) = split_mx(content);
+            let preference = match preference {
+                Some(p) => p.parse::<u16>().map_err(|_| "invalid MX preference")?,
+                None => priority.unwrap_or(10),
+            };
+            body["content"] = json!(exchange);
+            body["priority"] = json!(preference);
+        }
+        "SRV" | "CAA" => {
+            body["data"] = match rdata::parse(kind, content)? {
+                rdata::Value::Srv {
+                    priority,
+                    weight,
+                    port,
+                    target,
+                } => {
+                    json!({ "priority": priority, "weight": weight, "port": port, "target": target })
+                }
+                rdata::Value::Caa { flags, tag, value } => {
+                    json!({ "flags": flags, "tag": tag, "value": value })
+                }
+                _ => return Err("unexpected record value".into()),
+            };
+        }
+        "A" | "AAAA" | "CNAME" => {
+            body["content"] = json!(content);
+            body["proxied"] = json!(false);
+        }
+        _ => body["content"] = json!(content),
+    }
+    Ok(body)
+}
+
 async fn cloudflare_zone(
     client: &Client,
     api: &str,
@@ -1087,6 +1295,7 @@ mod tests {
             kind: kind.into(),
             content: content.into(),
             comment: None,
+            priority: None,
         };
         assert_eq!(
             preview_action("A", "192.0.2.10", &[]),
@@ -1139,6 +1348,7 @@ mod tests {
             kind: "A".into(),
             content: "192.0.2.10".into(),
             comment: Some(marker),
+            priority: None,
         };
         let ownership = || PlanOwnership {
             id,
@@ -1203,12 +1413,14 @@ mod tests {
             kind: "MX".into(),
             content: "10 mail.example.com".into(),
             comment: None,
+            priority: None,
         };
         let owned_remote = ExternalRecord {
             id: Some("record-1".into()),
             kind: "A".into(),
             content: "192.0.2.10".into(),
             comment: Some(marker.clone()),
+            priority: None,
         };
         let ownership = || PlanOwnership {
             id,
@@ -1305,6 +1517,7 @@ mod tests {
             kind: "CNAME".into(),
             content: "EDGE.EXAMPLE.COM.".into(),
             comment: Some(marker),
+            priority: None,
         };
         assert_eq!(
             deployment_dns_removal_action(
@@ -1770,12 +1983,14 @@ mod tests {
             kind: "A".into(),
             content: "192.0.2.10".into(),
             comment: Some(marker.clone()),
+            priority: None,
         };
         let mx = ExternalRecord {
             id: Some("rec-mx".into()),
             kind: "MX".into(),
             content: "10 mail.example.com".into(),
             comment: None,
+            priority: None,
         };
 
         assert_eq!(
@@ -1873,6 +2088,7 @@ mod tests {
                         kind: "A".into(),
                         content: "198.51.100.5".into(),
                         comment: None,
+                        priority: None,
                     }
                 ],
                 Some("192.0.2.10"),

@@ -131,7 +131,7 @@ A user directory, organization or bucket custom domain equal to or below one of 
 verified without a TXT record:
 
 - on creation (a user directory created by an application deployment included),
-- on every `…/verify` call (no lookup),
+- on every `…/verify` call (no lookup; also the SSO domains of a directory's organizations),
 - and, for domains that were pending before the suffix was configured, by a background pass at
   start and every minute.
 

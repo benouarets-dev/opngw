@@ -440,6 +440,7 @@ pub mod fake {
                     kind: kind.into(),
                     content: content.into(),
                     comment: None,
+                    priority: None,
                 },
             ));
         }
@@ -479,6 +480,7 @@ pub mod fake {
                     kind: record.kind.clone(),
                     content: record.content.clone(),
                     comment: Some(marker),
+                    priority: None,
                 },
             ));
             Ok(("zone".into(), id))

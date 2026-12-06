@@ -754,12 +754,22 @@ async fn logout_ends_the_session() {
     assert_eq!(status, StatusCode::UNAUTHORIZED);
 }
 
+fn schemas_have_purpose(doc: &Value) -> bool {
+    doc["components"]["schemas"]["ManagedDnsRecordView"]["properties"]["purpose"].is_object()
+}
+
 #[tokio::test]
 async fn openapi_document_is_served() {
     let h = harness(true).await;
     let (status, doc) = call(&h.app, "GET", "/api/v1/openapi.json", None, None).await;
     assert_eq!(status, StatusCode::OK);
+    // `OPNGW_OPENAPI_OUT=<file>` writes the document for opngw-docs' scripts/gen-api-reference.mjs.
+    if let Some(out) = std::env::var_os("OPNGW_OPENAPI_OUT") {
+        std::fs::write(out, serde_json::to_vec_pretty(&doc).unwrap()).unwrap();
+    }
     assert_eq!(doc["info"]["title"], "opngw management API");
+    // Managed DNS records of every type (ADR-0115).
+    assert!(schemas_have_purpose(&doc));
     assert!(doc["paths"]["/api/v1/organizations/{org}/tenants"]["post"].is_object());
     // Same-named types of different modules have schemas of their own.
     let schemas = &doc["components"]["schemas"];
@@ -6537,6 +6547,7 @@ async fn saved_deployment_dns_preview_plans_removals_for_new_and_rollback_revisi
                 pending_action: None,
                 pending_content: None,
                 created_at: clock::now(),
+                purpose: None,
             },
             AuditEntry::new(None, "test.managed_dns", "test"),
         )
@@ -6812,6 +6823,7 @@ async fn saved_deployment_dns_apply_enforces_deploy_permission_and_audits() {
                 pending_action: None,
                 pending_content: None,
                 created_at: clock::now(),
+                purpose: None,
             },
             AuditEntry::new(None, "test.reserve", "test"),
         )
@@ -6937,6 +6949,7 @@ async fn managed_dns_drift_and_reconcile_enforce_rbac_and_audit() {
                 pending_action: None,
                 pending_content: None,
                 created_at: clock::now(),
+                purpose: None,
             },
             AuditEntry::new(None, "test.reserve", "test"),
         )
@@ -10005,4 +10018,75 @@ async fn management_access_waits_for_approval_and_reaches_its_directory_only() {
     )
     .await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn managed_dns_records_check_types_and_name_ownership() {
+    // ADR-0115: contents per type, and only names the tenant owns reach the provider.
+    TRUSTED.with(|t| *t.borrow_mut() = vec!["corp.test".into()]);
+    let h = harness(true).await;
+    TRUSTED.with(|t| t.borrow_mut().clear());
+    let base = format!("/api/v1/tenants/{}", h.tenant);
+    let (status, provider) = call(
+        &h.app,
+        "POST",
+        &format!("{base}/dns-providers"),
+        Some(&h.admin),
+        Some(json!({ "name": "lan", "kind": "technitium",
+            "url": "http://127.0.0.1:9/technitium", "secret": "t" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{provider}");
+    let records = format!(
+        "{base}/dns-providers/{}/records",
+        provider["id"].as_str().unwrap()
+    );
+    let post = |body: Value| {
+        let (app, admin, records) = (h.app.clone(), h.admin.clone(), records.clone());
+        async move { call(&app, "POST", &records, Some(&admin), Some(body)).await }
+    };
+    // Invalid contents are refused before anything else.
+    for (kind, content) in [
+        ("MX", "mail.corp.test"),
+        ("SRV", "10 5 sip.corp.test"),
+        ("CAA", "0 tbs \"x\""),
+        ("TXT", "a \"quoted\" value"),
+        ("PTR", "host.corp.test"),
+    ] {
+        let (status, body) =
+            post(json!({ "name": "corp.test", "kind": kind, "content": content })).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{kind}: {body}");
+    }
+    let (status, body) = post(
+        json!({ "name": "sip.corp.test", "kind": "SRV", "content": "10 5 5060 sip.corp.test" }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "SRV name: {body}");
+    // A name the tenant does not own.
+    let (status, body) =
+        post(json!({ "name": "www.example.org", "kind": "A", "content": "192.0.2.1" })).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body["error"], "dns_name_not_owned");
+    // Under a verified organization domain the check passes and the provider is asked (which
+    // is unreachable here, so its zone is not found).
+    let (status, domain) = call(
+        &h.app,
+        "POST",
+        &format!("/api/v1/organizations/{}/domains", h.org),
+        Some(&h.admin),
+        Some(json!({ "domain": "corp.test" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{domain}");
+    for (name, kind, content) in [
+        ("corp.test", "MX", "10 mail.corp.test"),
+        ("_sip._tcp.corp.test", "SRV", "10 5 5060 sip.corp.test"),
+        ("corp.test", "CAA", "0 issue \"letsencrypt.org\""),
+        ("_dmarc.corp.test", "TXT", "v=DMARC1; p=none"),
+        ("lab.corp.test", "NS", "ns1.corp.test"),
+    ] {
+        let (status, body) = post(json!({ "name": name, "kind": kind, "content": content })).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{kind}: {body}");
+        assert_eq!(body["error"], "dns_zone_not_found", "{kind}: {body}");
+    }
 }

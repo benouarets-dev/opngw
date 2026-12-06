@@ -57,7 +57,50 @@ pub trait ReservedDomainStore: Send + Sync + std::fmt::Debug {
     /// (id: user directory), `org_domain` (id: the domain, no tenant) and `bucket_domain`
     /// (id: `<bucket id>/<host>`).
     async fn pending_domain_claims(&self) -> StoreResult<Vec<ClaimedHost>>;
+    /// Every claim that can own DNS names (ADR-0115), of every organization, with whether it is
+    /// verified. `application` rows carry the stored manifest in `host`.
+    async fn dns_name_claims(&self) -> StoreResult<Vec<(ClaimedHost, bool)>>;
 }
+
+/// Claims that can own DNS names: `SELECT id, organization, tenant, host-or-JSON, verified`.
+const NAME_CLAIMS: &[(&str, &str)] = &[
+    (
+        "route",
+        "SELECT r.id, t.organization_id, r.tenant_id, r.host, 1 FROM routes r \
+         JOIN tenants t ON t.id = r.tenant_id WHERE r.host <> ''",
+    ),
+    (
+        "application",
+        "SELECT a.id, t.organization_id, a.tenant_id, a.manifest, 1 FROM applications a \
+         JOIN tenants t ON t.id = a.tenant_id",
+    ),
+    (
+        "directory",
+        "SELECT r.id, t.organization_id, r.tenant_id, r.domain, \
+         r.domain_verified_at IS NOT NULL FROM realms r JOIN tenants t ON t.id = r.tenant_id",
+    ),
+    (
+        "bucket_domain",
+        "SELECT d.host, t.organization_id, b.tenant_id, d.host, d.verified_at IS NOT NULL \
+         FROM storage_bucket_domains d JOIN storage_buckets b ON b.id = d.bucket_id \
+         JOIN tenants t ON t.id = b.tenant_id",
+    ),
+    (
+        "email_domain",
+        "SELECT e.id, t.organization_id, e.tenant_id, e.domain, e.verified_at IS NOT NULL \
+         FROM email_domains e JOIN tenants t ON t.id = e.tenant_id",
+    ),
+    (
+        "dns_zone",
+        "SELECT z.id, t.organization_id, z.tenant_id, z.name, 1 FROM dns_zones z \
+         JOIN tenants t ON t.id = z.tenant_id",
+    ),
+    (
+        "org_domain",
+        "SELECT d.domain, d.organization_id, NULL, d.domain, d.verified_at IS NOT NULL \
+         FROM org_domains d",
+    ),
+];
 
 /// Unverified domains: `SELECT id, organization, tenant, host`.
 const PENDING: &[(&str, &str)] = &[
@@ -255,6 +298,27 @@ impl ReservedDomainStore for SqliteStore {
                     tenant_id: opt_uuid(tenant.as_deref())?,
                     host,
                 });
+            }
+        }
+        Ok(out)
+    }
+
+    async fn dns_name_claims(&self) -> StoreResult<Vec<(ClaimedHost, bool)>> {
+        let mut out = Vec::new();
+        for (kind, sql) in NAME_CLAIMS {
+            let rows: Vec<(String, String, Option<String>, String, bool)> =
+                sqlx::query_as(*sql).fetch_all(&self.pool).await?;
+            for (id, org, tenant, host, verified) in rows {
+                out.push((
+                    ClaimedHost {
+                        kind,
+                        id,
+                        organization_id: uuid(&org)?,
+                        tenant_id: opt_uuid(tenant.as_deref())?,
+                        host,
+                    },
+                    verified,
+                ));
             }
         }
         Ok(out)

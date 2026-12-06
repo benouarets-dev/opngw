@@ -371,6 +371,13 @@ async fn create_realm(
         .create_realm(&realm, &domain_token, &key, audit)
         .await?;
     republish(state, None).await?;
+    if !verified && let Some(t) = state.store.tenant(tenant).await? {
+        // The verification record through the tenant's DNS provider (ADR-0115); the background
+        // pass verifies the domain once it resolves.
+        let pending = super::dns_records::Pending::realm(&realm);
+        super::dns_records::publish_verification(state, tenant, t.organization_id, None, &pending)
+            .await;
+    }
     Ok(realm)
 }
 
@@ -515,30 +522,48 @@ pub async fn verify_domain(
     let (org, realm) = find(&state, &authed, tenant, id, Some(Permission::ConfigWrite)).await?;
     let (record, value) = (&realm.record_name, &realm.record_value);
     let trusted = crate::domains::trusted_by(&realm.domain, &state.trusted_domains);
-    let found = if trusted.is_some() {
-        Ok(vec![value.clone()])
-    } else {
-        state.dns.txt(record).await
-    };
-    let found = found.map_err(|e| {
-        tracing::info!(
-            domain = realm.domain,
-            error = e,
-            "domain verification lookup failed"
-        );
-        ApiError::unavailable(format!("DNS lookup of {record} failed"))
-    })?;
-    if !found.iter().any(|txt| txt.trim() == value) {
-        return Err(ApiError::new(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "not_found",
-            format!("no TXT record {record} = \"{value}\" yet (DNS changes can take a while)"),
-        ));
+    if trusted.is_none() && !super::dns_records::txt_found(&state, record, value).await? {
+        // Through the tenant's DNS provider when one serves the zone (ADR-0115).
+        let pending = super::dns_records::Pending::realm(&realm);
+        let auto = super::dns_records::publish_verification(
+            &state,
+            tenant,
+            org,
+            Some(authed.actor.user.id),
+            &pending,
+        )
+        .await;
+        let published = matches!(auto, super::dns_records::AutoDns::Published { .. });
+        if !published || !super::dns_records::txt_found(&state, record, value).await? {
+            return Err(ApiError::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "not_found",
+                format!(
+                    "no TXT record {record} = \"{value}\" yet (DNS changes can take a while){}",
+                    auto.note()
+                ),
+            ));
+        }
     }
     let mut audit = entry(&authed, org, tenant, "realm.verify_domain", realm.id);
     if let Some(suffix) = trusted {
         audit = audit.after(crate::domains::trust_detail(suffix));
     }
+    confirm_domain(&state, &realm, audit).await?;
+    let (_, realm) = find(&state, &authed, tenant, id, None).await?;
+    Ok(Json(realm))
+}
+
+/// Marks the domain of a user directory verified (its TXT record was found) and republishes.
+///
+/// # Errors
+///
+/// `409` when another user directory verified the domain first.
+pub(crate) async fn confirm_domain(
+    state: &AppState,
+    realm: &Realm,
+    audit: crate::audit::AuditEntry,
+) -> ApiResult<()> {
     match state.realms.verify_realm_domain(realm.id, audit).await {
         Ok(()) | Err(crate::store::StoreError::NotFound) => {}
         Err(crate::store::StoreError::Conflict) => {
@@ -550,9 +575,8 @@ pub async fn verify_domain(
         }
         Err(e) => return Err(e.into()),
     }
-    republish(&state, None).await?;
-    let (_, realm) = find(&state, &authed, tenant, id, None).await?;
-    Ok(Json(realm))
+    republish(state, None).await?;
+    Ok(())
 }
 
 /// Replaces the signing key; the old one stays published until its tokens have expired.

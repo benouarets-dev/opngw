@@ -572,11 +572,9 @@ pub(super) async fn check_domain(
         crate::domains::record_name(&domain),
         crate::domains::record_value(&token),
     );
-    let found = state.dns.txt(&name).await.map_err(|e| {
-        tracing::info!(%domain, error = e, "domain verification lookup failed");
-        ApiError::unavailable(format!("DNS lookup of {name} failed"))
-    })?;
-    if !found.iter().any(|txt| txt.trim() == value) {
+    // Installation trust (ADR-0115 §5): no lookup below a trusted suffix.
+    let trusted = crate::domains::trusted_by(&domain, &state.trusted_domains);
+    if trusted.is_none() && !super::dns_records::txt_found(state, &name, &value).await? {
         return Err(ApiError::new(
             StatusCode::UNPROCESSABLE_ENTITY,
             "not_found",
@@ -586,7 +584,8 @@ pub(super) async fn check_domain(
     let owner = owner(state, realm).await?;
     let audit = editor
         .entry(owner, realm.tenant_id, org, "realm_sso.domain_verify")
-        .after(serde_json::json!({ "domain": domain }));
+        .after(serde_json::json!({ "domain": domain,
+            "verified_by": trusted.map(|s| format!("installation trust (suffix {s})")) }));
     match state.realm_sso.verify_sso_domain(org, &domain, audit).await {
         Ok(()) => {}
         Err(StoreError::Conflict) => {

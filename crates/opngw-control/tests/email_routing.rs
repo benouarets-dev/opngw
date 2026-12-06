@@ -1735,6 +1735,7 @@ impl Zone {
                 kind: kind.to_owned(),
                 content: content.to_owned(),
                 comment: None,
+                priority: None,
             },
         ));
     }
@@ -1778,6 +1779,7 @@ impl opngw_control::email::autodns::RecordApi for Zone {
                 kind: record.kind.clone(),
                 content: record.content.clone(),
                 comment: Some(format!("opngw-managed:{operation}")),
+                priority: None,
             },
         ));
         Ok(("zone".into(), id))

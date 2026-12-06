@@ -98,6 +98,9 @@ pub async fn add(
         verify_trusted(&state, org, &domain, suffix, Some(authed.actor.user.id)).await?;
         return Ok((StatusCode::CREATED, current(&state, org, &domain).await?));
     }
+    // Through a tenant's DNS provider when one serves the zone (ADR-0115); verified in the
+    // background once it resolves.
+    publish_for_org(&state, &authed, org, &domain, &token).await;
     Ok((
         StatusCode::CREATED,
         Json(OrgDomain::new(org, domain, &token)),
@@ -122,32 +125,27 @@ pub async fn verify(
         verify_trusted(&state, org, &domain, suffix, Some(authed.actor.user.id)).await?;
         return current(&state, org, &domain).await;
     }
-    let found = state.dns.txt(&name).await.map_err(|e| {
-        tracing::info!(%domain, error = e, "domain verification lookup failed");
-        ApiError::unavailable(format!("DNS lookup of {name} failed"))
-    })?;
-    if !found.iter().any(|txt| txt.trim() == value) {
-        return Err(ApiError::new(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "not_found",
-            format!("no TXT record {name} = \"{value}\" yet (DNS changes can take a while)"),
-        ));
-    }
-    match state
-        .store
-        .verify_org_domain(org, &domain, entry(&authed, org, "domain.verify", &domain))
-        .await
-    {
-        Ok(()) | Err(crate::store::StoreError::NotFound) => {}
-        Err(crate::store::StoreError::Conflict) => {
+    if !super::dns_records::txt_found(&state, &name, &value).await? {
+        let auto = publish_for_org(&state, &authed, org, &domain, &token).await;
+        let published = matches!(auto, super::dns_records::AutoDns::Published { .. });
+        if !published || !super::dns_records::txt_found(&state, &name, &value).await? {
             return Err(ApiError::new(
-                StatusCode::CONFLICT,
-                "conflict",
-                "another organization verified this domain",
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "not_found",
+                format!(
+                    "no TXT record {name} = \"{value}\" yet (DNS changes can take a while){}",
+                    auto.note()
+                ),
             ));
         }
-        Err(e) => return Err(e.into()),
     }
+    confirm(
+        &state,
+        org,
+        &domain,
+        entry(&authed, org, "domain.verify", &domain),
+    )
+    .await?;
     current(&state, org, &domain).await
 }
 
@@ -162,6 +160,20 @@ pub(crate) async fn verify_trusted(
     let audit = AuditEntry::new(actor, "domain.verify", format!("domain:{domain}"))
         .org(org)
         .after(crate::domains::trust_detail(suffix));
+    confirm(state, org, domain, audit).await
+}
+
+/// Marks an organization domain verified (its TXT record was found).
+///
+/// # Errors
+///
+/// `409` when another organization verified the domain first.
+pub(crate) async fn confirm(
+    state: &AppState,
+    org: Uuid,
+    domain: &str,
+    audit: crate::audit::AuditEntry,
+) -> ApiResult<()> {
     match state.store.verify_org_domain(org, domain, audit).await {
         Ok(()) | Err(crate::store::StoreError::NotFound) => Ok(()),
         Err(crate::store::StoreError::Conflict) => Err(ApiError::new(
@@ -171,6 +183,45 @@ pub(crate) async fn verify_trusted(
         )),
         Err(e) => Err(e.into()),
     }
+}
+
+/// Publishes the domain's verification record through a DNS provider of one of the
+/// organization's tenants that serves the zone (ADR-0115): the home tenant first, then the others
+/// in order.
+async fn publish_for_org(
+    state: &AppState,
+    authed: &Authed,
+    org: Uuid,
+    domain: &str,
+    token: &str,
+) -> super::dns_records::AutoDns {
+    let pending = super::dns_records::Pending::org_domain(org, domain, token);
+    let home = state
+        .store
+        .org_domains(org)
+        .await
+        .ok()
+        .and_then(|domains| domains.into_iter().find(|d| d.domain == domain))
+        .and_then(|d| d.tenant_id);
+    let Ok(mut tenants) = state.store.tenants(org).await else {
+        return super::dns_records::AutoDns::NoProvider;
+    };
+    tenants.sort_by_key(|t| (Some(t.id) != home, t.created_at));
+    let mut outcome = super::dns_records::AutoDns::NoProvider;
+    for tenant in tenants {
+        outcome = super::dns_records::publish_verification(
+            state,
+            tenant.id,
+            org,
+            Some(authed.actor.user.id),
+            &pending,
+        )
+        .await;
+        if outcome != super::dns_records::AutoDns::NoProvider {
+            break;
+        }
+    }
+    outcome
 }
 
 async fn current(state: &AppState, org: Uuid, domain: &str) -> ApiResult<Json<OrgDomain>> {

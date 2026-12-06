@@ -463,11 +463,15 @@ pub struct DnsProviderRequest {
 #[derive(Debug, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct DnsRecordPreviewRequest {
-    /// Must be the exact host of a tenant route.
+    /// A name the tenant owns (ADR-0115): a route or application host, a name under a verified
+    /// domain of the tenant or its organization, or the tenant's own pending
+    /// `_opngw-verification.<host>` record. Deployment DNS declarations take route hosts only.
     pub name: String,
-    /// `A`, `AAAA`, or `CNAME`. Mail records are deliberately excluded.
+    /// `A`, `AAAA`, `CNAME`, `TXT`, `MX`, `SRV`, `CAA` or `NS` (deployment DNS declarations:
+    /// `A`, `AAAA`, `CNAME`).
     pub kind: String,
-    /// IPv4, IPv6, or a fully qualified CNAME target.
+    /// The value in zone-file form: an address, a host, the TXT text, `10 mail.example.com`
+    /// (MX), `10 5 5060 sip.example.com` (SRV), `0 issue "letsencrypt.org"` (CAA).
     pub content: String,
 }
 
@@ -614,24 +618,6 @@ pub struct DnsRecordPreview {
     pub existing_types: Vec<String>,
 }
 
-async fn validate_managed_dns_input(
-    state: &AppStateRef,
-    tenant: Uuid,
-    input: &DnsRecordPreviewRequest,
-) -> ApiResult<(String, String)> {
-    let (name, content) = normalize_managed_dns_input(input)?;
-    let routes = state.config.routes(tenant).await?;
-    if !routes
-        .iter()
-        .any(|route| route.host.as_deref() == Some(&name))
-    {
-        return Err(ApiError::bad_request(
-            "name is not the host of a tenant route",
-        ));
-    }
-    Ok((name, content))
-}
-
 fn normalize_managed_dns_input(input: &DnsRecordPreviewRequest) -> ApiResult<(String, String)> {
     let name = normalize_host(input.name.trim())
         .filter(|name| name.contains('.') && !name.starts_with("*."))
@@ -669,7 +655,7 @@ struct DeploymentDnsRuntime<'a> {
 }
 
 impl<'a> DeploymentDnsRuntime<'a> {
-    fn from_state(state: &'a AppStateRef, api_base: &'a str) -> Self {
+    fn from_state(state: &'a super::AppState, api_base: &'a str) -> Self {
         Self {
             store: state.store.as_ref(),
             config: state.config.as_ref(),
@@ -682,7 +668,7 @@ impl<'a> DeploymentDnsRuntime<'a> {
 }
 
 pub(super) async fn record_provider(
-    state: &AppStateRef,
+    state: &super::AppState,
     tenant: Uuid,
     id: Uuid,
 ) -> ApiResult<dns::Provider> {
@@ -740,16 +726,20 @@ pub async fn preview_dns_record(
     Path((tenant, id)): Path<(Uuid, Uuid)>,
     Json(input): Json<DnsRecordPreviewRequest>,
 ) -> ApiResult<Json<DnsRecordPreview>> {
-    let (_, scope) = tenant_scope(&state, &authed, tenant).await?;
+    let (org, scope) = tenant_scope(&state, &authed, tenant).await?;
     authed.require(Permission::ConfigWrite, scope)?;
-    let (name, content) = validate_managed_dns_input(&state, tenant, &input).await?;
+    let checked = super::dns_records::check_record(&state, tenant, org, &input).await?;
+    let (name, kind, content) = (
+        checked.name.clone(),
+        checked.value.kind().to_owned(),
+        checked.value.canonical(),
+    );
     let provider = record_provider(&state, tenant, id).await?;
-    let records = provider
-        .records_at(&dns::Client::default(), &name)
-        .await
-        .map_err(|_| {
-            ApiError::unavailable("cannot read DNS records; check provider token and zone")
-        })?;
+    let client = dns::Client::default();
+    super::dns_records::check_zone(&provider, &client, &name, &kind).await?;
+    let records = provider.records_at(&client, &name).await.map_err(|_| {
+        ApiError::unavailable("cannot read DNS records; check provider token and zone")
+    })?;
     let existing_types = records
         .iter()
         .map(|record| record.kind.clone())
@@ -757,12 +747,12 @@ pub async fn preview_dns_record(
         .into_iter()
         .collect();
     Ok(Json(DnsRecordPreview {
-        name,
-        kind: input.kind.clone(),
-        content: content.clone(),
-        action: dns::preview_action(&input.kind, &content, &records)
+        action: dns::preview_action_in(&kind, &content, &records, true)
             .as_str()
             .to_owned(),
+        name,
+        kind,
+        content,
         existing_types,
     }))
 }
@@ -1361,6 +1351,7 @@ async fn apply_create_entry(
         pending_action: None,
         pending_content: None,
         created_at: clock::now(),
+        purpose: None,
     };
     let reserve_audit = apply_audit(
         actor,
@@ -1633,6 +1624,7 @@ pub async fn managed_dns_drift(
     Ok(Json(compute_managed_dns_drift(&runtime, tenant).await?))
 }
 
+#[allow(clippy::too_many_lines)]
 async fn compute_managed_dns_drift(
     runtime: &DeploymentDnsRuntime<'_>,
     tenant: Uuid,
@@ -1665,13 +1657,19 @@ async fn compute_managed_dns_drift(
     let mut entries = Vec::with_capacity(managed.len());
 
     for record in &managed {
-        let deployed_content = declared_map
-            .get(&(
-                record.dns_provider_id,
-                record.name.clone(),
-                record.kind.clone(),
-            ))
-            .cloned();
+        // Records of the records API and verification records (ADR-0115) are their own
+        // declaration: never orphaned by a deployment, never deleted by a reconcile.
+        let deployed_content = if record.purpose.is_some() {
+            Some(record.content.clone())
+        } else {
+            declared_map
+                .get(&(
+                    record.dns_provider_id,
+                    record.name.clone(),
+                    record.kind.clone(),
+                ))
+                .cloned()
+        };
         let (status, existing_types) = if record.state == "pending"
             || record.pending_action.is_some()
         {
@@ -2233,6 +2231,10 @@ pub struct ManagedDnsRecordView {
     pub state: String,
     pub pending_action: Option<String>,
     pub created_at: String,
+    /// Why opngw owns the record (ADR-0115): absent for route records and deployment
+    /// declarations, `record` for the records API, `verification:<claim>` for a domain
+    /// verification record opngw published itself.
+    pub purpose: Option<String>,
 }
 
 impl From<ManagedDnsRecord> for ManagedDnsRecordView {
@@ -2246,6 +2248,7 @@ impl From<ManagedDnsRecord> for ManagedDnsRecordView {
             state: record.state,
             pending_action: record.pending_action,
             created_at: clock::format(record.created_at),
+            purpose: record.purpose,
         }
     }
 }
@@ -2263,12 +2266,18 @@ pub async fn managed_dns_records(
     Ok(Json(rows.into_iter().map(Into::into).collect()))
 }
 
-/// Creates only a new A/AAAA/CNAME at the exact host of a tenant route. A pending intent is
+/// Creates a record of any managed type (ADR-0115) at a name the tenant owns. A pending intent is
 /// persisted before the provider call, and a marker in the provider record makes retries safe.
+/// Record-set types (TXT, MX, SRV, CAA, NS) may join other values at the name; a value that
+/// exists unowned, a CNAME at the name or a second TXT policy record (`v=spf1`, …) is `409`.
 #[utoipa::path(post, path = "/api/v1/tenants/{tenant}/dns-providers/{id}/records", tag = "acme",
     request_body = DnsRecordPreviewRequest,
     params(("tenant" = Uuid, Path), ("id" = Uuid, Path)),
-    responses((status = 201, body = ManagedDnsRecordView)))]
+    responses((status = 201, body = ManagedDnsRecordView),
+              (status = 200, body = ManagedDnsRecordView, description = "already managed"),
+              (status = 403, body = super::ErrorBody, description = "dns_name_not_owned"),
+              (status = 409, body = super::ErrorBody),
+              (status = 422, body = super::ErrorBody, description = "dns_zone_not_found")))]
 pub async fn create_managed_dns_record(
     State(state): State<AppStateRef>,
     authed: Authed,
@@ -2277,93 +2286,19 @@ pub async fn create_managed_dns_record(
 ) -> ApiResult<(StatusCode, Json<ManagedDnsRecordView>)> {
     let (org, scope) = tenant_scope(&state, &authed, tenant).await?;
     authed.require(Permission::ConfigWrite, scope)?;
-    let (name, content) = validate_managed_dns_input(&state, tenant, &input).await?;
+    let checked = super::dns_records::check_record(&state, tenant, org, &input).await?;
     let provider = record_provider(&state, tenant, id).await?;
-    let client = dns::Client::default();
-    let existing = state
-        .acme
-        .managed_dns_records(tenant)
-        .await?
-        .into_iter()
-        .find(|record| {
-            record.dns_provider_id == id && record.name == name && record.kind == input.kind
-        });
-    if existing
-        .as_ref()
-        .is_some_and(|record| record.content != content)
-    {
-        return Err(ApiError::new(
-            StatusCode::CONFLICT,
-            "conflict",
-            "the managed DNS value differs",
-        ));
-    }
-    if let Some(record) = existing.as_ref().filter(|record| record.state == "active") {
-        return Ok((StatusCode::OK, Json(record.clone().into())));
-    }
-    let current = provider.records_at(&client, &name).await.map_err(|_| {
-        ApiError::unavailable("cannot read DNS records; check provider token and zone")
-    })?;
-    if existing.is_none()
-        && dns::preview_action(&input.kind, &content, &current) != dns::PreviewAction::Create
-    {
-        return Err(ApiError::new(
-            StatusCode::CONFLICT,
-            "conflict",
-            "an unowned DNS record already exists",
-        ));
-    }
-    let now = clock::now();
-    let reserved = state
-        .acme
-        .reserve_managed_dns_record(
-            &ManagedDnsRecord {
-                id: Uuid::now_v7(),
-                tenant_id: tenant,
-                dns_provider_id: id,
-                name: name.clone(),
-                kind: input.kind.clone(),
-                content: content.clone(),
-                state: "pending".into(),
-                remote_zone_id: None,
-                remote_record_id: None,
-                pending_action: None,
-                pending_content: None,
-                created_at: now,
-            },
-            AuditEntry::new(
-                Some(authed.actor.user.id),
-                "managed_dns.reserve",
-                format!("dns:{name}:{}", input.kind),
-            )
-            .org(org)
-            .tenant(tenant)
-            .after(serde_json::json!({"provider_id": id, "name": name, "kind": input.kind})),
-        )
-        .await?;
-    if reserved.state == "active" {
-        return Ok((StatusCode::OK, Json(reserved.into())));
-    }
-    let (zone_id, remote_id) = provider
-        .ensure_managed_record(&client, &name, &input.kind, &content, reserved.id)
-        .await
-        .map_err(|_| {
-            ApiError::unavailable(
-                "could not create or recover the managed DNS record; retry safely",
-            )
-        })?;
-    state.acme.activate_managed_dns_record(reserved.id, &zone_id, &remote_id,
-        AuditEntry::new(Some(authed.actor.user.id), "managed_dns.activate", format!("managed_dns:{}", reserved.id))
-            .org(org).tenant(tenant)
-            .after(serde_json::json!({"provider_id": id, "name": name, "kind": input.kind, "record_id": remote_id}))
-    ).await?;
-    Ok((
-        StatusCode::CREATED,
-        Json(ManagedDnsRecordView {
-            state: "active".into(),
-            ..reserved.into()
-        }),
-    ))
+    let (status, view) = super::dns_records::create_record(
+        &state,
+        tenant,
+        org,
+        Some(authed.actor.user.id),
+        id,
+        &provider,
+        &checked,
+    )
+    .await?;
+    Ok((status, Json(view)))
 }
 
 fn managed_dns_error(error: dns::ManagedMutationError) -> ApiError {
@@ -2392,7 +2327,8 @@ pub async fn update_managed_dns_record(
 ) -> ApiResult<Json<ManagedDnsRecordView>> {
     let (org, scope) = tenant_scope(&state, &authed, tenant).await?;
     authed.require(Permission::ConfigWrite, scope)?;
-    let (name, content) = validate_managed_dns_input(&state, tenant, &input).await?;
+    let checked = super::dns_records::check_record(&state, tenant, org, &input).await?;
+    let (name, content) = (checked.name.clone(), checked.value.canonical());
     let record = state
         .acme
         .managed_dns_records(tenant)
@@ -2400,7 +2336,7 @@ pub async fn update_managed_dns_record(
         .into_iter()
         .find(|record| record.id == id)
         .ok_or_else(ApiError::not_found)?;
-    if record.name != name || record.kind != input.kind {
+    if record.name != name || record.kind != checked.value.kind() {
         return Err(ApiError::bad_request(
             "managed DNS name and kind cannot be changed",
         ));
@@ -3263,6 +3199,7 @@ mod tests {
                     pending_action: None,
                     pending_content: None,
                     created_at: clock::now(),
+                    purpose: None,
                 },
                 AuditEntry::new(Some(user), "managed_dns.reserve", "test"),
             )

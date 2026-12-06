@@ -2600,6 +2600,7 @@ impl opngw_control::email::autodns::RecordApi for Zone {
                 kind: record.kind.clone(),
                 content: record.content.clone(),
                 comment: Some(format!("opngw-managed:{operation}")),
+                priority: None,
             },
         ));
         Ok(("zone".into(), id))
@@ -2653,6 +2654,7 @@ async fn automatic_dns_creates_only_new_records_and_rolls_back_its_own() {
                 kind: kind.into(),
                 content: content.into(),
                 comment: None,
+                priority: None,
             },
         ));
     };

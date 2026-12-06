@@ -344,3 +344,122 @@ async fn a_wrong_token_is_reported_without_the_token() {
     assert!(error.contains("invalid or expired"), "{error}");
     assert!(!error.contains("definitely-not-the-token"));
 }
+
+#[tokio::test]
+async fn every_managed_record_type_round_trips() {
+    use opngw_control::dns::rdata;
+    let Some((url, token)) = server() else {
+        eprintln!("skipped: OPNGW_TECHNITIUM_URL/OPNGW_TECHNITIUM_TOKEN not set");
+        return;
+    };
+    let p = provider(&url, &token);
+    let client = Client::default();
+    let base = name("types");
+    // ADR-0115: every type, created, read back in canonical form, updated and deleted.
+    let cases = [
+        (
+            base.clone(),
+            "TXT",
+            "opngw-verification=abc",
+            "opngw-verification=def",
+            "x=1",
+        ),
+        (
+            base.clone(),
+            "MX",
+            "10 mail.example.net",
+            "20 mx2.example.net",
+            "30 mx3.example.net",
+        ),
+        (
+            format!("_sip._tcp.{base}"),
+            "SRV",
+            "10 5 5060 sip.example.net",
+            "20 5 5061 sip.example.net",
+            "30 1 5062 sip3.example.net",
+        ),
+        (
+            base.clone(),
+            "CAA",
+            "0 issue \"letsencrypt.org\"",
+            "0 issuewild \"letsencrypt.org\"",
+            "0 iodef \"mailto:sec@example.net\"",
+        ),
+        (
+            format!("sub.{base}"),
+            "NS",
+            "ns1.example.net",
+            "ns2.example.net",
+            "ns3.example.net",
+        ),
+    ];
+    for (at, kind, first, second, third) in cases {
+        let value = rdata::parse(kind, first).unwrap();
+        let op = Uuid::now_v7();
+        let (zone, id) = p.ensure_record(&client, &at, &value, op).await.unwrap();
+        // A retry finds its own record.
+        assert_eq!(
+            p.ensure_record(&client, &at, &value, op).await.unwrap(),
+            (zone.clone(), id.clone())
+        );
+        let live = p.records_at(&client, &at).await.unwrap();
+        let mine = live.iter().find(|r| r.id.as_deref() == Some(&id)).unwrap();
+        assert_eq!(
+            opngw_control::dns::comparable(mine),
+            value.canonical(),
+            "{kind}"
+        );
+        // A second value of a record-set type sits next to the first.
+        let other = rdata::parse(kind, second).unwrap();
+        let (_, other_id) = p
+            .ensure_record(&client, &at, &other, Uuid::now_v7())
+            .await
+            .unwrap();
+        assert_ne!(other_id, id);
+        // An update onto a value that exists is a conflict; onto a free one it changes the record.
+        p.mutate_managed_record(
+            &client,
+            &at,
+            kind,
+            &value.canonical(),
+            Some(second),
+            op,
+            &zone,
+            &id,
+        )
+        .await
+        .unwrap_err();
+        let third = rdata::parse(kind, third).unwrap().canonical();
+        p.mutate_managed_record(
+            &client,
+            &at,
+            kind,
+            &value.canonical(),
+            Some(&third),
+            op,
+            &zone,
+            &id,
+        )
+        .await
+        .unwrap();
+        let live = p.records_at(&client, &at).await.unwrap();
+        let mine = live.iter().find(|r| r.id.as_deref() == Some(&id)).unwrap();
+        assert_eq!(
+            opngw_control::dns::comparable(mine),
+            third,
+            "{kind} updated"
+        );
+        p.mutate_managed_record(&client, &at, kind, &third, None, op, &zone, &id)
+            .await
+            .unwrap();
+        let live = p.records_at(&client, &at).await.unwrap();
+        assert!(
+            live.iter().all(|r| r.id.as_deref() != Some(&id)),
+            "{kind} deleted"
+        );
+        assert!(
+            live.iter().any(|r| r.id.as_deref() == Some(&other_id)),
+            "{kind} other kept"
+        );
+    }
+}

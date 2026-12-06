@@ -402,6 +402,19 @@ pub async fn add_custom_domain(
     if domain.active() {
         publish(&state).await?;
     }
+    if domain.verified_at.is_none() {
+        // Through the tenant's DNS provider when one serves the zone (ADR-0115); verified in
+        // the background once it resolves.
+        let pending = super::dns_records::Pending::bucket_domain(&domain);
+        super::dns_records::publish_verification(
+            &state,
+            tenant,
+            org,
+            Some(authed.actor.user.id),
+            &pending,
+        )
+        .await;
+    }
     Ok((StatusCode::CREATED, Json(view(domain))))
 }
 
@@ -426,25 +439,28 @@ pub async fn verify_custom_domain(
     }
     let (record, value) = (record_name(&domain.host), record_value(&domain.token));
     let trusted = crate::domains::trusted_by(&domain.host, &state.trusted_domains);
-    let found = if trusted.is_some() {
-        Ok(vec![value.clone()])
-    } else {
-        state.dns.txt(&record).await
-    };
-    let found = found.map_err(|e| {
-        tracing::info!(
-            domain = domain.host,
-            error = e,
-            "bucket domain lookup failed"
-        );
-        ApiError::unavailable(format!("DNS lookup of {record} failed"))
-    })?;
-    if !found.iter().any(|txt| txt.trim() == value) {
-        return Err(ApiError::new(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "not_found",
-            format!("no TXT record {record} = \"{value}\" yet (DNS changes can take a while)"),
-        ));
+    if trusted.is_none() && !super::dns_records::txt_found(&state, &record, &value).await? {
+        // Through the tenant's DNS provider when one serves the zone (ADR-0115).
+        let pending = super::dns_records::Pending::bucket_domain(&domain);
+        let auto = super::dns_records::publish_verification(
+            &state,
+            tenant,
+            org,
+            Some(authed.actor.user.id),
+            &pending,
+        )
+        .await;
+        let published = matches!(auto, super::dns_records::AutoDns::Published { .. });
+        if !published || !super::dns_records::txt_found(&state, &record, &value).await? {
+            return Err(ApiError::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "not_found",
+                format!(
+                    "no TXT record {record} = \"{value}\" yet (DNS changes can take a while){}",
+                    auto.note()
+                ),
+            ));
+        }
     }
     domain.verified_at = Some(crate::clock::now());
     let entry = audit(

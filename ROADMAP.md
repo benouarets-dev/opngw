@@ -433,6 +433,11 @@ Builds on M6 (setup keys, images, edge); can follow right after it.
     (ADR-0116; operator allowlist `[dns.technitium] allowed_urls`, marker in `comments`, IDs
     derived from it; DNS-01, route records and automatic email DNS; tests against a real server
     via `scripts/technitium-test.sh`).
+  - [x] Records of every usual type through the same contract (ADR-0115): A, AAAA, CNAME, TXT,
+    MX, SRV, CAA and NS validated per type, record sets next to foreign values; names only where
+    the tenant owns them (route/application hosts, verified domains, closest claim wins); domain
+    verification records published through the tenant's provider and verified automatically;
+    installation trust (`[domains] trusted_suffixes`) for lab installations.
   - [ ] Add Hetzner DNS to the same record contract.
 - [x] Deployment configuration can reference a DNS provider and zone and declare the public
   A/AAAA/CNAME records for its gateway or application hostnames. Show a diff before apply, verify
