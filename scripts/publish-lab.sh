@@ -17,7 +17,7 @@
 # It pushes every local branch of the five repositories to bare repositories on the dev host
 # (/srv/lab/src/<repo>.git; only committed state, never the working tree) and runs
 # /srv/lab/bin/on-green-main.sh there, which runs this script from the pushed opngw main with
-# --host. Everything heavy happens on the dev host behind the devbuild host lock.
+# --host. Everything heavy happens on the dev host and takes every devbuild slot while it runs.
 #
 # Settings (environment): OPNGW_LAB_HOST (ssh name of the dev host, default opngw-dev),
 # OPNGW_LAB_REPOS (directory with the checkouts, default: the parent of this checkout).
@@ -147,20 +147,19 @@ host() {
   sed -i -E "s#^(opngw-proto = \{ path = \")[^\"]*(/crates/opngw-proto\" \})#\1$lab/opngw\2#" "$lab/agent/Cargo.toml"
   echo "$sources" >"$lab/SOURCES"
 
-  # The heavy builds take a devbuild slot of the host.
-  local slot
+  # The release builds take every devbuild slot of the host: beside another heavy job their LTO
+  # link got OOM-killed. devbuild jobs wait for the slots meanwhile.
   if [[ $priority == 1 ]]; then
     # devbuild's priority slot (DEVBUILD_PRIORITY=1): only for urgent fixes.
     exec 9>/srv/build/.heavy.prio.lock
     flock -w 7200 9 8>&-
+  else
+    exec 5>/srv/build/.heavy.1.lock 6>/srv/build/.heavy.2.lock 7>/srv/build/.heavy.3.lock
+    flock -w 7200 5 8>&- && flock -w 7200 6 8>&- && flock -w 7200 7 8>&- || {
+      echo "error: the heavy slots of the host stayed busy for 2 hours" >&2
+      exit 1
+    }
   fi
-  for slot in 1 2; do
-    [[ $priority == 0 ]] || break
-    exec 9>"/srv/build/.heavy.$slot.lock"
-    flock -n 9 8>&- && break
-    exec 9>&-
-  done
-  if [[ $priority == 0 ]] && ! { true >&9; } 2>/dev/null; then exec 9>/srv/build/.heavy.1.lock; flock -w 7200 9 8>&-; fi
 
   say "binaries (OPNGW_BUILD_VERSION=$version)"
   # Release builds beside other devbuild jobs: with every core rustc got OOM-killed.
@@ -223,7 +222,7 @@ host() {
   cp "$lab/agent/Dockerfile" "$lab/agent/NOTICE.workerd" "$stage/workerd/"
   build workerd "$stage/workerd/Dockerfile" "$stage/workerd" --target workerd
   docker images --format '{{.Repository}}:{{.Tag}}' | grep "^$registry/.*:$version\$" | xargs -r docker rmi -f >/dev/null
-  exec 9>&-
+  exec 9>&- 5>&- 6>&- 7>&-
 
   say "mirror: tag v$version"
   git --git-dir="$mirror" fetch -q "$SRC/opngw.git" "+main:refs/heads/main"
