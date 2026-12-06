@@ -28,6 +28,14 @@
   driver.py workers-deploy <name>   the translated manifest deployed with the image the script built
                                 from the generated Dockerfile (/state/workers/<name>/image), and its
                                 answers checked through the gateway
+  driver.py mail-onboard        email domain mail.<domain> (ADR-0133, purpose both, manual DNS):
+                                its DNS plan as JSON for the lab resolver of step mail
+  driver.py mail                the plan verified, the isolate `mailer` deployed with an email
+                                binding and an email() handler (ADR-0157 §4): a mail sent with
+                                env.mail.send() reaches Mailpit DKIM-signed (verified here), mail
+                                sent into the gateway's SMTP listener reaches email(), which
+                                replies; unknown recipients and setReject() are refused; a
+                                confirmed destination gets mail to people-<run>@ forwarded (SRS)
   driver.py coldstart <app> <runs>  waits for the app to sleep, times the held request, repeats
   driver.py objects-backup      `rooms` (ADR-0092): counters written, a backup requested and
                                 listed, one more write after it (the restore loses it)
@@ -1971,6 +1979,315 @@ def matrix_restore(state, app, run):
     }
 
 
+# ------------------------------------------------------------------ email (ADR-0157 §4)
+
+MAIL_DOMAIN = "mail." + DOMAIN
+SMTP_PORT = int(os.environ.get("E2E_SMTP_PORT", "2525"))
+MAILPIT = os.environ.get("E2E_MAILPIT", "http://mailpit:8025")
+
+
+def mail_onboard():
+    state = load_state()
+    tenant = state["tenant"]
+    view = tenant_api(state, "POST", f"/tenants/{tenant}/email/onboarding",
+                      {"name": MAIL_DOMAIN, "purpose": "both", "dns": "manual"})
+    records = [{"type": r["type"], "name": r["name"], "value": r["value"],
+                "priority": r.get("priority")} for r in view["records"]]
+    state["mail"] = {"domain": view["domain"], "routing": view.get("routing"), "records": records}
+    save_state(state)
+    return {"ok": bool(records), "domain": view["domain"], "records": records,
+            "routing": view.get("routing")}
+
+
+def relaxed_body(body):
+    lines = body.split(b"\r\n")
+    # Leading whitespace collapses to one space, trailing whitespace goes (RFC 6376 §3.4.4).
+    out = []
+    for line in lines:
+        collapsed = b""
+        in_ws = False
+        for ch in line:
+            if ch in (0x20, 0x09):
+                in_ws = True
+                continue
+            if in_ws:
+                collapsed += b" "
+                in_ws = False
+            collapsed += bytes([ch])
+        out.append(collapsed)
+    while out and out[-1] == b"":
+        out.pop()
+    return b"".join(line + b"\r\n" for line in out)
+
+
+def relaxed_header(name, value):
+    value = value.replace(b"\r\n", b"")
+    value = b" ".join(value.replace(b"\t", b" ").split())
+    return name.strip().lower() + b":" + value
+
+
+def dkim_verify(raw, key_record):
+    """Verifies the first DKIM-Signature of `raw` (rsa-sha256, relaxed/relaxed) against the
+    `v=DKIM1; …; p=…` record: returns (ok, tags)."""
+    from cryptography.hazmat.primitives.asymmetric import padding
+    head, _, body = raw.partition(b"\r\n\r\n")
+    fields = []
+    for line in head.split(b"\r\n"):
+        if line[:1] in (b" ", b"\t") and fields:
+            fields[-1] += b"\r\n" + line
+        else:
+            fields.append(line)
+    parsed = [(f.split(b":", 1)[0], f.split(b":", 1)[1]) for f in fields if b":" in f]
+    signature = next(((n, v) for n, v in parsed if n.strip().lower() == b"dkim-signature"), None)
+    if signature is None:
+        return False, {"error": "no DKIM-Signature"}
+    tags = {}
+    for part in signature[1].replace(b"\r\n", b"").split(b";"):
+        if b"=" in part:
+            k, v = part.split(b"=", 1)
+            tags[k.strip().decode()] = b"".join(v.split()).decode()
+    if tags.get("a") != "rsa-sha256" or tags.get("c", "simple/simple") != "relaxed/relaxed":
+        return False, tags
+    if base64.b64encode(hashlib.sha256(relaxed_body(body)).digest()).decode() != tags["bh"]:
+        return False, {**tags, "error": "body hash"}
+    remaining = list(parsed)
+    signed = b""
+    for name in tags["h"].split(":"):
+        for i in range(len(remaining) - 1, -1, -1):
+            if remaining[i][0].strip().lower() == name.strip().lower().encode():
+                signed += relaxed_header(*remaining.pop(i)) + b"\r\n"
+                break
+    unsigned_value = re_b_tag(signature[1])
+    signed += relaxed_header(signature[0], unsigned_value)
+    key_tags = dict(p.strip().split("=", 1) for p in key_record.split(";") if "=" in p)
+    public = serialization.load_der_public_key(base64.b64decode("".join(key_tags["p"].split())))
+    try:
+        public.verify(base64.b64decode(tags["b"]), signed, padding.PKCS1v15(), hashes.SHA256())
+    except Exception as err:  # noqa: BLE001 - the verdict is what counts
+        return False, {**tags, "error": f"signature: {err}"}
+    return True, tags
+
+
+def re_b_tag(value):
+    """The DKIM-Signature value with the b= tag's value emptied (RFC 6376 §3.7)."""
+    out, i = b"", 0
+    parts = value.split(b";")
+    for n, part in enumerate(parts):
+        key = part.split(b"=", 1)[0].strip()
+        if key == b"b":
+            part = part.split(b"=", 1)[0] + b"="
+        out += part + (b";" if n < len(parts) - 1 else b"")
+    return out
+
+
+def mailpit_find(subject, limit=120):
+    deadline = time.time() + limit
+    while time.time() < deadline:
+        status, _, listed = call("GET", f"{MAILPIT}/api/v1/messages?limit=200")
+        if status == 200:
+            for m in listed.get("messages", []):
+                if m.get("Subject") == subject:
+                    _, _, raw = call("GET", f"{MAILPIT}/api/v1/message/{m['ID']}/raw", raw=True)
+                    return m, raw
+        time.sleep(2)
+    return None, None
+
+
+def smtp_send(mail_from, rcpt, subject, body="Hello from the e2e driver.\r\n", raw=None):
+    """Sends into the gateway's SMTP listener on the host's published port with STARTTLS;
+    returns (code, text) of the outcome."""
+    import smtplib
+    ctx = ssl.create_default_context()
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE
+    message = raw or (f"From: Alice <{mail_from}>\r\nTo: <{rcpt}>\r\nSubject: {subject}\r\n"
+                      f"Message-ID: <{subject}@sender.{DOMAIN}>\r\nDate: "
+                      f"{time.strftime('%a, %d %b %Y %H:%M:%S +0000', time.gmtime())}\r\n"
+                      f"MIME-Version: 1.0\r\nContent-Type: text/plain\r\n\r\n{body}").encode()
+    with smtplib.SMTP(PUBLIC, SMTP_PORT, local_hostname=f"client.sender.{DOMAIN}", timeout=60) as smtp:
+        banner = smtp.ehlo()
+        smtp.starttls(context=ctx)
+        smtp.ehlo()
+        try:
+            refused = smtp.sendmail(mail_from, [rcpt], message)
+        except smtplib.SMTPRecipientsRefused as err:
+            code, text = list(err.recipients.values())[0]
+            return code, text.decode(errors="replace")
+        except smtplib.SMTPDataError as err:
+            return err.smtp_code, err.smtp_error.decode(errors="replace")
+        except smtplib.SMTPResponseException as err:
+            return err.smtp_code, err.smtp_error.decode(errors="replace")
+        return 250, json.dumps({"refused": {k: list(v) for k, v in refused.items()}, "ehlo": banner[0]})
+
+
+def mail_inbox(key, limit=120):
+    deadline = time.time() + limit
+    while time.time() < deadline:
+        status, body, _ = gateway_get(f"mailer.{DOMAIN}", "/mail/inbox?key=" + urllib.parse.quote(key))
+        if status == 200 and body.strip() not in (b"", b"null"):
+            return json.loads(body)
+        time.sleep(2)
+    return None
+
+
+def mail():
+    state = load_state()
+    tenant = state["tenant"]
+    plan = state["mail"]
+    domain = plan["domain"]
+    run = str(int(time.time()))
+    result = {"domain": domain}
+
+    # 1. The plan is in the lab resolver: the domain verifies for sending and routing.
+    deadline = time.time() + 180
+    while True:
+        view = tenant_api(state, "POST", f"/tenants/{tenant}/email/onboarding/{domain}/verify", {})
+        if view["status"] == "active" or time.time() > deadline:
+            break
+        time.sleep(5)
+    result["onboarding"] = view["status"]
+    result["steps"] = {s["id"]: s["status"] for s in view["steps"]}
+    if view["status"] != "active":
+        log(json.dumps(view)[:3000])
+        return {**result, "ok": False}
+    routing = view.get("routing") or {}
+    address_domain = routing.get("address_domain") or domain
+
+    # 2. The isolate `mailer`: an email binding limited to the domain, an email() handler.
+    sender = f"app@{domain}"
+    manifest = f"""version: 1
+name: mailer
+resources:
+  config: {{ kind: kv }}
+  mail: {{ kind: email, allowed_sender_addresses: [{sender}] }}
+components:
+  web:
+    kind: isolate
+    image: {os.environ["E2E_ISOLATE_IMAGE"]}
+    isolate: {{ main: index.js, compatibility_date: 2026-11-01 }}
+    routes:
+      - {{ host: mailer.{DOMAIN}, access: {{ public: true }} }}
+    triggers:
+      email: true
+environments:
+  production: {{}}
+"""
+    # A rerun of the step on a kept installation reuses the application and its rules.
+    if "mailer" in state.get("apps", {}):
+        created = {"id": state["apps"]["mailer"]}
+        result["deployment"] = "kept"
+    else:
+        created = tenant_api(state, "POST", f"/tenants/{tenant}/applications?api-version=1",
+                             {"manifest": manifest})
+        d = tenant_api(state, "POST",
+                       f"/tenants/{tenant}/applications/{created['id']}/deployments?api-version=1",
+                       {"environment": "production"})
+        done = wait_deployment(state, created["id"], d["id"])
+        result["deployment"] = done["status"]
+        if done["status"] != "succeeded":
+            log(json.dumps(done)[:2000])
+            return {**result, "ok": False}
+        state.setdefault("apps", {})["mailer"] = created["id"]
+        save_state(state)
+    wait_routed(f"mailer.{DOMAIN}")
+    tenant_api(state, "POST", f"/tenants/{tenant}/email/routing/rules", expect=(201, 409), body={
+        "domain": routing.get("domain") or domain, "match": "address", "local_part": "inbox",
+        "action": "worker",
+        "worker": {"application_id": created["id"], "environment": "production", "component": "web"}})
+
+    # 3. Sending (M22 outcome): env.mail.send() → the queue → the relay (Mailpit), DKIM-signed.
+    subject = f"e2e-send-{run}"
+    status, body, _ = gateway_get(f"mailer.{DOMAIN}", "/mail/send?" + urllib.parse.urlencode(
+        {"from": sender, "to": f"someone@inbox.{DOMAIN}", "subject": subject}))
+    result["send"] = {"status": status, "body": json.loads(body or b"null")}
+    found, raw = mailpit_find(subject)
+    key = next((r["value"] for r in plan["records"] if r["type"] == "TXT"
+                and "._domainkey." in r["name"]), None)
+    if raw is None or key is None:
+        return {**result, "mailpit": found is not None, "ok": False}
+    verified, tags = dkim_verify(raw, key)
+    from_header = raw.partition(b"\r\n\r\n")[0].decode(errors="replace")
+    result["dkim"] = {"verified": verified, "d": tags.get("d"), "s": tags.get("s"),
+                      "h": tags.get("h"), "error": tags.get("error"),
+                      "aligned": tags.get("d") == domain and f"@{domain}" in from_header}
+
+    # The same message unchanged once more, into the gateway: opngw's own checks agree
+    # (dkim=pass); email() stores it under its subject.
+    code, text = smtp_send(f"check@sender.{DOMAIN}", f"inbox@{address_domain}", None, raw=raw)
+    stored = mail_inbox(subject) if code == 250 else None
+    result["dkim_inbound"] = {"code": code, "auth": (stored or {}).get("authentication_results")}
+
+    # 4. Receiving (M26 outcome): SMTP with STARTTLS into the gateway → email() → a reply.
+    subject = f"e2e-inbound-{run}"
+    code, text = smtp_send(f"alice@sender.{DOMAIN}", f"inbox@{address_domain}", subject)
+    stored = mail_inbox(subject) if code == 250 else None
+    reply, reply_raw = mailpit_find(f"Re: {subject}")
+    result["inbound"] = {
+        "code": code, "answer": text[:200], "handler": stored,
+        "reply_in_mailpit": reply is not None,
+        "reply_to": (reply or {}).get("To"),
+        "reply_dkim": dkim_verify(reply_raw, key)[0] if reply_raw else False,
+    }
+    code, text = smtp_send(f"alice@sender.{DOMAIN}", f"nobody@{address_domain}", f"e2e-unknown-{run}")
+    result["unknown_recipient"] = {"code": code, "answer": text[:200]}
+    code, text = smtp_send(f"alice@sender.{DOMAIN}", f"inbox@{address_domain}", f"reject-{run}")
+    result["rejected"] = {"code": code, "answer": text[:200]}
+    # 5. Forwarding to a person's inbox: the destination confirms the link of its verification
+    #    mail (read from Mailpit), then mail to people-<run>@ arrives there with an SRS sender.
+    me = f"me-{run}@inbox.{DOMAIN}"
+    tenant_api(state, "POST", f"/tenants/{tenant}/email/routing/destinations", {"address": me})
+    token = None
+    deadline = time.time() + 120
+    while token is None and time.time() < deadline:
+        status, _, listed = call("GET", f"{MAILPIT}/api/v1/messages?limit=200")
+        for m in (listed or {}).get("messages", []) if status == 200 else []:
+            if any(t.get("Address") == me for t in m.get("To") or []):
+                _, _, raw_v = call("GET", f"{MAILPIT}/api/v1/message/{m['ID']}/raw", raw=True)
+                import quopri
+                text = quopri.decodestring(raw_v).decode(errors="replace")
+                found_t = text.split("confirm?token=", 1)
+                if len(found_t) == 2:
+                    token = found_t[1].split()[0]
+        if token is None:
+            time.sleep(2)
+    confirmed = None
+    if token:
+        status, _, confirmed = call("POST", "http://127.0.0.1:8080/api/v1/email/destinations/confirm",
+                                    {"token": token})
+    tenant_api(state, "POST", f"/tenants/{tenant}/email/routing/rules", expect=(201, 409), body={
+        "domain": routing.get("domain") or domain, "match": "address", "local_part": f"people-{run}",
+        "action": "forward", "destinations": [me]})
+    subject = f"e2e-forward-{run}"
+    code, text = smtp_send(f"alice@sender.{DOMAIN}", f"people-{run}@{address_domain}", subject)
+    forwarded, forwarded_raw = mailpit_find(subject)
+    return_path = ""
+    if forwarded:
+        _, _, summary = call("GET", f"{MAILPIT}/api/v1/message/{forwarded['ID']}")
+        return_path = (summary or {}).get("ReturnPath") or ""
+    result["forward"] = {"confirmed": confirmed, "code": code, "arrived": forwarded is not None,
+                         "to": (forwarded or {}).get("To"), "return_path": return_path}
+
+    activity = tenant_api(state, "GET", f"/tenants/{tenant}/email/routing/activity")
+    outcomes = [e.get("outcome") for e in activity.get("events", [])]
+    result["activity"] = outcomes[:10]
+
+    auth = (stored or {}).get("authentication_results") or ""
+    inbound_auth = result["dkim_inbound"]["auth"] or ""
+    result["ok"] = (
+        result["deployment"] in ("succeeded", "kept")
+        and result["send"]["status"] == 200 and verified and result["dkim"]["aligned"]
+        and "dkim=pass" in inbound_auth
+        and result["inbound"]["code"] == 250 and stored is not None
+        and stored.get("to") == f"inbox@{address_domain}" and "spf=pass" in auth
+        and result["inbound"]["reply_in_mailpit"] and result["inbound"]["reply_dkim"]
+        and result["unknown_recipient"]["code"] == 550
+        and 500 <= result["rejected"]["code"] < 600
+        and "handled" in outcomes
+        and result["forward"]["arrived"] and "SRS0" in return_path.upper()
+    )
+    return result
+
+
 if __name__ == "__main__":
     step = sys.argv[1]
     if step == "setup":
@@ -2013,6 +2330,10 @@ if __name__ == "__main__":
         out = workers_translate(sys.argv[2])
     elif step == "workers-deploy":
         out = workers_deploy(sys.argv[2])
+    elif step == "mail-onboard":
+        out = mail_onboard()
+    elif step == "mail":
+        out = mail()
     elif step == "coldstart":
         out = coldstart(sys.argv[2], int(sys.argv[3]) if len(sys.argv) > 3 else 10)
     else:

@@ -10,6 +10,12 @@
 //   GET /do/arm?name=<n>&ms=<ms>  -> the object's alarm in <ms>
 //   GET /do/state?name=<n>        -> {n, alarms, last_alarm, boot}
 //   GET /wf/<create|status|event|pause|resume>?id=<id>&by=<who> -> env.flow (workflow binding)
+// Email (ADR-0108, ADR-0111, ADR-0157, app `mailer`):
+//   GET /mail/send?from=<a>&to=<b>&subject=<s> -> env.mail.send() (Cloudflare's send_email binding)
+//   GET /mail/inbox?key=<k>      -> what email() recorded under inbox/<k> in env.config
+//   email(message)               -> records from, to, subject and Authentication-Results in
+//                                   env.config as inbox/<subject>, rejects subjects starting
+//                                   with "reject", replies to the others
 //   workflow(body) -> the `checkout` workflow on the engine's protocol: reserve, wait for
 //                     `approved`, complete with who approved
 import { DurableObject } from "cloudflare:workers";
@@ -127,6 +133,25 @@ export default {
     if (url.pathname === "/kv") return Response.json(await kv(env));
     if (url.pathname.startsWith("/do/")) return Response.json(await objects(url, env));
     if (url.pathname.startsWith("/wf/")) return Response.json(await workflows(url, env));
+    if (url.pathname === "/mail/send") {
+      const q = url.searchParams;
+      try {
+        const sent = await env.mail.send({
+          from: { email: q.get("from"), name: "opngw e2e" },
+          to: q.get("to"),
+          subject: q.get("subject"),
+          text: `Sent by the isolate mailer at ${new Date().toISOString()}.`,
+          html: "<p>Sent by the isolate <b>mailer</b>.</p>",
+        });
+        return Response.json({ ok: true, messageId: sent.messageId });
+      } catch (error) {
+        return Response.json({ ok: false, code: error.code, error: String(error.message ?? error) }, { status: 502 });
+      }
+    }
+    if (url.pathname === "/mail/inbox") {
+      const value = await env.config.get(`inbox/${url.searchParams.get("key")}`);
+      return Response.json(value === null ? null : JSON.parse(value));
+    }
     if (url.pathname === "/send" && request.method === "POST") {
       const run = url.searchParams.get("run");
       const n = Number(url.searchParams.get("n") ?? "1");
@@ -147,6 +172,25 @@ export default {
                by: steps.approval.output.by, instance: body.instance.id } } };
     }
     return { next: { kind: "fail", error: steps.approval?.error ?? "no approval" } };
+  },
+  // Email Workers (ADR-0111 §6): a message routed to this component by a routing rule.
+  async email(message, env) {
+    const subject = message.headers.get("subject") ?? "";
+    const raw = await new Response(message.raw).text();
+    await env.config.put(`inbox/${subject}`, JSON.stringify({
+      from: message.from,
+      to: message.to,
+      subject,
+      size: message.rawSize,
+      raw_bytes: raw.length,
+      authentication_results: message.headers.get("authentication-results"),
+      boot,
+    }));
+    if (subject.startsWith("reject")) {
+      message.setReject("e2e: rejected by the email() handler");
+      return;
+    }
+    await message.reply({ subject: `Re: ${subject}`, text: "Received by the isolate mailer." });
   },
   async queue(batch, env) {
     for (const message of batch.messages) {

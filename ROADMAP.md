@@ -30,11 +30,11 @@
 | [M19 – Data services](#m19--data-services) | 🟡 in progress (10/12) |
 | [M20 – Enterprise SSO for applications](#m20--enterprise-sso-for-applications) | 🟢 done (7/7) |
 | [M21 – Usage & billing](#m21--usage--billing) | 🟡 in progress (5/7) |
-| [M22 – Managed DNS & Email Sending](#m22--managed-dns--email-sending) | 🟡 in progress (12/14) |
+| [M22 – Managed DNS & Email Sending](#m22--managed-dns--email-sending) | 🟡 in progress (13/14) |
 | [M23 – Bindings & runtime](#m23--bindings--runtime) | 🟡 in progress (13/19) |
 | [M24 – KV & Queues](#m24--kv--queues) | 🟢 done (4/4) |
 | [M25 – Durable Objects & Workflows](#m25--durable-objects--workflows) | 🟢 done (6/6) |
-| [M26 – Email Routing](#m26--email-routing) | 🟡 in progress (4/6) |
+| [M26 – Email Routing](#m26--email-routing) | 🟡 in progress (5/6) |
 | [M27 – Realtime & TURN](#m27--realtime--turn) | ⚪ not started (0/4) |
 | [M28 – Browser Run](#m28--browser-run) | 🟢 done (4/4) |
 | [M29 – Global network](#m29--global-network) | ⚪ not started (0/8) |
@@ -922,11 +922,14 @@ This milestone adds a mail submission service; the existing SMTP client alone is
   CLI `opngw email domains enable|verify|status`; console wizard Email → Add domain in four steps
   (name and purpose, DNS, records and plan, verify) with the step and domain in the URL, resumable
   from the domain's page)
-- [ ] **Outcome:** an application can send authenticated mail through opngw using the binding, the
+- [x] **Outcome:** an application can send authenticated mail through opngw using the binding, the
   SDK/API or private SMTP submission, with bounces and complaints handled, while an existing
   Exchange or other mail setup continues unchanged (the check with a real domain and a real
   Exchange setup is skipped by user decision 2026-12-05; verified against the reference zone in
-  tests and Mailpit/a local MX in the lab).
+  tests and Mailpit/a local MX in the lab). Shown on opngw-dev with the real binaries (ADR-0157 §4,
+  `scripts/e2e-devhost.sh … mail`): an isolate's `env.mail.send()` reaches Mailpit through the
+  relay, its DKIM signature (`d=` the sending domain, aligned) verifies against the key opngw
+  holds, and opngw's own inbound check of the same message says `dkim=pass`.
   - [x] Own outbound MTA (relay) instead of an external provider: queue with retries/backoff, MX
     lookup, STARTTLS, MTA-STS/DANE where possible, DKIM, DSN/ARF processing into suppressions and
     events, per-tenant limits, egress IP selection (user decision 2026-12-05); real Internet
@@ -1088,8 +1091,13 @@ domain onboarding and verification).
 - [x] Activity log and metrics of routed mail (received, forwarded, dropped, rejected, handled by an
   application) in the console, without storing message bodies (ADR-0111: `…/routing/activity`,
   `…/routing/metrics`, console Email → Activity)
-- [ ] **Outcome:** an application receives and processes mail for its domain without its own MTA,
-  and people get mail at the domain forwarded to their own inboxes
+- [x] **Outcome:** an application receives and processes mail for its domain without its own MTA,
+  and people get mail at the domain forwarded to their own inboxes (ADR-0157 §4 on opngw-dev:
+  SMTP with STARTTLS into the gateway's listener reaches an isolate's `email()` handler, which
+  stores the message with `spf=pass` and replies (DKIM-signed, in Mailpit); unknown recipients get
+  `550 5.1.1`, `setReject()` `550 5.7.1`; a destination confirmed through its verification mail
+  gets mail to its address forwarded with an `SRS0=` return path; also sent from a LAN client to
+  10.0.0.49:2525; real Internet senders: see the open item above)
 
 ## M27 – Realtime & TURN
 
