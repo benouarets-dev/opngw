@@ -77,6 +77,10 @@ pub struct GatewayConfig {
     /// Optional authoritative DNS server (UDP/TCP + `DNSSEC`, M14).
     #[serde(default)]
     pub dns: Option<crate::dns::DnsServerConfig>,
+    /// Optional inbound SMTP listener for email routing on a gateway, e.g. of a single-host
+    /// installation without edges (ADR-0157); requires `[sync]`.
+    #[serde(default)]
+    pub smtp: Option<SmtpConfig>,
 }
 
 /// Routes for management web applications on this gateway's own host.
@@ -172,7 +176,8 @@ const fn default_smtp_connections_per_ip() -> usize {
     8
 }
 
-/// `[smtp]` of `opngw-edge`: inbound mail for the routing domains of tenants (ADR-0111).
+/// `[smtp]` of `opngw-edge` and `opngw-gateway`: inbound mail for the routing domains of tenants
+/// (ADR-0111, ADR-0157).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SmtpConfig {
@@ -200,7 +205,14 @@ pub struct SmtpConfig {
     /// Refuse `MAIL FROM` before `STARTTLS` (default off).
     #[serde(default)]
     pub require_tls: bool,
+    /// DNS blocklist zones queried for every public client address (ADR-0157 §3; at most 8,
+    /// default none): a listed client is refused with `554 5.7.1` at the greeting.
+    #[serde(default)]
+    pub dnsbl: Vec<String>,
 }
+
+/// DNS blocklist zones of `[smtp] dnsbl` at most.
+pub const MAX_DNSBL_ZONES: usize = 8;
 
 /// Largest message the inbound SMTP listener takes (ADR-0111).
 pub const MAX_SMTP_MESSAGE_BYTES: usize = 25 * 1024 * 1024;
@@ -236,6 +248,22 @@ impl SmtpConfig {
             return invalid(
                 "messages_per_minute_per_ip, max_connections and max_connections_per_ip are positive",
             );
+        }
+        if self.dnsbl.len() > MAX_DNSBL_ZONES {
+            return invalid("dnsbl lists at most 8 zones");
+        }
+        if self.dnsbl.iter().any(|zone| {
+            let zone = zone.trim_end_matches('.');
+            zone.is_empty()
+                || zone.len() > 200
+                || !zone.contains('.')
+                || zone.starts_with('.')
+                || zone.contains("..")
+                || !zone
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.' || b == b'_')
+        }) {
+            return invalid("dnsbl lists DNS zones, e.g. zen.dnsbl.example");
         }
         Ok(())
     }
@@ -1246,6 +1274,12 @@ impl GatewayConfig {
             }
             local.validate()?;
         }
+        if let Some(smtp) = &self.smtp {
+            if self.sync.is_none() {
+                return invalid("[smtp] requires [sync]: the control plane routes the mail".into());
+            }
+            smtp.validate()?;
+        }
         validate_routing(&self.pools, &mut self.routes)?;
         validate_access(&self.routes, &self.api_keys, &self.directories)
     }
@@ -1535,6 +1569,30 @@ mod tests {
         assert!(
             EdgeConfig::from_toml(&format!("{text}\n[smtp]\nhostname = \"localhost\"\n")).is_err()
         );
+        assert_eq!(smtp.dnsbl, Vec::<String>::new());
+        let zones = with("dnsbl = [\"zen.dnsbl.example\", \"b.barracuda.example.\"]").unwrap();
+        assert_eq!(zones.smtp.unwrap().dnsbl.len(), 2);
+        for bad in [
+            "dnsbl = [\"\"]",
+            "dnsbl = [\"nodot\"]",
+            "dnsbl = [\"a..b\"]",
+            "dnsbl = [\"a b.example\"]",
+            "dnsbl = [\"1.x\", \"2.x\", \"3.x\", \"4.x\", \"5.x\", \"6.x\", \"7.x\", \"8.x\", \"9.x\"]",
+        ] {
+            assert!(with(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn gateway_smtp_requires_sync() {
+        let smtp = "[smtp]\naddress = \"0.0.0.0:2525\"\nhostname = \"mx.example.com\"\n";
+        let base = "[listener]\naddress = \"0.0.0.0:8443\"\n";
+        assert!(GatewayConfig::from_toml(&format!("{base}{smtp}")).is_err());
+        let synced = format!(
+            "{base}[sync]\nendpoint = \"https://control:8444\"\nca = \"/shared/sync-ca.pem\"\nnode_name = \"gw-1\"\nstate_dir = \"/var/lib/opngw\"\n{smtp}"
+        );
+        let config = GatewayConfig::from_toml(&synced).unwrap();
+        assert_eq!(config.smtp.unwrap().address, "0.0.0.0:2525");
     }
 
     #[test]

@@ -72,6 +72,8 @@ pub struct Server {
     listener: TcpListener,
     h3: Option<quinn::Endpoint>,
     dns: Option<crate::dns::DnsListener>,
+    /// Inbound mail on a gateway (ADR-0157).
+    smtp: Option<crate::mail::SmtpServer>,
     http: Option<TcpListener>,
     edge: Option<TcpListener>,
     bindings: Option<TcpListener>,
@@ -203,14 +205,12 @@ impl Server {
         }
         let listener = bind(&config.listener.address).await?;
         let h3 = bind_optional_h3(config, &listener, &tls)?;
-        let dns = match &config.dns {
-            Some(cfg) => Some(crate::dns::DnsListener::bind(cfg).await?),
-            None => None,
-        };
+        let (dns, smtp) = bind_dns_and_smtp(config, &tls).await?;
         let server = Self {
             listener,
             h3,
             dns,
+            smtp,
             http: match &config.listener.http_address {
                 Some(address) => Some(bind(address).await?),
                 None => None,
@@ -272,6 +272,12 @@ impl Server {
         self.dns.as_ref().and_then(|d| d.local_addr().ok())
     }
 
+    /// Address of the inbound SMTP listener, if configured (ADR-0157).
+    #[must_use]
+    pub fn smtp_addr(&self) -> Option<SocketAddr> {
+        self.smtp.as_ref().and_then(|s| s.local_addr().ok())
+    }
+
     /// Address of the plain HTTP listener, if configured.
     #[must_use]
     pub fn http_addr(&self) -> Option<SocketAddr> {
@@ -312,6 +318,7 @@ impl Server {
                 edge: self.edge,
                 h3: self.h3,
                 dns: self.dns,
+                smtp: self.smtp,
                 admin: self.admin,
                 geoip: self.geoip.clone(),
                 leaked: self.leaked.clone(),
@@ -653,6 +660,47 @@ fn bind_optional_h3(
     crate::h3_server::bind(udp_addr, tls, &config.limits).map(Some)
 }
 
+/// The optional DNS server and inbound SMTP listener of a gateway.
+async fn bind_dns_and_smtp(
+    config: &GatewayConfig,
+    tls: &rustls::ServerConfig,
+) -> Result<
+    (
+        Option<crate::dns::DnsListener>,
+        Option<crate::mail::SmtpServer>,
+    ),
+    ServerError,
+> {
+    let dns = match &config.dns {
+        Some(cfg) => Some(crate::dns::DnsListener::bind(cfg).await?),
+        None => None,
+    };
+    let smtp = match (&config.smtp, &config.sync) {
+        (Some(cfg), Some(sync)) => Some(bind_smtp(cfg, sync, tls).await?),
+        _ => None,
+    };
+    Ok((dns, smtp))
+}
+
+/// Binds the inbound SMTP listener of a gateway (ADR-0157): the edge's listener, asking the
+/// control plane over the gateway's node channel.
+async fn bind_smtp(
+    cfg: &opngw_core::config::SmtpConfig,
+    sync: &SyncClientConfig,
+    tls: &rustls::ServerConfig,
+) -> Result<crate::mail::SmtpServer, ServerError> {
+    let error = |source| ServerError::Bind {
+        address: cfg.address.clone(),
+        source,
+    };
+    let checker = crate::mail::auth::Checker::system(&cfg.hostname)
+        .map_err(|e| error(std::io::Error::other(e)))?;
+    let inbound = Arc::new(crate::mail::client::ControlInbound::new(sync.clone()));
+    crate::mail::SmtpServer::bind(cfg, tls, inbound, Arc::new(checker))
+        .await
+        .map_err(error)
+}
+
 /// Plain HTTP endpoint: answers ACME HTTP-01 challenges, redirects everything else to HTTPS.
 /// Listeners and the sync client that run next to the public listener.
 struct Background {
@@ -662,6 +710,7 @@ struct Background {
     edge: Option<TcpListener>,
     h3: Option<quinn::Endpoint>,
     dns: Option<crate::dns::DnsListener>,
+    smtp: Option<crate::mail::SmtpServer>,
     admin: TcpListener,
     geoip: Option<Arc<crate::geoip::GeoIp>>,
     leaked: Option<Arc<crate::leaked::LeakedStore>>,
@@ -762,6 +811,9 @@ fn spawn_background(
     }
     if let Some(dns) = tasks.dns {
         handles.push(tokio::spawn(dns.serve(Arc::clone(routing), stop.clone())));
+    }
+    if let Some(smtp) = tasks.smtp {
+        handles.push(tokio::spawn(smtp.serve(stop.clone())));
     }
     if let Some(endpoint) = tasks.h3 {
         let gw = Arc::clone(gateway);

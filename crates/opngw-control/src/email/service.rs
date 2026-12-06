@@ -1,6 +1,6 @@
 //! The `opngw.mail.v1.Mail` service (ADR-0111): edges that receive mail ask about recipients and
-//! hand over messages; authenticated with the node token like the sync API, approved edge nodes
-//! only.
+//! hand over messages; authenticated with the node token like the sync API, approved edge and
+//! gateway nodes only (gateways of single-host installations receive mail, ADR-0157).
 
 use std::sync::Arc;
 
@@ -54,7 +54,10 @@ impl MailService {
                 return Err(Status::internal("internal error"));
             }
         };
-        if node.role != opngw_core::NodeRole::Edge {
+        if !matches!(
+            node.role,
+            opngw_core::NodeRole::Edge | opngw_core::NodeRole::Gateway
+        ) {
             return Err(Status::permission_denied(format!(
                 "not available to {} nodes",
                 node.role.as_str()

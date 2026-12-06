@@ -229,6 +229,22 @@ async fn session(shared: Arc<Shared>, stream: TcpStream, peer: SocketAddr) {
         ..State::default()
     };
     let mut reader = BufReader::new(stream);
+    // DNS blocklists (ADR-0157 §3): a listed public client is refused at the greeting.
+    if !shared.config.dnsbl.is_empty()
+        && super::auth::public(peer.ip())
+        && let Some(zone) = shared.checker.dnsbl(peer.ip(), &shared.config.dnsbl).await
+    {
+        tracing::info!(client = %peer.ip(), zone, "SMTP client refused: listed by a DNS blocklist");
+        let _ = reply(
+            &mut reader,
+            &format!(
+                "554 5.7.1 Client host [{}] blocked using {zone}\r\n",
+                peer.ip()
+            ),
+        )
+        .await;
+        return;
+    }
     if reply(
         &mut reader,
         &format!("220 {} ESMTP opngw\r\n", shared.config.hostname),

@@ -52,9 +52,10 @@ listener there, a single host on its gateway, both may run at once (several MX h
   (STARTTLS required unless `--email-relay-tls none|starttls|tls` says otherwise; credentials
   are entered in the file afterwards, never as flags). Without it `[email]` uses direct delivery
   (ADR-0123), which needs the egress requirements listed under Consequences.
-- Either flag writes `[email]` (and `[email.submission]` on the internal network, ADR-0108 §10),
-  so sending is on in every installation that asked for mail; `--update` keeps the values read
-  back from the existing files like the other settings.
+- `--email-spf <mechanisms>` sets `[email] spf` (default `a:<mail hostname>`, or `ip4:` of an
+  address). Either mail flag writes `[email]`, so sending is on in every installation that asked
+  for mail; `--update` keeps the values through `.env` like the other settings.
+  `[email.submission]` stays a manual step: it needs a certificate for `smtp.opngw`.
 
 ### 3. DNS blocklists
 

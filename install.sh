@@ -182,7 +182,8 @@ SETTINGS=(BASE_DOMAIN CONSOLE_DOMAIN PLATFORM_DOMAIN STORAGE_DOMAIN DATABASE_DOM
   OPNGW_TENANT_SUBNETS OPNGW_ALLOW_REGISTRIES ACME_STAGING RELEASE_CHANNEL OPNGW_REGISTRY
   BUILDKIT_MODE OPNGW_RELEASES_API OPNGW_REPO_URL
   ACME_DIRECTORY_URL INTERNAL_ACME INTERNAL_ACME_DOMAINS INTERNAL_ACME_RESOLVER INTERNAL_ACME_BIND
-  AUTO_UPDATES AUTO_UPDATE_INTERVAL PUBLIC_BUCKET_DOMAIN TRUSTED_DOMAINS TECHNITIUM_URLS)
+  AUTO_UPDATES AUTO_UPDATE_INTERVAL PUBLIC_BUCKET_DOMAIN TRUSTED_DOMAINS TECHNITIUM_URLS
+  MAIL_HOSTNAME EMAIL_RELAY EMAIL_RELAY_TLS EMAIL_SPF SMTP_BIND)
 if [[ -f "$ENV_FILE" ]]; then
   while IFS='=' read -r key value; do
     for setting in "${SETTINGS[@]}"; do
@@ -220,6 +221,13 @@ CONSOLE_BIND="${CONSOLE_BIND:-127.0.0.1:3000}"
 PLATFORM_BIND="${PLATFORM_BIND:-127.0.0.1:3001}"
 SYNC_BIND="${SYNC_BIND:-0.0.0.0:8444}"
 EDGE_LISTENER_BIND="${EDGE_LISTENER_BIND:-0.0.0.0:8445}"
+# Mail (ADR-0157): inbound on the gateway for routing domains, sending through a relay or the
+# own MTA. Off unless --mail-hostname or --email-relay is given.
+MAIL_HOSTNAME="${MAIL_HOSTNAME:-}"
+EMAIL_RELAY="${EMAIL_RELAY:-}"
+EMAIL_RELAY_TLS="${EMAIL_RELAY_TLS:-starttls}"
+EMAIL_SPF="${EMAIL_SPF:-}"
+SMTP_BIND="${SMTP_BIND:-}"
 # Images: the published ones of this release (default), or built from source with --build.
 OPNGW_REGISTRY="${OPNGW_REGISTRY:-}"
 OPNGW_TAG="${OPNGW_TAG:-}"
@@ -299,6 +307,20 @@ Options:
   --platform-bind <ip:port>       Host bind for platform console (default: 127.0.0.1:3001)
   --sync-bind <ip:port>           Host bind for Sync API (default: 0.0.0.0:8444)
   --edge-listener-bind <ip:port>  Host bind for gateway edge listener (default: 0.0.0.0:8445)
+  --mail-hostname <fqdn>          Receive mail for the tenants' routing domains on this host
+                                  (ADR-0157): the gateway's SMTP listener on port 25 with this
+                                  name, the MX target of every routing domain. Needs port 25
+                                  open from the Internet and an A record for the name
+  --email-relay <host:port>       Send application mail through this SMTP relay instead of
+                                  delivering it directly (direct delivery needs egress IPs
+                                  with reverse DNS and outbound port 25; ADR-0123)
+  --email-relay-tls <mode>        starttls (default), tls or none (only for a local test relay
+                                  such as Mailpit); relay credentials go into control.toml
+  --email-spf <mechanisms>        SPF mechanisms of the sending servers for the return-path
+                                  records, e.g. "include:spf.relay.example" (default:
+                                  a:<mail hostname>)
+  --smtp-bind <ip:port>           Host bind of the SMTP listener (default: 0.0.0.0:25 with
+                                  --mail-hostname, else 127.0.0.1:2525)
   --build                         Build the images from source instead of pulling the published
                                   ones (slower; needs several GB of memory)
   --no-build                      Pull the published images (default)
@@ -374,6 +396,11 @@ while [[ $# -gt 0 ]]; do
     --platform-bind) PLATFORM_BIND="$2"; shift 2 ;;
     --sync-bind) SYNC_BIND="$2"; shift 2 ;;
     --edge-listener-bind) EDGE_LISTENER_BIND="$2"; shift 2 ;;
+    --mail-hostname) MAIL_HOSTNAME="$2"; shift 2 ;;
+    --email-relay) EMAIL_RELAY="$2"; shift 2 ;;
+    --email-relay-tls) EMAIL_RELAY_TLS="$2"; shift 2 ;;
+    --email-spf) EMAIL_SPF="$2"; shift 2 ;;
+    --smtp-bind) SMTP_BIND="$2"; shift 2 ;;
     --registry) OPNGW_REGISTRY="$2"; shift 2 ;;
     --tag) OPNGW_TAG="$2"; shift 2 ;;
     --build) BUILD_IMAGES="true"; shift ;;
@@ -729,6 +756,60 @@ ACME_CA_BUNDLE_LINE=""
 [[ -n "$ACME_CA_BUNDLE_PATH" ]] && ACME_CA_BUNDLE_LINE="ca_bundle = \"${ACME_CA_BUNDLE_PATH}\""
 
 # The releases the platform console offers (default: GitHub's releases API).
+# Mail (ADR-0157): [email] in control.toml and [smtp] in gateway.toml.
+EMAIL_SECTION=""
+SMTP_SECTION=""
+if [[ -n "$MAIL_HOSTNAME" ]]; then
+  [[ "$MAIL_HOSTNAME" =~ ^[a-z0-9]([a-z0-9.-]*[a-z0-9])?\.[a-z0-9-]+$ ]] \
+    || { echo "--mail-hostname must be a lower-case host name such as mx1.example.com" >&2; exit 1; }
+  [[ -z "$SMTP_BIND" || "$SMTP_BIND" == "127.0.0.1:2525" ]] && SMTP_BIND="0.0.0.0:25"
+  SMTP_SECTION="
+# Inbound mail for the tenants' routing domains (ADR-0111, ADR-0157): ESMTP with STARTTLS, SPF,
+# DKIM and DMARC checks and limits; the control plane routes every message. Docker publishes
+# \${SMTP_BIND} (default host port 25) to 2525.
+[smtp]
+address = \"0.0.0.0:2525\"
+hostname = \"${MAIL_HOSTNAME}\"
+# dnsbl = [\"zen.dnsbl.example\"]   # DNS blocklists (ADR-0157 §3); most need a registration"
+fi
+SMTP_BIND="${SMTP_BIND:-127.0.0.1:2525}"
+if [[ -n "$MAIL_HOSTNAME" || -n "$EMAIL_RELAY" ]]; then
+  if [[ -z "$EMAIL_SPF" ]]; then
+    EMAIL_SPF="a:${MAIL_HOSTNAME:-${SYNC_HOST:-${BASE_DOMAIN}}}"
+    [[ "${MAIL_HOSTNAME:-${SYNC_HOST:-}}" =~ ^[0-9.]+$ ]] && EMAIL_SPF="ip4:${MAIL_HOSTNAME:-$SYNC_HOST}"
+  fi
+  EMAIL_SECTION="
+# Email for applications (ADR-0108, ADR-0123, ADR-0157): sending domains, DKIM, the send API and
+# bindings; inbound routing when [email.routing] is present.
+[email]
+spf = \"${EMAIL_SPF}\""
+  if [[ -n "$EMAIL_RELAY" ]]; then
+    [[ "$EMAIL_RELAY" =~ ^[A-Za-z0-9.-]+:[0-9]+$ ]] \
+      || { echo "--email-relay is host:port, e.g. smtp.relay.example:587" >&2; exit 1; }
+    [[ "$EMAIL_RELAY_TLS" =~ ^(starttls|tls|none)$ ]] \
+      || { echo "--email-relay-tls is starttls, tls or none" >&2; exit 1; }
+    EMAIL_SECTION+="
+[email.delivery]
+mode = \"relay\"
+[email.relay]
+host = \"${EMAIL_RELAY%:*}\"
+port = ${EMAIL_RELAY##*:}
+security = \"${EMAIL_RELAY_TLS}\"
+# username = \"opngw\"
+# password_file = \"/etc/opngw/relay-password\""
+  else
+    EMAIL_SECTION+="
+# Direct delivery (ADR-0123, the default): set helo = \"mta.example.com\" above and the egress
+# addresses below; each needs reverse DNS (PTR = helo) and outbound port 25 must be open.
+# [email.delivery]
+# source_addresses = [\"198.51.100.7\"]"
+  fi
+  if [[ -n "$MAIL_HOSTNAME" ]]; then
+    EMAIL_SECTION+="
+[email.routing]
+mx = [\"${MAIL_HOSTNAME}\"]"
+  fi
+fi
 UPDATES_RELEASES_LINE=""
 [[ -z "$OPNGW_RELEASES_API" ]] || UPDATES_RELEASES_LINE="releases_url = \"${OPNGW_RELEASES_API}\""
 
@@ -791,6 +872,11 @@ CONSOLE_BIND=${CONSOLE_BIND}
 PLATFORM_BIND=${PLATFORM_BIND}
 SYNC_BIND=${SYNC_BIND}
 EDGE_LISTENER_BIND=${EDGE_LISTENER_BIND}
+SMTP_BIND=${SMTP_BIND}
+MAIL_HOSTNAME=${MAIL_HOSTNAME}
+EMAIL_RELAY=${EMAIL_RELAY}
+EMAIL_RELAY_TLS=${EMAIL_RELAY_TLS}
+EMAIL_SPF=${EMAIL_SPF}
 GATEWAY_HTTP_BIND=${GATEWAY_HTTP_BIND}
 GATEWAY_HTTPS_BIND=${GATEWAY_HTTPS_BIND}
 GATEWAY_ADMIN_BIND=127.0.0.1:9090
@@ -952,6 +1038,8 @@ upstream = "https://registry:5000"
 upstream_ca = "/etc/opngw/registry-ca.crt"
 upstream_password_env = "OPNGW_REGISTRY_PASSWORD"
 
+${EMAIL_SECTION}
+
 # Updates from the platform console (ADR-0079): requests go to the updater container through the
 # volume \`updates\`, which only the two share.
 [updates]
@@ -1023,6 +1111,7 @@ endpoint = "https://control:8444"
 ca = "/shared/sync-ca.pem"
 node_name = "gateway-${REGION}-1"
 state_dir = "/var/lib/opngw"
+${SMTP_SECTION}
 EOF
 
 # 4. Local PKI for the internal registry, BuildKit and the runner (created once, kept on re-runs).

@@ -40,3 +40,4 @@ state_dir = "/var/lib/opngw/edge"
 # max_connections = 512
 # max_connections_per_ip = 8
 # require_tls = false                # refuse MAIL FROM before STARTTLS
+# dnsbl = ["zen.dnsbl.example"]     # DNS blocklists (ADR-0157): listed public clients get 554

@@ -80,6 +80,7 @@ fn config(max: usize, require_tls: bool) -> SmtpConfig {
         max_connections: 16,
         max_connections_per_ip: 8,
         require_tls,
+        dnsbl: Vec::new(),
     }
 }
 
@@ -485,4 +486,92 @@ async fn spf_dkim_and_dmarc_with_fixed_answers() {
     assert_eq!(forged.results.dmarc, "fail");
     assert_eq!(forged.results.dmarc_policy, "reject");
     assert!(forged.header.contains("dmarc=fail"), "{}", forged.header);
+}
+
+#[test]
+fn dnsbl_names_and_public_addresses() {
+    use super::auth::{public, reversed};
+    assert_eq!(reversed("192.0.2.99".parse().unwrap()), "99.2.0.192");
+    assert_eq!(
+        reversed("2001:db8::1".parse().unwrap()),
+        "1.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.8.b.d.0.1.0.0.2"
+    );
+    for private in [
+        "127.0.0.1",
+        "10.1.2.3",
+        "172.16.0.1",
+        "192.168.1.1",
+        "100.64.0.1",
+        "169.254.1.1",
+        "192.0.2.1",
+        "::1",
+        "fd00::1",
+        "fe80::1",
+        "2001:db8::1",
+        "::ffff:10.0.0.1",
+    ] {
+        assert!(!public(private.parse().unwrap()), "{private}");
+    }
+    for open in ["203.0.114.1", "8.8.8.8", "2a00:1450::1", "::ffff:8.8.8.8"] {
+        assert!(public(open.parse().unwrap()), "{open}");
+    }
+}
+
+#[tokio::test]
+async fn dnsbl_answers_with_fixed_records() {
+    let checker = Arc::new(Checker::offline(HOST).unwrap());
+    let zones = vec![
+        "refused.dnsbl.example".to_owned(),
+        "zen.dnsbl.example".to_owned(),
+        "other.dnsbl.example".to_owned(),
+    ];
+    let ip: IpAddr = "198.51.100.7".parse().unwrap();
+    // Nothing listed: no records anywhere (offline answers NXDOMAIN).
+    assert_eq!(checker.dnsbl(ip, &zones).await, None);
+    // "Query refused" codes are not a listing.
+    checker.add_a(
+        "7.100.51.198.refused.dnsbl.example",
+        &["127.255.255.254".parse().unwrap()],
+    );
+    assert_eq!(checker.dnsbl(ip, &zones).await, None);
+    // Listed in two zones: the first configured one is named.
+    checker.add_a(
+        "7.100.51.198.other.dnsbl.example",
+        &["127.0.0.4".parse().unwrap()],
+    );
+    checker.add_a(
+        "7.100.51.198.zen.dnsbl.example.",
+        &["127.0.0.2".parse().unwrap()],
+    );
+    assert_eq!(
+        checker.dnsbl(ip, &zones).await.as_deref(),
+        Some("zen.dnsbl.example")
+    );
+    // Another address stays clean.
+    assert_eq!(
+        checker.dnsbl("198.51.100.8".parse().unwrap(), &zones).await,
+        None
+    );
+}
+
+#[tokio::test]
+async fn dnsbl_never_queries_private_clients() {
+    // The session runs over loopback: even a listing of 127.0.0.1 does not refuse it.
+    let mut cfg = config(2048, false);
+    cfg.dnsbl = vec!["zen.dnsbl.example".to_owned()];
+    let fake = Arc::new(Fake::default());
+    let (server, _) = tls();
+    let checker = Arc::new(Checker::offline(HOST).unwrap());
+    checker.add_a(
+        "1.0.0.127.zen.dnsbl.example",
+        &["127.0.0.2".parse().unwrap()],
+    );
+    let smtp = SmtpServer::bind(&cfg, &server, fake, checker)
+        .await
+        .unwrap();
+    let address = smtp.local_addr().unwrap();
+    let (_stop, stopped) = watch::channel(false);
+    tokio::spawn(smtp.serve(stopped));
+    let mut c = connect(address).await;
+    assert!(c.call("EHLO client.example").await.starts_with("250"));
 }

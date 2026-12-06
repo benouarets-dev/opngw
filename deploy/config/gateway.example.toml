@@ -172,3 +172,10 @@ audiences = ["api://example"]
 # token_file = "/run/secrets/opngw-node-token"      # defaults to <state_dir>/node.token
 # signing_key = "<base64 Ed25519 public key shown when the node was registered>"
 # state_dir = "/var/lib/opngw/gateway"     # last valid snapshot (static stability)
+
+# Inbound mail on a gateway (ADR-0157), e.g. of a single host without edges; the same listener as
+# the edge's [smtp] (see edge.example.toml) and requires [sync]. install.sh --mail-hostname writes it.
+# [smtp]
+# address = "0.0.0.0:2525"           # Docker publishes the host's port 25 here
+# hostname = "mx1.example.com"       # the control plane's [email.routing] mx
+# dnsbl = ["zen.dnsbl.example"]

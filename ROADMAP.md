@@ -1063,7 +1063,15 @@ domain onboarding and verification).
     certificates, SPF/DKIM/DMARC with `mail-auth`, 25 MiB, 50 recipients, rate and connections
     per client address, the `opngw.mail.v1.Mail` service to the control plane; `routing_mx` and
     `routing_bounce_mx` in the DNS plan with an MX check (tested with SMTP sessions and fixed DNS)
-  - [ ] Verified with real senders (Gmail, Outlook) on a server reachable on port 25
+  - [x] `[smtp]` on the gateway of a single-host installation and DNS blocklists (ADR-0157: the
+    `Mail` service accepts edge and gateway nodes; `install.sh --mail-hostname <fqdn>` writes
+    `[smtp]` (container port 2525, host port 25 via `SMTP_BIND`) and `[email.routing] mx`,
+    `--email-relay`/`--email-relay-tls`/`--email-spf` write `[email]`; `[smtp] dnsbl` refuses
+    listed public clients with `554 5.7.1` at the greeting, `127.255.255.x`, timeouts and errors
+    count as not listed)
+  - [ ] Verified with real senders (Gmail, Outlook) on a server reachable on port 25 (needs: a
+    static public IP with port 25 open inbound, an A record for the mail host name and MX records
+    of a real domain pointing at it)
 - [x] Routing rules per address: custom addresses, a catch-all, subaddressing (`user+tag@`), and per
   rule the action forward, drop or send to an application (ADR-0111:
   `…/email/routing/domains|rules`)

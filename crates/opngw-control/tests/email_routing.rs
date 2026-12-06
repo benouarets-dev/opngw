@@ -1250,6 +1250,7 @@ async fn smtp_sessions_reach_the_routing() {
         max_connections: 8,
         max_connections_per_ip: 8,
         require_tls: false,
+        dnsbl: Vec::new(),
     };
     let key = rcgen::generate_simple_self_signed(vec![MX.to_owned()]).unwrap();
     let tls = rustls::ServerConfig::builder_with_provider(Arc::new(
@@ -1363,6 +1364,53 @@ async fn the_mail_service_wants_an_edge_token() {
         .insert("authorization", "Bearer nope".parse().unwrap());
     let status = service.recipient(request).await.unwrap_err();
     assert_eq!(status.code(), tonic::Code::Unauthenticated);
+
+    // Edges and gateways (single-host installations, ADR-0157) may ask; other roles may not.
+    for (role, allowed) in [
+        (opngw_core::NodeRole::Edge, true),
+        (opngw_core::NodeRole::Gateway, true),
+        (opngw_core::NodeRole::Runner, false),
+    ] {
+        let secret = format!("node-token-{}", role.as_str());
+        let node = opngw_control::gateway::Node {
+            id: uuid::Uuid::now_v7(),
+            name: format!("{}-1", role.as_str()),
+            role,
+            created_at: clock::now(),
+            last_seen_at: None,
+            software_version: None,
+            reported_version: None,
+            report_ok: None,
+            report_error: None,
+            region: Some("eu".into()),
+            approved: true,
+            rotate_requested: false,
+            token_issued_at: clock::now(),
+        };
+        opngw_control::store::ConfigStore::create_node(
+            &*h.store,
+            &node,
+            &opngw_control::auth::hash_token(&secret),
+            AuditEntry::new(None, "node.join", format!("node:{}", node.id)),
+        )
+        .await
+        .unwrap();
+        let mut request = tonic::Request::new(RecipientRequest {
+            mail_from: String::new(),
+            recipient: "info@example.com".into(),
+            client_ip: "192.0.2.1".into(),
+        });
+        request
+            .metadata_mut()
+            .insert("authorization", format!("Bearer {secret}").parse().unwrap());
+        match service.recipient(request).await {
+            Ok(verdict) => assert!(allowed, "{role:?} got {verdict:?}"),
+            Err(status) => {
+                assert!(!allowed, "{role:?}: {status:?}");
+                assert_eq!(status.code(), tonic::Code::PermissionDenied);
+            }
+        }
+    }
 }
 
 /// A zone whose mail Microsoft 365 receives (an anonymised copy of a real zone).

@@ -162,6 +162,9 @@ services:
       - "${GATEWAY_HTTPS_BIND:-0.0.0.0:443}:8443"
       # Node-mTLS edge listener so external opngw-edge nodes can forward traffic to this gateway.
       - "${EDGE_LISTENER_BIND:-0.0.0.0:8445}:8445"
+      # Inbound mail (ADR-0157): [smtp] of gateway.toml listens on 2525 when install.sh was given
+      # --mail-hostname (then SMTP_BIND is 0.0.0.0:25); otherwise nothing answers here.
+      - "${SMTP_BIND:-127.0.0.1:2525}:2525"
       # Prometheus metrics & readiness probes (loopback only).
       - "${GATEWAY_ADMIN_BIND:-127.0.0.1:9090}:9090"
 

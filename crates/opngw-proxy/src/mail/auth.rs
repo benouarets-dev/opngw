@@ -26,6 +26,65 @@ use opngw_proto::mail::AuthResults;
 const CACHE_ENTRIES: usize = 10_000;
 /// How long a fixed entry lives (tests).
 const FIXED: Duration = Duration::from_hours(24 * 365);
+/// How long one DNS blocklist query may take.
+const DNSBL_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// The name of `ip` under a DNS blocklist zone: IPv4 octets or IPv6 nibbles in reverse order.
+#[must_use]
+pub fn reversed(ip: IpAddr) -> String {
+    match ip {
+        IpAddr::V4(v4) => {
+            let [a, b, c, d] = v4.octets();
+            format!("{d}.{c}.{b}.{a}")
+        }
+        IpAddr::V6(v6) => {
+            let nibbles: Vec<String> = v6
+                .octets()
+                .iter()
+                .flat_map(|b| [b >> 4, b & 0x0f])
+                .rev()
+                .map(|n| format!("{n:x}"))
+                .collect();
+            nibbles.join(".")
+        }
+    }
+}
+
+/// Whether a DNS blocklist answer means "listed": `127.0.0.2–127.0.0.254`; `127.255.255.x` are
+/// the operators' error codes (refused, public resolver, rate limit).
+fn listed(answer: Ipv4Addr) -> bool {
+    let [a, b, c, d] = answer.octets();
+    a == 127 && b == 0 && c == 0 && (2..=254).contains(&d)
+}
+
+/// Whether a client address is worth a DNS blocklist query: not loopback, private, link-local,
+/// shared (CGNAT), documentation or unspecified (no list holds those).
+#[must_use]
+pub fn public(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let [a, b, ..] = v4.octets();
+            !(v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_broadcast()
+                || v4.is_documentation()
+                || (a == 100 && (64..128).contains(&b)))
+        }
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return public(IpAddr::V4(v4));
+            }
+            let first = v6.segments()[0];
+            !(v6.is_loopback()
+                || v6.is_unspecified()
+                || (first & 0xfe00) == 0xfc00
+                || (first & 0xffc0) == 0xfe80
+                || first == 0x2001 && v6.segments()[1] == 0x0db8)
+        }
+    }
+}
 
 /// A bounded in-memory cache that honours each answer's expiry. `missing` answers every name it
 /// does not hold (offline checks: the name does not exist).
@@ -224,6 +283,64 @@ impl Checker {
         };
         self.caches.txt.insert(key, parsed, Instant::now() + FIXED);
         Ok(())
+    }
+
+    /// Adds a fixed `A` answer (DNS blocklist fixtures in tests).
+    pub fn add_a(&self, name: &str, addresses: &[Ipv4Addr]) {
+        let key: Box<str> = format!("{}.", name.trim_end_matches('.').to_ascii_lowercase()).into();
+        self.caches.ipv4.insert(
+            key,
+            Ok(RecordSet {
+                records: addresses.into(),
+                dnssec_status: mail_auth::DnssecStatus::Indeterminate,
+            }),
+            Instant::now() + FIXED,
+        );
+    }
+
+    /// The first of `zones` that lists `ip` (ADR-0157 §3): an `A` answer in
+    /// `127.0.0.2–127.0.0.254` at the reversed address under the zone. Every other answer —
+    /// `127.255.255.x` (query refused), no record, a timeout, a resolver error — is "not listed".
+    pub async fn dnsbl(
+        self: &std::sync::Arc<Self>,
+        ip: IpAddr,
+        zones: &[String],
+    ) -> Option<String> {
+        let reversed = reversed(ip);
+        let mut lookups = tokio::task::JoinSet::new();
+        for (index, zone) in zones.iter().enumerate() {
+            let name = format!("{reversed}.{}", zone.trim_end_matches('.'));
+            let checker = std::sync::Arc::clone(self);
+            lookups.spawn(async move {
+                let answer = tokio::time::timeout(
+                    DNSBL_TIMEOUT,
+                    checker
+                        .authenticator
+                        .ipv4_lookup(name.as_str(), Some(&checker.caches.ipv4)),
+                )
+                .await;
+                let hit = match answer {
+                    Ok(Ok(set)) => set.records.iter().any(|a| listed(*a)),
+                    Ok(Err(mail_auth::Error::Dns(mail_auth::DnsError::RecordNotFound(_)))) => false,
+                    Ok(Err(error)) => {
+                        tracing::debug!(%error, name, "DNS blocklist query failed (not listed)");
+                        false
+                    }
+                    Err(_) => {
+                        tracing::debug!(name, "DNS blocklist query timed out (not listed)");
+                        false
+                    }
+                };
+                (index, hit)
+            });
+        }
+        let mut first: Option<usize> = None;
+        while let Some(done) = lookups.join_next().await {
+            if let Ok((index, true)) = done {
+                first = Some(first.map_or(index, |f| f.min(index)));
+            }
+        }
+        first.map(|index| zones[index].clone())
     }
 
     /// Checks a message received from `ip` after `helo`, with the envelope sender `mail_from`

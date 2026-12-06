@@ -3117,6 +3117,7 @@ async fn lab_direct_delivery_and_bounces_through_the_edge() {
         max_connections: 8,
         max_connections_per_ip: 8,
         require_tls: false,
+        dnsbl: Vec::new(),
     };
     let key = rcgen::generate_simple_self_signed(vec!["bounce.lab.test".to_owned()]).unwrap();
     let tls = rustls::ServerConfig::builder_with_provider(Arc::new(
