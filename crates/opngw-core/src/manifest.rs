@@ -1407,6 +1407,8 @@ pub fn postgres_start_sql(application: &str) -> String {
            END IF;\n\
          END $$;\n\
          GRANT CONNECT ON DATABASE {database} TO {changes_role};\n\
+         CREATE EXTENSION IF NOT EXISTS pg_stat_statements;\n\
+         GRANT pg_read_all_stats TO {owner};\n\
          DO $$ BEGIN\n\
            IF NOT EXISTS (SELECT FROM pg_namespace WHERE nspname = 'auth') THEN\n\
              CREATE SCHEMA auth;\n\
@@ -1481,6 +1483,7 @@ pub fn postgres_component(
          mkdir -p {archive}\n\
          chown postgres:postgres {archive}\n\
          exec docker-entrypoint.sh postgres -c wal_level=logical -c max_slot_wal_keep_size=1GB \
+         -c shared_preload_libraries=pg_stat_statements -c pg_stat_statements.track=top \
          -c archive_mode=on -c archive_timeout=300 -c 'archive_command=test ! -f {archive}/%f && \
          cp %p {archive}/%f.tmp && mv {archive}/%f.tmp {archive}/%f'\n",
         archive = crate::workload::POSTGRES_ARCHIVE,

@@ -221,7 +221,7 @@ impl IntoResponse for EditorError {
     }
 }
 
-type EditorResult<T> = Result<T, EditorError>;
+pub(super) type EditorResult<T> = Result<T, EditorError>;
 
 fn invalid(message: impl Into<String>) -> EditorError {
     EditorError::Api(ApiError::new(StatusCode::BAD_REQUEST, "invalid", message))
@@ -319,7 +319,11 @@ fn declared_types(columns: &mut [ResultColumn], table: &Table) {
 // ---- SQLite ----
 
 /// One request to the SQLite database's query API with the editor's token.
-async fn sqlite_call(state: &AppStateRef, database: Uuid, body: Value) -> EditorResult<Value> {
+pub(super) async fn sqlite_call(
+    state: &AppStateRef,
+    database: Uuid,
+    body: Value,
+) -> EditorResult<Value> {
     let address = state
         .hosting_config
         .as_ref()
@@ -384,7 +388,7 @@ async fn sqlite_call(state: &AppStateRef, database: Uuid, body: Value) -> Editor
 }
 
 /// The first result of a query API answer: columns, rows and its counters.
-fn first_result(answer: &Value) -> (Vec<String>, Vec<Vec<Value>>, u64, f64) {
+pub(super) fn first_result(answer: &Value) -> (Vec<String>, Vec<Vec<Value>>, u64, f64) {
     let result = &answer["results"][0];
     let columns = result["columns"]
         .as_array()
@@ -435,7 +439,7 @@ fn sqlite_writes(explained: &[String], rows: &[Vec<Value>]) -> bool {
     })
 }
 
-async fn sqlite_database(
+pub(super) async fn sqlite_database(
     state: &AppStateRef,
     authed: &Authed,
     tenant: Uuid,
@@ -726,14 +730,14 @@ async fn sqlite_statement(
 const STATEMENT_TIMEOUT_MS: u32 = 10_000;
 
 /// A PostgreSQL instance of the tenant with the runner that runs it.
-struct PgTarget {
+pub(super) struct PgTarget {
     org: Uuid,
     scope: crate::domain::Scope,
-    instance: crate::postgres::Instance,
+    pub(super) instance: crate::postgres::Instance,
     node: Uuid,
 }
 
-async fn pg_target(
+pub(super) async fn pg_target(
     state: &AppStateRef,
     authed: &Authed,
     tenant: Uuid,
@@ -840,7 +844,7 @@ fn literal(text: &str) -> String {
 }
 
 /// Runs one statement on the instance as `role` (`app` or `owner`).
-async fn pg_run(
+pub(super) async fn pg_run(
     state: &AppStateRef,
     target: &PgTarget,
     sql: &str,
@@ -931,7 +935,7 @@ async fn pg_run(
     })
 }
 
-fn texts(result: &QueryResult) -> Vec<Vec<Option<String>>> {
+pub(super) fn texts(result: &QueryResult) -> Vec<Vec<Option<String>>> {
     result
         .rows
         .iter()

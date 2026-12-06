@@ -81,6 +81,7 @@ pub trait DatabaseStore:
     super::PostgresJobStore
     + super::PostgresInstanceStore
     + super::PostgresUpgradeStore
+    + super::QueryLogStore
     + super::BindingStore
     + super::BranchStore
     + Send

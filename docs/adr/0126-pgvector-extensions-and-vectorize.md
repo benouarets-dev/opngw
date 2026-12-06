@@ -271,3 +271,79 @@ size instead of a count.
   (0.1.6) is needed before `kind: vectorize` bindings answer; older proxies answer
   `404 unknown_call`, which the SDKs surface as an error, and the release notes name the agent
   version.
+
+## Addendum: advisors and query logs (2026-12-06)
+
+ROADMAP M31 "Advisors (security and performance) and query logs". Supabase shows findings about
+a database (its `splinter` lints: row level security off on exposed tables, foreign keys without
+an index, unused and duplicate indexes, …) and the statements it spends its time on
+(`pg_stat_statements`). The decision above kept `pg_stat_statements` out of the allow-list
+because it needs `shared_preload_libraries`; this addendum loads it for every instance and builds
+both features on it and on the catalogs. Nothing changes in the agent or the database engine.
+
+### Statement statistics in every instance
+
+- Every PostgreSQL instance opngw runs starts with `-c shared_preload_libraries=pg_stat_statements
+  -c pg_stat_statements.track=top`; its start SQL (as the superuser, like the claims helpers)
+  creates the extension in the instance's database and grants `pg_read_all_stats` to the owner
+  role, so the owner sees the application role's statements. A changed command restarts an
+  instance at its next deployment; until then the statistics answer `409
+  query_stats_unavailable`. `auto_explain` stays out (it only writes to the server log).
+
+### Advisors
+
+- `GET /tenants/{t}/postgres/{instance}/advisors` runs one read-only catalog query as the owner
+  role over the runner (as the editor does) and answers findings with `name`, `category`
+  (`security`, `performance`), `level` (`error`, `warn`, `info`), `title`, `detail`,
+  `remediation`, `schema`, `table` and `object`, errors first; `category` and `level` filter,
+  `offset`/`limit` page, `total` counts. The lints, with Supabase's names:
+  - `rls_disabled_in_public` (error): a table of a user schema that the application role can
+    use and read or write, with row level security off. "Exposed" in opngw means reachable by the
+    application role (ADR-0068 grants), since there is no PostgREST.
+  - `policy_exists_rls_disabled` (error): policies on a table without row level security.
+  - `rls_enabled_no_policy` (info): row level security without a policy (only the owner sees
+    rows).
+  - `unindexed_foreign_keys` (info): no index whose leading columns are the key's columns.
+  - `unused_index` (info): `idx_scan = 0` since the statistics were reset, neither unique nor
+    primary.
+  - `duplicate_index` (warn): indexes of one table with the same columns, operator classes,
+    collations, options, expressions and predicate.
+  - `no_primary_key` (info): a table (not a partition) without a primary key.
+  System schemas, `auth` and objects that belong to extensions (PostGIS' `spatial_ref_sys`) are
+  left out.
+- `GET /tenants/{t}/databases/{id}/advisors` does the same for a SQLite database over the
+  editor's token with the `PRAGMA`s the engine allows (`foreign_key_list`, `index_list`,
+  `index_info`; at most 500 tables): `unindexed_foreign_keys` and `duplicate_index`. SQLite keeps
+  no index statistics and has no row level security, so the other lints do not apply.
+- Nothing is stored: every request reads the catalogs again.
+
+### Query statistics and the slow-query log
+
+- `GET /tenants/{t}/postgres/{instance}/query-stats` reads `pg_stat_statements` live: the 200
+  most expensive statements of the owner and application roles in the instance's database by
+  `order` (`total`, `mean`, `calls`, `max`) with calls, total, mean and longest time and rows,
+  paged. Texts are PostgreSQL's normalized statements (constants as `$1`), cut at 4 KiB, so
+  values of the tenant's data do not appear.
+- **Sampling:** every five minutes (from the hosting loop) the control plane reads the same 200
+  statements of every running instance (application environments' and standalone databases')
+  and keeps their cumulative counters in `database_query_counters`. The difference to the
+  previous sample is a *window*; a window whose mean time reaches 100 ms becomes an entry of
+  `database_query_samples` (statement, window start and end, calls, total and mean time, the
+  statement's longest call, rows). A reset of the statistics (fewer calls than before) starts
+  the window over. Entries and counters are kept 7 days (migration 0157; the window start is part
+  of a unique key, so several control planes sampling at once write a window once).
+- `GET /tenants/{t}/postgres/{instance}/query-logs` lists the entries newest first, with
+  `min_mean_ms` (at least the 100 ms threshold), `since` and `offset`/`limit`, and `total`.
+- The CLI: `opngw db advisors <db>` (`--postgres <instance>`), `opngw db query-stats <instance>`,
+  `opngw db query-logs <instance>`.
+
+### Consequences
+
+- `pg_stat_statements` costs a little shared memory and time per statement in every instance; it
+  is what every managed PostgreSQL turns on.
+- The log is sampled: a statement that is slow only within a quiet window of many fast calls
+  does not show, and individual slow executions with their parameters are not recorded.
+- SQLite databases have advisors but no query log yet: the engine would have to report slow
+  statements itself (a later opngw-database release).
+- The console pages are a later step; the table editor, the relation view and the RLS policy
+  editor (ROADMAP M31) read the same catalogs through the editor's API.

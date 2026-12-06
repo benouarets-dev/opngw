@@ -802,6 +802,10 @@ fn postgres_resources_run_as_workers_with_two_roles() {
     assert!(script.contains("CREATE ROLE shop_app_app LOGIN NOBYPASSRLS"));
     assert!(script.contains("exec docker-entrypoint.sh postgres -c wal_level=logical"));
     assert!(script.contains("-c max_slot_wal_keep_size=1GB"));
+    // Statement statistics for the query logs and advisors (ADR-0125 addendum).
+    assert!(script.contains("-c shared_preload_libraries=pg_stat_statements"));
+    assert!(script.contains("CREATE EXTENSION IF NOT EXISTS pg_stat_statements;"));
+    assert!(script.contains("GRANT pg_read_all_stats TO shop_app_owner;"));
     // The change stream's role (ADR-0128 §4), created by the superuser at every start.
     assert!(script.contains("CREATE ROLE shop_app_changes LOGIN REPLICATION;"));
     assert!(script.contains("GRANT CONNECT ON DATABASE shop_app TO shop_app_changes;"));
@@ -2642,14 +2646,15 @@ fn postgres_extensions() {
     );
     assert!(script.contains("\"uuid-ossp\""), "{script}");
     assert!(script.contains("-d shop -c"), "{script}");
-    // Without extensions the start script stays as before (no restart of existing instances).
+    // Without extensions only opngw's own `pg_stat_statements` (ADR-0126 addendum) is created.
     let plain = parse(&with("  db: { kind: postgres }\n")).unwrap_or_else(|e| panic!("{e:?}"));
     let script = plain
         .components
         .iter()
         .find(|c| c.name == "db")
-        .map(|c| c.command.join(" "));
-    assert!(!script.unwrap_or_default().contains("CREATE EXTENSION"));
+        .map_or_else(String::new, |c| c.command.join(" "));
+    assert_eq!(script.matches("CREATE EXTENSION").count(), 1, "{script}");
+    assert!(script.contains("CREATE EXTENSION IF NOT EXISTS pg_stat_statements;"));
     assert_eq!(
         postgres_extension_script("shop", &["plperlu".to_owned()]),
         ""

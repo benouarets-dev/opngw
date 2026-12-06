@@ -226,4 +226,138 @@ async fn postgres_editor_routes_match_sqlite() {
     )
     .await;
     assert!(status.is_client_error(), "{status}");
+    // Advisors, statement statistics and the query log (ADR-0126 addendum) of an unknown
+    // instance.
+    let instance = format!("/api/v1/tenants/{}/postgres/shop-db", h.tenant);
+    for path in [
+        "advisors",
+        "query-stats?order=mean",
+        "query-logs?min_mean_ms=200",
+    ] {
+        let (status, body) = call(
+            &h.app,
+            "GET",
+            &format!("{instance}/{path}"),
+            Some(&h.admin),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{path}: {body}");
+    }
+    let (status, _) = call(
+        &h.app,
+        "GET",
+        &format!("{instance}/query-stats?order=random"),
+        Some(&h.admin),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn sqlite_advisors_find_missing_and_duplicate_indexes() {
+    let dir = std::env::temp_dir().join(format!("opngw-advisors-{}", Uuid::now_v7()));
+    let databases = opngw_database::Databases::open(&dir, opngw_database::Limits::default())
+        .await
+        .unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap().to_string();
+    let node = Arc::clone(&databases);
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, opngw_database::router(node)).await;
+    });
+    let h = harness_bindings(address).await;
+    let (status, created) = call(
+        &h.app,
+        "POST",
+        &format!("/api/v1/tenants/{}/databases", h.tenant),
+        Some(&h.admin),
+        Some(json!({ "name": "blog" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let id = Uuid::parse_str(created["id"].as_str().unwrap()).unwrap();
+    let vault = opngw_pki::vault::Vault::from_key(&[9; 32]).unwrap();
+    let token = opngw_control::storage::editor_token(h.store.as_ref(), &vault, id)
+        .await
+        .unwrap();
+    databases
+        .sync(vec![opngw_database::DatabaseSpec {
+            id,
+            tenant: h.tenant,
+            token_hashes: vec![opngw_database::token_hash(&token)],
+            max_bytes: 1 << 20,
+            restore: None,
+        }])
+        .await;
+    let base = format!("/api/v1/tenants/{}/databases/{id}", h.tenant);
+    let advisors = |query: &str| {
+        let (app, admin, url) = (
+            h.app.clone(),
+            h.admin.clone(),
+            format!("{base}/advisors{query}"),
+        );
+        async move { call(&app, "GET", &url, Some(&admin), None).await }
+    };
+    // An empty database has nothing to say.
+    let (status, report) = advisors("").await;
+    assert_eq!(status, StatusCode::OK, "{report}");
+    assert_eq!(report["total"], 0);
+    for sql in [
+        "CREATE TABLE users (id INTEGER PRIMARY KEY, email TEXT)",
+        "CREATE TABLE posts (id INTEGER PRIMARY KEY, author_id INTEGER REFERENCES users (id))",
+        "CREATE TABLE comments (id INTEGER PRIMARY KEY, \
+         author_id INTEGER REFERENCES users (id), created TEXT)",
+        "CREATE INDEX comments_author ON comments (author_id, created)",
+        "CREATE INDEX users_email ON users (email)",
+        "CREATE INDEX users_email_again ON users (email)",
+    ] {
+        let (status, body) = call(
+            &h.app,
+            "POST",
+            &format!("{base}/editor/query"),
+            Some(&h.admin),
+            Some(json!({ "sql": sql, "write": true })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{sql}: {body}");
+    }
+    let (status, report) = advisors("").await;
+    assert_eq!(status, StatusCode::OK, "{report}");
+    let found: Vec<(&str, &str, &str)> = report["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| {
+            (
+                f["name"].as_str().unwrap(),
+                f["table"].as_str().unwrap(),
+                f["level"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        found,
+        [
+            ("duplicate_index", "users", "warn"),
+            ("unindexed_foreign_keys", "posts", "info"),
+        ]
+    );
+    assert_eq!(
+        report["findings"][0]["object"],
+        "users_email, users_email_again"
+    );
+    assert_eq!(report["findings"][1]["object"], "(author_id) → users");
+    // Filters and pages.
+    let (_, report) = advisors("?level=warn").await;
+    assert_eq!(report["total"], 1);
+    let (_, report) = advisors("?category=security").await;
+    assert_eq!(report["total"], 0);
+    let (_, report) = advisors("?limit=1&offset=1").await;
+    assert_eq!(report["total"], 2);
+    assert_eq!(report["findings"][0]["name"], "unindexed_foreign_keys");
+    let (status, _) = advisors("?level=fatal").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    std::fs::remove_dir_all(&dir).ok();
 }

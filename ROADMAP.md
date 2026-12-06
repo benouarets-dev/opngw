@@ -39,7 +39,7 @@
 | [M28 – Browser Run](#m28--browser-run) | 🟢 done (4/4) |
 | [M29 – Global network](#m29--global-network) | ⚪ not started (0/8) |
 | [M30 – More platform products](#m30--more-platform-products) | 🟡 in progress (0/3) |
-| [M31 – Database platform (Supabase-style)](#m31--database-platform-supabase-style) | 🟡 in progress (9/13) |
+| [M31 – Database platform (Supabase-style)](#m31--database-platform-supabase-style) | 🟡 in progress (10/13) |
 | [M32 – Vulnerability scanning & SBOM monitoring (v0.2.1)](#m32--vulnerability-scanning--sbom-monitoring-v021) | ⚪ not started (0/9) |
 | [M33 – Consoles, design system & developer sites](#m33--consoles-design-system--developer-sites) | 🟡 in progress (8/11) |
 | [Later](#later) | ⚪ not started (0/1) |
@@ -1248,7 +1248,13 @@ pg_graphql are not adopted.
   regions, empty = all); the gateways send a SQLite binding's queries to the copies in their own
   region first (`BindingRoute.regional`); `GET …/databases/{id}/replicas` with each node's lag;
   `opngw db replication|replicas` (ADR-0125 addendum, migration 0156)
-- [ ] Advisors (security and performance) and query logs
+- [x] Advisors (security and performance) and query logs: Supabase's lints on PostgreSQL
+  (`rls_disabled_in_public` for tables the application role reaches, `policy_exists_rls_disabled`,
+  `rls_enabled_no_policy`, `unindexed_foreign_keys`, `unused_index`, `duplicate_index`,
+  `no_primary_key`) and SQLite (foreign keys without an index, duplicate indexes) at
+  `…/advisors`; `pg_stat_statements` loaded in every instance, live at `…/query-stats`, sampled
+  every five minutes into a slow-query log (mean ≥ 100 ms per window, 7 days) at `…/query-logs`;
+  `opngw db advisors|query-stats|query-logs` (ADR-0126 addendum, migration 0157)
 - [ ] **Outcome:** the database experience of Supabase on opngw's own infrastructure
 
 ## M32 – Vulnerability scanning & SBOM monitoring (v0.2.1)

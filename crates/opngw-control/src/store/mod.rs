@@ -40,6 +40,7 @@ mod postgres_jobs;
 mod postgres_upgrades;
 mod privacy;
 mod provisioning;
+mod query_logs;
 mod queues;
 mod realm;
 mod realm_attributes;
@@ -112,6 +113,7 @@ pub use postgres_instances::{PostgresInstance, PostgresInstanceStore};
 pub use postgres_jobs::{EXPORT_DAYS as POSTGRES_EXPORT_DAYS, PostgresJob, PostgresJobStore};
 pub use postgres_upgrades::{PostgresUpgrade, PostgresUpgradeStore};
 pub use privacy::CredentialErasure;
+pub use query_logs::{QueryLogStore, QuerySample};
 pub use queues::{QUEUE_HISTORY, QueueDelivery, QueueStore};
 pub use realm::{
     Asset, AuthRequest, Grant, LinkKind, RealmKey, RealmLink, RealmPasskey, RealmSession,

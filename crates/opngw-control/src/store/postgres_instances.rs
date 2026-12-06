@@ -274,3 +274,18 @@ impl PostgresInstanceStore for SqliteStore {
         Ok(())
     }
 }
+
+/// Every standalone PostgreSQL database of the installation (the query-log sampler, ADR-0125
+/// addendum).
+pub(super) async fn every_instance(
+    pool: &crate::store::db::Db,
+) -> StoreResult<Vec<PostgresInstance>> {
+    let rows: Vec<InstanceRow> = sqlx::query_as(concat!(
+        "SELECT ",
+        columns!(),
+        " FROM postgres_instances ORDER BY id"
+    ))
+    .fetch_all(pool)
+    .await?;
+    rows.into_iter().map(InstanceRow::into_instance).collect()
+}

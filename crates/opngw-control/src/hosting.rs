@@ -1692,6 +1692,8 @@ pub async fn run(state: Arc<AppState>, mut stop: watch::Receiver<bool>) {
             Err(err) => tracing::error!(error = %err, "cannot list deployments"),
         }
         crate::postgres::maintain(&state).await;
+        // The slow-query log of PostgreSQL instances (ADR-0126 addendum).
+        crate::advisors::sample(&state);
         crate::branches::maintain(&state).await;
         crate::postgres_upgrade::advance(&state).await;
         tokio::select! {

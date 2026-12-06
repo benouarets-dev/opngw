@@ -19,6 +19,7 @@ mod wrangler;
 pub(crate) use config::republish;
 pub(crate) use hosting::redeploy_environment;
 pub(crate) use provisioning::new_provisioning_jobs;
+mod advisors;
 mod browser;
 mod browser_live;
 mod bucket_domains;
@@ -666,6 +667,8 @@ async fn require_api_version(request: Request, next: Next) -> Response {
         bucket_domains::update_custom_domain, bucket_domains::remove_custom_domain,
         bucket_policy::policy, bucket_policy::set_policy, bucket_policy::sign,
         bucket_policy::revoke,
+        advisors::sqlite_advisors, advisors::postgres_advisors, advisors::query_stats,
+        advisors::query_logs,
         postgres_upgrades::upgrades, postgres_upgrades::schedule, postgres_upgrades::cancel,
         databases::databases, databases::database, databases::create_database,
         databases::update_database,
@@ -1346,6 +1349,7 @@ pub fn router(state: AppStateRef) -> Router {
         .merge(bucket_objects::routes())
         .merge(bucket_domains::routes())
         .merge(bucket_policy::routes())
+        .merge(advisors::routes())
         .merge(postgres_upgrades::routes())
         .merge(databases::routes())
         .merge(email::routes())
