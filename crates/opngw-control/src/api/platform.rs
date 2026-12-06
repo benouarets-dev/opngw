@@ -42,6 +42,70 @@ fn require_super_admin(authed: &Authed) -> ApiResult<()> {
     }
 }
 
+/// A control plane instance (ADR-0153 §4).
+#[derive(Debug, Serialize, ToSchema)]
+pub struct ControlInstanceView {
+    pub id: Uuid,
+    /// `OPNGW_INSTANCE_NAME` or the host name.
+    pub name: String,
+    #[serde(with = "time::serde::rfc3339")]
+    pub started_at: time::OffsetDateTime,
+    #[serde(with = "time::serde::rfc3339")]
+    pub last_seen: time::OffsetDateTime,
+    pub version: String,
+    /// Holds the `jobs` lease: runs the background jobs (ADR-0151).
+    pub runs_jobs: bool,
+    /// Nodes with an open sync stream on this instance.
+    pub nodes: i64,
+}
+
+/// Control plane instances seen in the last minute.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct ControlInstances {
+    pub instances: Vec<ControlInstanceView>,
+    /// Generation of the `jobs` lease (+1 on every change of holder).
+    pub jobs_generation: Option<i64>,
+}
+
+/// Control plane instances seen in the last minute and which one runs the background jobs.
+#[utoipa::path(get, path = "/api/v1/platform/control-instances", tag = "platform",
+    responses((status = 200, body = ControlInstances)))]
+pub async fn control_instances(
+    State(state): State<AppStateRef>,
+    authed: Authed,
+) -> ApiResult<Json<ControlInstances>> {
+    authed.require(Permission::PlatformManage, Scope::Platform)?;
+    let view = state
+        .store
+        .cluster_view(crate::clock::now() - time::Duration::minutes(1))
+        .await?;
+    let holder = view.jobs.as_ref().map(|(id, _)| id.as_str());
+    let instances = view
+        .instances
+        .into_iter()
+        .map(|i| {
+            let id = i.id.to_string();
+            ControlInstanceView {
+                runs_jobs: holder == Some(id.as_str()),
+                nodes: view
+                    .nodes
+                    .iter()
+                    .find(|(instance, _)| *instance == id)
+                    .map_or(0, |(_, n)| *n),
+                id: i.id,
+                name: i.name,
+                started_at: i.started_at,
+                last_seen: i.last_seen,
+                version: i.version,
+            }
+        })
+        .collect();
+    Ok(Json(ControlInstances {
+        instances,
+        jobs_generation: view.jobs.map(|(_, generation)| generation),
+    }))
+}
+
 /// Platform administrators, super admin first.
 #[utoipa::path(get, path = "/api/v1/platform/admins", tag = "platform",
     responses((status = 200, body = Vec<PlatformAdmin>)))]

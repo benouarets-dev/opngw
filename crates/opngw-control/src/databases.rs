@@ -43,6 +43,13 @@ impl Default for DatabaseHub {
 }
 
 impl DatabaseHub {
+    /// Changes so far and a receiver that wakes on the next one (ADR-0153: other instances are
+    /// told about local changes).
+    #[must_use]
+    pub fn watch_changes(&self) -> watch::Receiver<u64> {
+        self.changed.subscribe()
+    }
+
     /// Tells every connected database node to check the version.
     pub fn notify(&self) {
         self.changed.send_modify(|n| *n = n.wrapping_add(1));

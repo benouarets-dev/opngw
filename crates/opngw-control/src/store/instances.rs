@@ -1,6 +1,7 @@
 //! Control plane instances, hub change counters and the staged rollout's candidate in the store
 //! (ADR-0153, migration 0176).
 
+use async_trait::async_trait;
 use time::OffsetDateTime;
 use uuid::Uuid;
 
@@ -123,6 +124,100 @@ impl SqlStore {
         Ok(version.unwrap_or(0))
     }
 
+    /// Marks `nodes` as connected to `instance` now (their streams are open there).
+    ///
+    /// # Errors
+    ///
+    /// Returns the database error.
+    pub async fn touch_connected_nodes(
+        &self,
+        instance: Uuid,
+        nodes: &[Uuid],
+        now: OffsetDateTime,
+    ) -> StoreResult<()> {
+        if nodes.is_empty() {
+            return Ok(());
+        }
+        let now = clock::format(now);
+        let instance = instance.to_string();
+        let mut tx = self.pool.begin_write().await?;
+        for node in nodes {
+            sqlx::query("UPDATE nodes SET last_seen_at = ?, connected_instance = ? WHERE id = ?")
+                .bind(&now)
+                .bind(&instance)
+                .bind(node.to_string())
+                .execute(&mut *tx)
+                .await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// Nodes per instance among those seen at or after `since`.
+    ///
+    /// # Errors
+    ///
+    /// Returns the database error.
+    pub async fn nodes_per_instance(
+        &self,
+        since: OffsetDateTime,
+    ) -> StoreResult<Vec<(String, i64)>> {
+        Ok(sqlx::query_as(
+            "SELECT connected_instance, COUNT(*) FROM nodes WHERE connected_instance IS NOT NULL \
+             AND last_seen_at >= ? GROUP BY connected_instance ORDER BY connected_instance",
+        )
+        .bind(clock::format(since))
+        .fetch_all(&self.pool)
+        .await?)
+    }
+
+    /// Raises the counter of `hub` to `version` (never lowers it), e.g. the stable version of a
+    /// staged rollout.
+    ///
+    /// # Errors
+    ///
+    /// Returns the database error.
+    pub async fn raise_hub(&self, hub: &str, version: i64) -> StoreResult<()> {
+        sqlx::query(
+            "INSERT INTO hub_versions (hub, version) VALUES (?, ?) ON CONFLICT (hub) DO UPDATE \
+             SET version = CASE WHEN excluded.version > hub_versions.version \
+             THEN excluded.version ELSE hub_versions.version END",
+        )
+        .bind(hub)
+        .bind(version)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Version of the newest stored snapshot (0 before the first).
+    ///
+    /// # Errors
+    ///
+    /// Returns the database error.
+    pub async fn latest_snapshot_version(&self) -> StoreResult<i64> {
+        let version: Option<i64> = sqlx::query_scalar("SELECT MAX(version) FROM config_versions")
+            .fetch_one(&self.pool)
+            .await?;
+        Ok(version.unwrap_or(0))
+    }
+
+    /// Sends `payload` to the other instances (`NOTIFY opngw_hub` on PostgreSQL; nothing on
+    /// SQLite, where one instance runs).
+    ///
+    /// # Errors
+    ///
+    /// Returns the database error.
+    pub async fn notify_hub(&self, payload: &str) -> StoreResult<()> {
+        if self.engine() == super::db::Engine::Postgres {
+            sqlx::query("SELECT 1 FROM (SELECT pg_notify('opngw_hub', ?)) AS sent")
+                .bind(payload)
+                .execute(&self.pool)
+                .await?;
+        }
+        Ok(())
+    }
+
     /// Stores (or with `None` clears) the rollout candidate and bumps the hub `rollout`.
     ///
     /// # Errors
@@ -180,6 +275,38 @@ impl SqlStore {
     }
 }
 
+/// The instances of the control plane as the store sees them (platform API, ADR-0153 §4).
+#[derive(Debug, Clone, Default)]
+pub struct ClusterView {
+    /// Instances seen in the last minute, newest start first.
+    pub instances: Vec<ControlInstance>,
+    /// Id of the instance holding the `jobs` lease and the lease's generation.
+    pub jobs: Option<(String, i64)>,
+    /// Nodes with an open sync stream per instance id.
+    pub nodes: Vec<(String, i64)>,
+}
+
+/// Read access to [`ClusterView`] through the store trait objects.
+#[async_trait]
+pub trait ClusterStore {
+    /// Instances seen since `since`, the `jobs` lease holder and the nodes per instance.
+    async fn cluster_view(&self, since: OffsetDateTime) -> StoreResult<ClusterView>;
+}
+
+#[async_trait]
+impl ClusterStore for SqlStore {
+    async fn cluster_view(&self, since: OffsetDateTime) -> StoreResult<ClusterView> {
+        Ok(ClusterView {
+            instances: self.control_instances(since).await?,
+            jobs: self
+                .lease_holder(crate::leader::JOBS)
+                .await?
+                .map(|(holder, _, generation)| (holder, generation)),
+            nodes: self.nodes_per_instance(since).await?,
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -230,5 +357,11 @@ mod tests {
         assert_eq!(store.hub_version("rollout").await.unwrap(), 1);
         store.set_rollout_candidate(None).await.unwrap();
         assert_eq!(store.rollout_candidate().await.unwrap(), None);
+
+        store.raise_hub("stable", 5).await.unwrap();
+        store.raise_hub("stable", 3).await.unwrap();
+        assert_eq!(store.hub_version("stable").await.unwrap(), 5);
+        assert_eq!(store.latest_snapshot_version().await.unwrap(), 0);
+        store.notify_hub("sync:1:x").await.unwrap();
     }
 }

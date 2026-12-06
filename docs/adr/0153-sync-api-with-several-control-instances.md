@@ -80,6 +80,21 @@ overwritten by the new connection; stale entries expire with `last_seen`.
   `hub_version`, and `set_rollout_candidate` (bumps `rollout`) / `rollout_candidate`.
 - Every instance reports itself on each renewal of the jobs lease (`leader::supervise`, every 5 s,
   holder or not); `control_instances(since)` drops rows older than `since`.
-- Still to do: NOTIFY in the hubs' write paths and the `PgListener`, the reconciliation tick, the
-  sync hub and the rollout evaluator reading `rollout_candidates`, `last_seen`/`connected_instance`
-  of nodes, the forwarding of §3 and the platform console's instance list.
+- `cluster::run` (every instance on PostgreSQL, not lease-gated): `LISTEN opngw_hub` through a
+  `PgListener` plus a 5 s tick. Each pass: a version published by this instance is announced
+  (`NOTIFY opngw_hub, 'sync:<v>'`) and, with a staged rollout, stored as the candidate; a newer
+  stored snapshot (`MAX(version)` of `config_versions`) is published into the local `SyncHub`;
+  promotions (by the lease holder's evaluation or by hand on any instance) raise
+  `hub_versions('stable')` and every instance follows it (`SyncHub::follow_promotion`); halts are
+  stored by the lease holder and followed by the others (`follow_halt`). Changes of the runner, storage and database hubs are
+  announced the same way (`runner:<n>:<instance>`, …) as soon as they happen; the other instances
+  poke their local hub. An instance ignores its own notifications, and a poke from a notification
+  is not announced again. The e-mail wake-up needs nothing: delivery is a lease job.
+- Migration 0178 (pair) adds `nodes.connected_instance`; every pass marks the nodes with an open
+  stream on this instance (`last_seen_at`, `connected_instance`). The rollout evaluator counts a
+  canary as connected when its stream is here or it was seen in the last 30 s, so the lease
+  holder sees canaries connected to other instances.
+- `GET /api/v1/platform/control-instances` lists the instances of the last minute with the `jobs`
+  holder and their nodes; the platform console shows it on the Updates page.
+- Not done: forwarding regional log queries (§3) to the instance holding a node's stream; until
+  then such a query reaches the gateways connected to the instance that receives it.

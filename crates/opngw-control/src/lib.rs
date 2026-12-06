@@ -19,6 +19,7 @@ pub mod ca;
 pub mod changes;
 pub mod cli_login;
 pub mod clock;
+pub mod cluster;
 pub mod config;
 pub mod databases;
 pub mod dns;

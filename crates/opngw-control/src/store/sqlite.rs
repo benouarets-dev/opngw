@@ -238,7 +238,11 @@ impl SqlStore {
 }
 
 /// Adds `OPNGW_DATABASE_PASSWORD` to a PostgreSQL URL without a password (compose secrets).
-fn postgres_url(url: &str) -> StoreResult<String> {
+///
+/// # Errors
+///
+/// Fails for a URL that cannot be parsed or take a password.
+pub fn postgres_url(url: &str) -> StoreResult<String> {
     let Ok(password) = std::env::var("OPNGW_DATABASE_PASSWORD") else {
         return Ok(url.to_owned());
     };

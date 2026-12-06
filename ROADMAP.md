@@ -14,7 +14,7 @@
 | [M3 – Authentication & identity header](#m3--authentication--identity-header) | 🟢 done (9/9) |
 | [M4 – PKI, mTLS & ACME](#m4--pki-mtls--acme) | 🟢 done (12/12) |
 | [M5 – Protection features & WAF core](#m5--protection-features--waf-core) | 🟢 done (16/16) |
-| [M6 – Cluster, HA & provisioning](#m6--cluster-ha--provisioning) | 🟡 in progress (16/17) |
+| [M6 – Cluster, HA & provisioning](#m6--cluster-ha--provisioning) | 🟢 done (17/17) |
 | [M7 – API versioning & traffic management](#m7--api-versioning--traffic-management) | 🟢 done (13/13) |
 | [M8 – Logging, audit & GDPR](#m8--logging-audit--gdpr) | 🟢 done (9/9) |
 | [M9 – Enterprise identity](#m9--enterprise-identity) | 🟢 done (10/10) |
@@ -181,7 +181,7 @@ once those are available.
 - [x] Highly available control plane (ADR-0151: jobs lease in the database, `deploy/compose/ha`; e2e step `ha` of scripts/e2e-devhost.sh)
 - [x] SQLite → PostgreSQL migration tool (ADR-0152: `opngw-control --migrate-to <postgres-url> [--dry-run]`, one transaction, row counts and SHA-256 per table)
 - [x] Staged rollout by region in the sync API (canary regions, bake time, halt on NACK, ADR-0027)
-- [ ] Sync API with multiple control plane instances (needs PostgreSQL, deferred on request)
+- [x] Sync API with multiple control plane instances (ADR-0153: NOTIFY opngw_hub + 5 s reconciliation, snapshots and staged rollout followed through the store, node streams per instance, platform API and console list of the instances)
 - [x] Binaries as hardened systemd services, deb/rpm packages and tarballs
 - [x] Docker images (distroless, signed, SBOM)
 - [x] Compose examples for single node and cluster

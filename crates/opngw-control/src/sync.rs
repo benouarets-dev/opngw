@@ -264,6 +264,61 @@ impl SyncHub {
             .is_some_and(|p| region.is_some_and(|r| p.canary_regions.iter().any(|c| c == r)))
     }
 
+    /// Nodes with an open sync stream on this instance.
+    #[must_use]
+    pub fn connected_nodes(&self) -> Vec<uuid::Uuid> {
+        self.connected
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .keys()
+            .copied()
+            .collect()
+    }
+
+    /// Whether new versions are rolled out in stages.
+    #[must_use]
+    pub const fn staged(&self) -> bool {
+        self.policy.is_some()
+    }
+
+    /// Follows a promotion decided by the instance that holds the jobs lease (ADR-0153 §2): the
+    /// version `stable` goes to all nodes of this instance.
+    pub fn follow_promotion(&self, stable: u64) {
+        if self.stable_version() >= stable {
+            return;
+        }
+        let Some(snapshot) = self.recent(stable) else {
+            return;
+        };
+        {
+            let mut candidate = self
+                .candidate
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if candidate.is_some_and(|c| c.version <= stable) {
+                *candidate = None;
+            }
+        }
+        self.tx.send_replace(Some(snapshot));
+        tracing::info!(
+            version = stable,
+            "rollout: promotion of another instance followed"
+        );
+    }
+
+    /// Follows a halt decided by the instance that holds the jobs lease.
+    pub fn follow_halt(&self, version: u64) {
+        if let Some(c) = self
+            .candidate
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_mut()
+            .filter(|c| c.version == version)
+        {
+            c.halted = true;
+        }
+    }
+
     /// Makes the candidate the version of all nodes; returns it.
     pub fn promote(&self) -> Option<u64> {
         let candidate = self
@@ -299,7 +354,15 @@ impl SyncHub {
             .clone();
         let canaries: Vec<&Node> = nodes
             .iter()
-            .filter(|n| n.approved && connected.contains_key(&n.id))
+            .filter(|n| {
+                // Connected here or, with several instances, seen recently by another one
+                // (ADR-0153 §3).
+                n.approved
+                    && (connected.contains_key(&n.id)
+                        || n.last_seen_at.is_some_and(|seen| {
+                            crate::clock::now() - seen < time::Duration::seconds(30)
+                        }))
+            })
             .filter(|n| self.is_canary(n.region.as_deref()))
             .collect();
         let version = i64::try_from(candidate.version).unwrap_or(i64::MAX);

@@ -459,6 +459,32 @@ pub(crate) fn auto_acceptor(cert: Arc<crate::bootstrap::SyncCert>) -> TlsAccepto
 
 /// Background jobs of the control plane: staged rollouts, audit checkpoints, retention, log
 /// export and the ACME client.
+/// With several instances on PostgreSQL every instance follows the snapshots, the rollout and
+/// the hub changes of the others (ADR-0153); nothing on SQLite.
+fn spawn_cluster(
+    config: &ControlConfig,
+    state: &Arc<AppState>,
+    states: &States,
+    stop_rx: &watch::Receiver<bool>,
+) -> Option<tokio::task::JoinHandle<()>> {
+    (states.sql.engine() == crate::store::db::Engine::Postgres).then(|| {
+        let url = crate::store::postgres_url(&config.database.url).ok();
+        tokio::spawn(crate::cluster::run(
+            states.sql.clone(),
+            Arc::clone(&state.config),
+            crate::cluster::Hubs {
+                sync: Arc::clone(&state.hub),
+                runner: Arc::clone(&state.runner_hub),
+                storage: Arc::clone(&state.storage_hub),
+                database: Arc::clone(&state.database_hub),
+            },
+            Arc::clone(&states.leader),
+            url,
+            stop_rx.clone(),
+        ))
+    })
+}
+
 fn spawn_jobs(
     state: &Arc<AppState>,
     config: &ControlConfig,
@@ -648,6 +674,7 @@ fn sync_service(state: &Arc<AppState>) -> SyncService {
 /// # Errors
 ///
 /// Returns an error if TLS material is invalid or a listener cannot be bound.
+#[allow(clippy::too_many_lines)]
 pub async fn serve(
     config: &ControlConfig,
     states: States,
@@ -689,6 +716,7 @@ pub async fn serve(
         None
     };
 
+    let cluster = spawn_cluster(config, state, &states, &stop_rx);
     // Only the holder of the `jobs` lease runs the background jobs (ADR-0151).
     let jobs = {
         let (state, config) = (Arc::clone(state), config.clone());
@@ -741,6 +769,9 @@ pub async fn serve(
     }
     if let Some(task) = renew_task {
         task.abort();
+    }
+    if let Some(cluster) = cluster {
+        let _ = cluster.await;
     }
     // The supervisor stops the jobs and releases the lease; abort what hangs.
     let jobs_abort = jobs.abort_handle();

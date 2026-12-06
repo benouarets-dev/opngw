@@ -178,11 +178,11 @@ pub use hosting::{
     HostingStore,
 };
 pub use infrastructure::InfrastructureStore;
-pub use instances::{ControlInstance, RolloutCandidate};
+pub use instances::{ClusterStore, ClusterView, ControlInstance, RolloutCandidate};
 pub use pki::{PkiStore, StoredCa, StoredCert};
 pub use platform_acme::{PlatformAccount, PlatformAcmeStore, PlatformAuthorization, PlatformOrder};
 pub use provisioning::{JobState, NodePool, ProvisioningJob, ProvisioningStore};
-pub use sqlite::{SqlStore, SqliteStore};
+pub use sqlite::{SqlStore, SqliteStore, postgres_url};
 pub use sso::{BindTarget, SsoStore};
 pub use updates::UpdateStore;
 
@@ -328,7 +328,13 @@ pub enum AuditScope {
 /// Persistence of the control plane.
 #[async_trait]
 pub trait Store:
-    ReservedDomainStore + GithubTrustStore + ManagementGrantStore + Send + Sync + std::fmt::Debug
+    ReservedDomainStore
+    + GithubTrustStore
+    + ManagementGrantStore
+    + ClusterStore
+    + Send
+    + Sync
+    + std::fmt::Debug
 {
     /// Number of users; zero means the installation still needs setup.
     async fn user_count(&self) -> StoreResult<i64>;

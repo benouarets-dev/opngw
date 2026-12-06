@@ -575,6 +575,7 @@ async fn require_api_version(request: Request, next: Next) -> Response {
         config::api_keys, config::create_api_key, config::rotate_api_key, config::delete_api_key,
         config::directories, config::create_directory, config::update_directory, config::delete_directory,
         platform::admins, platform::grant, platform::revoke, platform::transfer,
+        platform::control_instances,
         reserved::get, reserved::set, reserved::set_platform,
         github_oidc::trusts, github_oidc::add_trust, github_oidc::delete_trust,
         github_oidc::exchange,
@@ -763,6 +764,10 @@ fn platform_routes() -> Router<AppStateRef> {
         )
         .route("/platform/admins/{user}", delete(platform::revoke))
         .route("/platform/super-admin", post(platform::transfer))
+        .route(
+            "/platform/control-instances",
+            get(platform::control_instances),
+        )
         .route(
             "/platform/reserved-domains",
             get(reserved::get).put(reserved::set),
