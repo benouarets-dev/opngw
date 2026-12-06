@@ -159,6 +159,8 @@ host() {
       echo "error: the heavy slots of the host stayed busy for 2 hours" >&2
       exit 1
     }
+    # DEV and TST share their storage: wait while the host's IO pressure is high.
+    if command -v io-calm >/dev/null; then io-calm; fi
   fi
 
   say "binaries (OPNGW_BUILD_VERSION=$version)"
