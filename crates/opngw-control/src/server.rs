@@ -66,6 +66,10 @@ pub struct States {
     pub tenant: Arc<AppState>,
     /// Platform console (private listener).
     pub platform: Arc<AppState>,
+    /// The store itself, for the `jobs` lease (ADR-0151).
+    pub sql: crate::store::SqlStore,
+    /// This instance and whether it runs the background jobs.
+    pub leader: Arc<crate::leader::Leader>,
 }
 
 fn webauthn(rp_id: &str, origin: &url::Url) -> Result<webauthn_rs::Webauthn, StartError> {
@@ -243,6 +247,8 @@ pub async fn state(config: &ControlConfig) -> Result<States, StartError> {
         })
     };
     Ok(States {
+        sql: (*store).clone(),
+        leader: crate::leader::Leader::new(crate::leader::default_name()),
         tenant: make(
             Surface::Tenant,
             config.origin(),
@@ -667,7 +673,16 @@ pub async fn serve(
         None
     };
 
-    let jobs = spawn_jobs(state, config, &stop_rx);
+    // Only the holder of the `jobs` lease runs the background jobs (ADR-0151).
+    let jobs = {
+        let (state, config) = (Arc::clone(state), config.clone());
+        tokio::spawn(crate::leader::supervise(
+            states.sql.clone(),
+            Arc::clone(&states.leader),
+            stop_rx.clone(),
+            move |stop| spawn_jobs(&state, &config, stop),
+        ))
+    };
 
     let tenant = listen(
         config.listener.address,
@@ -711,8 +726,13 @@ pub async fn serve(
     if let Some(task) = renew_task {
         task.abort();
     }
-    for job in jobs {
-        job.abort();
+    // The supervisor stops the jobs and releases the lease; abort what hangs.
+    let jobs_abort = jobs.abort_handle();
+    if tokio::time::timeout(std::time::Duration::from_secs(10), jobs)
+        .await
+        .is_err()
+    {
+        jobs_abort.abort();
     }
     if let Some(task) = sync_task {
         let _ = tokio::time::timeout(std::time::Duration::from_secs(5), task).await;

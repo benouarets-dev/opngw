@@ -29,6 +29,7 @@ pub mod github;
 pub mod hosting;
 pub mod internal_dns;
 pub mod invoke;
+pub mod leader;
 pub mod live;
 pub mod mail;
 pub mod management_access;

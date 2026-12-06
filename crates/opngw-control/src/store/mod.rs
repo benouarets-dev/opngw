@@ -26,6 +26,7 @@ mod github_oidc;
 mod hosting;
 mod infrastructure;
 mod internal_dns;
+mod leases;
 mod management_grants;
 pub mod migrate;
 mod nodes;

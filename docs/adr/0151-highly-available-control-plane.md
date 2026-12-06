@@ -45,7 +45,9 @@ renewal every 5 s. Timestamps are `clock::format` text from the renewing instanc
 are expected to run NTP, and the 10 s margin below absorbs skew well beyond what NTP leaves. An
 instance that fails to renew before its own deadline (renewal time + 10 s, measured on its
 monotonic clock) stops its leader jobs before the lease can be taken over. A graceful shutdown
-deletes the lease so the next instance takes over at once.
+deletes the lease so the next instance takes over at its next renewal. The jobs run unchanged:
+the supervisor (`leader::supervise`) starts them with a stop channel of their own when the lease
+is taken and closes that channel when it is lost.
 
 SQLite installations run the same code: the single instance always holds the lease.
 
@@ -66,7 +68,7 @@ interleave with the new one inside a transaction; the generation is logged with 
 | DNS record reconciler, ACME client (orders, renewals) | lease holder |
 | e-mail queue delivery (`email::run`) | lease holder |
 | update checks (`updates::run`), login purge | lease holder |
-| sync certificate renewal (`SyncCert::renew`) | lease holder (the certificate is in the store) |
+| listener certificate renewal (`SyncCert::renew`: sync API, ACME directory) | every instance: each instance issues its own key and certificate at start and keeps them in memory, so each renews its own; issuance goes through a write transaction (ADR-0150 §3) |
 | HTTP APIs (tenant, platform, login, metrics) | every instance |
 | sync API (`sync::serve`) and runner connections | every instance (ADR-0153) |
 | SMTP submission listener | every instance (stateless, writes through the store) |
@@ -94,8 +96,8 @@ leader, so work queued on another instance is picked up within the renewal perio
 - **Systemd / packages:** the same binary on several hosts behind a TCP load balancer or a DNS name
   with several addresses; documented in `docs/operations/ha-control-plane.md` of opngw-docs.
 - One instance is enough for SQLite installations; `--control-replicas` > 1 with SQLite is
-  refused by `install.sh` and by `opngw-control` itself (a second instance on the same SQLite
-  file fails to take the lease and refuses to start with a clear message).
+  refused by `install.sh`; a second `opngw-control` on the same SQLite file never gets the lease
+  and runs no background jobs.
 
 ## Consequences
 
