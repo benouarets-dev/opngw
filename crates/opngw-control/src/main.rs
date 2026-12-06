@@ -52,6 +52,9 @@ enum Command {
         #[arg(long)]
         rotate: bool,
     },
+    /// Exits 0 when the control plane on this host answers `GET /readyz` on its listener (the
+    /// store is reachable); for container health checks, which have no shell or curl in the image.
+    Ready,
 }
 
 fn main() -> ExitCode {
@@ -102,6 +105,9 @@ fn main() -> ExitCode {
                     ExitCode::FAILURE
                 }
             };
+        }
+        if let Some(Command::Ready) = args.command {
+            return ready(&config).await;
         }
         if let Some(Command::SetupToken { rotate }) = args.command {
             return setup_token(&config, rotate).await;
@@ -276,4 +282,31 @@ async fn migrate(source: &str, target: &str, dry_run: bool) -> Result<(), String
         "store copied to PostgreSQL and verified; set [database] url to the PostgreSQL URL"
     );
     Ok(())
+}
+
+/// `ready`: one HTTP/1.0 request to `/readyz` on the listener (loopback when it listens on all
+/// addresses); with TLS on the listener, a TCP connection counts.
+async fn ready(config: &ControlConfig) -> ExitCode {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    let mut address = config.listener.address;
+    if address.ip().is_unspecified() {
+        address.set_ip(std::net::Ipv4Addr::LOCALHOST.into());
+    }
+    let tls = config.listener.tls.is_some();
+    let probe = async move {
+        let mut stream = tokio::net::TcpStream::connect(address).await?;
+        if tls {
+            return Ok::<bool, std::io::Error>(true);
+        }
+        stream
+            .write_all(b"GET /readyz HTTP/1.0\r\nHost: localhost\r\n\r\n")
+            .await?;
+        let mut head = [0_u8; 12];
+        stream.read_exact(&mut head).await?;
+        Ok(head.get(9..12) == Some(b"200".as_slice()))
+    };
+    match tokio::time::timeout(std::time::Duration::from_secs(3), probe).await {
+        Ok(Ok(true)) => ExitCode::SUCCESS,
+        _ => ExitCode::FAILURE,
+    }
 }

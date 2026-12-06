@@ -1,0 +1,99 @@
+# opngw with a highly available control plane (ADR-0151): two control plane instances on one
+# PostgreSQL database, a gateway in front.
+#
+#   export OPNGW_SETUP_KEY=$(openssl rand -hex 32) POSTGRES_PASSWORD=$(openssl rand -hex 24)
+#   docker compose up -d
+#   docker compose stop control-1        # control-2 takes the background jobs over within ~20 s
+#
+# Both instances share one volume with the keys control-1 creates at its first start (sync
+# signing key, PKI master key), so control-2 starts only once control-1 is healthy. Gateways reach
+# whichever instance answers under the shared name `control`. The PostgreSQL service here is a
+# single instance: for a control plane that survives the loss of a host, point
+# OPNGW_DATABASE_URL at a highly available PostgreSQL instead.
+name: opngw-ha
+
+x-control: &control
+  image: ${OPNGW_REGISTRY:-opngw}/control:${OPNGW_TAG:-dev}
+  read_only: true
+  restart: unless-stopped
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  configs:
+    - source: control
+      target: /etc/opngw/control.toml
+  volumes:
+    - control-keys:/var/lib/opngw
+    - shared:/shared
+  healthcheck:
+    test: ["CMD", "/usr/local/bin/opngw-control", "--config", "/etc/opngw/control.toml", "ready"]
+    interval: 5s
+    timeout: 3s
+    retries: 30
+  networks:
+    default:
+      aliases: [control]
+
+services:
+  postgres:
+    image: postgres:17
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: opngw
+      POSTGRES_DB: opngw
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+    volumes:
+      - postgres:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "opngw", "-d", "opngw"]
+      interval: 5s
+      timeout: 3s
+      retries: 30
+
+  control-1:
+    <<: *control
+    environment:
+      OPNGW_SETUP_KEY: ${OPNGW_SETUP_KEY:?generate one, e.g. openssl rand -hex 32}
+      OPNGW_DATABASE_PASSWORD: ${POSTGRES_PASSWORD:?generate one, e.g. openssl rand -hex 24}
+      OPNGW_INSTANCE_NAME: control-1
+    depends_on:
+      postgres: { condition: service_healthy }
+
+  control-2:
+    <<: *control
+    environment:
+      OPNGW_SETUP_KEY: ${OPNGW_SETUP_KEY:?generate one, e.g. openssl rand -hex 32}
+      OPNGW_DATABASE_PASSWORD: ${POSTGRES_PASSWORD:?generate one, e.g. openssl rand -hex 24}
+      OPNGW_INSTANCE_NAME: control-2
+    depends_on:
+      postgres: { condition: service_healthy }
+      control-1: { condition: service_healthy }
+
+  gateway:
+    image: ${OPNGW_REGISTRY:-opngw}/gateway:${OPNGW_TAG:-dev}
+    read_only: true
+    restart: unless-stopped
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    depends_on:
+      control-1: { condition: service_healthy }
+    environment:
+      OPNGW_SETUP_KEY: ${OPNGW_SETUP_KEY}
+    configs:
+      - source: gateway
+        target: /etc/opngw/gateway.toml
+    volumes:
+      - shared:/shared:ro
+      - /var/lib/opngw
+    ports:
+      - "8443:8443"
+
+volumes:
+  postgres:
+  control-keys:
+  shared:
+
+configs:
+  control:
+    file: ./control.toml
+  gateway:
+    file: ../cluster/gateway.toml
