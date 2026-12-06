@@ -1922,6 +1922,14 @@ async fn step(state: &AppState, d: &AppDeployment) -> Result<(), String> {
                 Progress::Done => {
                     if advance(state, d, DeploymentStatus::Succeeded).await? {
                         tracing::info!(deployment = %d.id, environment = d.environment, "deployment live");
+                        // API versions of its OpenAPI documents (ADR-0082 addendum 2026-12-06).
+                        if let Err(err) = state
+                            .hosting
+                            .record_api_versions(d.id, crate::clock::now())
+                            .await
+                        {
+                            tracing::warn!(deployment = %d.id, error = %err, "API versions not recorded");
+                        }
                     }
                 }
                 Progress::Failed(message) => fail(state, d, &message).await?,

@@ -271,6 +271,10 @@ pub const EXCLUDED: &[(&str, &str)] = &[
     ),
     ("realtime_usage", "runtime counters (ADR-0154)"),
     (
+        "application_requests",
+        "runtime counters of the gateways (ADR-0158)",
+    ),
+    (
         "audit_log",
         "exported as audit.jsonl for reading; the target's hash chain is its own",
     ),
@@ -428,6 +432,10 @@ pub const EXCLUDED: &[(&str, &str)] = &[
     (
         "application_routing",
         "runtime state, recreated by deployments",
+    ),
+    (
+        "application_api_versions",
+        "refers to deployments, which are not exported; recorded again by deployments",
     ),
     ("application_postgres_restores", "set by the import itself"),
     (

@@ -298,6 +298,8 @@ pub(crate) fn full(body: impl Into<Bytes>) -> Body {
 #[derive(Debug, Default)]
 struct Trace {
     route: Option<Arc<str>>,
+    /// Pool of the selected route (request metrics of application components, ADR-0158).
+    pool: Option<Arc<crate::pool::Pool>>,
     target: Option<String>,
     auth_method: Option<&'static str>,
     /// API key id or OAuth client id (no personal data, PLAN §5.10).
@@ -1264,6 +1266,11 @@ impl Gateway {
             duration_us,
             &client,
         );
+        if let (Some(tenant), Some(pool)) = (&trace.tenant, &trace.pool) {
+            self.routing
+                .app_metrics()
+                .record(tenant, pool.name(), status, elapsed, unix_now());
+        }
         if let Some(tenant) = &trace.tenant {
             let meter = self.routing.tenant_usage();
             meter.request(tenant, bytes_in, unix_now());
@@ -3119,6 +3126,7 @@ fn select_route<'a>(
         return Err(Reject::Misdirected);
     }
     trace.route = Some(Arc::clone(&route.id));
+    trace.pool = Some(Arc::clone(&route.pool));
     trace.version.clone_from(&route.version);
     trace.tenant.clone_from(&route.tenant);
     trace.region.clone_from(&route.region);

@@ -98,6 +98,8 @@ pub struct Routing {
     usage: crate::usage::VersionCounts,
     /// Requests and bytes per tenant and day (ADR-0110).
     tenant_usage: Arc<crate::usage::TenantCounts>,
+    /// Requests per application component and minute (ADR-0158).
+    app_metrics: crate::app_metrics::AppCounts,
     /// Logs of tenants pinned to this gateway's region (with `[sync]` only).
     regional: Option<crate::regional::RegionalLogs>,
     upstream: Arc<Upstream>,
@@ -153,6 +155,7 @@ impl Routing {
             quotas: crate::quota::Quotas::default(),
             usage: crate::usage::VersionCounts::default(),
             tenant_usage: Arc::default(),
+            app_metrics: crate::app_metrics::AppCounts::default(),
             regional: None,
             upstream: Arc::new(Upstream::new(256)),
             listener: Arc::new(ListenerCerts::default()),
@@ -374,6 +377,12 @@ impl Routing {
     #[must_use]
     pub const fn tenant_usage(&self) -> &Arc<crate::usage::TenantCounts> {
         &self.tenant_usage
+    }
+
+    /// Requests per application component and minute (ADR-0158, reported by the sync client).
+    #[must_use]
+    pub const fn app_metrics(&self) -> &crate::app_metrics::AppCounts {
+        &self.app_metrics
     }
 
     /// Introspection client secrets (filled by the sync client).

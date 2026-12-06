@@ -12163,6 +12163,233 @@ async fn sleeping_isolates_stay_loaded_and_wake_without_the_runner() {
     }
 }
 
+/// ADR-0158: the gateway counts requests per application component and minute (status classes,
+/// latency buckets) and reports them with its usage; the control plane adds them up and the
+/// application's metrics show them per component, as a series and with percentiles.
+#[tokio::test]
+#[allow(clippy::too_many_lines)] // one scenario
+async fn applications_report_request_metrics_per_component() {
+    let dir = temp_dir("app-requests");
+    let target = upstream("api").await;
+    // A port nobody listens on: the web component's requests fail (502 or 503).
+    let closed = {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        listener.local_addr().unwrap()
+    };
+    let control = control(&dir).await;
+    let (app, session) = (&control.app, control.session.as_str());
+    let (_stop, stop_rx) = watch::channel(false);
+    tokio::spawn(opngw_control::hosting::run(
+        Arc::clone(&control.state),
+        stop_rx,
+    ));
+    let (status, node) = call(
+        app,
+        session,
+        "POST",
+        "/api/v1/nodes",
+        Some(json!({ "name": "gw-metrics", "role": "gateway" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{node}");
+    let gw = gateway(
+        &dir,
+        &control,
+        node["signing_key"].as_str().unwrap(),
+        node["token"].as_str().unwrap(),
+    )
+    .await;
+    let mut runner = FakeRunner::join(&dir, &control).await;
+
+    let base = format!("/api/tenants/{}/applications", control.tenant);
+    let manifest = format!(
+        "version: 1\nname: shop\ncomponents:\n  api:\n    kind: api\n    image: ghcr.io/acme/api@sha256:{}\n    port: 8080\n    routes:\n      - {{ host: api.example.com, access: {{ public: true }}, max_body: 1Ki }}\n  web:\n    kind: application\n    image: ghcr.io/acme/web@sha256:{}\n    port: 3000\n    routes:\n      - {{ host: web.example.com, access: {{ public: true }} }}\n",
+        "a".repeat(64),
+        "b".repeat(64)
+    );
+    let (status, created) = call(
+        app,
+        session,
+        "POST",
+        &format!("{base}?api-version=1"),
+        Some(json!({ "manifest": manifest })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let id = created["id"].as_str().unwrap().to_owned();
+    let (status, first) = call(
+        app,
+        session,
+        "POST",
+        &format!("{base}/{id}/deployments?api-version=1"),
+        Some(json!({ "environment": "production" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{first}");
+    let services = runner.next().await;
+    assert_eq!(services.len(), 2, "{services:?}");
+    let containers = services
+        .iter()
+        .map(|w| opngw_proto::runner::Container {
+            workload: w.id.clone(),
+            replica: 0,
+            state: "healthy".into(),
+            fingerprint: w.fingerprint(),
+            address: [target, closed][usize::from(w.component != "api")].to_string(),
+            exit_code: None,
+            message: String::new(),
+        })
+        .collect();
+    runner
+        .client
+        .report(bearer(
+            opngw_proto::runner::RunnerReport {
+                containers,
+                ..opngw_proto::runner::RunnerReport::default()
+            },
+            &runner.token,
+        ))
+        .await
+        .unwrap();
+    deployment_status(
+        &control,
+        &format!(
+            "{base}/{id}/deployments/{}?api-version=1",
+            first["id"].as_str().unwrap()
+        ),
+        "succeeded",
+    )
+    .await;
+
+    // Requests before a route exists never reach a component and are not counted.
+    let (mut ok, mut failed) = (0_u64, 0_u64);
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while ok == 0 || failed == 0 {
+        assert!(
+            Instant::now() < deadline,
+            "not routed: ok {ok}, failed {failed}"
+        );
+        if ok == 0 {
+            let (status, body) = get_with(&gw, "/", &[("host", "api.example.com")]).await;
+            if status == StatusCode::OK {
+                assert_eq!(body, "api /");
+                ok += 1;
+            }
+        }
+        // 502 (refused), or 503 once the gateway stops trying the target.
+        if failed == 0
+            && get_with(&gw, "/", &[("host", "web.example.com")])
+                .await
+                .0
+                .is_server_error()
+        {
+            failed += 1;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    for _ in 0..2 {
+        assert_eq!(
+            get_with(&gw, "/x", &[("host", "api.example.com")]).await.0,
+            StatusCode::OK
+        );
+        ok += 1;
+    }
+    assert!(
+        get_with(&gw, "/", &[("host", "web.example.com")])
+            .await
+            .0
+            .is_server_error()
+    );
+    failed += 1;
+    let (status, _, _) = send_gw(
+        &gw,
+        "POST",
+        "/upload",
+        &[
+            ("host", "api.example.com"),
+            ("content-type", "application/octet-stream"),
+        ],
+        vec![0; 2048],
+    )
+    .await;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+
+    // The gateway reports every 2 s; the control plane adds the counts up.
+    let metrics = format!("{base}/{id}/metrics?api-version=1&environment=production");
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let view = loop {
+        let (status, view) = call(app, session, "GET", &metrics, None).await;
+        assert_eq!(status, StatusCode::OK, "{view}");
+        if view["requests"]["total"]["requests"] == ok + failed + 1 {
+            break view;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "not counted: {}",
+            view["requests"]
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    };
+    let requests = &view["requests"];
+    assert_eq!(requests["resolution"], 60);
+    assert_eq!(requests["total"]["status_2xx"], ok);
+    assert_eq!(requests["total"]["status_4xx"], 1);
+    assert_eq!(requests["total"]["status_5xx"], failed);
+    assert!(requests["total"]["p50_ms"].as_f64().is_some(), "{requests}");
+    assert!(requests["total"]["p99_ms"].as_f64() >= requests["total"]["p50_ms"].as_f64());
+    let component = |name: &str| {
+        requests["components"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["component"] == name)
+            .cloned()
+            .unwrap()
+    };
+    assert_eq!(component("api")["requests"], ok + 1);
+    assert_eq!(component("api")["status_4xx"], 1);
+    assert_eq!(component("web")["requests"], failed);
+    assert_eq!(component("web")["status_5xx"], failed);
+    let points = requests["points"].as_array().unwrap();
+    assert!(points.len() >= 60, "{}", points.len());
+    let summed: u64 = points.iter().map(|p| p["requests"].as_u64().unwrap()).sum();
+    assert_eq!(summed, ok + failed + 1);
+
+    // One component, a range in steps of 5 minutes; wrong steps and components are refused.
+    let (status, only) = call(
+        app,
+        session,
+        "GET",
+        &format!("{metrics}&component=web&step=5m"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{only}");
+    assert_eq!(only["requests"]["step"], 300);
+    assert_eq!(only["requests"]["total"]["requests"], failed);
+    assert_eq!(only["requests"]["components"].as_array().unwrap().len(), 1);
+    let (status, _) = call(app, session, "GET", &format!("{metrics}&step=fast"), None).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, _) = call(
+        app,
+        session,
+        "GET",
+        &format!("{metrics}&from=2026-01-01T00:00:00Z&to=2026-03-01T00:00:00Z"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, _) = call(
+        app,
+        session,
+        "GET",
+        &format!("{metrics}&component=nope"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
 /// ADR-0087: a workflow component runs only while the engine has work for it. The control plane
 /// leaves it out of the runner's assignment after the rollout, assigns it again for an instance,
 /// calls it through the runner's `Invocations` stream (step outputs replayed, a step retried, an

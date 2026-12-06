@@ -3,6 +3,8 @@
 
 mod account;
 mod acme;
+mod app_apis;
+mod app_requests;
 mod applications;
 mod apps;
 mod billing;
@@ -651,6 +653,7 @@ async fn require_api_version(request: Request, next: Next) -> Response {
         hosting::set_variable, hosting::delete_variable,
         hosting::source, hosting::set_source, hosting::delete_source, hosting::import,
         environments::replicas, environments::set_replicas, environments::openapi,
+        app_apis::apis, app_apis::versions,
         environments::environments, environments::open_preview, environments::delete_preview, environments::detect, wrangler::translate,
         environments::logs_stream, environments::deployment_events, environments::metrics,
         workflows::create, workflows::instances, workflows::instance, workflows::event,
@@ -1405,6 +1408,7 @@ pub fn router(state: AppStateRef) -> Router {
         .merge(changes::routes())
         .merge(objects::routes())
         .merge(environments::routes())
+        .merge(app_apis::routes())
         .merge(postgres::routes())
         .merge(storage::routes())
         .merge(bucket_objects::routes())

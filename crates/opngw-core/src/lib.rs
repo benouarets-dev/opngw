@@ -1,5 +1,6 @@
 //! Shared types and configuration schema of opngw.
 
+pub mod app_metrics;
 pub mod audit;
 pub mod auth;
 pub mod config;

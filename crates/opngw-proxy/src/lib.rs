@@ -3,6 +3,7 @@
 //! Built on hyper + tower + rustls (ADR-0007). Every buffer and timeout is bounded by
 //! [`opngw_core::config::Limits`].
 
+pub mod app_metrics;
 pub mod auth;
 pub mod bindings;
 pub mod bot;

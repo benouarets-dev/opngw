@@ -33,5 +33,14 @@ pub async fn run(store: Arc<dyn ConfigStore>, mut stop: watch::Receiver<bool>) {
             }
             Err(err) => tracing::error!(error = %err, "retention: deletion failed"),
         }
+        // Request metrics of applications (ADR-0158): minutes for 2 days, hours for 30.
+        match store
+            .prune_app_requests(crate::clock::now().unix_timestamp())
+            .await
+        {
+            Ok(0) => {}
+            Ok(removed) => tracing::debug!(removed, "expired request metrics deleted"),
+            Err(err) => tracing::error!(error = %err, "retention: request metrics not pruned"),
+        }
     }
 }
