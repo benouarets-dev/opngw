@@ -31,7 +31,7 @@
 | [M20 – Enterprise SSO for applications](#m20--enterprise-sso-for-applications) | 🟢 done (7/7) |
 | [M21 – Usage & billing](#m21--usage--billing) | 🟡 in progress (5/7) |
 | [M22 – Managed DNS & Email Sending](#m22--managed-dns--email-sending) | 🟡 in progress (13/14) |
-| [M23 – Bindings & runtime](#m23--bindings--runtime) | 🟡 in progress (15/20) |
+| [M23 – Bindings & runtime](#m23--bindings--runtime) | 🟡 in progress (16/21) |
 | [M24 – KV & Queues](#m24--kv--queues) | 🟢 done (4/4) |
 | [M25 – Durable Objects & Workflows](#m25--durable-objects--workflows) | 🟢 done (6/6) |
 | [M26 – Email Routing](#m26--email-routing) | 🟡 in progress (5/6) |
@@ -1000,10 +1000,13 @@ through bindings, a common SDK and more load per node.
   from npm with an offline cache, container components as processes with their presets' steps,
   bindings from the Rust SDK dev runtime, Durable Objects in workerd and class hosts, a local
   gateway on :8787, cron/queue triggers, captured email, live reload, `--remote`
-- [ ] Cloudflare Containers (Wrangler `containers`, ADR-0122 addendum; v0.2.0): container
+- [x] Cloudflare Containers (Wrangler `containers`, ADR-0122 addendum; v0.2.0): container
   instances behind Durable Objects (`getContainer`, `Container` class with ports, sleep after
-  idle, instance types) on ADR-0121's class hosts (designed: ADR-0136 §2, a filtered container API
-  per object host)
+  idle, instance types) from registry images (ADR-0136 §2 addendum: `ctx.container` in the entry
+  module, one container per object in the environment's network run by the runner, the bindings
+  proxy carries port requests; no outbound interception, no `enableInternet: false`)
+- [ ] Container images built from a Dockerfile (Wrangler `containers[].image` as a path; v0.2.0):
+  a second image per Workers project in the build and the deployment (ADR-0136 §2 follow-up)
 - [x] Workers for Platforms (Wrangler `dispatch_namespaces`; v0.2.0): dispatch namespaces of
   tenant-uploaded Workers, a dispatch Worker that routes to them, outbound Workers and limits
   (ADR-0135 §2 and addendum: a hidden KV namespace per namespace filled through the control

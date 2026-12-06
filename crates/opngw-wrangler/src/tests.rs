@@ -773,3 +773,51 @@ fn pipelines_become_hidden_queues_consumed_into_a_bucket() {
         ]
     );
 }
+
+#[test]
+fn containers_give_object_classes_their_image_and_limits() {
+    let config = r#"{
+      "name": "sandbox", "main": "src/index.ts", "compatibility_date": "2026-01-01",
+      "durable_objects": { "bindings": [{ "name": "APP", "class_name": "AppContainer" }, { "name": "BIG", "class_name": "Big" }] },
+      "migrations": [{ "tag": "v1", "new_sqlite_classes": ["AppContainer", "Big"] }],
+      "containers": [
+        { "class_name": "AppContainer", "image": "ghcr.io/acme/app:1.2", "max_instances": 3 },
+        { "class_name": "Big", "image": "docker.io/library/nginx@sha256:abc", "instance_type": "standard-2", "rollout_step_percentage": 50 }
+      ],
+      "env": { "staging": { "containers": [{ "class_name": "AppContainer", "image": "other:1" }] } }
+    }"#;
+    let t = translate(&files(&[("wrangler.jsonc", config)]));
+    let m = manifest(&t);
+    let worker = m.components.iter().find(|c| c.name == COMPONENT).unwrap();
+    let containers: Value = serde_json::from_str(&worker.env["OPNGW_CONTAINERS"]).unwrap();
+    assert_eq!(
+        containers,
+        serde_json::json!({
+            "AppContainer": { "image": "ghcr.io/acme/app:1.2", "instance_type": "lite", "memory_mib": 256, "cpu_millis": 62, "max_instances": 3 },
+            "Big": { "image": "docker.io/library/nginx@sha256:abc", "instance_type": "standard-2", "memory_mib": 6144, "cpu_millis": 1000, "max_instances": 10 },
+        })
+    );
+    assert!(!t.diagnostics.iter().any(|d| d.path.contains("containers")));
+
+    let bad = r#"{ "name": "x", "main": "i.js", "compatibility_date": "2026-01-01",
+      "durable_objects": { "bindings": [{ "name": "C", "class_name": "C" }] },
+      "containers": [
+        { "class_name": "Missing", "image": "a:1" },
+        { "class_name": "C", "image": "./Dockerfile" },
+        { "class_name": "C", "image": "Upper:1" },
+        { "class_name": "C", "image": "a:1", "instance_type": "huge" },
+        { "class_name": "C", "image": "a:1", "max_instances": 50 }
+      ] }"#;
+    let t = translate(&files(&[("wrangler.json", bad)]));
+    assert!(!t.ok);
+    assert_eq!(
+        codes(&t, Level::Error),
+        vec![
+            "invalid_config",
+            "unsupported_binding",
+            "invalid_config",
+            "invalid_config",
+            "invalid_config"
+        ]
+    );
+}

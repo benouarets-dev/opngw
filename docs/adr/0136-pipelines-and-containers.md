@@ -1,6 +1,6 @@
 # ADR-0136: Pipelines and Containers for Workers projects
 
-- **Status:** accepted (§1 implemented, as built in its addendum; §2 designed, not implemented)
+- **Status:** accepted (§1 implemented; §2 implemented in part, with registry images only; both as built in their addenda)
 - **Date:** 2026-12-05
 - **Context:** M23 items "Pipelines (Wrangler `pipelines`, Basin-like)" and "Cloudflare
   Containers (Wrangler `containers`)"; ADR-0090 (queues: batches, retries, `max_wait`), ADR-0091
@@ -85,9 +85,55 @@ that run a container per Durable Object class (ADR-0121). What is missing is the
   schemas (records are not validated beyond being JSON objects); a dead-letter queue. The files
   are read with the bucket's S3 API (DuckDB, Spark, Trino read the Hive-style partitions).
 
+## Addendum 2026-12-05: containers as built (a part of §2)
+
+§2 is implemented for images from a registry; building an image from the Dockerfile Wrangler
+names is not (it needs a second image per Workers project in the build and the deployment).
+Where it differs from the design above:
+
+- **Translation.** `containers: [{ class_name, image, instance_type?, max_instances? }]` (the
+  top level's and every environment's, a union by class, at most 8) needs `class_name` to be a
+  Durable Object class the Worker binds, and `image` to be an image reference
+  (`[registry/]name[:tag][@digest]`): a Dockerfile, a build directory, `image_build_context` or
+  `image_vars` is `unsupported_binding` (ROADMAP M23). `instance_type` maps to Cloudflare's sizes
+  (`lite`/`dev` 256 MiB and 1/16 vCPU, `basic` 1 GiB and 1/4, `standard-1`/`standard` 4 GiB and
+  1/2, `standard-2` 6 GiB and 1, `standard-3` 8 GiB and 2, `standard-4` 12 GiB and 4; or
+  `{ vcpu, memory_mib }` within those bounds; disk is not limited); `max_instances` is 1–20,
+  default 10. No component and no resource: `OPNGW_CONTAINERS = {"<class>": {"image",
+  "instance_type", "memory_mib", "cpu_millis", "max_instances"}}` is one more translated
+  variable. Rollout, scheduling and observability settings have no effect.
+- **Runtime instead of a filtered Docker API.** workerd's own container client is not used (it
+  talks to a Docker socket and reaches the containers on published loopback ports, which an
+  isolate host in a container cannot). The entry module exports each class as a subclass whose
+  objects get `ctx.container` (`running`, `start({env, entrypoint, enableInternet})`,
+  `monitor()`, `destroy()`, `signal()`, `getTcpPort(port).fetch()`), so `@cloudflare/containers`
+  runs unchanged. Its calls go through a service binding of the isolate to its bindings proxy
+  (`OPNGW_CONTAINERS_RPC`, kept out of `env`) as `/v1/containers/{class}/{id}/…`; the proxy
+  passes lifecycle calls with the environment to the runner over `containers.sock` in their
+  shared directory, and carries port requests itself to the container's address in the
+  environment's network (it is attached to every environment network; the runner tells it the
+  address).
+- **Runner.** One container per object (`opngw-ct-<hash>`, labelled
+  `com.opngw.container-instance`), created in the environment's network with the class's memory
+  and CPU (capped at 12 GiB and 4 vCPUs), 1024 PIDs, `no-new-privileges`, no restart, pulled
+  when missing (public images or registries the runner's Docker is logged in to). More than
+  `max_instances` running objects of a class are refused with Cloudflare's "there is no container
+  instance that can be provided to this durable object". `monitor()` resolves when the container
+  exits with 0 and rejects with "container exited with unexpected exit code: N" otherwise.
+  Instances of an environment that left the runner are removed within a minute, all of them when
+  the runner starts. `sleepAfter` is the class's (its alarm calls `destroy()`).
+- **Trust.** The class's settings travel with the isolate's call: tenant code could ask for
+  other images and sizes, which the manifest lets it do anyway; the runner applies its caps.
+- **Not in this version:** images built from a Dockerfile; `enableInternet: false` (refused, a
+  container reaches what its environment's network reaches); outbound interception
+  (`interceptOutboundHttp…`, `ContainerProxy`); `connect()` to a port; WebSocket upgrades to a
+  port; disk limits; placement other than the runner of the environment's objects; container
+  metrics and logs in the console.
+
 ## Consequences
 
 - Pipelines reuse queues and buckets: no new service, at-least-once delivery, a file per batch.
 - Containers need the filtered container API in opngw-agent and workerd's container support in
   the pinned workerd; until both exist the key stays refused (ROADMAP M23).
-- Pipelines are implemented (addendum); the Containers item stays open.
+- Pipelines are implemented (addendum); containers run from registry images (addendum), images
+  built from a Dockerfile stay a ROADMAP item.

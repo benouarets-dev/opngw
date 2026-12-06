@@ -427,12 +427,16 @@ Workers (`dispatch-outbound-<service>`) and `limits.subRequests` (ADR-0135 §2 a
 `pipelines` is no longer refused (2026-12-05): each pipeline becomes a hidden `kind: queue`
 resource `pipeline-<pipeline>` consumed by the Worker itself, whose batches the runtime writes as
 gzip NDJSON files into a hidden bucket `pipelines` (ADR-0136 §1 and its addendum).
+`containers` is no longer refused for images from a registry (2026-12-05): the Durable Object
+class gets `ctx.container`, one container per object in the environment's network
+(`OPNGW_CONTAINERS`, ADR-0136 §2 addendum); an image built from a Dockerfile is still
+`unsupported_binding` (ROADMAP M23).
 
 | Wrangler key | Diagnostic points to | Owner |
 |---|---|---|
 | `ai` | M30: an `ai` binding with an AI gateway to the tenant's own provider keys (bring your own key, no own GPU inference) | opngw-fd |
 | `vpc_services` | M29 tunnels and backbone | opngw-fd |
-| `containers` | M23: Cloudflare Containers (container instances behind Durable Objects on ADR-0121's class hosts) | this repository |
+| `containers[].image` as a Dockerfile | M23: container images built from a Dockerfile | this repository |
 | `unsafe` | — (Cloudflare internals) | — |
 
 The message of each `unsupported_binding` names the ROADMAP item with a link. §8's catalog

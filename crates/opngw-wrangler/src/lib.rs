@@ -7,6 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::Serialize;
 use serde_json::{Map, Value};
 
+mod containers;
 mod dispatch;
 mod frameworks;
 mod jsonc;
@@ -190,14 +191,10 @@ const ROADMAP: &str = "https://github.com/benouarets-dev/opngw/blob/main/ROADMAP
 
 /// Bindings without an opngw equivalent yet: what is planned (the ROADMAP item, all v0.2.0) and
 /// what to use until then.
-const UNSUPPORTED: [(&str, &str); 4] = [
+const UNSUPPORTED: [(&str, &str); 3] = [
     (
         "ai",
         "Workers AI comes as an ai binding with an AI gateway to the tenant's own provider keys (Mistral, OpenAI, Anthropic, …; no own GPU inference): ROADMAP M30, v0.2.0 (#m30--more-platform-products). Until then call the provider's HTTP API with a secret",
-    ),
-    (
-        "containers",
-        "Cloudflare Containers (container instances behind Durable Objects, on ADR-0121's class hosts) are planned: ROADMAP M23, v0.2.0 (#m23--bindings--runtime). Until then describe the container as a component in opngw.yaml",
     ),
     (
         "vpc_services",
@@ -207,7 +204,8 @@ const UNSUPPORTED: [(&str, &str); 4] = [
 ];
 
 /// Every other top-level key Wrangler knows (handled below).
-const HANDLED: [&str; 39] = [
+const HANDLED: [&str; 40] = [
+    "containers",
     "pipelines",
     "dispatch_namespaces",
     "worker_loaders",
@@ -1443,6 +1441,14 @@ fn translate_config(
     let dispatches = dispatch::dispatch_namespaces(config, out);
     // Pipelines (ADR-0136 §1).
     let streams = pipelines::pipelines(config, out);
+    // Containers of the Worker's Durable Object classes (ADR-0136 §2).
+    let object_classes: BTreeSet<String> = all
+        .iter()
+        .filter(|b| kind_of(b) == "durable_object")
+        .filter_map(|b| b.resource.get("class_name").and_then(Value::as_str))
+        .map(str::to_owned)
+        .collect();
+    let container_classes = containers::containers(config, &object_classes, out);
     let names: Vec<(String, String)> = dispatches
         .iter()
         .map(|d| (d.binding.clone(), d.path.clone()))
@@ -1690,6 +1696,9 @@ fn translate_config(
     }
     if let Some(pipelines) = provided_pipelines {
         worker_env.insert("OPNGW_PIPELINES".into(), pipelines);
+    }
+    if let Some(containers) = container_classes {
+        worker_env.insert("OPNGW_CONTAINERS".into(), containers);
     }
     if !tails.is_empty() {
         worker_env.insert("OPNGW_TAIL_CONSUMERS".into(), tails.join(","));
