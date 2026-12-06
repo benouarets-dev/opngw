@@ -404,5 +404,9 @@ while true; do
   if [[ -f "$REQUEST" ]]; then
     run_job
   fi
+  # A BuildKit configuration install.sh changed while a build was running (ADR-0118 addendum).
+  if [[ -x "$DIR/deploy/updater/buildkit-reload.sh" ]]; then
+    bash "$DIR/deploy/updater/buildkit-reload.sh" "$DIR" 2>&1 | while read -r line; do say "$line"; done || true
+  fi
   sleep "$INTERVAL"
 done

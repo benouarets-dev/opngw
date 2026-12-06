@@ -1337,6 +1337,9 @@ chmod 600 "$REGISTRY_DIR/registry.key"
 
 # BuildKit (rootless, uid 1000): server certificate, client CA and trust for the registry.
 cp "$LOCAL_PKI/ca.crt" "$LOCAL_PKI/buildkit.crt" "$LOCAL_PKI/buildkit.key" "$BUILDKIT_DIR/"
+# buildkitd reads its configuration only at start: a changed one restarts it once idle
+# (deploy/updater/buildkit-reload.sh, after the stack is up and on every pass of the updater).
+BUILDKIT_PREVIOUS="$(cat "$BUILDKIT_DIR/buildkitd.toml" 2>/dev/null || true)"
 cat >"$BUILDKIT_DIR/buildkitd.toml" <<EOT
 [registry."registry:5000"]
   ca = ["/etc/buildkit/certs/ca.crt"]
@@ -1347,6 +1350,9 @@ if [[ "$INTERNAL_DNS" == "true" ]]; then
   build_subnet="${OPNGW_BUILD_SUBNET:-10.234.255.0/24}"
   build_base="${build_subnet%/*}"
   printf '\n[dns]\n  nameservers = ["%s.254"]\n' "${build_base%.*}" >>"$BUILDKIT_DIR/buildkitd.toml"
+fi
+if [[ -n "$BUILDKIT_PREVIOUS" && "$BUILDKIT_PREVIOUS" != "$(cat "$BUILDKIT_DIR/buildkitd.toml")" ]]; then
+  touch "$BUILDKIT_DIR/.restart-pending"
 fi
 chmod 600 "$BUILDKIT_DIR/buildkit.key"
 # The directories as well: they are created under umask 077 (root only), and the containers run
@@ -1507,6 +1513,7 @@ if [[ -n "$OPNGW_UPDATER" ]]; then
 else
   docker compose up -d --remove-orphans
 fi
+bash "$ROOT_DIR/deploy/updater/buildkit-reload.sh" "$ROOT_DIR" || true
 
 echo "Waiting for gateway readiness..."
 READY="false"

@@ -177,7 +177,13 @@ them.
      gateway's 80/443) and keep using their `.254`.
    - The runner also attaches the resolver to `opngw-build` at its `.254`, which BuildKit's
      configuration (`[dns] nameservers`, written by install.sh) names for build steps; the build
-     network is part of the isolated pool and cannot reach the publish address.
+     network is part of the isolated pool and cannot reach the publish address. buildkitd reads
+     that file only at start, so when install.sh (also during an update) writes a different one,
+     `deploy/updater/buildkit-reload.sh` restarts BuildKit after the stack is up, and the updater
+     on every pass, but only while no build runs (no process besides the daemon).
+   - The runner itself resolves through the shared listener as well (the browsers' egress): it
+     asks the shared address on port 53, which works for a runner in a container and for one
+     running on the host.
    - The runner points a workload at the resolver only while it serves (the file is written),
      only while the zone is in its assignment, and for the shared view only when it was told the
      shared address (`OPNGW_DNS_SHARED_ADDRESS`, set by compose together with the published
