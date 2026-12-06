@@ -215,6 +215,8 @@ host() {
       --build-arg "SOURCE_REPOSITORY=opngw-$app"
   done
   build updater "$lab/opngw/deploy/updater/Dockerfile" "$lab/opngw/deploy/updater"
+  # Stream's transcoder (ADR-0131 §5), named as by publish.sh and the release workflow.
+  build opngw-transcoder "$lab/opngw/deploy/transcoder/Dockerfile" "$lab/opngw/deploy/transcoder"
   mkdir -p "$stage/workerd"
   cp "$lab/agent/Dockerfile" "$lab/agent/NOTICE.workerd" "$stage/workerd/"
   build workerd "$stage/workerd/Dockerfile" "$stage/workerd" --target workerd
