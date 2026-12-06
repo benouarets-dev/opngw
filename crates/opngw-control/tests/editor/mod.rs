@@ -226,6 +226,16 @@ async fn postgres_editor_routes_match_sqlite() {
     )
     .await;
     assert!(status.is_client_error(), "{status}");
+    // An expression is a string or null.
+    let (status, _) = call(
+        &h.app,
+        "PATCH",
+        &format!("{base}/policies/public/t/p"),
+        Some(&h.admin),
+        Some(json!({ "using": 1 })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
     // The structure, its changes and manual branches (ADR-0126 and ADR-0120 addenda) of an
     // unknown instance.
     for (method, path, body) in [
@@ -264,6 +274,17 @@ async fn postgres_editor_routes_match_sqlite() {
             "PATCH",
             "policies/public/t/p",
             Some(json!({ "using": "true" })),
+        ),
+        // `null` removes an expression (ADR-0126 addendum); it reads the policy first.
+        (
+            "PATCH",
+            "policies/public/t/p",
+            Some(json!({ "using": null, "dry_run": true })),
+        ),
+        (
+            "PATCH",
+            "policies/public/t/p",
+            Some(json!({ "with_check": null, "using": "true" })),
         ),
         ("DELETE", "policies/public/t/p", None),
     ] {
@@ -740,6 +761,59 @@ async fn sqlite_databases_get_manual_branches() {
         .await
         .unwrap();
     serve(&h, &databases, &[base_id]).await;
+    // The database views name the application resource (manual branches exist only there); a
+    // database made on its own has none. The list reads the links of its page at once.
+    let (status, own) = call(
+        &h.app,
+        "POST",
+        &format!("{tenant}/databases"),
+        Some(&h.admin),
+        Some(json!({ "name": "notes" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{own}");
+    assert_eq!(own["application"], Value::Null);
+    let linked = json!({ "id": app_id, "environment": "production", "resource": "db" });
+    let (status, listed) = call(
+        &h.app,
+        "GET",
+        &format!("{tenant}/databases"),
+        Some(&h.admin),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{listed}");
+    let by_name = |name: &str| {
+        listed["databases"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|d| d["name"] == name)
+            .cloned()
+            .unwrap()
+    };
+    assert_eq!(by_name("shop-production-db")["application"], linked);
+    assert_eq!(by_name("notes")["application"], Value::Null);
+    let (status, one) = call(
+        &h.app,
+        "GET",
+        &format!("{tenant}/databases/{base_id}"),
+        Some(&h.admin),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{one}");
+    assert_eq!(one["application"], linked);
+    let (status, one) = call(
+        &h.app,
+        "GET",
+        &format!("{tenant}/databases/{}", own["id"].as_str().unwrap()),
+        Some(&h.admin),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{one}");
+    assert_eq!(one["application"], Value::Null);
     let query = |id: Uuid, sql: &str| {
         let (app, admin) = (h.app.clone(), h.admin.clone());
         let url = format!("/api/v1/tenants/{}/databases/{id}/editor/query", h.tenant);

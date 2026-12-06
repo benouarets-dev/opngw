@@ -392,6 +392,15 @@ CLI use. No migration, no agent or engine change.
   `with_check`; refused when the command cannot take the expression: insert has only
   `with_check`, select and delete only `using`), `PATCH …/policies/{schema}/{table}/{name}`
   (as `pg-meta`: name, roles, `using`, `with_check`; the command needs a new policy), `DELETE`.
+  Follow-up (2026-12-06): `using` and `with_check` of the `PATCH` are absent (unchanged), `null`
+  (removed) or an expression (set). `ALTER POLICY` can only replace an expression, so a removal
+  reads the policy from the catalog and answers `DROP POLICY` + `CREATE POLICY` with its command,
+  `permissive`, roles and the expressions that stay (one `DO` block, dry runs too; a comment on
+  the policy is not carried over); a policy left without an expression its command needs is
+  refused (drop it instead). The console's Branches tab needs to know whether a SQLite database
+  belongs to an application, so `GET …/databases` and `GET …/databases/{id}` answer
+  `application: { id, environment, resource } | null` (one query per page); PostgreSQL instance
+  views already carry `kind`, `application`, `environment` and `resource`.
 - **Generated, previewable SQL:** identifiers are always quoted; expressions are the caller's
   SQL in parentheses (who may apply them may run any SQL in the editor anyway). Every change
   answers `{ sql, statements, dry_run, applied, duration_ms }`; `dry_run: true` (in the body,

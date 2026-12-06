@@ -59,6 +59,27 @@ pub struct DatabaseView {
     pub kind: String,
     /// Read replicas on the other database nodes (ADR-0125), as Cloudflare D1 names it.
     pub read_replication: ReadReplication,
+    /// The application resource the database belongs to (a `kind: sqlite` resource of an
+    /// environment, ADR-0065); null for a database made on its own. Manual branches (ADR-0120
+    /// addendum) exist only for these.
+    pub application: Option<DatabaseApplication>,
+}
+
+/// The application, environment and resource a database belongs to.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
+pub struct DatabaseApplication {
+    pub id: Uuid,
+    pub environment: String,
+    /// The resource name in the application's manifest.
+    pub resource: String,
+}
+
+fn application((id, environment, resource): (Uuid, String, String)) -> DatabaseApplication {
+    DatabaseApplication {
+        id,
+        environment,
+        resource,
+    }
 }
 
 /// Cloudflare D1's `read_replication` (ADR-0125), with regions (ADR-0125 addendum).
@@ -172,7 +193,7 @@ impl std::fmt::Debug for CreatedToken {
     }
 }
 
-fn view(d: HostedDatabase) -> DatabaseView {
+fn view(d: HostedDatabase, link: Option<DatabaseApplication>) -> DatabaseView {
     DatabaseView {
         id: d.id,
         name: d.name,
@@ -185,7 +206,14 @@ fn view(d: HostedDatabase) -> DatabaseView {
             primary_region: d.primary_region,
             regions: d.replica_regions,
         },
+        application: link,
     }
+}
+
+/// A database with the application resource it belongs to.
+async fn linked(state: &AppStateRef, d: HostedDatabase) -> ApiResult<DatabaseView> {
+    let link = state.databases.database_resource(d.id).await?;
+    Ok(view(d, link.map(application)))
 }
 
 /// A point in time to restore a database to.
@@ -228,8 +256,17 @@ pub async fn databases(
         .databases
         .databases(tenant, query.q.trim(), offset, limit)
         .await?;
+    // The links of the whole page in one query.
+    let ids: Vec<Uuid> = list.iter().map(|d| d.id).collect();
+    let mut links = state.databases.database_resources(&ids).await?;
     Ok(Json(DatabasePage {
-        databases: list.into_iter().map(view).collect(),
+        databases: list
+            .into_iter()
+            .map(|d| {
+                let link = links.remove(&d.id).map(application);
+                view(d, link)
+            })
+            .collect(),
         total,
     }))
 }
@@ -244,7 +281,9 @@ pub async fn database(
     Path((tenant, id)): Path<(Uuid, Uuid)>,
 ) -> ApiResult<Json<DatabaseView>> {
     tenant_scope(&state, &authed, tenant).await?;
-    Ok(Json(view(owned(&state, tenant, id).await?)))
+    Ok(Json(
+        linked(&state, owned(&state, tenant, id).await?).await?,
+    ))
 }
 
 /// Creates a database.
@@ -318,7 +357,8 @@ pub async fn create_database(
     }));
     state.databases.create_database(&database, entry).await?;
     state.database_hub.notify();
-    Ok((StatusCode::CREATED, Json(view(database))))
+    // A database made here belongs to no application.
+    Ok((StatusCode::CREATED, Json(view(database, None))))
 }
 
 /// Changes a database: its read replication (ADR-0125).
@@ -368,7 +408,9 @@ pub async fn update_database(
     state.database_hub.notify();
     // The gateways' binding targets per region follow (ADR-0125 addendum).
     super::config::republish(&state, None).await?;
-    Ok(Json(view(owned(&state, tenant, id).await?)))
+    Ok(Json(
+        linked(&state, owned(&state, tenant, id).await?).await?,
+    ))
 }
 
 /// Removes a database; database nodes delete its file.
@@ -527,7 +569,7 @@ pub async fn restore(
     state.database_hub.notify();
     Ok((
         StatusCode::ACCEPTED,
-        Json(view(owned(&state, tenant, id).await?)),
+        Json(linked(&state, owned(&state, tenant, id).await?).await?),
     ))
 }
 

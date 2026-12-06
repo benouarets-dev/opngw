@@ -185,12 +185,12 @@ fn row_security_and_policies_are_generated() {
     let change = PolicyChange {
         name: Some("read mine".into()),
         roles: Some(vec!["current_user".into()]),
-        using: Some("true".into()),
+        using: Some(Some("true".into())),
         with_check: None,
         dry_run: false,
     };
     assert_eq!(
-        alter_policy(("public", "posts", "read own"), &change).unwrap(),
+        alter_policy(("public", "posts", "read own"), &change, None).unwrap(),
         [
             r#"ALTER POLICY "read own" ON "public"."posts" TO CURRENT_USER USING (true)"#,
             r#"ALTER POLICY "read own" ON "public"."posts" RENAME TO "read mine""#,
@@ -203,11 +203,108 @@ fn row_security_and_policies_are_generated() {
         with_check: None,
         dry_run: true,
     };
-    assert!(alter_policy(("public", "posts", "read own"), &nothing).is_err());
+    assert!(alter_policy(("public", "posts", "read own"), &nothing, None).is_err());
     assert_eq!(
         drop_policy("public", "posts", "p").unwrap(),
         [r#"DROP POLICY "p" ON "public"."posts""#]
     );
+}
+
+#[test]
+fn policy_expressions_are_kept_set_or_removed() {
+    // Absent, null and a value are three cases (ADR-0126 addendum).
+    let change: PolicyChange = serde_json::from_value(json!({ "roles": ["app"] })).unwrap();
+    assert_eq!((change.using, change.with_check), (None, None));
+    let change: PolicyChange =
+        serde_json::from_value(json!({ "using": null, "with_check": "x > 0" })).unwrap();
+    assert_eq!(change.using, Some(None));
+    assert_eq!(change.with_check, Some(Some("x > 0".into())));
+    assert!(change.removes());
+    assert!(serde_json::from_value::<PolicyChange>(json!({ "using": 1 })).is_err());
+
+    let all = Policy {
+        name: "own".into(),
+        command: "all".into(),
+        permissive: false,
+        roles: vec!["public".into(), "app user".into()],
+        using: Some("(owner = CURRENT_USER)".into()),
+        with_check: Some("(owner = CURRENT_USER)".into()),
+    };
+    let target = ("public", "posts", "own");
+    // A removal needs the policy as it is.
+    let drop_using = PolicyChange {
+        using: Some(None),
+        ..PolicyChange::default()
+    };
+    assert!(alter_policy(target, &drop_using, None).is_err());
+    // ALTER POLICY cannot remove an expression: drop and create, command, permissive and roles
+    // kept.
+    assert_eq!(
+        alter_policy(target, &drop_using, Some(&all)).unwrap(),
+        [
+            r#"DROP POLICY "own" ON "public"."posts""#,
+            r#"CREATE POLICY "own" ON "public"."posts" AS RESTRICTIVE FOR ALL TO PUBLIC, "app user" WITH CHECK ((owner = CURRENT_USER))"#,
+        ]
+    );
+    // With a new name, roles and the other expression set at the same time.
+    let change = PolicyChange {
+        name: Some("mine".into()),
+        roles: Some(vec!["current_user".into()]),
+        using: Some(Some("true".into())),
+        with_check: Some(None),
+        dry_run: true,
+    };
+    assert_eq!(
+        alter_policy(target, &change, Some(&all)).unwrap(),
+        [
+            r#"DROP POLICY "own" ON "public"."posts""#,
+            r#"CREATE POLICY "mine" ON "public"."posts" AS RESTRICTIVE FOR ALL TO CURRENT_USER USING (true)"#,
+        ]
+    );
+    // Removing an expression the policy does not have changes nothing more: a plain ALTER.
+    let read = Policy {
+        name: "read".into(),
+        command: "select".into(),
+        permissive: true,
+        roles: vec!["public".into()],
+        using: Some("published".into()),
+        with_check: None,
+    };
+    let change = PolicyChange {
+        using: Some(Some("published AND words > 0".into())),
+        with_check: Some(None),
+        ..PolicyChange::default()
+    };
+    assert_eq!(
+        alter_policy(("public", "posts", "read"), &change, Some(&read)).unwrap(),
+        [r#"ALTER POLICY "read" ON "public"."posts" USING (published AND words > 0)"#]
+    );
+    let only_null = PolicyChange {
+        with_check: Some(None),
+        ..PolicyChange::default()
+    };
+    assert!(alter_policy(("public", "posts", "read"), &only_null, Some(&read)).is_err());
+    // A select policy without USING, or a policy without both, is refused: drop it instead.
+    let error = alter_policy(("public", "posts", "read"), &drop_using, Some(&read)).unwrap_err();
+    assert!(error.contains("drop the policy"), "{error}");
+    let both = PolicyChange {
+        using: Some(None),
+        with_check: Some(None),
+        ..PolicyChange::default()
+    };
+    assert!(alter_policy(target, &both, Some(&all)).is_err());
+    // An expression the command does not take still fails.
+    let insert = Policy {
+        command: "insert".into(),
+        using: None,
+        ..all.clone()
+    };
+    let wrong = PolicyChange {
+        using: Some(Some("true".into())),
+        with_check: Some(None),
+        ..PolicyChange::default()
+    };
+    assert!(alter_policy(target, &wrong, Some(&insert)).is_err());
 }
 
 #[test]
@@ -510,14 +607,60 @@ async fn postgres_catalog_and_statements_round_trip() {
             &PolicyChange {
                 name: Some("read published".into()),
                 roles: None,
-                using: Some("published AND words > 0".into()),
+                using: Some(Some("published AND words > 0".into())),
                 with_check: None,
                 dry_run: false,
             },
+            None,
         )
         .unwrap(),
     )
     .await;
+
+    // Removing an expression (ADR-0126 addendum): the policy as the catalog has it, dropped and
+    // created again in one DO block.
+    let mut own = policy("own", "update");
+    own.using = Some("author_id > 0".into());
+    own.with_check = Some("title <> ''".into());
+    apply(&mut db, create_policy(&own).unwrap()).await;
+    let current = |tables: Vec<SchemaTable>, name: &str| {
+        tables[0]
+            .policies
+            .iter()
+            .find(|p| p.name == name)
+            .cloned()
+            .unwrap()
+    };
+    let before = current(read(&mut db, Some("posts")).await, "own");
+    let drop_using = PolicyChange {
+        using: Some(None),
+        ..PolicyChange::default()
+    };
+    let statements = alter_policy(("public", "posts", "own"), &drop_using, Some(&before)).unwrap();
+    assert!(statements[0].starts_with("DROP POLICY"), "{statements:?}");
+    apply(&mut db, statements).await;
+    let after = current(read(&mut db, Some("posts")).await, "own");
+    assert_eq!(
+        (after.command.as_str(), after.using.as_deref()),
+        ("update", None)
+    );
+    assert_eq!(after.with_check.as_deref(), Some("(title <> ''::text)"));
+    // Set USING again and remove WITH CHECK in one change, renamed.
+    let swap = PolicyChange {
+        name: Some("own rows".into()),
+        using: Some(Some("author_id > 1".into())),
+        with_check: Some(None),
+        ..PolicyChange::default()
+    };
+    apply(
+        &mut db,
+        alter_policy(("public", "posts", "own"), &swap, Some(&after)).unwrap(),
+    )
+    .await;
+    let swapped = current(read(&mut db, Some("posts")).await, "own rows");
+    assert_eq!(swapped.using.as_deref(), Some("(author_id > 1)"));
+    assert_eq!(swapped.with_check, None);
+    apply(&mut db, drop_policy("public", "posts", "own rows").unwrap()).await;
 
     let tables = read(&mut db, Some("posts")).await;
     assert_eq!(tables.len(), 1);
