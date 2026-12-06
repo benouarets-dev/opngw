@@ -673,7 +673,7 @@ async fn require_api_version(request: Request, next: Next) -> Response {
         databases::databases, databases::database, databases::create_database,
         databases::update_database,
         databases::delete_database, databases::tokens, databases::create_token,
-        databases::delete_token, databases::restore, transfer::export, transfer::import,
+        databases::delete_token, databases::restore, databases::replicas, transfer::export, transfer::import,
         editor::sqlite_schemas, editor::sqlite_tables, editor::sqlite_table, editor::sqlite_rows,
         editor::sqlite_query, editor::pg_schemas, editor::pg_tables, editor::pg_table,
         editor::pg_rows, editor::pg_query,

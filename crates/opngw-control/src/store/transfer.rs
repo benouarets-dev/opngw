@@ -197,6 +197,11 @@ pub const TABLES: &[TableSpec] = &[
         "storage_key_buckets",
         "key_id IN (SELECT id FROM storage_keys WHERE tenant_id = ?1)",
     ),
+    // Policies (ADR-0127 addendum); signing keys derive from the target's seed.
+    t(
+        "storage_bucket_policies",
+        "bucket_id IN (SELECT id FROM storage_buckets WHERE tenant_id = ?1)",
+    ),
     t("application_buckets", APPLICATION),
     TableSpec {
         reset: &[("restore_id", ""), ("restore_at", "")],
@@ -246,6 +251,10 @@ pub const EXCLUDED: &[(&str, &str)] = &[
     (
         "environment_browser_egress",
         "private networks belong to the source installation; its operators open them again (ADR-0130)",
+    ),
+    (
+        "database_query_samples",
+        "the slow-query log of this installation's PostgreSQL instances, sampled again on the target (ADR-0126 addendum)",
     ),
     (
         "storage_bucket_domains",
