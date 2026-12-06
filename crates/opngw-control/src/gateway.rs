@@ -1782,6 +1782,14 @@ pub fn merge(
                 name: b.name.clone(),
                 kind: b.kind.clone(),
                 targets: b.targets.clone(),
+                regional: b
+                    .regional
+                    .iter()
+                    .map(|(region, targets)| opngw_core::snapshot::RegionalTargets {
+                        region: region.clone(),
+                        targets: targets.clone(),
+                    })
+                    .collect(),
             })
             .collect(),
         image_hosts: Vec::new(),

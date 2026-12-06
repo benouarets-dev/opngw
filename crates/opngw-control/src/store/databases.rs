@@ -1,6 +1,7 @@
 //! SQLite databases and their tokens (M19, ADR-0065). Tokens are stored as SHA-256 only; database
 //! nodes receive the same hashes.
 
+use crate::store::db::DbConn;
 use std::collections::BTreeMap;
 
 use async_trait::async_trait;
@@ -28,6 +29,10 @@ pub struct HostedDatabase {
     pub kind: String,
     /// `disabled` or `auto`: read replicas on the other database nodes (ADR-0125).
     pub read_replication: String,
+    /// Region of the primary (ADR-0125 addendum); `None`: the oldest database node of all.
+    pub primary_region: Option<String>,
+    /// Regions whose database nodes run replicas; empty: every region.
+    pub replica_regions: Vec<String>,
 }
 
 /// An approved database node as placement sees it (ADR-0125).
@@ -37,6 +42,8 @@ pub struct DatabaseNode {
     pub software_version: Option<String>,
     /// Where the other database nodes reach it.
     pub url: Option<String>,
+    /// Its region (from its setup key), if any.
+    pub region: Option<String>,
 }
 
 /// A token that may query a database (without the token itself).
@@ -153,14 +160,17 @@ pub trait DatabaseStore:
     async fn database_version(&self) -> StoreResult<u64>;
     /// Every database with its token hashes, read consistently with their version.
     async fn database_state(&self) -> StoreResult<DatabaseState>;
-    /// Sets a database's replication mode (`disabled`, `auto`).
+    /// Sets a database's replication mode (`disabled`, `auto`) and replica regions (empty:
+    /// every region).
     async fn set_read_replication(
         &self,
         tenant: Uuid,
         id: Uuid,
-        mode: &str,
+        (mode, replica_regions): (&str, &[String]),
         audit: AuditEntry,
     ) -> StoreResult<()>;
+    /// The approved database nodes, oldest first (ADR-0125), with their URLs and regions.
+    async fn database_nodes(&self) -> StoreResult<Vec<DatabaseNode>>;
     /// Records where a database node is reached (`None`: nowhere); whether it changed.
     async fn set_database_node_url(&self, node: Uuid, url: Option<&str>) -> StoreResult<bool>;
 }
@@ -175,10 +185,36 @@ type DatabaseRow = (
     Option<String>,
     String,
     String,
+    Option<String>,
+    String,
 );
 
+const DATABASE_COLUMNS: &str = "id, tenant_id, name, max_bytes, created_at, restore_id, \
+     restore_at, kind, read_replication, primary_region, replica_regions";
+
+/// Regions as stored (comma-separated) and back.
+fn regions(text: &str) -> Vec<String> {
+    text.split(',')
+        .map(str::trim)
+        .filter(|r| !r.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
 fn database_row(
-    (id, tenant, name, max_bytes, created, restore_id, restore_at, kind, read_replication): DatabaseRow,
+    (
+        id,
+        tenant,
+        name,
+        max_bytes,
+        created,
+        restore_id,
+        restore_at,
+        kind,
+        read_replication,
+        primary_region,
+        replica_regions,
+    ): DatabaseRow,
 ) -> StoreResult<HostedDatabase> {
     let restore = match (restore_id, restore_at) {
         (Some(id), Some(at)) => Some((uuid(&id)?, ts(&at)?)),
@@ -194,7 +230,50 @@ fn database_row(
         restore,
         kind,
         read_replication,
+        primary_region,
+        replica_regions: regions(&replica_regions),
     })
+}
+
+/// The approved database nodes, oldest first.
+pub(super) async fn database_nodes(conn: &mut DbConn) -> StoreResult<Vec<DatabaseNode>> {
+    type NodeRow = (String, Option<String>, Option<String>, Option<String>);
+    let nodes: Vec<NodeRow> = sqlx::query_as(
+        "SELECT n.id, n.software_version, u.url, n.region FROM nodes n \
+         LEFT JOIN database_node_urls u ON u.node_id = n.id \
+         WHERE n.role = 'database' AND n.approved = 1 ORDER BY n.created_at, n.id",
+    )
+    .fetch_all(&mut *conn)
+    .await?;
+    nodes
+        .into_iter()
+        .map(|(id, software_version, url, region)| {
+            Ok(DatabaseNode {
+                id: uuid(&id)?,
+                software_version,
+                url,
+                region,
+            })
+        })
+        .collect()
+}
+
+/// The replication settings of the SQLite databases bound to environments (ADR-0125
+/// addendum): id → (mode, primary region, replica regions), for the gateways' regional binding
+/// targets.
+pub(super) async fn replication_settings(
+    conn: &mut DbConn,
+) -> StoreResult<BTreeMap<Uuid, (String, Option<String>, Vec<String>)>> {
+    let rows: Vec<(String, String, Option<String>, String)> = sqlx::query_as(
+        "SELECT d.id, d.read_replication, d.primary_region, d.replica_regions FROM databases d \
+         WHERE d.kind = 'sqlite' AND EXISTS (SELECT 1 FROM environment_bindings b \
+         WHERE b.kind = 'sqlite' AND b.target = d.id)",
+    )
+    .fetch_all(&mut *conn)
+    .await?;
+    rows.into_iter()
+        .map(|(id, mode, primary, replicas)| Ok((uuid(&id)?, (mode, primary, regions(&replicas)))))
+        .collect()
 }
 
 fn version(raw: i64) -> StoreResult<u64> {
@@ -210,11 +289,11 @@ impl DatabaseStore for SqliteStore {
         offset: i64,
         limit: i64,
     ) -> StoreResult<(Vec<HostedDatabase>, i64)> {
-        let rows: Vec<DatabaseRow> = sqlx::query_as(
-            "SELECT id, tenant_id, name, max_bytes, created_at, restore_id, restore_at, kind, read_replication FROM databases \
+        let rows: Vec<DatabaseRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "SELECT {DATABASE_COLUMNS} FROM databases \
              WHERE tenant_id = ? AND instr(lower(name), lower(?)) > 0 \
-             ORDER BY name LIMIT ? OFFSET ?",
-        )
+             ORDER BY name LIMIT ? OFFSET ?"
+        )))
         .bind(tenant.to_string())
         .bind(query)
         .bind(limit)
@@ -237,10 +316,9 @@ impl DatabaseStore for SqliteStore {
     }
 
     async fn database(&self, tenant: Uuid, id: Uuid) -> StoreResult<Option<HostedDatabase>> {
-        let row: Option<DatabaseRow> = sqlx::query_as(
-            "SELECT id, tenant_id, name, max_bytes, created_at, restore_id, restore_at, kind, read_replication FROM databases \
-             WHERE tenant_id = ? AND id = ?",
-        )
+        let row: Option<DatabaseRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "SELECT {DATABASE_COLUMNS} FROM databases WHERE tenant_id = ? AND id = ?"
+        )))
         .bind(tenant.to_string())
         .bind(id.to_string())
         .fetch_optional(&self.pool)
@@ -256,7 +334,7 @@ impl DatabaseStore for SqliteStore {
         let mut tx = self.pool.begin_write().await?;
         sqlx::query(
             "INSERT INTO databases (id, tenant_id, name, max_bytes, created_at, kind, \
-             read_replication) VALUES (?, ?, ?, ?, ?, ?, ?)",
+             read_replication, primary_region, replica_regions) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(database.id.to_string())
         .bind(database.tenant_id.to_string())
@@ -265,6 +343,8 @@ impl DatabaseStore for SqliteStore {
         .bind(clock::format(database.created_at))
         .bind(&database.kind)
         .bind(&database.read_replication)
+        .bind(database.primary_region.as_deref())
+        .bind(database.replica_regions.join(","))
         .execute(&mut *tx)
         .await
         .map_err(map_conflict)?;
@@ -532,9 +612,9 @@ impl DatabaseStore for SqliteStore {
         let raw: i64 = sqlx::query_scalar("SELECT version FROM database_version WHERE id = 1")
             .fetch_one(&mut *tx)
             .await?;
-        let rows: Vec<DatabaseRow> = sqlx::query_as(
-            "SELECT id, tenant_id, name, max_bytes, created_at, restore_id, restore_at, kind, read_replication FROM databases ORDER BY id",
-        )
+        let rows: Vec<DatabaseRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "SELECT {DATABASE_COLUMNS} FROM databases ORDER BY id"
+        )))
         .fetch_all(&mut *tx)
         .await?;
         let hashes: Vec<(String, Vec<u8>)> =
@@ -551,24 +631,8 @@ impl DatabaseStore for SqliteStore {
         )
         .fetch_all(&mut *tx)
         .await?;
-        let nodes: Vec<(String, Option<String>, Option<String>)> = sqlx::query_as(
-            "SELECT n.id, n.software_version, u.url FROM nodes n \
-             LEFT JOIN database_node_urls u ON u.node_id = n.id \
-             WHERE n.role = 'database' AND n.approved = 1 ORDER BY n.created_at, n.id",
-        )
-        .fetch_all(&mut *tx)
-        .await?;
+        let nodes = database_nodes(&mut tx).await?;
         tx.commit().await?;
-        let nodes = nodes
-            .into_iter()
-            .map(|(id, software_version, url)| {
-                Ok(DatabaseNode {
-                    id: uuid(&id)?,
-                    software_version,
-                    url,
-                })
-            })
-            .collect::<StoreResult<_>>()?;
         let branches = copies
             .iter()
             .map(|(branch, base)| Ok((uuid(branch)?, uuid(base)?)))
@@ -596,18 +660,21 @@ impl DatabaseStore for SqliteStore {
         &self,
         tenant: Uuid,
         id: Uuid,
-        mode: &str,
+        (mode, replica_regions): (&str, &[String]),
         audit: AuditEntry,
     ) -> StoreResult<()> {
         let mut tx = self.pool.begin_write().await?;
-        let changed =
-            sqlx::query("UPDATE databases SET read_replication = ? WHERE tenant_id = ? AND id = ?")
-                .bind(mode)
-                .bind(tenant.to_string())
-                .bind(id.to_string())
-                .execute(&mut *tx)
-                .await?
-                .rows_affected();
+        let changed = sqlx::query(
+            "UPDATE databases SET read_replication = ?, replica_regions = ? \
+             WHERE tenant_id = ? AND id = ?",
+        )
+        .bind(mode)
+        .bind(replica_regions.join(","))
+        .bind(tenant.to_string())
+        .bind(id.to_string())
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
         if changed == 0 {
             return Err(StoreError::NotFound);
         }
@@ -616,12 +683,20 @@ impl DatabaseStore for SqliteStore {
         Ok(())
     }
 
+    async fn database_nodes(&self) -> StoreResult<Vec<DatabaseNode>> {
+        let mut tx = self.pool.begin().await?;
+        let nodes = database_nodes(&mut tx).await?;
+        tx.commit().await?;
+        Ok(nodes)
+    }
+
     async fn set_database_node_url(&self, node: Uuid, url: Option<&str>) -> StoreResult<bool> {
         let changed = match url {
             Some(url) => sqlx::query(
                 "INSERT INTO database_node_urls (node_id, url, updated_at) VALUES (?, ?, ?) \
                  ON CONFLICT (node_id) DO UPDATE SET url = excluded.url, \
-                 updated_at = excluded.updated_at WHERE url IS NOT excluded.url",
+                 updated_at = excluded.updated_at \
+                 WHERE database_node_urls.url IS DISTINCT FROM excluded.url",
             )
             .bind(node.to_string())
             .bind(url)

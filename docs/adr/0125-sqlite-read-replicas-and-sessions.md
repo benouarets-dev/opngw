@@ -127,3 +127,60 @@ semantics here.
   checkpointed at SQLite's default of about 4 MiB).
 - The console shows and sets the mode in a later step, the manifest a later addendum; until then
   the tenant API sets it.
+
+## Addendum: read replicas in other regions (2026-12-06)
+
+ROADMAP M31 "Read replicas in other regions". The decision above placed the primary on the oldest
+database node and a replica on every other node, and every binding reached the one configured
+database address (`[hosting.bindings] database`), so a replica far away from that address was
+never read. Database nodes already carry a region (their setup key's, ADR-0042); this addendum
+uses it, as D1 places a database by a location hint and serves sessions from the nearest replica.
+Nothing changes in the database engine (opngw-database 0.1.1) or the agent.
+
+### Placement by region
+
+- `read_replication` gains two fields: `primary_region` (set when the database is created, D1's
+  location hint) and `regions` (where replicas run with `auto`; empty: every region, as before).
+  `POST /tenants/{t}/databases` takes both; `PATCH` changes `mode` and `regions` and refuses
+  another `primary_region` (`409 primary_region_fixed`: moving the primary would move the
+  database). Every region named must be the region of an approved database node (`400` lists the
+  known ones). Stored in `databases.primary_region` and `databases.replica_regions`
+  (migration 0156, comma-separated and read in Rust; the existing trigger gives database nodes a
+  new state on every change).
+- **Primary:** the oldest approved database node of `primary_region`; without one (or without a
+  region) the oldest node of all, as before. The rule is stable while nodes join; when the node
+  is removed the next one is promoted as in the decision above (restored from its backup or from
+  its replica's file). A primary that fell back outside its region returns when a node of the
+  region is approved again, by the same promotion.
+- **Replicas:** with `auto`, every other approved node (agent 0.1.6 or later) whose region is
+  listed in `regions`, or every other node without a list. Nodes outside are told the database
+  lives elsewhere and delete their copy.
+
+### Nearest copy through the gateways
+
+- A SQLite binding's route in the snapshot (`BindingRoute.regional`) lists, per region, the
+  `host:port` of the nodes that hold a copy (from the URLs they report, plain `http://` only), the
+  primary's first. A gateway serving the binding tries the targets of its own region first and
+  the configured database address after them, so a runner's queries reach the copy in its
+  region. The node answers reads of sessions itself and forwards everything else to the primary
+  (above), so writes and session-less queries are unchanged.
+- The control plane publishes a new snapshot when these targets change (nodes approved or
+  removed, URLs reported, a database's regions changed): they are part of the binding routes the
+  hosting loop compares on every pass.
+
+### Seeing where a database lives
+
+`GET /tenants/{t}/databases/{id}/replicas` (`config:read`, paginated with `offset`/`limit` and
+`total`) lists the copies, the primary's first: node, region, `primary` or `replica`, and the
+node's own `GET /v1/databases/{id}/replication` answer (bookmarks, `lag_commits`, `lag_ms`,
+snapshots, last error) read with the editor's token, `null` when a node does not answer within
+3 s. The CLI shows it as `opngw db replicas <database>`.
+
+### Consequences
+
+- Reads of sessions stay in the runner's region when it has a database node; writes still cross
+  to the primary's region.
+- `served_by_region` (D1's per-result field) is not filled yet: the engine does not know its
+  node's region. The answer's `meta.served_by_primary` stays as before.
+- Explicitly moving a primary to another region (a planned failover) is not part of this
+  addendum.

@@ -485,7 +485,8 @@ impl Routing {
                 .map_or_else(|| Arc::new(Pool::new(name, &[])), |p| Arc::clone(p))
         })?;
         self.apply_node_parts(snapshot);
-        self.bindings.set(&snapshot.bindings);
+        self.bindings
+            .set(&snapshot.bindings, self.gateways.own_region());
         self.image_hosts.store(Arc::new(
             snapshot
                 .image_hosts

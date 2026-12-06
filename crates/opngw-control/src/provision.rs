@@ -779,6 +779,8 @@ async fn bind_database(
                 restore: None,
                 kind: kind.to_owned(),
                 read_replication: "disabled".into(),
+                primary_region: None,
+                replica_regions: Vec::new(),
             }
         });
         let database_id = existing

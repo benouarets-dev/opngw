@@ -39,7 +39,7 @@
 | [M28 – Browser Run](#m28--browser-run) | 🟢 done (4/4) |
 | [M29 – Global network](#m29--global-network) | ⚪ not started (0/8) |
 | [M30 – More platform products](#m30--more-platform-products) | 🟡 in progress (0/3) |
-| [M31 – Database platform (Supabase-style)](#m31--database-platform-supabase-style) | 🟡 in progress (8/13) |
+| [M31 – Database platform (Supabase-style)](#m31--database-platform-supabase-style) | 🟡 in progress (9/13) |
 | [M32 – Vulnerability scanning & SBOM monitoring (v0.2.1)](#m32--vulnerability-scanning--sbom-monitoring-v021) | ⚪ not started (0/9) |
 | [M33 – Consoles, design system & developer sites](#m33--consoles-design-system--developer-sites) | 🟡 in progress (8/11) |
 | [Later](#later) | ⚪ not started (0/1) |
@@ -1243,7 +1243,11 @@ pg_graphql are not adopted.
   instance opngw runs, reading the transaction's `request.jwt.claims`; the SDKs build the claims
   from the verified identity header and the `set_config` statement (`identityClaims`,
   `claimsStatement` in every language) (ADR-0129)
-- [ ] Read replicas in other regions
+- [x] Read replicas in other regions: `read_replication.primary_region` (on create, D1's location
+  hint: the oldest database node of that region keeps the primary) and `regions` (replica
+  regions, empty = all); the gateways send a SQLite binding's queries to the copies in their own
+  region first (`BindingRoute.regional`); `GET …/databases/{id}/replicas` with each node's lag;
+  `opngw db replication|replicas` (ADR-0125 addendum, migration 0156)
 - [ ] Advisors (security and performance) and query logs
 - [ ] **Outcome:** the database experience of Supabase on opngw's own infrastructure
 

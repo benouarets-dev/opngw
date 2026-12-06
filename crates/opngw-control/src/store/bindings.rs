@@ -55,6 +55,9 @@ pub struct BindingRoute {
     pub kind: String,
     /// `host:port` targets; empty for a PostgreSQL database whose container does not run.
     pub targets: Vec<String>,
+    /// SQLite: the database nodes holding a copy, per region, the primary's first (ADR-0125
+    /// addendum); gateways of a region try those before `targets`.
+    pub regional: Vec<(String, Vec<String>)>,
 }
 
 /// An environment that binds a standalone PostgreSQL database.
@@ -214,7 +217,7 @@ impl BindingStore for SqliteStore {
 
 /// Bindings of environments that run on a runner, with their targets: the stored address, or
 /// for PostgreSQL the published address of the instance's running container.
-/// application, environment, name, kind, stored address, published address
+/// application, environment, name, kind, stored address, published address, target
 type RouteRow = (
     String,
     String,
@@ -222,6 +225,7 @@ type RouteRow = (
     String,
     Option<String>,
     Option<String>,
+    String,
 );
 /// tenant, application, environment, name, kind, target, address, workload
 type RunnerRow = (
@@ -238,7 +242,7 @@ type RunnerRow = (
 pub(super) async fn routes(conn: &mut DbConn) -> StoreResult<Vec<BindingRoute>> {
     let rows: Vec<RouteRow> = sqlx::query_as(
         "SELECT b.application_id, b.environment, b.name, b.kind, b.address, \
-             COALESCE(c.address, s.address) FROM environment_bindings b \
+             COALESCE(c.address, s.address), b.target FROM environment_bindings b \
              LEFT JOIN postgres_instances i ON b.kind = 'postgres' AND i.id = b.target \
              LEFT JOIN runner_containers c ON c.workload_id = i.workload_id \
              AND c.node_id = i.node_id AND c.replica = 0 AND c.address IS NOT NULL \
@@ -252,10 +256,35 @@ pub(super) async fn routes(conn: &mut DbConn) -> StoreResult<Vec<BindingRoute>> 
     )
     .fetch_all(&mut *conn)
     .await?;
+    // SQLite bindings reach the database nodes of their region first (ADR-0125 addendum).
+    let replication = super::databases::replication_settings(&mut *conn).await?;
+    let nodes = if replication.is_empty() {
+        Vec::new()
+    } else {
+        super::databases::database_nodes(&mut *conn).await?
+    };
+    let regional = |kind: &str, target: &str| -> Vec<(String, Vec<String>)> {
+        let Some((mode, primary_region, replica_regions)) = (kind == "sqlite")
+            .then(|| Uuid::parse_str(target).ok())
+            .flatten()
+            .and_then(|id| replication.get(&id))
+        else {
+            return Vec::new();
+        };
+        crate::databases::regional_targets(
+            &nodes,
+            crate::databases::Replication {
+                mode,
+                primary_region: primary_region.as_deref(),
+                replica_regions,
+            },
+        )
+    };
     // A service has a row per ready instance of its target: one route with every target.
     let mut out: Vec<BindingRoute> = Vec::new();
-    for (application, environment, name, kind, address, published) in rows {
+    for (application, environment, name, kind, address, published, target) in rows {
         let application = uuid(&application)?;
+        let binding_target = target;
         let target = address.or(published);
         match out.last_mut() {
             Some(last)
@@ -270,6 +299,7 @@ pub(super) async fn routes(conn: &mut DbConn) -> StoreResult<Vec<BindingRoute>> 
             _ => out.push(BindingRoute {
                 application,
                 environment,
+                regional: regional(&kind, &binding_target),
                 name,
                 kind,
                 targets: target.into_iter().collect(),

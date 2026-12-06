@@ -33,6 +33,7 @@ pub(super) fn routes() -> Router<AppStateRef> {
             "/tenants/{tenant}/databases/{id}/tokens",
             get(tokens).post(create_token),
         )
+        .route("/tenants/{tenant}/databases/{id}/replicas", get(replicas))
         .route(
             "/tenants/{tenant}/databases/{id}/restore",
             axum::routing::post(restore),
@@ -59,13 +60,20 @@ pub struct DatabaseView {
     pub read_replication: ReadReplication,
 }
 
-/// Cloudflare D1's `read_replication` (ADR-0125).
+/// Cloudflare D1's `read_replication` (ADR-0125), with regions (ADR-0125 addendum).
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ReadReplication {
-    /// `disabled` (the default) or `auto`: a replica on every other database node; queries of
-    /// sessions read from it, writes go to the primary.
+    /// `disabled` (the default) or `auto`: a replica on every other database node of the replica
+    /// regions; queries of sessions read from it, writes go to the primary.
     pub mode: String,
+    /// Region of the primary, chosen when the database is created (D1's location hint): the
+    /// oldest database node of that region keeps it. Absent: the oldest database node of all.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub primary_region: Option<String>,
+    /// Regions whose database nodes run replicas with `auto`; empty: every region.
+    #[serde(default)]
+    pub regions: Vec<String>,
 }
 
 /// Changes to a database.
@@ -82,6 +90,33 @@ fn replication_mode(input: &ReadReplication) -> ApiResult<String> {
             "read_replication.mode is disabled or auto",
         )),
     }
+}
+
+/// Checks regions against those of the approved database nodes (ADR-0125 addendum); returns
+/// them sorted without duplicates.
+async fn known_regions(
+    state: &AppStateRef,
+    regions: impl IntoIterator<Item = &String>,
+) -> ApiResult<Vec<String>> {
+    let nodes = state.databases.database_nodes().await?;
+    let known: std::collections::BTreeSet<&str> =
+        nodes.iter().filter_map(|n| n.region.as_deref()).collect();
+    let mut out: Vec<String> = Vec::new();
+    for region in regions {
+        if !known.contains(region.as_str()) {
+            return Err(ApiError::bad_request(format!(
+                "no database node in region {region:?} (regions: {})",
+                known.iter().copied().collect::<Vec<_>>().join(", ")
+            )));
+        }
+        out.push(region.clone());
+    }
+    out.sort();
+    out.dedup();
+    if out.len() > 32 {
+        return Err(ApiError::bad_request("at most 32 regions"));
+    }
+    Ok(out)
 }
 
 /// A page of databases by name.
@@ -146,6 +181,8 @@ fn view(d: HostedDatabase) -> DatabaseView {
         kind: d.kind,
         read_replication: ReadReplication {
             mode: d.read_replication,
+            primary_region: d.primary_region,
+            regions: d.replica_regions,
         },
     }
 }
@@ -238,6 +275,18 @@ pub async fn create_database(
         .map(replication_mode)
         .transpose()?
         .unwrap_or_else(|| "disabled".into());
+    let primary_region = match input
+        .read_replication
+        .as_ref()
+        .and_then(|r| r.primary_region.as_ref())
+    {
+        Some(region) => known_regions(&state, [region]).await?.pop(),
+        None => None,
+    };
+    let replica_regions = match &input.read_replication {
+        Some(r) => known_regions(&state, &r.regions).await?,
+        None => Vec::new(),
+    };
     let database = HostedDatabase {
         id: Uuid::new_v4(),
         tenant_id: tenant,
@@ -247,6 +296,8 @@ pub async fn create_database(
         restore: None,
         kind: "sqlite".into(),
         read_replication,
+        primary_region,
+        replica_regions,
     };
     let entry = audit(
         &authed,
@@ -258,7 +309,11 @@ pub async fn create_database(
     .after(serde_json::json!({
         "name": database.name,
         "max_bytes": max_bytes,
-        "read_replication": { "mode": database.read_replication },
+        "read_replication": {
+            "mode": database.read_replication,
+            "primary_region": database.primary_region,
+            "regions": database.replica_regions,
+        },
     }));
     state.databases.create_database(&database, entry).await?;
     state.database_hub.notify();
@@ -280,6 +335,20 @@ pub async fn update_database(
     authed.require(Permission::ConfigWrite, scope)?;
     let mode = replication_mode(&input.read_replication)?;
     let before = owned(&state, tenant, id).await?;
+    // The primary stays where it was created: moving it would move the database.
+    if input
+        .read_replication
+        .primary_region
+        .as_ref()
+        .is_some_and(|r| Some(r) != before.primary_region.as_ref())
+    {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "primary_region_fixed",
+            "the primary region is chosen when the database is created",
+        ));
+    }
+    let regions = known_regions(&state, &input.read_replication.regions).await?;
     let entry = audit(
         &authed,
         org,
@@ -287,13 +356,17 @@ pub async fn update_database(
         "database.update",
         format!("database:{id}"),
     )
-    .before(serde_json::json!({ "read_replication": { "mode": before.read_replication } }))
-    .after(serde_json::json!({ "read_replication": { "mode": mode } }));
+    .before(serde_json::json!({ "read_replication": {
+        "mode": before.read_replication, "regions": before.replica_regions,
+    } }))
+    .after(serde_json::json!({ "read_replication": { "mode": mode, "regions": regions } }));
     state
         .databases
-        .set_read_replication(tenant, id, &mode, entry)
+        .set_read_replication(tenant, id, (&mode, &regions), entry)
         .await?;
     state.database_hub.notify();
+    // The gateways' binding targets per region follow (ADR-0125 addendum).
+    super::config::republish(&state, None).await?;
     Ok(Json(view(owned(&state, tenant, id).await?)))
 }
 
@@ -455,4 +528,106 @@ pub async fn restore(
         StatusCode::ACCEPTED,
         Json(view(owned(&state, tenant, id).await?)),
     ))
+}
+
+/// A database node holding a copy of a database (ADR-0125 addendum).
+#[derive(Debug, Serialize, ToSchema)]
+pub struct ReplicaView {
+    pub node_id: Uuid,
+    pub node: String,
+    pub region: Option<String>,
+    /// `primary` or `replica`.
+    pub role: String,
+    /// What the node reports for the database (`GET /v1/databases/{id}/replication`): role,
+    /// `bookmark`, `primary_bookmark`, `lag_commits`, `lag_ms`, `snapshots`, `snapshot_reason`,
+    /// `last_pull_at` and `error`; `null` when the node did not answer.
+    #[schema(value_type = Object)]
+    pub status: Option<serde_json::Value>,
+}
+
+/// The copies of a database, the primary's first.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct ReplicaPage {
+    pub replicas: Vec<ReplicaView>,
+    pub total: i64,
+}
+
+/// Where a database lives: its primary and replicas with their regions and lag (ADR-0125
+/// addendum), read from each node.
+#[utoipa::path(get, path = "/api/v1/tenants/{tenant}/databases/{id}/replicas", tag = "databases",
+    params(("tenant" = Uuid, Path), ("id" = Uuid, Path), PageQuery),
+    responses((status = 200, body = ReplicaPage), (status = 404, body = super::ErrorBody)))]
+pub async fn replicas(
+    State(state): State<AppStateRef>,
+    authed: Authed,
+    Path((tenant, id)): Path<(Uuid, Uuid)>,
+    Query(page): Query<PageQuery>,
+) -> ApiResult<Json<ReplicaPage>> {
+    let (_, scope) = tenant_scope(&state, &authed, tenant).await?;
+    authed.require(Permission::ConfigRead, scope)?;
+    let database = owned(&state, tenant, id).await?;
+    let nodes = state.databases.database_nodes().await?;
+    let holders = crate::databases::holders(&nodes, crate::databases::Replication::of(&database));
+    let total = i64::try_from(holders.len()).unwrap_or(i64::MAX);
+    let (offset, limit) = page.range();
+    let token = match state.vault.as_deref() {
+        Some(vault) => crate::storage::editor_token(state.storage.as_ref(), vault, id)
+            .await
+            .ok(),
+        None => None,
+    };
+    let mut out = Vec::new();
+    for (node, primary) in holders
+        .into_iter()
+        .skip(usize::try_from(offset).unwrap_or(0))
+        .take(usize::try_from(limit).unwrap_or(0))
+    {
+        let name = state
+            .config
+            .node(node.id)
+            .await?
+            .map_or_else(|| node.id.to_string(), |n| n.name);
+        let status = match (&node.url, &token) {
+            (Some(url), Some(token)) => replication_status(url, id, token).await,
+            _ => None,
+        };
+        out.push(ReplicaView {
+            node_id: node.id,
+            node: name,
+            region: node.region.clone(),
+            role: if primary { "primary" } else { "replica" }.into(),
+            status,
+        });
+    }
+    Ok(Json(ReplicaPage {
+        replicas: out,
+        total,
+    }))
+}
+
+/// A node's replication status of a database, or `None` when it does not answer in time.
+async fn replication_status(url: &str, database: Uuid, token: &str) -> Option<serde_json::Value> {
+    use http_body_util::BodyExt as _;
+    let request = hyper::Request::get(format!(
+        "{}/v1/databases/{database}/replication",
+        url.trim_end_matches('/')
+    ))
+    .header(hyper::header::AUTHORIZATION, format!("Bearer {token}"))
+    .body(http_body_util::Empty::<bytes::Bytes>::new())
+    .ok()?;
+    let client = hyper_util::client::legacy::Client::builder(hyper_util::rt::TokioExecutor::new())
+        .build_http::<http_body_util::Empty<bytes::Bytes>>();
+    let response = tokio::time::timeout(std::time::Duration::from_secs(3), client.request(request))
+        .await
+        .ok()?
+        .ok()?;
+    if !response.status().is_success() {
+        return None;
+    }
+    let bytes = http_body_util::Limited::new(response.into_body(), 64 * 1024)
+        .collect()
+        .await
+        .ok()?
+        .to_bytes();
+    serde_json::from_slice(&bytes).ok()
 }

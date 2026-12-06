@@ -106,6 +106,18 @@ pub struct BindingRoute {
     pub kind: String,
     /// `host:port` of the data service; empty while a PostgreSQL instance does not run.
     pub targets: Vec<String>,
+    /// SQLite: the database nodes holding a copy per region, the primary's first (ADR-0125
+    /// addendum). A gateway tries those of its own region before `targets`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub regional: Vec<RegionalTargets>,
+}
+
+/// Targets of a binding in one region (ADR-0125 addendum).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RegionalTargets {
+    pub region: String,
+    pub targets: Vec<String>,
 }
 
 /// Consumer mTLS trust configuration of one tenant (or static gateway when `tenant` is empty).

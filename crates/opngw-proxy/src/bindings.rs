@@ -27,19 +27,39 @@ const CONNECT: Duration = Duration::from_secs(5);
 /// Open connections at most.
 const MAX_CONNECTIONS: usize = 16_384;
 
-/// Bindings by environment and name.
+/// Bindings by environment and name, and the gateway's region.
 #[derive(Debug, Default)]
-pub struct Routes(ArcSwap<HashMap<(String, String), Arc<BindingRoute>>>);
+pub struct Routes(
+    ArcSwap<HashMap<(String, String), Arc<BindingRoute>>>,
+    arc_swap::ArcSwapOption<String>,
+);
 
 impl Routes {
-    /// Replaces the bindings (from a snapshot).
-    pub fn set(&self, routes: &[BindingRoute]) {
+    /// Replaces the bindings (from a snapshot); `region` is this gateway's, if known.
+    pub fn set(&self, routes: &[BindingRoute], region: Option<Arc<String>>) {
         self.0.store(Arc::new(
             routes
                 .iter()
                 .map(|r| ((r.environment.clone(), r.name.clone()), Arc::new(r.clone())))
                 .collect(),
         ));
+        self.1.store(region);
+    }
+
+    /// The targets to try, in order: those of the gateway's region first (ADR-0125 addendum),
+    /// then the binding's own.
+    fn targets(&self, route: &BindingRoute) -> Vec<String> {
+        let region = self.1.load();
+        let mut out: Vec<String> = region
+            .as_deref()
+            .and_then(|own| route.regional.iter().find(|r| &r.region == own))
+            .map_or_else(Vec::new, |r| r.targets.clone());
+        for target in &route.targets {
+            if !out.contains(target) {
+                out.push(target.clone());
+            }
+        }
+        out
     }
 
     fn get(&self, environment: &str, name: &str) -> Option<Arc<BindingRoute>> {
@@ -91,7 +111,7 @@ async fn serve(
     let route = routes
         .get(&environment, &name)
         .ok_or_else(|| format!("{environment} has no binding {name}"))?;
-    let mut upstream = connect(&route.targets).await?;
+    let mut upstream = connect(&routes.targets(&route)).await?;
     let _ = upstream.set_nodelay(true);
     let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
     Ok(())

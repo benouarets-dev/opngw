@@ -92,7 +92,7 @@ async fn listener(pki: &Pki, routes: &[BindingRoute]) -> (SocketAddr, watch::Sen
         endpoints: Vec::new(),
     }));
     let table = Arc::new(Routes::default());
-    table.set(routes);
+    table.set(routes, None);
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
         .unwrap_or_else(|e| panic!("{e}"));
@@ -203,12 +203,14 @@ async fn an_environment_reaches_exactly_its_bindings() {
                 name: "files".into(),
                 kind: "bucket".into(),
                 targets: vec![upstream.clone()],
+                regional: Vec::new(),
             },
             BindingRoute {
                 environment: ENVIRONMENT.into(),
                 name: "db".into(),
                 kind: "postgres".into(),
                 targets: Vec::new(),
+                regional: Vec::new(),
             },
         ],
     )
@@ -249,4 +251,34 @@ async fn an_environment_reaches_exactly_its_bindings() {
             .await
             .is_ok_and(|a| a.is_empty())
     );
+}
+
+#[test]
+fn the_gateways_region_comes_first() {
+    let route = BindingRoute {
+        environment: ENVIRONMENT.into(),
+        name: "db".into(),
+        kind: "sqlite".into(),
+        targets: vec!["database:9100".into(), "db-eu-1:9100".into()],
+        regional: vec![
+            opngw_core::snapshot::RegionalTargets {
+                region: "eu".into(),
+                targets: vec!["db-eu-1:9100".into(), "db-eu-2:9100".into()],
+            },
+            opngw_core::snapshot::RegionalTargets {
+                region: "us".into(),
+                targets: vec!["db-us-1:9100".into()],
+            },
+        ],
+    };
+    let routes = Routes::default();
+    routes.set(std::slice::from_ref(&route), Some(Arc::new("eu".into())));
+    assert_eq!(
+        routes.targets(&route),
+        ["db-eu-1:9100", "db-eu-2:9100", "database:9100"]
+    );
+    routes.set(std::slice::from_ref(&route), Some(Arc::new("ap".into())));
+    assert_eq!(routes.targets(&route), ["database:9100", "db-eu-1:9100"]);
+    routes.set(std::slice::from_ref(&route), None);
+    assert_eq!(routes.targets(&route), ["database:9100", "db-eu-1:9100"]);
 }

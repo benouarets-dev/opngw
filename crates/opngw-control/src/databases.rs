@@ -152,22 +152,116 @@ enum Placement {
     Elsewhere,
 }
 
-/// Until regions (M29) the oldest approved database node keeps every database; with `auto` the
-/// others run replicas when the primary's node has a URL.
-fn placement(nodes: &[DatabaseNode], node: Uuid, mode: &str) -> Placement {
-    let Some(primary) = nodes.first() else {
+/// A database's replication settings (ADR-0125 and its addendum on regions).
+#[derive(Debug, Clone, Copy)]
+pub struct Replication<'a> {
+    /// `disabled` or `auto`.
+    pub mode: &'a str,
+    /// Region of the primary; `None`: the oldest node of all.
+    pub primary_region: Option<&'a str>,
+    /// Regions with replicas; empty: every region.
+    pub replica_regions: &'a [String],
+}
+
+impl<'a> Replication<'a> {
+    /// The settings of a database.
+    #[must_use]
+    pub fn of(d: &'a crate::store::HostedDatabase) -> Self {
+        Self {
+            mode: &d.read_replication,
+            primary_region: d.primary_region.as_deref(),
+            replica_regions: &d.replica_regions,
+        }
+    }
+}
+
+/// The node of a database's primary among the approved database nodes (oldest first): the
+/// oldest of its primary region, else the oldest of all (also while the region has no node).
+#[must_use]
+pub fn primary_node<'a>(
+    nodes: &'a [DatabaseNode],
+    primary_region: Option<&str>,
+) -> Option<&'a DatabaseNode> {
+    primary_region
+        .and_then(|region| nodes.iter().find(|n| n.region.as_deref() == Some(region)))
+        .or_else(|| nodes.first())
+}
+
+/// Where `node` stands for a database: the primary's node keeps it; with `auto` the nodes of the
+/// replica regions (all, without regions) run replicas when the primary's node has a URL.
+fn placement(nodes: &[DatabaseNode], node: Uuid, replication: Replication<'_>) -> Placement {
+    let Some(primary) = primary_node(nodes, replication.primary_region) else {
         return Placement::Primary;
     };
     // A node missing from the list (approved a moment ago) keeps what it has.
-    if primary.id == node || !nodes.iter().any(|n| n.id == node) {
+    let Some(this) = nodes.iter().find(|n| n.id == node) else {
+        return Placement::Primary;
+    };
+    if primary.id == node {
         return Placement::Primary;
     }
-    match (&primary.url, mode) {
-        (Some(url), "auto") => Placement::Replica {
+    let in_region = replication.replica_regions.is_empty()
+        || this
+            .region
+            .as_ref()
+            .is_some_and(|r| replication.replica_regions.contains(r));
+    match (&primary.url, replication.mode) {
+        (Some(url), "auto") if in_region => Placement::Replica {
             primary_url: url.clone(),
         },
         _ => Placement::Elsewhere,
     }
+}
+
+/// The nodes holding a copy of a database, the primary's first, with whether each is the
+/// primary (ADR-0125 addendum).
+#[must_use]
+pub fn holders<'a>(
+    nodes: &'a [DatabaseNode],
+    replication: Replication<'_>,
+) -> Vec<(&'a DatabaseNode, bool)> {
+    let mut out = Vec::new();
+    if let Some(primary) = primary_node(nodes, replication.primary_region) {
+        out.push((primary, true));
+    }
+    for node in nodes {
+        if matches!(
+            placement(nodes, node.id, replication),
+            Placement::Replica { .. }
+        ) && version_at_least(node)
+        {
+            out.push((node, false));
+        }
+    }
+    out
+}
+
+fn version_at_least(node: &DatabaseNode) -> bool {
+    crate::hosting::version_at_least(node.software_version.as_deref(), REPLICA_DATABASE_NODE)
+}
+
+/// Binding targets per region (ADR-0125 addendum): `host:port` of the nodes holding a copy of
+/// the database in each region, the primary's first. Only plain `http://` URLs qualify: the
+/// gateways pass a binding's bytes on unchanged.
+#[must_use]
+pub fn regional_targets(
+    nodes: &[DatabaseNode],
+    replication: Replication<'_>,
+) -> Vec<(String, Vec<String>)> {
+    let mut out: std::collections::BTreeMap<String, Vec<String>> =
+        std::collections::BTreeMap::new();
+    for (node, _) in holders(nodes, replication) {
+        let (Some(region), Some(target)) = (
+            node.region.as_ref(),
+            node.url.as_deref().and_then(|u| u.strip_prefix("http://")),
+        ) else {
+            continue;
+        };
+        out.entry(region.clone())
+            .or_default()
+            .push(target.to_owned());
+    }
+    out.into_iter().collect()
 }
 
 /// A database's replication token (ADR-0125), derived like the editor's.
@@ -232,7 +326,7 @@ async fn state(
     let mut elsewhere = Vec::new();
     for (d, token_hashes) in state.databases {
         let place = if current {
-            placement(&state.nodes, node.id, &d.read_replication)
+            placement(&state.nodes, node.id, Replication::of(&d))
         } else {
             Placement::Primary
         };
@@ -393,7 +487,81 @@ mod tests {
             id: Uuid::from_u128(id),
             software_version: Some("0.1.6".into()),
             url: url.map(str::to_owned),
+            region: None,
         }
+    }
+
+    fn mode(mode: &str) -> Replication<'_> {
+        Replication {
+            mode,
+            primary_region: None,
+            replica_regions: &[],
+        }
+    }
+
+    #[test]
+    fn regions_place_the_primary_and_the_replicas() {
+        let regional = |id: u128, region: &str| DatabaseNode {
+            region: Some(region.into()),
+            ..node(id, Some(&format!("http://db{id}:9100")))
+        };
+        let nodes = [
+            regional(1, "us"),
+            regional(2, "eu"),
+            regional(3, "eu"),
+            regional(4, "ap"),
+        ];
+        let id = Uuid::from_u128;
+        let eu = Replication {
+            mode: "auto",
+            primary_region: Some("eu"),
+            replica_regions: &["ap".to_owned()],
+        };
+        assert_eq!(primary_node(&nodes, Some("eu")).unwrap().id, id(2));
+        assert_eq!(placement(&nodes, id(2), eu), Placement::Primary);
+        assert_eq!(placement(&nodes, id(1), eu), Placement::Elsewhere);
+        assert_eq!(placement(&nodes, id(3), eu), Placement::Elsewhere);
+        assert_eq!(
+            placement(&nodes, id(4), eu),
+            Placement::Replica {
+                primary_url: "http://db2:9100".into()
+            }
+        );
+        // Without a node in the region, the oldest of all keeps it.
+        assert_eq!(primary_node(&nodes, Some("sa")).unwrap().id, id(1));
+        // Every region without a list; the gateways' targets per region, primary first.
+        let everywhere = Replication {
+            mode: "auto",
+            primary_region: Some("eu"),
+            replica_regions: &[],
+        };
+        let holders: Vec<(u128, bool)> = holders(&nodes, everywhere)
+            .iter()
+            .map(|(n, primary)| (n.id.as_u128(), *primary))
+            .collect();
+        assert_eq!(holders, [(2, true), (1, false), (3, false), (4, false)]);
+        assert_eq!(
+            regional_targets(&nodes, everywhere),
+            [
+                ("ap".to_owned(), vec!["db4:9100".to_owned()]),
+                (
+                    "eu".to_owned(),
+                    vec!["db2:9100".to_owned(), "db3:9100".to_owned()]
+                ),
+                ("us".to_owned(), vec!["db1:9100".to_owned()]),
+            ]
+        );
+        // Disabled: only the primary's region.
+        assert_eq!(
+            regional_targets(
+                &nodes,
+                Replication {
+                    mode: "disabled",
+                    ..everywhere
+                }
+            ),
+            [("eu".to_owned(), vec!["db2:9100".to_owned()])]
+        );
     }
 
     #[test]
@@ -405,27 +573,33 @@ mod tests {
         ];
         let first = Uuid::from_u128(1);
         let second = Uuid::from_u128(2);
-        assert_eq!(placement(&nodes, first, "auto"), Placement::Primary);
-        assert_eq!(placement(&nodes, first, "disabled"), Placement::Primary);
+        assert_eq!(placement(&nodes, first, mode("auto")), Placement::Primary);
         assert_eq!(
-            placement(&nodes, second, "auto"),
+            placement(&nodes, first, mode("disabled")),
+            Placement::Primary
+        );
+        assert_eq!(
+            placement(&nodes, second, mode("auto")),
             Placement::Replica {
                 primary_url: "http://db1:9100".into()
             }
         );
-        assert_eq!(placement(&nodes, second, "disabled"), Placement::Elsewhere);
+        assert_eq!(
+            placement(&nodes, second, mode("disabled")),
+            Placement::Elsewhere
+        );
         // Without the primary's URL there is nothing to pull from.
         let unreachable = [node(1, None), node(2, Some("http://db2:9100"))];
         assert_eq!(
-            placement(&unreachable, second, "auto"),
+            placement(&unreachable, second, mode("auto")),
             Placement::Elsewhere
         );
         // A node not in the list yet keeps what it has; so does the only node.
         assert_eq!(
-            placement(&nodes, Uuid::from_u128(9), "auto"),
+            placement(&nodes, Uuid::from_u128(9), mode("auto")),
             Placement::Primary
         );
-        assert_eq!(placement(&[], first, "auto"), Placement::Primary);
+        assert_eq!(placement(&[], first, mode("auto")), Placement::Primary);
     }
 
     #[test]

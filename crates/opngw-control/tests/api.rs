@@ -10308,3 +10308,145 @@ async fn bucket_policies_govern_signed_urls_and_revocation() {
         "{status}"
     );
 }
+
+#[tokio::test]
+async fn databases_are_placed_by_region() {
+    use opngw_control::store::DatabaseStore as _;
+    let h = harness(true).await;
+    // Database nodes, oldest first: us, eu-1, eu-2 (agent 0.1.6, reached at closed ports).
+    let mut ids = Vec::new();
+    for (i, (name, region)) in [("db-us", "us"), ("db-eu-1", "eu"), ("db-eu-2", "eu")]
+        .into_iter()
+        .enumerate()
+    {
+        let node = opngw_control::gateway::Node {
+            id: Uuid::now_v7(),
+            name: name.into(),
+            role: opngw_core::NodeRole::Database,
+            created_at: clock::now() + time::Duration::seconds(i64::try_from(i).unwrap()),
+            last_seen_at: None,
+            software_version: Some("0.1.6".into()),
+            reported_version: None,
+            report_ok: None,
+            report_error: None,
+            region: Some(region.into()),
+            approved: true,
+            rotate_requested: false,
+            token_issued_at: clock::now(),
+        };
+        h.store
+            .create_node(
+                &node,
+                &opngw_control::auth::hash_token(&format!("secret-{name}")),
+                AuditEntry::new(None, "node.join", format!("node:{}", node.id)),
+            )
+            .await
+            .unwrap();
+        h.store.node_seen(node.id, "0.1.6").await.unwrap();
+        h.store
+            .set_database_node_url(node.id, Some("http://127.0.0.1:1"))
+            .await
+            .unwrap();
+        ids.push(node.id);
+    }
+    let base = format!("/api/v1/tenants/{}/databases", h.tenant);
+    let (status, body) = call(
+        &h.app,
+        "POST",
+        &base,
+        Some(&h.admin),
+        Some(json!({ "name": "nowhere",
+                     "read_replication": { "mode": "auto", "primary_region": "ap" } })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(
+        body["message"].as_str().unwrap().contains("eu, us"),
+        "{body}"
+    );
+    let (status, db) = call(
+        &h.app,
+        "POST",
+        &base,
+        Some(&h.admin),
+        Some(json!({ "name": "shop", "read_replication":
+                     { "mode": "auto", "primary_region": "eu", "regions": ["us", "us"] } })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{db}");
+    assert_eq!(
+        db["read_replication"],
+        json!({ "mode": "auto", "primary_region": "eu", "regions": ["us"] })
+    );
+    let id = db["id"].as_str().unwrap().to_owned();
+    // The primary on the oldest node of eu, a replica in us only.
+    let (status, page) = call(
+        &h.app,
+        "GET",
+        &format!("{base}/{id}/replicas"),
+        Some(&h.admin),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    assert_eq!(page["total"], 2);
+    let roles: Vec<(&str, &str, &str)> = page["replicas"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| {
+            (
+                r["node"].as_str().unwrap(),
+                r["region"].as_str().unwrap(),
+                r["role"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        roles,
+        [("db-eu-1", "eu", "primary"), ("db-us", "us", "replica")]
+    );
+    // Nodes that do not answer have no status.
+    assert!(page["replicas"][0]["status"].is_null());
+    // The primary stays; the replica regions change.
+    let (status, body) = call(
+        &h.app,
+        "PATCH",
+        &format!("{base}/{id}"),
+        Some(&h.admin),
+        Some(json!({ "read_replication": { "mode": "auto", "primary_region": "us" } })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"], "primary_region_fixed");
+    let (status, db) = call(
+        &h.app,
+        "PATCH",
+        &format!("{base}/{id}"),
+        Some(&h.admin),
+        Some(json!({ "read_replication": { "mode": "auto", "regions": [] } })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{db}");
+    assert_eq!(db["read_replication"]["primary_region"], "eu");
+    let (_, page) = call(
+        &h.app,
+        "GET",
+        &format!("{base}/{id}/replicas?limit=1"),
+        Some(&h.admin),
+        None,
+    )
+    .await;
+    assert_eq!(page["total"], 3);
+    assert_eq!(page["replicas"].as_array().unwrap().len(), 1);
+    // The database nodes' state follows: eu-2 and us hold replicas of eu-1's primary.
+    let state = h.store.database_state().await.unwrap();
+    let shop = state
+        .databases
+        .iter()
+        .find(|(d, _)| d.id.to_string() == id)
+        .unwrap();
+    assert_eq!(shop.0.replica_regions, Vec::<String>::new());
+    assert_eq!(state.nodes.len(), 3);
+    assert_eq!(state.nodes[1].region.as_deref(), Some("eu"));
+}
