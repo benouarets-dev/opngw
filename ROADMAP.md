@@ -23,7 +23,7 @@
 | [M12 – Bot management & DDoS](#m12--bot-management--ddos) | 🟢 done (5/5) |
 | [M13 – Edge delivery & programmability](#m13--edge-delivery--programmability) | 🟢 done (8/8) |
 | [M14 – Zero Trust access & DNS (optional)](#m14--zero-trust-access--dns-optional) | 🟢 done (3/3) |
-| [M15 – Infrastructure providers & internal DNS](#m15--infrastructure-providers--internal-dns) | 🟡 in progress (6/14) |
+| [M15 – Infrastructure providers & internal DNS](#m15--infrastructure-providers--internal-dns) | 🟡 in progress (7/14) |
 | ~~[M16 – Kubernetes](#m16--kubernetes)~~ | struck (user decision 2026-12-05) |
 | [M17 – User directory](#m17--user-directory) | 🟢 done (20/20) |
 | [M18 – Application hosting](#m18--application-hosting) | 🟡 in progress (12/24) |
@@ -366,7 +366,10 @@ Builds on M6 (setup keys, images, edge); can follow right after it.
   - [x] Create/find/delete opngw-owned spread placement groups and optionally assign created servers to them.
 - [x] Hetzner Load Balancer managed by the provider (gateways as targets, TCP + PROXY protocol, checks)
   - [x] Create/reconcile/delete opngw-owned Hetzner load balancers with TCP services, PROXY protocol, health checks and gateway server targets.
-- [ ] Docker provider via local socket (containers on the control plane host)
+- [x] Docker provider via local socket (containers on the control plane host)
+  (ADR-0119 §1: `providers/docker.rs`, Engine API over the Unix socket, hardened labelled
+  containers with a state volume, configuration uploaded before start; opt-in socket mount
+  `docker-compose.docker-provider.yml`)
 - [ ] `opngw-agent` for remote container hosts: containerd for Linux containers, with an explicit
   runwasi option for Wasm/WASI workloads. Outbound mTLS, setup-key enrollment, restricted operations
   and an image allowlist. Docker remains a separate single-host provider.

@@ -1,0 +1,13 @@
+# Docker infrastructure provider (ADR-0119 §1): lets the control plane create gateway, edge and
+# runner nodes as containers on this host. Access to the Docker socket is root on the host; only
+# add this file when you want the platform console to manage nodes here:
+#
+#   docker compose -f docker-compose.yml -f docker-compose.docker-provider.yml up -d
+#
+# Then add a provider of kind "docker" in the platform console (Infrastructure -> Providers).
+services:
+  control:
+    # The group of the Docker socket on the host (install.sh fills DOCKER_GID in).
+    group_add: ["${DOCKER_GID:-0}"]
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock

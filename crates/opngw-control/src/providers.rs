@@ -8,6 +8,7 @@ use time::OffsetDateTime;
 use utoipa::ToSchema;
 use uuid::Uuid;
 
+pub mod docker;
 pub mod hetzner;
 pub mod proxmox;
 
@@ -91,6 +92,81 @@ pub struct MachineSpec {
     pub network_id: Option<String>,
     pub firewall_id: Option<String>,
     pub placement_group_id: Option<String>,
+    /// How the machine starts its opngw node (ADR-0119 §2); container providers apply it directly.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bootstrap: Option<NodeBootstrap>,
+    /// cloud-init user data for VM providers, rendered from the bootstrap (ADR-0119 §4).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_data: Option<String>,
+}
+
+/// Provider-neutral description of the opngw node a machine runs (ADR-0119 §2).
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NodeBootstrap {
+    /// Role of the node (`gateway`, `edge` or `runner`).
+    pub role: opngw_core::NodeRole,
+    /// Container image of the node software.
+    pub image: String,
+    /// State directory inside the container; files are placed there.
+    pub state_dir: String,
+    /// Environment of the node process; holds the setup-key secret.
+    pub env: std::collections::BTreeMap<String, String>,
+    /// Arguments after the image's entry point.
+    pub command: Vec<String>,
+    /// Files relative to `state_dir`.
+    pub files: Vec<BootstrapFile>,
+}
+
+impl std::fmt::Debug for NodeBootstrap {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("NodeBootstrap")
+            .field("role", &self.role)
+            .field("image", &self.image)
+            .field("state_dir", &self.state_dir)
+            .field("env", &self.env.keys().collect::<Vec<_>>())
+            .field("command", &self.command)
+            .field(
+                "files",
+                &self.files.iter().map(|f| &f.path).collect::<Vec<_>>(),
+            )
+            .finish()
+    }
+}
+
+/// A configuration file of a bootstrapped node (mode `0600`, owned by the node's user).
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BootstrapFile {
+    /// Path relative to the state directory (`a-z`, `0-9`, `.`, `-`, `_`; no directories).
+    pub path: String,
+    /// Content.
+    pub content: String,
+}
+
+impl std::fmt::Debug for BootstrapFile {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("BootstrapFile")
+            .field("path", &self.path)
+            .field("bytes", &self.content.len())
+            .finish()
+    }
+}
+
+impl BootstrapFile {
+    /// Whether the path is one plain file name.
+    #[must_use]
+    pub fn valid_path(&self) -> bool {
+        !self.path.is_empty()
+            && self.path.len() <= 64
+            && !self.path.starts_with('.')
+            && self
+                .path
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"._-".contains(&b))
+    }
 }
 
 /// Machine returned by a provider. Credential fields are deliberately absent.

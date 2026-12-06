@@ -649,6 +649,13 @@ impl InfrastructureProvider for HetznerCloudProvider {
             "public_net": { "enable_ipv4": true, "enable_ipv6": true },
             "labels": { RESOURCE_LABEL: resource_id.to_string() },
         });
+        if let Some(user_data) = &spec.user_data {
+            // Hetzner accepts at most 32 KiB of cloud-init user data.
+            if user_data.len() > 32 * 1024 {
+                return Err(ProviderError::safe("cloud-init user data exceeds 32 KiB"));
+            }
+            payload["user_data"] = json!(user_data);
+        }
         if let Some(network_id) = &spec.network_id {
             let network_id = network_id
                 .parse::<u64>()

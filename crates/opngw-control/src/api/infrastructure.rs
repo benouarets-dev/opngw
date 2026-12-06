@@ -50,7 +50,7 @@ pub async fn catalog(
         return Err(ApiError::bad_request("invalid provider settings"));
     }
     if input.kind == ProviderKind::Docker {
-        return Ok(Json(ProviderCatalog::default()));
+        return Ok(Json(crate::providers::docker::catalog()));
     }
     let Some(secret_id) = input.credentials_secret_id else {
         return Err(ApiError::bad_request(
@@ -96,7 +96,7 @@ pub async fn catalog(
                 .map(Json)
                 .map_err(|error| ApiError::bad_request(error.to_string()))
         }
-        ProviderKind::Docker => Ok(Json(ProviderCatalog::default())),
+        ProviderKind::Docker => Ok(Json(crate::providers::docker::catalog())),
     }
 }
 
