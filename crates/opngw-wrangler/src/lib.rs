@@ -7,6 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::Serialize;
 use serde_json::{Map, Value};
 
+mod dispatch;
 mod frameworks;
 mod jsonc;
 mod runtime;
@@ -188,14 +189,10 @@ const ROADMAP: &str = "https://github.com/benouarets-dev/opngw/blob/main/ROADMAP
 
 /// Bindings without an opngw equivalent yet: what is planned (the ROADMAP item, all v0.2.0) and
 /// what to use until then.
-const UNSUPPORTED: [(&str, &str); 6] = [
+const UNSUPPORTED: [(&str, &str); 5] = [
     (
         "ai",
         "Workers AI comes as an ai binding with an AI gateway to the tenant's own provider keys (Mistral, OpenAI, Anthropic, …; no own GPU inference): ROADMAP M30, v0.2.0 (#m30--more-platform-products). Until then call the provider's HTTP API with a secret",
-    ),
-    (
-        "dispatch_namespaces",
-        "Workers for Platforms (dispatch namespaces) is planned: ROADMAP M23, v0.2.0 (#m23--bindings--runtime)",
     ),
     (
         "pipelines",
@@ -213,7 +210,8 @@ const UNSUPPORTED: [(&str, &str); 6] = [
 ];
 
 /// Every other top-level key Wrangler knows (handled below).
-const HANDLED: [&str; 37] = [
+const HANDLED: [&str; 38] = [
+    "dispatch_namespaces",
     "worker_loaders",
     "tail_consumers",
     "images",
@@ -1443,6 +1441,20 @@ fn translate_config(
             );
         }
     }
+    // Dispatch namespaces (ADR-0135 §2).
+    let dispatches = dispatch::dispatch_namespaces(config, out);
+    for d in &dispatches {
+        if all.iter().any(|b| b.name == d.binding)
+            || env.contains_key(&d.binding)
+            || provided.names().iter().any(|(n, _)| *n == d.binding)
+        {
+            out.error(
+                d.path.clone(),
+                "binding_conflict",
+                format!("{} is another binding or a variable as well", d.binding),
+            );
+        }
+    }
     let mut provided_seen = BTreeSet::new();
     for (name, path) in provided.names() {
         if !provided_seen.insert(name.clone()) {
@@ -1587,6 +1599,8 @@ fn translate_config(
         resources.insert(name, value);
     }
 
+    let dispatch_env = dispatch::dispatch_resources(&dispatches, &mut resources, &mut taken, out);
+
     // Build arguments of the wrangler preset (ADR-0122 §4).
     let mut args: BTreeMap<String, String> = BTreeMap::new();
     args.insert("WRANGLER_CONFIG".into(), source.to_owned());
@@ -1657,6 +1671,9 @@ fn translate_config(
     worker_env.extend(provided_env.clone());
     if !json_vars.is_empty() {
         worker_env.insert("OPNGW_JSON_VARS".into(), json_vars.join(","));
+    }
+    if let Some(dispatch) = dispatch_env {
+        worker_env.insert("OPNGW_DISPATCH".into(), dispatch);
     }
     if !tails.is_empty() {
         worker_env.insert("OPNGW_TAIL_CONSUMERS".into(), tails.join(","));

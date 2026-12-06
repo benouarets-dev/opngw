@@ -18,7 +18,7 @@ use super::{ApiError, ApiResult, AppStateRef, Authed};
 use crate::domain::Permission;
 
 /// Statements that create a KV namespace's tables (version 1; as the bindings proxy).
-const KV_SCHEMA: [&str; 4] = [
+pub(super) const KV_SCHEMA: [&str; 4] = [
     "CREATE TABLE IF NOT EXISTS opngw_meta (name TEXT PRIMARY KEY, value TEXT NOT NULL)",
     "INSERT OR IGNORE INTO opngw_meta (name, value) VALUES ('schema', 'kv/1')",
     "CREATE TABLE IF NOT EXISTS kv (key TEXT PRIMARY KEY, value BLOB NOT NULL, metadata TEXT, expiration INTEGER, updated_at INTEGER NOT NULL)",
@@ -245,13 +245,13 @@ pub struct PurgedView {
     pub deleted: u64,
 }
 
-fn unavailable(message: impl Into<String>) -> ApiError {
+pub(super) fn unavailable(message: impl Into<String>) -> ApiError {
     ApiError::new(StatusCode::BAD_GATEWAY, "unavailable", message)
 }
 
 /// The application of the tenant and its live manifest in `environment`, with the permission
 /// `write` needs; returns the organization for the audit.
-async fn environment(
+pub(super) async fn environment(
     state: &AppStateRef,
     authed: &Authed,
     (tenant, id, environment): (Uuid, Uuid, &str),
@@ -277,7 +277,7 @@ async fn environment(
 }
 
 /// The database of a KV namespace of the manifest.
-async fn namespace(
+pub(super) async fn namespace(
     state: &AppStateRef,
     manifest: &Manifest,
     (id, environment, name): (Uuid, &str, &str),
@@ -317,7 +317,7 @@ async fn queue_database(
         .ok_or_else(ApiError::not_found)
 }
 
-fn rows(results: &[Value], index: usize) -> Vec<Vec<Value>> {
+pub(super) fn rows(results: &[Value], index: usize) -> Vec<Vec<Value>> {
     results
         .get(index)
         .and_then(|r| r["rows"].as_array())
@@ -327,7 +327,7 @@ fn rows(results: &[Value], index: usize) -> Vec<Vec<Value>> {
         .collect()
 }
 
-fn now_seconds() -> i64 {
+pub(super) fn now_seconds() -> i64 {
     crate::clock::now().unix_timestamp()
 }
 

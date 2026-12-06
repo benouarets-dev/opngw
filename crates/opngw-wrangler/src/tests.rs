@@ -665,3 +665,58 @@ fn classes_moved_from_another_worker_take_its_storage() {
     let t = translate(&files(&[("wrangler.json", missing)]));
     assert_eq!(codes(&t, Level::Error), vec!["invalid_config"]);
 }
+
+#[test]
+fn dispatch_namespaces_become_hidden_kv_and_outbound_resources() {
+    let config = r#"{
+      "name": "platform", "main": "src/index.ts", "compatibility_date": "2026-01-01",
+      "dispatch_namespaces": [
+        { "binding": "DISPATCHER", "namespace": "Customers", "outbound": { "service": "egress", "parameters": ["customer", "plan", "customer"] } },
+        { "binding": "STAGING", "namespace": "customers" }
+      ],
+      "env": { "staging": { "dispatch_namespaces": [{ "binding": "DISPATCHER", "namespace": "other" }, { "binding": "TRIAL", "namespace": "trial", "outbound": { "service": "egress" } }] } }
+    }"#;
+    let t = translate(&files(&[("wrangler.jsonc", config)]));
+    let m = manifest(&t);
+    let customers = &m.resources["dispatch-customers"];
+    assert_eq!(customers.kind, opngw_core::manifest::ResourceKind::Kv);
+    assert_eq!(customers.binding.as_deref(), Some("__dispatch_DISPATCHER"));
+    assert_eq!(
+        m.resources["dispatch-trial"].binding.as_deref(),
+        Some("__dispatch_TRIAL")
+    );
+    assert!(!m.resources.contains_key("dispatch-other"));
+    let egress = m.resources["dispatch-outbound-egress"]
+        .service
+        .clone()
+        .unwrap();
+    assert_eq!(egress.application, "egress");
+    assert_eq!(egress.component, COMPONENT);
+    assert!(m.resources["dispatch-outbound-egress"].binding.is_none());
+    let worker = m.components.iter().find(|c| c.name == COMPONENT).unwrap();
+    let dispatch: Value = serde_json::from_str(&worker.env["OPNGW_DISPATCH"]).unwrap();
+    assert_eq!(
+        dispatch,
+        serde_json::json!({
+            "DISPATCHER": { "kv": "__dispatch_DISPATCHER", "namespace": "customers", "outbound": "dispatch-outbound-egress", "parameters": ["customer", "plan"] },
+            "STAGING": { "kv": "__dispatch_DISPATCHER", "namespace": "customers" },
+            "TRIAL": { "kv": "__dispatch_TRIAL", "namespace": "trial", "outbound": "dispatch-outbound-egress" },
+        })
+    );
+    assert!(!t.diagnostics.iter().any(|d| d.path.contains("dispatch")));
+
+    let bad = r#"{ "name": "x", "main": "i.js", "compatibility_date": "2026-01-01",
+      "kv_namespaces": [{ "binding": "KV", "id": "a" }],
+      "dispatch_namespaces": [{ "binding": "KV", "namespace": "a" }, { "binding": "B" }, { "binding": "C", "namespace": "c", "outbound": {} }, { "binding": "D", "namespace": "d", "outbound": "egress" }] }"#;
+    let t = translate(&files(&[("wrangler.json", bad)]));
+    assert!(!t.ok);
+    assert_eq!(
+        codes(&t, Level::Error),
+        vec![
+            "invalid_config",
+            "invalid_config",
+            "invalid_config",
+            "binding_conflict"
+        ]
+    );
+}

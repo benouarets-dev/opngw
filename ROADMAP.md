@@ -31,7 +31,7 @@
 | [M20 – Enterprise SSO for applications](#m20--enterprise-sso-for-applications) | 🟢 done (7/7) |
 | [M21 – Usage & billing](#m21--usage--billing) | 🟡 in progress (5/7) |
 | [M22 – Managed DNS & Email Sending](#m22--managed-dns--email-sending) | 🟡 in progress (13/14) |
-| [M23 – Bindings & runtime](#m23--bindings--runtime) | 🟡 in progress (13/19) |
+| [M23 – Bindings & runtime](#m23--bindings--runtime) | 🟡 in progress (14/19) |
 | [M24 – KV & Queues](#m24--kv--queues) | 🟢 done (4/4) |
 | [M25 – Durable Objects & Workflows](#m25--durable-objects--workflows) | 🟢 done (6/6) |
 | [M26 – Email Routing](#m26--email-routing) | 🟡 in progress (5/6) |
@@ -1004,9 +1004,12 @@ through bindings, a common SDK and more load per node.
   instances behind Durable Objects (`getContainer`, `Container` class with ports, sleep after
   idle, instance types) on ADR-0121's class hosts (designed: ADR-0136 §2, a filtered container API
   per object host)
-- [ ] Workers for Platforms (Wrangler `dispatch_namespaces`; v0.2.0): dispatch namespaces of
+- [x] Workers for Platforms (Wrangler `dispatch_namespaces`; v0.2.0): dispatch namespaces of
   tenant-uploaded Workers, a dispatch Worker that routes to them, outbound Workers and limits
-  (designed: ADR-0135 §2, on Worker Loaders and a hidden KV namespace)
+  (ADR-0135 §2 and addendum: a hidden KV namespace per namespace filled through the control
+  plane's dispatch API in Cloudflare's upload shape, user Workers run by the runner's Worker
+  Loader, fetch and RPC, outbound Workers with parameters, `limits.subRequests`; `cpuMs` not
+  enforced, user Workers get variables only)
 - [x] Worker Loaders (Wrangler `worker_loaders`; v0.2.0): Workers loaded at run time from code
   given to `env.LOADER.get(id, …)`, isolated like other isolates (workerd's own binding,
   ADR-0135 §1)

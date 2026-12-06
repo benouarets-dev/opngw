@@ -30,6 +30,7 @@ pub(crate) mod config;
 mod databases;
 mod declarative;
 mod discovery;
+mod dispatch;
 mod dns;
 pub(crate) mod dns_records;
 pub(crate) mod domain_trust;
@@ -617,6 +618,7 @@ async fn require_api_version(request: Request, next: Next) -> Response {
         queues::namespaces, queues::keys, queues::value, queues::put_value, queues::delete_value,
         queues::queues, queues::queue, queues::deliveries, queues::messages, queues::send,
         queues::purge, queues::redrive,
+        dispatch::namespaces, dispatch::scripts, dispatch::script, dispatch::upload, dispatch::remove,
         changes::streams, changes::events, changes::deliveries, changes::retry,
         objects::storage, objects::hosts, objects::backups, objects::request_backup, hosting::restore_objects,
         email::domains, email::add_domain, email::domain, email::verify_domain,
@@ -1331,6 +1333,7 @@ pub fn router(state: AppStateRef) -> Router {
         .merge(hosting::routes())
         .merge(workflows::routes())
         .merge(queues::routes())
+        .merge(dispatch::routes())
         .merge(changes::routes())
         .merge(objects::routes())
         .merge(environments::routes())

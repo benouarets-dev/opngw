@@ -420,13 +420,16 @@ once from the source's backup (`resources.<r>.application`, ADR-0134 §2); the d
 `media` is no longer refused (2026-12-05): `media = { binding }` becomes a `kind: media` resource
 named `media` (Media Transformations in opngw's transcoder), and `stream = { binding }` a
 `kind: stream` resource named `stream` (the tenant's Stream library; ADR-0131 §7, §8).
+`dispatch_namespaces` is no longer refused (2026-12-05): each namespace becomes a hidden `kind: kv`
+resource `dispatch-<namespace>` holding the user Workers uploaded through the control plane's
+dispatch API, run by the runner's Worker Loader behind `env.<binding>.get(name)`, with outbound
+Workers (`dispatch-outbound-<service>`) and `limits.subRequests` (ADR-0135 §2 and its addendum).
 
 | Wrangler key | Diagnostic points to | Owner |
 |---|---|---|
 | `ai` | M30: an `ai` binding with an AI gateway to the tenant's own provider keys (bring your own key, no own GPU inference) | opngw-fd |
 | `vpc_services` | M29 tunnels and backbone | opngw-fd |
 | `containers` | M23: Cloudflare Containers (container instances behind Durable Objects on ADR-0121's class hosts) | this repository |
-| `dispatch_namespaces` | M23: Workers for Platforms | this repository |
 | `pipelines` | M23: Pipelines into R2/Iceberg | this repository |
 | `unsafe` | — (Cloudflare internals) | — |
 
