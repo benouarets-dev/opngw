@@ -261,6 +261,7 @@ async fn harness_inner(
                         hosts: vec!["turn.example.test".into()],
                         ..Default::default()
                     },
+                    ..Default::default()
                 },
             )),
             config: store.clone(),
@@ -10683,6 +10684,16 @@ async fn realtime_apps_and_the_sfu_api_without_media_nodes() {
         let response = h.tenant_app.clone().oneshot(request).await.unwrap();
         assert_eq!(response.status(), expected, "{body:?}");
     }
+    // The realtime listener the gateways reach (ADR-0155 addendum 2026-12-06) serves the same
+    // public API and nothing else of the management API.
+    let realtime = api::realtime_host_router(Arc::clone(&h.state));
+    let (status, body) = bearer(&realtime, "POST", &new, &secret, None).await;
+    assert_eq!(
+        (status, body["errorCode"].clone()),
+        (StatusCode::SERVICE_UNAVAILABLE, json!("no_media_node"))
+    );
+    let (status, _) = bearer(&realtime, "GET", "/api/v1/me", &h.admin, None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
     let tracks = format!("/realtime/v1/apps/{uid}/sessions/0000000000/tracks/new");
     let (status, _) = bearer(
         &h.tenant_app,

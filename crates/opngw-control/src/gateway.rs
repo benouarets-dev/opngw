@@ -1057,18 +1057,24 @@ fn add_platform_routes(
     input: &SnapshotInput,
     login: &LoginUpstream,
 ) -> Result<(), String> {
+    // Hosts routed before the platform's own: a platform host may carry several platform routes
+    // (one per prefix), but no other route.
+    let taken: std::collections::BTreeSet<String> = snapshot
+        .routes
+        .iter()
+        .filter_map(|r| r.host.clone())
+        .collect();
     for route in &login.platform_routes {
-        if snapshot
-            .routes
-            .iter()
-            .any(|r| r.host.as_deref() == Some(route.host.as_str()))
-        {
+        if taken.contains(&route.host) {
             return Err(format!(
                 "{} is a host of the platform and cannot have routes",
                 route.host
             ));
         }
-        let pool = format!("opngw-platform-{}", route.host.replace('.', "-"));
+        let mut pool = format!("opngw-platform-{}", route.host.replace('.', "-"));
+        if route.prefix != "/" {
+            pool.push_str(&route.prefix.replace('/', "-"));
+        }
         snapshot.pools.push(opngw_core::config::PoolConfig {
             name: pool.clone(),
             targets: route.upstream.clone(),
@@ -1081,7 +1087,7 @@ fn add_platform_routes(
         });
         let mut config = serde_json::json!({
             "host": route.host,
-            "prefix": "/",
+            "prefix": route.prefix,
             "pool": pool,
             // The services authenticate themselves (passkeys and sessions, S3 signatures).
             "access": { "public": true },
@@ -2183,6 +2189,7 @@ mod application_routing_tests {
         let login = LoginUpstream {
             platform_routes: vec![crate::config::PlatformRoute {
                 host: "console.example.com".into(),
+                prefix: "/".into(),
                 upstream: vec!["control:3000".into()],
                 upstream_tls: false,
                 max_body_bytes: None,
@@ -2209,10 +2216,36 @@ mod application_routing_tests {
         assert!(snapshot.routes[0].websockets);
         assert_eq!(snapshot.pools[0].targets, ["control:3000"]);
         assert_eq!(snapshot.routes[0].bucket_cors, Vec::new());
+        // The console's host with the public realtime API under its own prefix (ADR-0155
+        // addendum 2026-12-06): both routes, two pools, WebSockets on both.
+        let mut both = login.clone();
+        both.platform_routes.push(crate::config::PlatformRoute {
+            host: "console.example.com".into(),
+            prefix: "/realtime/v1".into(),
+            upstream: vec!["control:8090".into()],
+            upstream_tls: false,
+            max_body_bytes: Some(1 << 20),
+            timeout_ms: None,
+            cache: false,
+        });
+        let snapshot = merge(1, &SnapshotInput::default(), &both).unwrap();
+        let realtime = snapshot
+            .routes
+            .iter()
+            .find(|r| r.prefix == "/realtime/v1")
+            .unwrap();
+        assert_eq!(
+            realtime.pool,
+            "opngw-platform-console-example-com-realtime-v1"
+        );
+        assert!(realtime.websockets);
+        assert_eq!(snapshot.routes.len(), 2);
+        assert_eq!(snapshot.pools[1].targets, ["control:8090"]);
         // The S3 endpoint carries the buckets' CORS rules (ADR-0127 addendum).
         let s3 = LoginUpstream {
             platform_routes: vec![crate::config::PlatformRoute {
                 host: "s3.example.com".into(),
+                prefix: "/".into(),
                 upstream: vec!["storage:9000".into()],
                 upstream_tls: false,
                 max_body_bytes: None,

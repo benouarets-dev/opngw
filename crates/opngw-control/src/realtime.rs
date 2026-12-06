@@ -10,6 +10,43 @@ pub struct RealtimeConfig {
     /// The edges' relay as clients reach it.
     #[serde(default)]
     pub turn: TurnApiConfig,
+    /// Own listener of the public realtime API (`/realtime/v1`: TURN credentials, the SFU API and
+    /// the meeting join WebSocket) for the gateways, e.g. `0.0.0.0:8090`; nothing else of the
+    /// management API is served there (ADR-0155 addendum 2026-12-06).
+    #[serde(default)]
+    pub listen: Option<std::net::SocketAddr>,
+    /// Hosts whose `/realtime/v1` the gateways route to `upstream`, usually the console's host
+    /// (the API host of an installation).
+    #[serde(default)]
+    pub hosts: Vec<String>,
+    /// `host:port` of `listen` as the gateways reach it, e.g. `control:8090`.
+    #[serde(default)]
+    pub upstream: Vec<String>,
+}
+
+/// The path below which the public realtime API lives.
+pub const PUBLIC_PREFIX: &str = "/realtime/v1";
+
+impl RealtimeConfig {
+    /// The platform routes of `hosts`: `/realtime/v1` to `upstream` (HTTP and WebSocket).
+    #[must_use]
+    pub fn platform_routes(&self) -> Vec<crate::config::PlatformRoute> {
+        if self.listen.is_none() {
+            return Vec::new();
+        }
+        self.hosts
+            .iter()
+            .map(|host| crate::config::PlatformRoute {
+                host: host.clone(),
+                prefix: PUBLIC_PREFIX.into(),
+                upstream: self.upstream.clone(),
+                upstream_tls: false,
+                max_body_bytes: Some(1 << 20),
+                timeout_ms: None,
+                cache: false,
+            })
+            .collect()
+    }
 }
 
 /// `[realtime.turn]`: the URLs the credentials API answers.

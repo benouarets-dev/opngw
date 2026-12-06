@@ -178,6 +178,15 @@ master_key = "data/pki-master.key"
 # dir = "/var/lib/opngw/updates"
 # releases_url = "https://api.github.com/repos/benouarets-dev/opngw/releases"
 
+# The public realtime API (ADR-0155 addendum 2026-12-06): its own listener serving only
+# /realtime/v1 (TURN credentials, the SFU API, the meeting join WebSocket); the gateways route
+# https://<host>/realtime/v1 of every host in `hosts` to `upstream` (HTTP and WebSockets), the
+# host's other paths stay with their platform route (the console).
+# [realtime]
+# listen = "0.0.0.0:8090"
+# hosts = ["console.example.com"]
+# upstream = ["control:8090"]
+
 # Realtime (ADR-0154): the edges with [turn] as clients reach them; the TURN credentials API
 # (/realtime/v1/turn/keys/{key}/credentials/generate-ice-servers) answers these URLs.
 # [realtime.turn]

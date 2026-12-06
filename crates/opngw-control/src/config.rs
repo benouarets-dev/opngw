@@ -460,6 +460,10 @@ fn default_github_api() -> String {
     "https://api.github.com".into()
 }
 
+fn default_platform_prefix() -> String {
+    "/".into()
+}
+
 /// A host the gateways route to a platform service (no tenant can route it).
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -467,6 +471,10 @@ pub struct PlatformRoute {
     /// Fully qualified host, e.g. `console.example.com`.
     pub host: String,
     /// `host:port` of the service as the gateways reach it.
+    /// Path prefix on `host` (whole segments; `/` by default): a platform service under one path
+    /// of a host whose other paths go elsewhere, e.g. `/realtime/v1` of the console's host.
+    #[serde(default = "default_platform_prefix")]
+    pub prefix: String,
     pub upstream: Vec<String>,
     /// mTLS with the opngw CA towards `upstream`.
     #[serde(default)]
@@ -980,7 +988,14 @@ impl ControlConfig {
                 return invalid(message);
             }
         }
-        check_platform_routes(&self.platform_routes)?;
+        if !self.realtime.hosts.is_empty()
+            && (self.realtime.listen.is_none() || self.realtime.upstream.is_empty())
+        {
+            return invalid("realtime.hosts requires realtime.listen and realtime.upstream");
+        }
+        let mut platform_routes = self.platform_routes.clone();
+        platform_routes.extend(self.realtime.platform_routes());
+        check_platform_routes(&platform_routes)?;
         if let Some(hosting) = &self.hosting
             && [&hosting.build_registry, &hosting.pull_registry]
                 .iter()
@@ -1130,7 +1145,7 @@ fn check_registry(registry: &RegistryConfig, config: &ControlConfig) -> Result<(
     Ok(())
 }
 
-/// Platform hosts: lowercase, fully qualified, unique, with `host:port` upstreams.
+/// Platform hosts: lowercase, fully qualified, unique per prefix, with `host:port` upstreams.
 fn check_platform_routes(routes: &[PlatformRoute]) -> Result<(), ConfigError> {
     let invalid = |m: &str| Err(ConfigError::Invalid(m.to_owned()));
     let mut hosts = std::collections::BTreeSet::new();
@@ -1140,8 +1155,16 @@ fn check_platform_routes(routes: &[PlatformRoute]) -> Result<(), ConfigError> {
         let Some(host) = host else {
             return invalid("platform_route.host must be a lowercase fully qualified host");
         };
-        if !hosts.insert(host) {
-            return invalid("platform_route.host must be unique");
+        let prefix = route.prefix.as_str();
+        if !prefix.starts_with('/')
+            || prefix.contains("//")
+            || prefix.contains('*')
+            || (prefix.len() > 1 && prefix.ends_with('/'))
+        {
+            return invalid("platform_route.prefix must be a path like /realtime/v1");
+        }
+        if !hosts.insert((host, prefix.to_owned())) {
+            return invalid("platform_route.host and prefix must be unique");
         }
         if route.upstream.is_empty()
             || route
@@ -1343,6 +1366,18 @@ mod tests {
         ))
         .unwrap();
         assert_eq!(ok.platform_routes.len(), 3);
+        // One host, two prefixes: the console and its public realtime API (as install.sh writes it).
+        let realtime = ControlConfig::from_toml(&format!(
+            "{base}{}[realtime]\nlisten = \"0.0.0.0:8090\"\nhosts = [\"console.example.com\"]\nupstream = [\"control:8090\"]\n",
+            route("console.example.com", "control:3000")
+        ))
+        .unwrap();
+        let routes = realtime.realtime.platform_routes();
+        assert_eq!(
+            (routes[0].host.as_str(), routes[0].prefix.as_str()),
+            ("console.example.com", "/realtime/v1")
+        );
+        assert_eq!(realtime.platform_routes[0].prefix, "/");
         assert_eq!(ok.platform_routes[2].max_body_bytes, Some(5_905_580_032));
         for bad in [
             route("Console.example.com", "control:3000"),
@@ -1361,6 +1396,20 @@ mod tests {
                 "{}{}",
                 route("console.example.com", "control:3000"),
                 route("console.example.com", "control:3001")
+            ),
+            format!(
+                "{}prefix = \"realtime/v1\"\n",
+                route("console.example.com", "control:8090")
+            ),
+            format!(
+                "{}prefix = \"/realtime/v1/\"\n",
+                route("console.example.com", "control:8090")
+            ),
+            // The realtime route of a host needs the listener and its upstream.
+            "[realtime]\nhosts = [\"console.example.com\"]\n".to_owned(),
+            format!(
+                "{}prefix = \"/realtime/v1\"\n[realtime]\nlisten = \"0.0.0.0:8090\"\nhosts = [\"console.example.com\"]\nupstream = [\"control:8090\"]\n",
+                route("console.example.com", "control:8090")
             ),
         ] {
             assert!(

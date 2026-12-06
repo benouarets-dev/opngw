@@ -338,6 +338,7 @@ fn login_settings(config: &ControlConfig) -> api::login::LoginSettings {
             .platform_routes
             .push(crate::config::PlatformRoute {
                 host: host.clone(),
+                prefix: "/".into(),
                 upstream: stream.upstream.clone(),
                 upstream_tls: false,
                 max_body_bytes: Some((crate::stream::MAX_CHUNK as u64) + (1 << 20)),
@@ -345,6 +346,12 @@ fn login_settings(config: &ControlConfig) -> api::login::LoginSettings {
                 cache: true,
             });
     }
+    // The public realtime API under the API host (ADR-0155 addendum 2026-12-06): HTTP and the
+    // meeting join WebSocket to the realtime listener; the host's other paths stay as they are.
+    settings
+        .upstream
+        .platform_routes
+        .extend(config.realtime.platform_routes());
     settings.upstream.public_buckets = config
         .hosting
         .as_ref()
@@ -745,6 +752,7 @@ pub async fn serve(
         spawn_registry(config, &states.tenant, &stop_rx).await?,
         spawn_bindings_api(config, &states.tenant, &stop_rx).await?,
         spawn_stream_host(config, &states.tenant, &stop_rx).await?,
+        spawn_realtime(config, &states.tenant, &stop_rx).await?,
         spawn_acme_directory(config, &states.tenant, &stop_rx).await?,
     ];
     let tenant_task = tokio::spawn(serve_http(
@@ -876,6 +884,24 @@ async fn spawn_bindings_api(
 
 /// The Stream host for the gateways (`[hosting.stream] listen`, ADR-0131 addendum 2026-12-06),
 /// if it is configured.
+/// The public realtime API's own listener (`[realtime] listen`, ADR-0155 addendum 2026-12-06).
+async fn spawn_realtime(
+    config: &ControlConfig,
+    state: &Arc<AppState>,
+    stop_rx: &watch::Receiver<bool>,
+) -> Result<Option<tokio::task::JoinHandle<()>>, StartError> {
+    let Some(address) = config.realtime.listen else {
+        return Ok(None);
+    };
+    let (listener, _) = listen(address, None, "realtime").await?;
+    Ok(Some(tokio::spawn(serve_http(
+        listener,
+        None,
+        api::realtime_host_router(Arc::clone(state)),
+        stop_rx.clone(),
+    ))))
+}
+
 async fn spawn_stream_host(
     config: &ControlConfig,
     state: &Arc<AppState>,

@@ -1217,6 +1217,14 @@ upstream = "https://registry:5000"
 upstream_ca = "/etc/opngw/registry-ca.crt"
 upstream_password_env = "OPNGW_REGISTRY_PASSWORD"
 
+# The public realtime API (ADR-0155 addendum): https://${CONSOLE_DOMAIN}/realtime/v1 (TURN
+# credentials, the SFU API, meeting joins over WebSocket) goes from the gateway to this listener,
+# which serves nothing else. [realtime.turn] names the edges with [turn] once there are any.
+[realtime]
+listen = "0.0.0.0:8090"
+hosts = ["${CONSOLE_DOMAIN}"]
+upstream = ["control:8090"]
+
 ${EMAIL_SECTION}
 
 # Updates from the platform console (ADR-0079): requests go to the updater container through the

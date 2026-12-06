@@ -31,6 +31,7 @@ services:
     ports:
       - "3000:3000"
       - "3001:3001"
+      - "8090:8090"
 
   console:
     image: ${OPNGW_REGISTRY:-opngw}/console:${OPNGW_TAG:-dev}

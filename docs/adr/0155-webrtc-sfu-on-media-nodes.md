@@ -124,3 +124,27 @@ media off both, scales on its own and can still share a host with a runner.
   Needs `[hosting] backup_endpoint` like the bucket browser.
 - The TURN snapshot's `media_peers` stays empty for now: operators add the media nodes' networks
   to the edges' `allowed_peers` when they are private.
+
+## Addendum 2026-12-06: the public realtime API through the gateways
+
+The credentials API (ADR-0154), the SFU API and the meeting join WebSocket (ADR-0156) live under
+`/realtime/v1` of the API host. On an installation the API host is the console's host: its
+platform route sends every path to the console, which forwards only `/api/v1` with a bearer token,
+and the management API listens on loopback. `/realtime/v1` therefore did not reach the control
+plane (found on the lab installation; the DEV e2e had called the control plane directly).
+
+- **Its own listener.** `[realtime] listen` (e.g. `0.0.0.0:8090`) serves the three public routers
+  (each call carries its own credential: the key's token, the app secret, the participant token)
+  plus `/readyz`, with a 1 MiB body limit, and nothing else of the management API, like the
+  registry's and the Stream host's listeners. The management API stays on loopback.
+- **Platform routes with a prefix.** `[[platform_route]]` takes `prefix` (whole segments, `/` by
+  default); a platform host may carry several platform routes, one per prefix, and still no
+  tenant route. The gateways pick the longest prefix, so `/realtime/v1` of the console's host goes
+  to the realtime listener while every other path stays with the console. Platform routes allow
+  WebSockets, so the join WebSocket passes.
+- **`[realtime] hosts` and `upstream`.** The control plane adds the route `<host>/realtime/v1` →
+  `upstream` for every host (as it adds the Stream host's route); `hosts` requires `listen` and
+  `upstream`. install.sh writes `listen = "0.0.0.0:8090"`, `hosts = [<console domain>]` and
+  `upstream = ["control:8090"]`; the single-host compose file publishes the listener on
+  `localhost:8090`. Installations from before add the same `[realtime]` section to
+  `control.toml` and restart the control plane.

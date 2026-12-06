@@ -10,6 +10,9 @@ url = "sqlite:///var/lib/opngw/control.db"
 [pki]
 master_key = "/var/lib/opngw/pki-master.key"
 auto_setup = true
+[realtime]
+# The public realtime API (/realtime/v1, ADR-0155 addendum) at http://localhost:8090.
+listen = "0.0.0.0:8090"
 [sync]
 address = "0.0.0.0:8444"
 names = ["control"]
