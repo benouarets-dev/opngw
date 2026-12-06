@@ -2,6 +2,12 @@
 //!
 //! The control plane serializes a snapshot to JSON and signs exactly these bytes with Ed25519; nodes
 //! verify the signature over the received bytes before parsing them.
+//!
+//! The types of this module exist only in snapshots and accept unknown fields: a node that has not
+//! been updated yet keeps taking new snapshots from a newer control plane and ignores the sections
+//! it does not know (multi-node installations update control first, ADR-0010 addendum
+//! 2026-12-06). Pools, routes and the other types shared with the nodes' TOML files keep
+//! rejecting unknown fields; their new fields are left out of a snapshot while unused.
 
 use serde::{Deserialize, Serialize};
 
@@ -10,7 +16,6 @@ use crate::config::{ConfigError, PoolConfig, RouteConfig, validate_routing};
 
 /// Pools and routes of all tenants at one configuration version.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct RoutingSnapshot {
     /// Monotonic configuration version.
     pub version: u64,
@@ -79,7 +84,6 @@ pub struct RoutingSnapshot {
 
 /// A host whose `/cdn-cgi/image/<options>/<source>` paths the gateway transforms (ADR-0131 §3).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct ImageHost {
     /// Exact host name.
     pub host: String,
@@ -100,7 +104,6 @@ pub const BINDING_SNI_SUFFIX: &str = ".binding.opngw";
 /// One binding of an application environment: an environment identity (mutual TLS) that names
 /// the binding by SNI is passed on to `targets`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct BindingRoute {
     /// `<application id>/<environment>`, the path of the environment's identity.
     pub environment: String,
@@ -118,7 +121,6 @@ pub struct BindingRoute {
 
 /// Targets of a binding in one region (ADR-0125 addendum).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct RegionalTargets {
     pub region: String,
     pub targets: Vec<String>,
@@ -126,7 +128,6 @@ pub struct RegionalTargets {
 
 /// Consumer mTLS trust configuration of one tenant (or static gateway when `tenant` is empty).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct ClientTrust {
     /// Tenant id (empty in static standalone gateway mode).
     #[serde(default)]
@@ -144,7 +145,6 @@ pub struct ClientTrust {
 
 /// How long the gateways of a pinned tenant's region keep its logs.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct RegionalRetention {
     /// Tenant id.
     pub tenant: String,
@@ -158,7 +158,6 @@ pub struct RegionalRetention {
 /// `spiffe://opngw/<role>/<node id>`; only nodes listed here are accepted, so a removed node is
 /// rejected with the next configuration version, before its certificate expires.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct NodeTrust {
     /// Infrastructure CA certificate (PEM) that issues node certificates.
     pub ca_pem: String,
@@ -173,7 +172,6 @@ pub struct NodeTrust {
 
 /// Where a node runs and how edges reach it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct NodeEndpoint {
     /// Node id (as in the node certificate).
     pub id: String,
@@ -189,7 +187,6 @@ pub struct NodeEndpoint {
 
 /// A certificate for the public listener (e.g. issued via ACME).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct ListenerCertificate {
     /// Id; the private key is requested with it.
     pub id: String,
@@ -201,7 +198,6 @@ pub struct ListenerCertificate {
 
 /// An ACME HTTP-01 challenge (RFC 8555 §8.3); not secret.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct AcmeChallenge {
     /// Token from the URL `/.well-known/acme-challenge/<token>`.
     pub token: String,
@@ -213,7 +209,6 @@ pub struct AcmeChallenge {
 /// protocol `acme-tls/1` gets a self-signed certificate carrying the key authorization's digest.
 /// Not secret.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct AcmeTlsAlpnChallenge {
     /// Host name being validated (SNI).
     pub host: String,
@@ -319,5 +314,28 @@ mod tests {
         broken.routes[0].pool = "missing".into();
         assert!(RoutingSnapshot::from_json(&broken.to_json().unwrap()).is_err());
         assert!(RoutingSnapshot::from_json(b"{\"version\":1}").is_err());
+    }
+
+    /// A newer control plane adds a section and a field; a node built before them still takes the
+    /// snapshot and ignores what it does not know (ADR-0010 addendum 2026-12-06). This is what
+    /// broke when `turn` arrived: nodes rejected every snapshot until they were updated.
+    #[test]
+    fn a_newer_control_planes_snapshot_is_accepted() {
+        let newer = serde_json::json!({
+            "version": 7,
+            "pools": [],
+            "routes": [],
+            "bindings": [{
+                "environment": "app/prod", "name": "db", "kind": "sqlite",
+                "targets": ["10.0.0.9:9100"], "a_later_field": true
+            }],
+            "turn": { "realm": "opngw", "secret_id": "m1", "keys": [], "revoked": [],
+                      "a_later_field": 1 },
+            "a_later_section": { "anything": [1, 2, 3] }
+        });
+        let parsed = RoutingSnapshot::from_json(newer.to_string().as_bytes()).unwrap();
+        assert_eq!(parsed.version, 7);
+        assert_eq!(parsed.bindings[0].name, "db");
+        assert!(parsed.turn.is_some());
     }
 }
