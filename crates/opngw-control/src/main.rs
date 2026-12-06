@@ -27,6 +27,13 @@ struct Args {
     /// Write a consistent online SQLite backup (mode 0600) to this file, verify it, and exit.
     #[arg(long, value_name = "FILE", conflicts_with = "check")]
     backup: Option<PathBuf>,
+    /// Copy the SQLite store of the configuration into this new PostgreSQL database, verify row
+    /// counts and checksums, and exit (ADR-0152). Every control plane instance must be stopped.
+    #[arg(long, value_name = "POSTGRES_URL", conflicts_with_all = ["check", "backup"])]
+    migrate_to: Option<String>,
+    /// With `--migrate-to`: copy and verify, then roll the PostgreSQL side back.
+    #[arg(long, requires = "migrate_to")]
+    dry_run: bool,
     /// Human-readable logs instead of JSON.
     #[arg(long, global = true)]
     pretty: bool,
@@ -87,6 +94,15 @@ fn main() -> ExitCode {
         return ExitCode::FAILURE;
     };
     runtime.block_on(async {
+        if let Some(target) = args.migrate_to {
+            return match migrate(&config.database.url, &target, args.dry_run).await {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(err) => {
+                    tracing::error!(error = %err, "migration to PostgreSQL failed; nothing was changed");
+                    ExitCode::FAILURE
+                }
+            };
+        }
         if let Some(Command::SetupToken { rotate }) = args.command {
             return setup_token(&config, rotate).await;
         }
@@ -219,4 +235,45 @@ async fn shutdown_signal() {
         () = terminate => {}
     }
     tracing::info!("shutdown signal received");
+}
+
+/// `--migrate-to` (ADR-0152): backup of the SQLite file, copy, verification, report.
+async fn migrate(source: &str, target: &str, dry_run: bool) -> Result<(), String> {
+    use opngw_control::store::SqlStore;
+    let from = SqlStore::open(source)
+        .await
+        .map_err(|e| format!("open SQLite store: {e}"))?;
+    let file = source
+        .strip_prefix("sqlite://")
+        .or_else(|| source.strip_prefix("sqlite:"))
+        .map(|p| p.split('?').next().unwrap_or(p).to_owned())
+        .filter(|p| !p.contains(":memory:"));
+    if let Some(file) = &file {
+        let stamp = opngw_control::clock::format(opngw_control::clock::now()).replace(':', "-");
+        let backup = PathBuf::from(format!("{file}.pre-postgres-{stamp}"));
+        from.backup(&backup)
+            .await
+            .map_err(|e| format!("backup {}: {e}", backup.display()))?;
+        tracing::info!(backup = %backup.display(), "SQLite backup written");
+    }
+    let to = SqlStore::open(target)
+        .await
+        .map_err(|e| format!("open PostgreSQL store: {e}"))?;
+    let report = opngw_control::store::migrate::sqlite_to_postgres(&from, &to, dry_run)
+        .await
+        .map_err(|e| e.to_string())?;
+    let json = serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?;
+    if let Some(file) = &file {
+        let path = format!("{file}.migrated-to-postgres.json");
+        std::fs::write(&path, &json).map_err(|e| format!("{path}: {e}"))?;
+    }
+    println!("{json}");
+    let rows: u64 = report.tables.iter().map(|t| t.rows).sum();
+    tracing::info!(
+        tables = report.tables.len(),
+        rows,
+        dry_run,
+        "store copied to PostgreSQL and verified; set [database] url to the PostgreSQL URL"
+    );
+    Ok(())
 }

@@ -27,6 +27,7 @@ mod hosting;
 mod infrastructure;
 mod internal_dns;
 mod management_grants;
+pub mod migrate;
 mod nodes;
 mod object_backups;
 mod object_hosts;
