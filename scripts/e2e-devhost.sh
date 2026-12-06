@@ -304,7 +304,8 @@ driver() { # step args...
   local token image isolate address control
   address=$(public_address)
   control=$(control_container)
-  token=$(compose logs control 2>/dev/null | grep -oE 'setup_token[^,}]*' | grep -oE '[A-Za-z0-9_-]{20,}' | tail -n 1 || true)
+  # The control plane logs a setup token only once (ADR addendum in ab71212); rotate for a fresh one.
+  token=$(compose exec -T control opngw-control setup-token --rotate 2>/dev/null | grep -oE '[A-Za-z0-9_-]{20,}' | tail -n 1 || true)
   # The digests the registry gave the pushed images (RepoDigests also lists the local tags').
   image=$(pushed app)
   isolate=$(pushed isolate)
