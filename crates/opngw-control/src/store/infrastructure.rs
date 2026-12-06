@@ -12,7 +12,7 @@ use crate::clock;
 use crate::providers::{ProviderKind, ProviderRecord};
 
 #[async_trait]
-pub trait InfrastructureStore: Send + Sync + std::fmt::Debug {
+pub trait InfrastructureStore: super::ProvisioningStore + Send + Sync + std::fmt::Debug {
     async fn infrastructure_providers(&self) -> StoreResult<Vec<ProviderRecord>>;
     async fn infrastructure_provider(&self, id: Uuid) -> StoreResult<Option<ProviderRecord>>;
     async fn save_infrastructure_provider(

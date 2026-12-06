@@ -23,7 +23,7 @@
 | [M12 – Bot management & DDoS](#m12--bot-management--ddos) | 🟢 done (5/5) |
 | [M13 – Edge delivery & programmability](#m13--edge-delivery--programmability) | 🟢 done (8/8) |
 | [M14 – Zero Trust access & DNS (optional)](#m14--zero-trust-access--dns-optional) | 🟢 done (3/3) |
-| [M15 – Infrastructure providers & internal DNS](#m15--infrastructure-providers--internal-dns) | 🟡 in progress (7/14) |
+| [M15 – Infrastructure providers & internal DNS](#m15--infrastructure-providers--internal-dns) | 🟡 in progress (8/14) |
 | ~~[M16 – Kubernetes](#m16--kubernetes)~~ | struck (user decision 2026-12-05) |
 | [M17 – User directory](#m17--user-directory) | 🟢 done (20/20) |
 | [M18 – Application hosting](#m18--application-hosting) | 🟡 in progress (12/24) |
@@ -383,7 +383,10 @@ Builds on M6 (setup keys, images, edge); can follow right after it.
   - [ ] Authenticate the runner connection with its issued mTLS identity instead of the token.
   - [ ] Create workloads with a constrained OCI spec, exact image allowlist, isolated network and volume policy; select runc or runwasi explicitly.
   - [ ] Dispatch and audit idempotent workload commands from the control plane; report status and failures to the platform console.
-- [ ] Provisioning jobs: single-use setup keys, cloud-init, state machine, cleanup on failure
+- [x] Provisioning jobs: single-use setup keys, cloud-init, state machine, cleanup on failure
+  (ADR-0119 §3–§4: `provisioning.rs`, migration 0142, platform-only
+  `/platform/infrastructure/provisioning-jobs`; requested → creating → enrolling → ready |
+  failed → cleaned, decommission drains; every provider call audited as `provider.<operation>`)
 - [ ] Console: deploy gateways/edges per click (provider, location, size, region, count), progress
   - [x] Keep node administration and gateway bootstrap instructions platform-only; tenant console shows summarized configuration activation without node details.
 - [ ] Reconciliation desired vs. actual, scale down with drain, audit of provider calls

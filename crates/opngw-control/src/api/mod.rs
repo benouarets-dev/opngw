@@ -56,6 +56,7 @@ mod portal;
 mod postgres;
 mod postgres_upgrades;
 mod privacy;
+mod provisioning;
 mod realm_attributes;
 mod realm_federation;
 mod realm_orgs;
@@ -587,6 +588,7 @@ async fn require_api_version(request: Request, next: Next) -> Response {
         realm_sso::delete_scim_token, realm_sso::audit,
         pki::status, pki::setup, pki::root_offline, pki::root_online, pki::ca_pem, pki::crl, pki::ocsp_post, pki::ocsp_get, pki::certificates, pki::issue, pki::revoke,
         infrastructure::list, infrastructure::create, infrastructure::update, infrastructure::delete, infrastructure::catalog,
+        provisioning::create, provisioning::list, provisioning::read, provisioning::delete,
         secrets::list, secrets::create, secrets::replace, secrets::delete,
         applications::list, applications::create, applications::validate, applications::read,
         applications::update, applications::remove,
@@ -750,6 +752,14 @@ fn platform_routes() -> Router<AppStateRef> {
         .route(
             "/platform/infrastructure/providers/{id}",
             put(infrastructure::update).delete(infrastructure::delete),
+        )
+        .route(
+            "/platform/infrastructure/provisioning-jobs",
+            get(provisioning::list).post(provisioning::create),
+        )
+        .route(
+            "/platform/infrastructure/provisioning-jobs/{id}",
+            get(provisioning::read).delete(provisioning::delete),
         )
         .route(
             "/platform/secrets",

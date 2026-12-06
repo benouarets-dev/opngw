@@ -34,6 +34,7 @@ mod postgres_instances;
 mod postgres_jobs;
 mod postgres_upgrades;
 mod privacy;
+mod provisioning;
 mod queues;
 mod realm;
 mod realm_attributes;
@@ -162,6 +163,7 @@ pub use hosting::{
 pub use infrastructure::InfrastructureStore;
 pub use pki::{PkiStore, StoredCa, StoredCert};
 pub use platform_acme::{PlatformAccount, PlatformAcmeStore, PlatformAuthorization, PlatformOrder};
+pub use provisioning::{JobState, ProvisioningJob, ProvisioningStore};
 pub use sqlite::SqliteStore;
 pub use sso::{BindTarget, SsoStore};
 pub use updates::UpdateStore;

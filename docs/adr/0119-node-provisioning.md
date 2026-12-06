@@ -65,7 +65,7 @@ The control plane builds the bootstrap per role from the provider's settings:
 | `sync_endpoint` | sync API URL the node connects to | `https://control:8444` |
 | `sync_server_name` | name expected in the sync certificate | host of `sync_endpoint` |
 | `sync_ca_pem` | CA that signed the sync certificate | the installation's infrastructure CA |
-| `images.gateway` / `images.edge` / `images.runner` | container images of the node software | `opngw/gateway:local`, `opngw/edge:local`, `opngw/agent:local` |
+| `images.gateway` / `images.edge` / `images.runner` | container images of the node software | `ghcr.io/benouarets-dev/opngw/{gateway,edge,agent}:<control plane version>` (a lab sets e.g. `opngw/gateway:local`) |
 
 Gateways and edges get a generated `node.toml` (listener, admin, `[sync]` with `state_dir`,
 `node_name` and the CA file) and `OPNGW_SETUP_KEY`; runners get the `opngw-agent run` environment
@@ -120,14 +120,17 @@ A node pool (`node_pools`) is desired state: provider, role, region, location, s
   of the edges' gateway list and it receives no new configuration, and keeps serving what is in
   flight; after `drain_seconds` the job is cleaned up (machine and node deleted) and ends `cleaned`.
 - **actual vs. desired:** each provider's machines are listed (`list_machines`, opngw-labelled
-  only). A machine whose resource ID is no active job is an orphan and is deleted; a ready job
-  whose machine is gone fails (`machine_missing`) and is replaced on the next pass.
+  only). A machine whose resource ID is a job of this installation that already ended `cleaned`
+  is an orphan and is deleted; a machine with an unknown resource ID may belong to another
+  installation sharing the provider account and is only reported (`provider.orphan` in the audit
+  log), never deleted. A ready job whose machine is gone fails (`machine_missing`) and is
+  replaced on the next pass.
 - A pool can be deleted only at `desired_count = 0` with no active jobs.
 
 ### 6. Audit
 
 Every provider call made for a job, a pool or reconciliation is written to the audit log as
-`provider.<operation>` (`create_machine`, `list_machines`, `delete_machine`) on
+`provider.<operation>` (`create_machine`, `list_machines`, `delete_machine`, `orphan`) on
 `provisioning_job:<id>` or `infrastructure_provider:<id>`, with provider, kind, machine ID,
 outcome and duration, never credentials or user data. State changes are audited as
 `provisioning_job.<state>`, pool changes as `node_pool.create|update|delete`.
