@@ -39,7 +39,7 @@ pub(super) fn routes() -> Router<AppStateRef> {
 
 // ----------------------------------------------------------------------------- the token
 
-/// People endpoints of the granted directory; nothing else.
+/// People endpoints of the granted directory, and the list of its profile fields; nothing else.
 fn reachable(path: &str, tenant: Uuid, realm: Uuid) -> bool {
     let path = path.strip_prefix("/api/v1").unwrap_or(path);
     let prefix = format!("/tenants/{tenant}/realms/{realm}/");
@@ -47,7 +47,7 @@ fn reachable(path: &str, tenant: Uuid, realm: Uuid) -> bool {
         matches!(
             rest.split('/').next(),
             Some("users" | "organizations" | "invitations" | "groups" | "roles")
-        )
+        ) || rest == "attributes"
     })
 }
 
@@ -77,7 +77,7 @@ pub(super) async fn authenticate(
             StatusCode::FORBIDDEN,
             "management_access_scope",
             "an application's management token reaches only the people, organizations, \
-             invitations, groups and roles of its user directory",
+             invitations, groups, roles and profile fields of its user directory",
         ));
     }
     let tenant = state

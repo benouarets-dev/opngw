@@ -61,7 +61,10 @@ whole configuration its scopes cover, not just the application's own directory.
 
 5. **Reach.** Like an ADR-0034 token, but narrower: tenant surface only, only
    `/api/v1/tenants/{tenant}/realms/{directory}/{users,organizations,invitations,groups,roles}…`
-   of the granted directory, and only the granted scopes (`people:manage` implies reading).
+   of the granted directory, plus the list of its profile fields (`GET …/attributes`), and only
+   the granted scopes (`people:manage` implies reading). Users' attribute values
+   (`…/users/{id}/attributes`) are people data; defining or removing a profile field is not,
+   and stays with a person (or a later `attributes:` on the sign-in resource).
    The token never reaches tokens, grants, members, configuration or another directory, so it
    cannot create tokens or widen itself; requests act as the grant (actor id = grant id), not
    as a person.

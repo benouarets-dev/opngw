@@ -9871,6 +9871,25 @@ async fn management_access_waits_for_approval_and_reaches_its_directory_only() {
     .await;
     assert_eq!(status, StatusCode::OK, "{list}");
     assert_eq!(list["total"], 1);
+    // The directory's profile fields can be listed; defining them stays with people.
+    let (status, fields) = bearer(
+        &h.tenant_app,
+        "GET",
+        &format!("{people}/attributes"),
+        &first,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{fields}");
+    let (status, _) = bearer(
+        &h.tenant_app,
+        "PUT",
+        &format!("{people}/attributes/plan"),
+        &first,
+        Some(json!({ "label": "Plan", "type": "string" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
     for path in [
         people.clone(),
         format!("{people}/clients"),
