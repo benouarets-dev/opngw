@@ -163,6 +163,8 @@ host() {
   if [[ $priority == 0 ]] && ! { true >&9; } 2>/dev/null; then exec 9>/srv/build/.heavy.1.lock; flock -w 7200 9 8>&-; fi
 
   say "binaries (OPNGW_BUILD_VERSION=$version)"
+  # Release builds beside other devbuild jobs: with every core rustc got OOM-killed.
+  export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-4}"
   (cd "$lab/opngw" && OPNGW_BUILD_VERSION="$version" CARGO_TARGET_DIR="$work/target/opngw" \
     cargo build -q --release --locked -p opngw-control -p opngw-gateway -p opngw-edge)
   # The agent reports the lab version too: the control plane enables features by it.
