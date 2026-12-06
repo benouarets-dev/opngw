@@ -336,6 +336,14 @@ impl From<StoreError> for ApiError {
             StoreError::Invalid(message) => {
                 Self::new(StatusCode::UNPROCESSABLE_ENTITY, "invalid", message)
             }
+            StoreError::Database(ref db) if busy(db) => {
+                tracing::warn!(error = %err, "store busy");
+                Self::new(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "busy",
+                    "the control plane's database is busy; try again",
+                )
+            }
             StoreError::Database(_) | StoreError::Corrupt(_) => {
                 tracing::error!(error = %err, "store failure");
                 Self::new(
@@ -359,14 +367,35 @@ impl From<webauthn_rs::prelude::WebauthnError> for ApiError {
     }
 }
 
+/// A locked or contended store (SQLite busy/locked, PostgreSQL serialization failure, deadlock or
+/// lock timeout, an exhausted pool): the request may succeed when retried.
+fn busy(err: &sqlx::Error) -> bool {
+    match err {
+        sqlx::Error::PoolTimedOut => true,
+        sqlx::Error::Database(db) => matches!(
+            db.code().as_deref(),
+            Some("5" | "6" | "261" | "262" | "517" | "40001" | "40P01" | "55P03")
+        ),
+        _ => false,
+    }
+}
+
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
+        let retry = self.status == StatusCode::SERVICE_UNAVAILABLE && self.code == "busy";
         let body = ErrorBody {
             error: self.code,
             message: self.message,
             diagnostics: self.diagnostics.map(|d| *d),
         };
-        (self.status, axum::Json(body)).into_response()
+        let mut response = (self.status, axum::Json(body)).into_response();
+        if retry {
+            response.headers_mut().insert(
+                axum::http::header::RETRY_AFTER,
+                axum::http::HeaderValue::from_static("2"),
+            );
+        }
+        response
     }
 }
 
@@ -1536,4 +1565,19 @@ fn stream_routes(router: Router<AppStateRef>, state: &AppStateRef) -> Router<App
                     .merge(stream_jobs::public_routes()),
             ),
         )
+}
+
+#[cfg(test)]
+mod busy_tests {
+    use super::*;
+
+    #[test]
+    fn a_busy_store_answers_503_with_retry_after() {
+        let response = ApiError::from(StoreError::Database(sqlx::Error::PoolTimedOut)).into_response();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(response.headers()[axum::http::header::RETRY_AFTER], "2");
+        let other = ApiError::from(StoreError::Database(sqlx::Error::RowNotFound)).into_response();
+        assert_eq!(other.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(other.headers().get(axum::http::header::RETRY_AFTER).is_none());
+    }
 }
