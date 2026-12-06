@@ -183,7 +183,8 @@ SETTINGS=(BASE_DOMAIN CONSOLE_DOMAIN PLATFORM_DOMAIN STORAGE_DOMAIN DATABASE_DOM
   BUILDKIT_MODE OPNGW_RELEASES_API OPNGW_REPO_URL
   ACME_DIRECTORY_URL INTERNAL_ACME INTERNAL_ACME_DOMAINS INTERNAL_ACME_RESOLVER INTERNAL_ACME_BIND
   AUTO_UPDATES AUTO_UPDATE_INTERVAL PUBLIC_BUCKET_DOMAIN TRUSTED_DOMAINS TECHNITIUM_URLS
-  MAIL_HOSTNAME EMAIL_RELAY EMAIL_RELAY_TLS EMAIL_SPF SMTP_BIND)
+  MAIL_HOSTNAME EMAIL_RELAY EMAIL_RELAY_TLS EMAIL_SPF SMTP_BIND
+  CONTROL_DATABASE_URL CONTROL_POSTGRES CONTROL_REPLICAS)
 if [[ -f "$ENV_FILE" ]]; then
   while IFS='=' read -r key value; do
     for setting in "${SETTINGS[@]}"; do
@@ -270,6 +271,11 @@ TRUSTED_DOMAINS="${TRUSTED_DOMAINS:-}"
 # Technitium DNS Servers tenants may use as DNS provider (ADR-0116): comma-separated base URL
 # prefixes for [dns.technitium] allowed_urls; empty: Technitium providers are refused.
 TECHNITIUM_URLS="${TECHNITIUM_URLS:-}"
+# Control plane database (ADR-0150/0151): SQLite by default; an external PostgreSQL URL or a
+# bundled postgres:17 service; several control plane instances need PostgreSQL.
+CONTROL_DATABASE_URL="${CONTROL_DATABASE_URL:-}"
+CONTROL_POSTGRES="${CONTROL_POSTGRES:-false}"
+CONTROL_REPLICAS="${CONTROL_REPLICAS:-1}"
 # Release channel of updates: final releases only, prereleases (betas) as well, or also dev builds
 # (ADR-0079 and its addendum).
 RELEASE_CHANNEL="${CHANNEL_FLAG:-${RELEASE_CHANNEL:-final}}"
@@ -298,6 +304,12 @@ Options:
                                   (needs a wildcard DNS record *.<fqdn>; custom domains of
                                   buckets work without it)
   --registry-domain <fqdn>        Image registry of the organizations (default: registry.<domain>)
+  --database-url <url>            Control plane database on an external PostgreSQL 14+
+                                  (postgres://user:password@host:5432/db; default: SQLite)
+  --postgres                      Control plane database on a bundled postgres:17 service
+                                  (password generated into .env)
+  --control-replicas <n>          Control plane instances (default 1; more need --database-url
+                                  or --postgres; one runs the background jobs, ADR-0151)
   --sync-host <host-or-ip>        External hostname or IP for external nodes to reach Sync (:8444)
   --acme-email <email>            Email for Let's Encrypt (required when ACME/LE is enabled)
   --region <name>                 Region label for this host's gateway (default: eu)
@@ -416,6 +428,9 @@ while [[ $# -gt 0 ]]; do
     --internal-acme-bind) INTERNAL_ACME_BIND="$2"; shift 2 ;;
     --trusted-domains) TRUSTED_DOMAINS="$2"; shift 2 ;;
     --technitium-urls) TECHNITIUM_URLS="$2"; shift 2 ;;
+    --database-url) CONTROL_DATABASE_URL="$2"; shift 2 ;;
+    --postgres) CONTROL_POSTGRES="true"; shift ;;
+    --control-replicas) CONTROL_REPLICAS="$2"; shift 2 ;;
     --install-docker) INSTALL_DOCKER="true"; shift ;;
     --allow-registries) OPNGW_ALLOW_REGISTRIES="$2"; shift 2 ;;
     --non-interactive) NON_INTERACTIVE="true"; shift ;;
@@ -431,6 +446,23 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
+if [[ -n "$CONTROL_DATABASE_URL" && ! "$CONTROL_DATABASE_URL" =~ ^postgres(ql)?:// ]]; then
+  echo "Error: --database-url must be a postgres:// URL (SQLite is the default without it)." >&2
+  exit 1
+fi
+if [[ -n "$CONTROL_DATABASE_URL" && "$CONTROL_POSTGRES" == "true" ]]; then
+  echo "Error: use either --database-url or --postgres." >&2
+  exit 1
+fi
+if ! [[ "$CONTROL_REPLICAS" =~ ^[1-9][0-9]*$ ]]; then
+  echo "Error: --control-replicas must be a number of at least 1." >&2
+  exit 1
+fi
+if (( CONTROL_REPLICAS > 1 )) && [[ -z "$CONTROL_DATABASE_URL" && "$CONTROL_POSTGRES" != "true" ]]; then
+  echo "Error: --control-replicas $CONTROL_REPLICAS needs PostgreSQL (--database-url or --postgres);" >&2
+  echo "       several instances cannot share a SQLite file (ADR-0151)." >&2
+  exit 1
+fi
 if [[ "$RELEASE_CHANNEL" != "final" && "$RELEASE_CHANNEL" != "beta" && "$RELEASE_CHANNEL" != "dev" ]]; then
   echo "Error: --channel must be final, beta or dev." >&2
   exit 1
@@ -667,6 +699,11 @@ OPNGW_EXTERNAL_EDGE_KEY="${EXISTING_EXT_EDGE_KEY:-$(openssl rand -hex 32)}"
 OPNGW_RUNNER_KEY="${EXISTING_RUNNER_KEY:-$(openssl rand -hex 32)}"
 OPNGW_STORAGE_KEY="${EXISTING_STORAGE_KEY:-$(openssl rand -hex 32)}"
 OPNGW_DATABASE_KEY="${EXISTING_DATABASE_KEY:-$(openssl rand -hex 32)}"
+# Password of the bundled PostgreSQL (--postgres); kept across runs like the keys.
+OPNGW_POSTGRES_PASSWORD="$(grep -E '^OPNGW_POSTGRES_PASSWORD=' "$ENV_FILE" 2>/dev/null | cut -d= -f2- || true)"
+if [[ "$CONTROL_POSTGRES" == "true" && -z "$OPNGW_POSTGRES_PASSWORD" ]]; then
+  OPNGW_POSTGRES_PASSWORD="$(openssl rand -hex 24)"
+fi
 OPNGW_REGISTRY_PASSWORD="${EXISTING_REGISTRY_PASSWORD:-$(openssl rand -hex 24)}"
 DOCKER_GID="$(stat -c %g /var/run/docker.sock 2>/dev/null || stat -f %g /var/run/docker.sock)"
 
@@ -816,8 +853,81 @@ UPDATES_RELEASES_LINE=""
 # Compose files: privileged BuildKit replaces the rootless one; a docker-compose.override.yml next
 # to the compose file stays in effect (COMPOSE_FILE turns off compose's own lookup of it).
 COMPOSE_FILE_LINE=""
+compose_files=()
 if [[ "$BUILDKIT_MODE" == "privileged" ]]; then
-  COMPOSE_FILE_LINE="COMPOSE_FILE=docker-compose.yml:deploy/compose/buildkit-privileged.yml"
+  compose_files+=(deploy/compose/buildkit-privileged.yml)
+fi
+# Control plane database and instances (ADR-0150/0151): generated .opngw/compose.control.yml.
+CONTROL_COMPOSE="${ROOT_DIR}/.opngw/compose.control.yml"
+CONTROL_DB_URL="sqlite:///var/lib/opngw/control.db"
+if [[ -n "$CONTROL_DATABASE_URL" ]]; then
+  CONTROL_DB_URL="$CONTROL_DATABASE_URL"
+elif [[ "$CONTROL_POSTGRES" == "true" ]]; then
+  # The password comes from OPNGW_DATABASE_PASSWORD (.env), not from the URL.
+  CONTROL_DB_URL="postgres://opngw@postgres:5432/opngw"
+fi
+if [[ -n "$CONTROL_DATABASE_URL" || "$CONTROL_POSTGRES" == "true" ]]; then
+  mkdir -p "${ROOT_DIR}/.opngw"
+  {
+    echo "# Generated by install.sh (--database-url/--postgres/--control-replicas); do not edit."
+    echo "x-control-health: &control-health"
+    echo "  test: [\"CMD\", \"/usr/local/bin/opngw-control\", \"--config\", \"/etc/opngw/control.toml\", \"ready\"]"
+    echo "  interval: 5s"
+    echo "  timeout: 3s"
+    echo "  retries: 60"
+    echo "services:"
+    echo "  control:"
+    echo "    environment:"
+    echo "      OPNGW_DATABASE_PASSWORD: \${OPNGW_POSTGRES_PASSWORD:-}"
+    echo "      OPNGW_INSTANCE_NAME: control-1"
+    echo "    healthcheck: *control-health"
+    if [[ "$CONTROL_POSTGRES" == "true" ]]; then
+      echo "    depends_on:"
+      echo "      postgres: { condition: service_healthy }"
+      echo "  postgres:"
+      echo "    image: postgres:17"
+      echo "    restart: unless-stopped"
+      echo "    networks: [opngw]"
+      echo "    environment:"
+      echo "      POSTGRES_USER: opngw"
+      echo "      POSTGRES_DB: opngw"
+      echo "      POSTGRES_PASSWORD: \${OPNGW_POSTGRES_PASSWORD:?run ./install.sh --postgres}"
+      echo "    volumes:"
+      echo "      - control-postgres:/var/lib/postgresql/data"
+      echo "    healthcheck:"
+      echo "      test: [\"CMD\", \"pg_isready\", \"-U\", \"opngw\", \"-d\", \"opngw\"]"
+      echo "      interval: 5s"
+      echo "      timeout: 3s"
+      echo "      retries: 30"
+    fi
+    for ((n = 2; n <= CONTROL_REPLICAS; n++)); do
+      # Same image, configuration and key volume; no host ports (control-1 publishes them); the
+      # alias `control` lets gateways, nodes and the bindings proxy reach any instance.
+      echo "  control-${n}:"
+      echo "    extends: { file: docker-compose.yml, service: control }"
+      echo "    ports: !reset []"
+      echo "    environment:"
+      echo "      OPNGW_DATABASE_PASSWORD: \${OPNGW_POSTGRES_PASSWORD:-}"
+      echo "      OPNGW_INSTANCE_NAME: control-${n}"
+      echo "    healthcheck: *control-health"
+      echo "    networks:"
+      echo "      opngw:"
+      echo "        aliases: [control]"
+      echo "    depends_on:"
+      echo "      control: { condition: service_healthy }"
+    done
+    if [[ "$CONTROL_POSTGRES" == "true" ]]; then
+      echo "volumes:"
+      echo "  control-postgres:"
+    fi
+  } >"$CONTROL_COMPOSE"
+  compose_files+=(.opngw/compose.control.yml)
+else
+  rm -f "$CONTROL_COMPOSE"
+fi
+if (( ${#compose_files[@]} > 0 )); then
+  COMPOSE_FILE_LINE="COMPOSE_FILE=docker-compose.yml"
+  for file in "${compose_files[@]}"; do COMPOSE_FILE_LINE+=":${file}"; done
   if [[ -f "${ROOT_DIR}/docker-compose.override.yml" ]]; then
     COMPOSE_FILE_LINE+=":docker-compose.override.yml"
   fi
@@ -853,6 +963,9 @@ INTERNAL_ACME_DOMAINS=${INTERNAL_ACME_DOMAINS}
 INTERNAL_ACME_RESOLVER=${INTERNAL_ACME_RESOLVER}
 INTERNAL_ACME_BIND=${INTERNAL_ACME_BIND}
 TRUSTED_DOMAINS=${TRUSTED_DOMAINS}
+CONTROL_DATABASE_URL=${CONTROL_DATABASE_URL}
+CONTROL_POSTGRES=${CONTROL_POSTGRES}
+CONTROL_REPLICAS=${CONTROL_REPLICAS}
 TECHNITIUM_URLS=${TECHNITIUM_URLS}
 REGION=${REGION}
 SYNC_HOST=${SYNC_HOST}
@@ -887,6 +1000,7 @@ OPNGW_EXTERNAL_EDGE_KEY=${OPNGW_EXTERNAL_EDGE_KEY}
 OPNGW_RUNNER_KEY=${OPNGW_RUNNER_KEY}
 OPNGW_STORAGE_KEY=${OPNGW_STORAGE_KEY}
 OPNGW_DATABASE_KEY=${OPNGW_DATABASE_KEY}
+OPNGW_POSTGRES_PASSWORD=${OPNGW_POSTGRES_PASSWORD}
 OPNGW_REGISTRY_PASSWORD=${OPNGW_REGISTRY_PASSWORD}
 
 # Hosting (runner, internal registry, BuildKit)
@@ -969,7 +1083,7 @@ address = "127.0.0.1:8081"
 public_origin = "${PLATFORM_ORIGIN}"
 
 [database]
-url = "sqlite:///var/lib/opngw/control.db"
+url = "${CONTROL_DB_URL}"
 
 [pki]
 master_key = "/var/lib/opngw/pki-master.key"
@@ -1362,6 +1476,11 @@ if [[ "$INTERNAL_ACME" == "true" ]]; then
   echo "      on the devices and browsers that use it."
 elif [[ -n "$ACME_DIRECTORY_URL" ]]; then
   echo " ACME directory:   ${ACME_DIRECTORY_URL} (private CA)"
+fi
+if [[ "$CONTROL_DB_URL" == sqlite:* ]]; then
+  echo " Control database: SQLite (one instance; PostgreSQL with --database-url or --postgres)"
+else
+  echo " Control database: PostgreSQL, ${CONTROL_REPLICAS} control plane instance(s) (ADR-0151)"
 fi
 if [[ "$PUBLIC_STORAGE" == "true" ]]; then
   echo " Object storage:   https://${STORAGE_DOMAIN} (S3, path-style; buckets and keys in the console)"
