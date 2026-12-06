@@ -39,7 +39,7 @@
 | [M28 – Browser Run](#m28--browser-run) | 🟢 done (4/4) |
 | [M29 – Global network](#m29--global-network) | ⚪ not started (0/8) |
 | [M30 – More platform products](#m30--more-platform-products) | 🟡 in progress (0/3) |
-| [M31 – Database platform (Supabase-style)](#m31--database-platform-supabase-style) | 🟡 in progress (10/13) |
+| [M31 – Database platform (Supabase-style)](#m31--database-platform-supabase-style) | 🟡 in progress (12/13) |
 | [M32 – Vulnerability scanning & SBOM monitoring (v0.2.1)](#m32--vulnerability-scanning--sbom-monitoring-v021) | ⚪ not started (0/9) |
 | [M33 – Consoles, design system & developer sites](#m33--consoles-design-system--developer-sites) | 🟡 in progress (8/11) |
 | [Later](#later) | ⚪ not started (0/1) |
@@ -1220,13 +1220,14 @@ pg_graphql are not adopted.
 - [x] Buckets and sign-in resources in previews: own bucket per preview, empty or a server-side
   copy (1 GiB, 10,000 objects), own empty user directory by default; runner volumes of removed
   previews removed (ADR-0120 addendum)
-- [ ] Manual database branches in the console (a branch without a preview)
+- [x] Manual database branches in the console (a branch without a preview)
   - [x] API: `GET|POST …/databases/{id}/branches`, `GET|POST …/postgres/{instance}/branches`,
     `DELETE …/branches/{name}`; environment `branch-<name>` with `schema|copy|empty`; SQLite as a
     linked database (node copy or schema copy), PostgreSQL as a standalone database filled by
     export and import jobs with the base's roles; driven by the hosting loop, counted in the 10
     branched environments; `opngw db branch` (ADR-0120 addendum 2026-12-06)
-  - [ ] Console page (opngw-fd)
+  - [x] Console: Branches tab of SQLite databases and application PostgreSQL instances (list,
+    create with name and content, open, delete; quota, conflicts and in_use in plain words)
 - [x] pgvector: vector columns and HNSW/IVFFlat indexes, typed in Strata (opngw's vector search):
   pgvector 0.8.7 in opngw's PostgreSQL image, Strata's `vectorIndex` (HNSW default, IVFFlat) and
   distance functions in TypeScript and Go (ADR-0126)
@@ -1237,7 +1238,7 @@ pg_graphql are not adopted.
 - [x] Extensions allow-list (PostGIS, pg_trgm, …) through the manifest: `extensions: [...]` on
   PostgreSQL resources run by opngw, 24 extensions created by the superuser at every start;
   opngw's own `postgres:<major>-alpine` image with pgvector and PostGIS per release (ADR-0126)
-- [ ] Table editor, schema and relation view, RLS policy editor on top of the database editor
+- [x] Table editor, schema and relation view, RLS policy editor on top of the database editor
   - [x] API: `GET …/editor/schema` (tables, columns, indexes, foreign keys, row level security,
     policies, roles) for SQLite and PostgreSQL; generated statements with `dry_run` for indexes
     (create, rename, drop), foreign keys, row level security and policies (create, alter, drop;
@@ -1245,7 +1246,9 @@ pg_graphql are not adopted.
     (`database.schema`, `postgres.schema`); `GET …/databases/regions` for the replica region
     picker (ADR-0125 addendum); `opngw db schema|index|fk|rls|policy` (ADR-0126 addendum
     2026-12-06)
-  - [ ] Console pages (opngw-fd)
+  - [x] Console: Schema tab (relations, tables with columns, indexes, row level security and
+    policies), index/foreign key/RLS/policy dialogs that preview the generated SQL before Apply;
+    region pickers fed by `GET …/databases/regions` on create and the Replicas tab
 - [x] Database change streams (PostgreSQL logical replication, SQLite triggers instead of update
   hooks): `changes: true | { tables, retention }` on SQLite and opngw-run PostgreSQL resources;
   events with Supabase's names (`type`, `record`, `old_record` with the primary key,
