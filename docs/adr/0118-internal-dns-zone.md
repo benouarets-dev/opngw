@@ -136,3 +136,74 @@ Two private namespaces, neither of which is ever delegated or forwarded upstream
 - Gateways and edges get no internal zone: they serve public names (M14) and reach nothing by
   tenant names.
 - Isolates and class hosts (ADR-0086, ADR-0121) keep their own resolution for now.
+
+## Addendum 2026-12-06: the resolver of every runner workload, Cloudflare upstreams
+
+**Context.** The resolver served only app containers in environment networks. Everything else the
+runner starts (isolate hosts, container jobs such as the Stream transcoder, build steps, container
+instances, class and object hosts, the browsers' egress) used Docker's resolver and with it the
+runner host's, and without configured upstreams the resolver itself forwarded to the host's
+resolvers as well. An installation therefore resolved public names differently per workload and
+per host, and hosts whose own resolver does not answer public names left applications without
+them.
+
+**Decision.**
+
+1. **Every workload the runner creates resolves through the internal resolver**, by view:
+
+   | Workload | Network | Resolver address | View |
+   | --- | --- | --- | --- |
+   | app, database and storage containers (`run.rs`) | environment network | its last host address (`.254`) | tenant |
+   | class and object hosts (ADR-0121, ADR-0091) | environment network | `.254` | tenant |
+   | container instances (ADR-0136 §2) | environment network | `.254` | tenant |
+   | isolate hosts (ADR-0086) | `opngw-isolates` (no traffic between containers) | the runner's publish address (`OPNGW_BRIDGE_ADDRESS`), port 53 | shared |
+   | container jobs (ADR-0131 §5) | Docker's default bridge | the publish address, port 53 | shared |
+   | build steps (BuildKit, `opngw-build`) | `opngw-build` | its last host address (`.254`) | shared |
+   | browsers (ADR-0130) | internal, no route out | none: the egress proxy resolves through the shared listener | shared |
+   | PostgreSQL backups and restores | `none` | none (no network) | — |
+
+   - The **shared view** is new: `.opngw` service names (`smtp.opngw`), no node names, `.internal`
+     answered `NXDOMAIN` (these workloads belong to no environment network, and a shared host
+     must never learn a tenant's names), every other name forwarded like the tenant view.
+   - The resolver serves it on a **shared listener** (`opngw-agent dns --shared-listen
+     0.0.0.0:5353`): compose publishes it on the publish address
+     (`${OPNGW_BRIDGE_ADDRESS}:53` → `5353`, UDP and TCP), the only address on the host the
+     isolate hosts and job containers reach (`opngw-isolates` drops traffic between containers,
+     so a `.254` there is unreachable). The listener answers only peers inside the subnets the
+     runner lists in the resolver's file (`shared`: `opngw-isolates`, Docker's `bridge`,
+     `opngw-build` and the platform network `opngw`); everything else is dropped, so it is no
+     open resolver even if the publish address is reachable from elsewhere. Tenant environment
+     networks cannot reach it (ADR-0072 drops connections to private destinations other than the
+     gateway's 80/443) and keep using their `.254`.
+   - The runner also attaches the resolver to `opngw-build` at its `.254`, which BuildKit's
+     configuration (`[dns] nameservers`, written by install.sh) names for build steps; the build
+     network is part of the isolated pool and cannot reach the publish address.
+   - The runner points a workload at the resolver only while it serves (the file is written),
+     only while the zone is in its assignment, and for the shared view only when it was told the
+     shared address (`OPNGW_DNS_SHARED_ADDRESS`, set by compose together with the published
+     port); otherwise the workload keeps Docker's resolver, as before. **Opting out** is
+     possible only through installation configuration: `[hosting.internal_dns] enabled = false`
+     (install.sh `--no-internal-dns`) removes the zone from every assignment, so no workload is
+     pointed at the resolver.
+
+2. **Upstreams default to Cloudflare**: without `upstreams` in `[hosting.internal_dns]`, runners
+   forward to `1.1.1.1`, `1.0.0.1`, `2606:4700:4700::1111` and `2606:4700:4700::1001`
+   (the IPv6 ones are skipped at once on hosts without an IPv6 route). `upstreams = ["system"]`
+   keeps the previous behaviour (the resolver container's own resolver, i.e. the runner host's).
+   install.sh sets them with `--dns-upstreams <ip[,ip…]|system>`, kept in `.env`
+   (`DNS_UPSTREAMS`) so updates write the same section again.
+
+3. **UDP with TCP fallback**: a UDP query goes to each upstream in order (1.5 seconds each); when
+   none answered, the same query goes over TCP (1.5 seconds each). A query that came over TCP is
+   forwarded over TCP. A truncated UDP answer is still passed on truncated: the client retries
+   over TCP, which the resolver forwards over TCP.
+
+**Consequences.**
+
+- Public names resolve the same way in every workload of an installation, by default through
+  Cloudflare; installations whose private names live in a LAN resolver set it as upstream
+  (`--dns-upstreams 10.0.0.10`).
+- The publish address answers DNS (UDP and TCP 53) for the shared subnets; a host service already
+  bound to port 53 on all addresses conflicts with that publication.
+- A workload created before the update keeps its resolver until it is recreated.
+- This supersedes the last consequence above ("Isolates and class hosts keep their own resolution").
