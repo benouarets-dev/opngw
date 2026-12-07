@@ -28,7 +28,7 @@ pub struct ChallengeClient {
     pub os: Option<String>,
     /// The client's address.
     pub ip: Option<String>,
-    /// Where the address is (no GeoIP database: `null`).
+    /// Where the address is (no `GeoIP` database: `null`).
     pub location: Option<String>,
 }
 
@@ -135,7 +135,8 @@ pub(super) fn pending_reachable(mfa: SessionMfa, method: &Method, path: &str) ->
     }
     mfa == SessionMfa::Enroll
         && ((path == "/me/app-pairings" && method == Method::POST)
-            || (path == "/me/app-logins" && method == Method::GET))
+            || (path.starts_with("/me/app-pairings/") && method == Method::GET)
+            || ((path == "/me/app-logins" || path == "/me/app-devices") && method == Method::GET))
 }
 
 /// The answer to requests of an incomplete session.
@@ -257,8 +258,7 @@ pub(super) async fn start(
         .store
         .user_with_memberships(user)
         .await?
-        .map(|(u, _, _)| u.email)
-        .unwrap_or_default();
+        .map_or_else(String::new, |(u, _, _)| u.email);
     // Rate-limited: the session waits without a challenge and the browser may ask again later.
     create_challenge(
         state,
