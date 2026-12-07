@@ -1,7 +1,7 @@
 //! Image transformations like Cloudflare Images (ADR-0131 §1): the gateway's
 //! `/cdn-cgi/image/<options>/<source>` and the control plane's `images` binding both call
 //! [`info`] and [`process`]. Pure Rust: decoders JPEG, PNG, GIF, WebP, BMP, TIFF, ICO; encoders
-//! JPEG, PNG, GIF, WebP (lossless) and AVIF. Errors carry Cloudflare's numeric codes.
+//! JPEG, PNG, GIF, WebP and AVIF. Errors carry Cloudflare's numeric codes.
 
 #![allow(
     clippy::cast_possible_truncation,
@@ -22,7 +22,6 @@ use image::codecs::avif::AvifEncoder;
 use image::codecs::gif::GifEncoder;
 use image::codecs::jpeg::JpegEncoder;
 use image::codecs::png::PngEncoder;
-use image::codecs::webp::WebPEncoder;
 use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader, Limits, RgbaImage};
 use serde_json::json;
 
@@ -382,22 +381,13 @@ pub fn process(request: &Request<'_>) -> Result<Processed, Error> {
     }
 
     let fast = request.transforms.iter().any(|t| t.compression_fast);
-    let mut warnings = Vec::new();
-    let body = encode(
-        &image,
-        target,
-        quality,
-        output.background,
-        fast,
-        &mut warnings,
-        output.quality.is_some(),
-    )?;
+    let body = encode(&image, target, quality, output.background, fast)?;
     Ok(Processed {
         content_type: target.mime().unwrap_or("image/jpeg"),
         width: image.width(),
         height: image.height(),
         body,
-        warnings,
+        warnings: Vec::new(),
         vary_accept,
         quality,
     })
@@ -427,8 +417,6 @@ fn encode(
     quality: u8,
     background: Option<Rgba>,
     fast: bool,
-    warnings: &mut Vec<&'static str>,
-    quality_asked: bool,
 ) -> Result<Vec<u8>, Error> {
     let failed = |e: image::ImageError| Error::new(9523, format!("cannot encode the image: {e}"));
     let mut out = Vec::new();
@@ -457,12 +445,35 @@ fn encode(
                 .map_err(failed)?;
         }
         Format::Webp => {
-            if quality_asked && quality < 100 {
-                warnings.push("webp encoded lossless");
-            }
-            image
-                .write_with_encoder(WebPEncoder::new_lossless(&mut out))
-                .map_err(failed)?;
+            // Lossy VP8 (with an alpha plane when needed) like Cloudflare; quality 100 stays
+            // lossless (ADR-0131 addendum 2026-12-07).
+            // Opaque images go in as RGB, so the file gets no alpha plane.
+            let (w, h) = (image.width(), image.height());
+            let opaque = image.pixels().all(|p| p[3] == u8::MAX);
+            let rgb: Vec<u8>;
+            let (pixels, layout) = if opaque {
+                rgb = image
+                    .as_raw()
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .flat_map(|p| [p[0], p[1], p[2]])
+                    .collect();
+                (rgb.as_slice(), zenwebp::PixelLayout::Rgb8)
+            } else {
+                (image.as_raw().as_slice(), zenwebp::PixelLayout::Rgba8)
+            };
+            let method = if fast { 0 } else { 4 };
+            let encoded = if quality >= 100 {
+                let config = zenwebp::LosslessConfig::new().with_method(method);
+                zenwebp::EncodeRequest::lossless(&config, pixels, layout, w, h).encode()
+            } else {
+                let config = zenwebp::LossyConfig::new()
+                    .with_quality(f32::from(quality))
+                    .with_method(method);
+                zenwebp::EncodeRequest::lossy(&config, pixels, layout, w, h).encode()
+            };
+            out = encoded.map_err(|e| Error::new(9523, format!("cannot encode the image: {e}")))?;
         }
         Format::Avif => {
             let speed = if fast { 10 } else { 8 };

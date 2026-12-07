@@ -183,8 +183,6 @@ fn formats_and_auto() {
     assert_eq!(webp.content_type, "image/webp");
     let plain = run(&transparent, "width=20,format=auto", None).unwrap();
     assert_eq!(plain.content_type, "image/png");
-    let lossless = run(&opaque, "format=webp,quality=50", None).unwrap();
-    assert_eq!(lossless.warnings, vec!["webp encoded lossless"]);
     let gif = run(&opaque, "width=10,format=gif", None).unwrap();
     assert_eq!(gif.content_type, "image/gif");
     // Nothing to do: the original bytes.
@@ -284,4 +282,37 @@ fn avif_input_is_read_resized_and_passed_through() {
     let mut broken = avif.clone();
     broken.truncate(broken.len() / 2);
     assert_eq!(run(&broken, "width=10", None).unwrap_err().code, 9523);
+}
+
+/// The RIFF chunk after the header: `VP8 ` lossy, `VP8L` lossless, `VP8X` extended.
+fn webp_chunk(body: &[u8]) -> &[u8] {
+    assert_eq!(&body[..4], b"RIFF");
+    assert_eq!(&body[8..12], b"WEBP");
+    &body[12..16]
+}
+
+#[test]
+fn webp_output_is_lossy_below_quality_100() {
+    let opaque = png(120, 90, 255);
+    let low = run(&opaque, "format=webp,quality=50", None).unwrap();
+    assert_eq!(low.content_type, "image/webp");
+    assert_eq!(low.warnings, Vec::<&str>::new());
+    assert_eq!(webp_chunk(&low.body), b"VP8 ");
+    let fast = run(&opaque, "format=webp,quality=50,compression=fast", None).unwrap();
+    assert_eq!(webp_chunk(&fast.body), b"VP8 ");
+    let lossless = run(&opaque, "format=webp,quality=100", None).unwrap();
+    assert_eq!(webp_chunk(&lossless.body), b"VP8L");
+    assert!(low.body.len() < lossless.body.len());
+    let decoded = decode(&lossless.body).unwrap().0.to_rgba8();
+    let source = decode(&opaque).unwrap().0.to_rgba8();
+    assert_eq!(decoded.as_raw(), source.as_raw());
+
+    // Transparency survives lossy encoding as an alpha plane.
+    let transparent = png(60, 40, 100);
+    let lossy = run(&transparent, "format=webp,quality=75", None).unwrap();
+    assert_eq!(webp_chunk(&lossy.body), b"VP8X");
+    let decoded = decode(&lossy.body).unwrap().0.to_rgba8();
+    assert_eq!((decoded.width(), decoded.height()), (60, 40));
+    assert!(decoded.pixels().all(|p| p[3] == 100));
+    assert_eq!(info(&lossy.body).unwrap().format, "image/webp");
 }

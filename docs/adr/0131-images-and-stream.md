@@ -35,6 +35,7 @@ do not deploy.
 - Lossy WebP needs libwebp (C); the release builds stay pure Rust, so `format: webp` encodes
   lossless WebP and, when a `quality` below 100 was asked for, adds
   `Warning: cf-images 299 "webp encoded lossless"`. Lossy WebP through libwebp is a follow-up.
+  (Superseded: lossy WebP in pure Rust, addendum 2026-12-07 below.)
 - Animated GIF/WebP: the first frame is used for every transformation (as `anim=false`); an
   animation without any transformation and in its own format is passed through unchanged.
 - Metadata is always stripped (Cloudflare's `metadata=none`); `copyright` and `keep` are accepted
@@ -284,3 +285,35 @@ commercial), and `to_method` (CC0-1.0) is allowed for that crate only.
 HEIC input stays 9520: no HEVC decoder exists in Rust, and the C ones (libde265 through
 libheif) bring HEVC's patent pool. Lossy WebP output waits for a decision on vendored C
 (libwebp).
+
+## Addendum (2026-12-07): lossy WebP output
+
+`format: webp` with a quality below 100 now encodes lossy WebP (VP8, with an alpha plane only when
+the image has transparency), as Cloudflare does; quality 100 stays lossless. The warning
+`webp encoded lossless` is gone. The encoder is `zenwebp`, the WebP codec of the same family as
+`zenavif`: pure Rust with `#![forbid(unsafe_code)]`, AGPL-3.0-only (or commercial), method 4
+(method 0 for `compression=fast`). The release builds stay pure Rust, so no license exception and
+no cross toolchain are needed.
+
+The user had approved vendored libwebp (C, linked statically through `cc`) as the one exception to
+pure-Rust release builds, on the assumption that no Rust encoder existed. `zenwebp` makes the
+exception unnecessary, so it is not used. Before relying on the young encoder, we compared it with
+libwebp 1.6.0 (`cwebp -m 4`) on three photos scaled to 1600 px wide. The table gives file size in
+bytes and SSIM against the source:
+
+| Photo | q | libwebp | SSIM | zenwebp | SSIM |
+|---|---|---|---|---|---|
+| storm | 50 | 22,876 | 0.9457 | 24,062 | 0.9441 |
+| storm | 75 | 32,684 | 0.9527 | 34,332 | 0.9526 |
+| storm | 90 | 97,334 | 0.9682 | 99,900 | 0.9681 |
+| lake | 50 | 31,064 | 0.9287 | 32,324 | 0.9277 |
+| lake | 75 | 46,392 | 0.9430 | 48,006 | 0.9434 |
+| lake | 90 | 130,162 | 0.9709 | 134,530 | 0.9724 |
+| train | 50 | 48,920 | 0.9181 | 52,410 | 0.9174 |
+| train | 75 | 62,348 | 0.9282 | 66,366 | 0.9282 |
+| train | 90 | 111,080 | 0.9428 | 117,126 | 0.9432 |
+
+`zenwebp`'s files are 3–7 % larger at the same SSIM (within ±0.002), and it encodes in about the
+same time (90–185 ms against 95–210 ms per image). That is far below the gap to lossless WebP or
+JPEG, so it is good enough to ship. If libwebp ever pulls ahead by much more, switching
+the encoder only touches `opngw-images`.

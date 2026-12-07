@@ -38,7 +38,7 @@
 | [M27 – Realtime & TURN](#m27--realtime--turn) | 🟢 done (5/5) |
 | [M28 – Browser Run](#m28--browser-run) | 🟢 done (4/4) |
 | [M29 – Global network (v0.2.2)](#m29--global-network-v022) | ⚪ not started (0/8) |
-| [M30 – More platform products](#m30--more-platform-products) | 🟡 in progress (0/3) |
+| [M30 – More platform products](#m30--more-platform-products) | 🟡 in progress (1/3) |
 | [M31 – Database platform (Supabase-style)](#m31--database-platform-supabase-style) | 🟡 in progress (12/13) |
 | [M32 – Vulnerability scanning & SBOM monitoring (v0.2.1)](#m32--vulnerability-scanning--sbom-monitoring-v021) | ⚪ not started (0/9) |
 | [M33 – Consoles, design system & developer sites](#m33--consoles-design-system--developer-sites) | 🟡 in progress (8/11) |
@@ -1200,7 +1200,7 @@ Moved out of v0.2.0 to v0.2.2 (user decision 2026-12-06).
 
 ## M30 – More platform products
 
-- [ ] Images (resizing, formats, caching), Stream (upload, transcoding, HLS) (ADR-0131)
+- [x] Images (resizing, formats, caching), Stream (upload, transcoding, HLS) (ADR-0131)
   - [x] Images: one pure-Rust engine (`opngw-images`) with Cloudflare's options, limits and 9xxx
     codes; `/cdn-cgi/image/<options>/<source>` on the hosts of applications with a
     `kind: images` resource (same-host paths, allowed `origins`, `format=auto`, cached by the
@@ -1217,8 +1217,8 @@ Moved out of v0.2.0 to v0.2.2 (user decision 2026-12-06).
     behind a private CA, `install.sh --stream-host`, `opngw-transcoder` in the lab builds
     (ADR-0131 addendum 2026-12-06)
   - [x] AVIF input in safe Rust (`zenavif` on `rav1d-safe`; ADR-0131 addendum 2026-12-07)
-  - [ ] Lossy WebP output (libwebp, awaiting the user's decision on vendored C); HEIC input stays
-    9520 (no HEVC decoder in Rust)
+  - [x] Lossy WebP output in pure Rust (`zenwebp`, within 3–7 % of libwebp's size at the same
+    SSIM; ADR-0131 addendum 2026-12-07); HEIC input stays 9520 (no HEVC decoder in Rust)
 - [ ] AI with bring your own key (user decision 2026-12-05; target: v0.2.3, user decision 2026-12-06): an `ai` binding and an AI gateway that forward to the tenant's own provider keys (Mistral, OpenAI, Anthropic, …) sealed in the vault, with usage, caching and rate limits; Cloudflare's `ai` binding maps onto it. Own GPU inference is not planned (vector search is pgvector, M31)
 - [ ] Analytics Engine-like event storage, Turnstile-like challenges, Pub/Sub
   - [x] Analytics Engine (ADR-0140): `kind: analytics_engine` and Wrangler
