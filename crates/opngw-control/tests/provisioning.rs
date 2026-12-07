@@ -286,7 +286,7 @@ async fn harness() -> Harness {
             tenant_origin: ORIGIN.into(),
             surface,
             sessions: SessionConfig::default(),
-            organizations: Default::default(),
+            organizations: opngw_control::config::OrganizationsConfig::default(),
             registry: None,
             registry_store: store.clone(),
             apps: apps.clone(),
