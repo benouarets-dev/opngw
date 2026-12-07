@@ -103,15 +103,22 @@ async fn the_app_approves_a_sign_in_with_the_browsers_number() {
     let (status, _) = ask(&h, &browser).await;
     assert_eq!(status, StatusCode::CONFLICT);
 
-    // The app reads the notification and the challenge.
-    let (_, pending) = bearer(
-        &h.tenant_app,
-        "GET",
-        "/api/v1/app/notifications",
-        &app,
-        None,
-    )
-    .await;
+    // The app reads the notification (stored by a background task) and the challenge.
+    let mut pending = Value::Null;
+    for _ in 0..100 {
+        (_, pending) = bearer(
+            &h.tenant_app,
+            "GET",
+            "/api/v1/app/notifications",
+            &app,
+            None,
+        )
+        .await;
+        if pending["notifications"][0].is_object() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
     let note = &pending["notifications"][0];
     assert_eq!(note["title"], "Sign-in request");
     assert_eq!(note["category"], "mfa_challenge");
