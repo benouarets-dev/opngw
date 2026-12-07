@@ -265,6 +265,16 @@ const SESSION_ONLY: [&str; 12] = [
     "/token",
 ];
 
+/// `POST /me/app-pairings`, which interactive logins of the command line tool may use too
+/// (`opngw app connect`, ADR-0163 addendum).
+pub(super) fn cli_pairing(method: &Method, path: &str) -> bool {
+    let path = path
+        .strip_prefix("/api/v1")
+        .or_else(|| path.strip_prefix("/api"))
+        .unwrap_or(path);
+    method == Method::POST && path == "/me/app-pairings"
+}
+
 /// Whether an Authenticator session may use a path: `/app/*` and reading `/me` (ADR-0163 §2).
 fn authenticator_reachable(method: &Method, path: &str) -> bool {
     let path = path
@@ -376,6 +386,7 @@ pub(super) async fn authenticate(
         },
         token_hash,
         app_login: Some(login.id),
+        via: super::Via::App,
     })
 }
 
@@ -481,7 +492,8 @@ pub async fn token(
     .into_response())
 }
 
-/// Makes a one-time pairing code for the console's QR code (a browser session only).
+/// Makes a one-time pairing code for the console's QR code (a browser session, or the person's own
+/// login of the command line tool for `opngw app connect`).
 #[utoipa::path(post, path = "/api/v1/me/app-pairings", tag = "account",
     request_body = AppPairingInput,
     responses((status = 200, body = AppPairingAnswer), (status = 400, body = super::ErrorBody)))]
@@ -490,16 +502,19 @@ pub async fn create_pairing(
     authed: Authed,
     Json(input): Json<AppPairingInput>,
 ) -> ApiResult<Json<AppPairingAnswer>> {
-    if authed.actor.grant.is_some() || authed.app_login.is_some() {
-        return Err(ApiError::forbidden());
-    }
+    // The person's complete session or own CLI login; never tokens or app sessions.
+    let surface = match authed.via {
+        super::Via::Session if authed.actor.grant.is_none() => "console",
+        super::Via::Cli if authed.actor.grant.is_none() => "cli",
+        _ => return Err(ApiError::forbidden()),
+    };
     let client = AppClient::parse(input.client.trim())
         .ok_or_else(|| ApiError::bad_request("client must be app or authenticator"))?;
     let code = Token::generate();
     let expires_at = clock::now() + PAIRING_TTL;
     let user = authed.actor.user.id;
     let entry = AuditEntry::new(Some(user), "app.pairing", format!("user:{user}"))
-        .after(serde_json::json!({ "client": client.as_str() }));
+        .after(serde_json::json!({ "client": client.as_str(), "surface": surface }));
     state
         .apps
         .store

@@ -144,6 +144,7 @@ pub(super) async fn authenticate(
         },
         token_hash,
         app_login: None,
+        via: super::Via::Token,
     })
 }
 

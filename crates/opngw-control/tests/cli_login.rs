@@ -283,6 +283,55 @@ async fn device_logins_reach_the_api_as_the_person() {
     )
     .await;
     assert_eq!(status, StatusCode::FORBIDDEN);
+    // `opngw app connect`: the person's login makes pairing codes of the console (ADR-0163
+    // addendum), recorded with surface cli.
+    let pairing = |client: &str| Some(Body::from(json!({ "client": client }).to_string()));
+    let (status, code) = call(
+        &app,
+        "POST",
+        "/api/v1/me/app-pairings",
+        Auth::Bearer(&token),
+        pairing("authenticator"),
+        false,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{code}");
+    assert!(
+        code["url"]
+            .as_str()
+            .unwrap()
+            .starts_with(&format!("{ORIGIN}/authenticator/connect?code="))
+    );
+    let records = h.tenant.store.audit_export(None).await.unwrap();
+    let entry = records.iter().find(|r| r.action == "app.pairing").unwrap();
+    let after: Value = serde_json::from_str(entry.after.as_ref().unwrap()).unwrap();
+    assert_eq!(after["surface"], "cli");
+    // A management token is refused.
+    let (status, created) = call(
+        &app,
+        "POST",
+        "/api/v1/me/tokens",
+        Auth::Session(&h.session),
+        Some(Body::from(
+            json!({ "name": "ci", "tenant_id": h.tenant_id, "scopes": ["config:read"],
+                "expires_in_days": 1 })
+            .to_string(),
+        )),
+        false,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let (status, _) = call(
+        &app,
+        "POST",
+        "/api/v1/me/app-pairings",
+        Auth::Bearer(created["secret"].as_str().unwrap()),
+        pairing("app"),
+        false,
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
     // Not on the platform surface.
     let platform = api::router(Arc::clone(&h.platform));
     let (status, _) = call(

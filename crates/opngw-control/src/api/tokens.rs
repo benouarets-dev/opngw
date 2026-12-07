@@ -215,6 +215,7 @@ pub(super) async fn authenticate(
         actor,
         token_hash: token.token_hash,
         app_login: None,
+        via: super::Via::Token,
     })
 }
 

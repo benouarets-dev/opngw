@@ -420,6 +420,21 @@ pub struct Authed {
     pub token_hash: Vec<u8>,
     /// The app session making the request (ADR-0078); `None` for browser sessions and tokens.
     pub app_login: Option<uuid::Uuid>,
+    /// The kind of credential.
+    pub via: Via,
+}
+
+/// The kind of credential of a request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Via {
+    /// A browser session (cookie).
+    Session,
+    /// An app session (ADR-0078).
+    App,
+    /// An interactive login of the command line tool (ADR-0089).
+    Cli,
+    /// A management token, an access grant or a CI token.
+    Token,
 }
 
 impl Authed {
@@ -502,6 +517,7 @@ impl FromRequestParts<AppStateRef> for Authed {
             },
             token_hash,
             app_login: None,
+            via: Via::Session,
         })
     }
 }

@@ -63,7 +63,8 @@ the phone.
 - Sessions remember their client (`app_logins.client`). Authenticator sessions reach only
   `/app/*` (push, notifications, MFA challenges, signing out) and `GET /me`; the opngw app keeps
   the reach of ADR-0078.
-- Audit: `app.pairing` (a code was made) and `app.login` (with the client).
+- Audit: `app.pairing` (a code was made, with the client and `surface` `console` or `cli`) and
+  `app.login` (with the client).
 
 ### 3. Push: native APNs or the opngw relay, content-free
 
@@ -206,3 +207,14 @@ challenges of its own person:
   but a sealed token. Installations with their own app build talk to APNs themselves.
 - Stored notifications live up to a day in the control store; a restart loses nothing.
 - The platform console needs the same verify and enrollment pages as the console.
+
+## Addendum 2026-12-07: `opngw app connect`
+
+- `POST /api/v1/me/app-pairings` also accepts the person's interactive login of the command line
+  tool (the browser device login of ADR-0089, `opngw_rt_…`): it is the person's own complete
+  session, approved in the console. Management tokens, access grants, CI tokens and app sessions
+  stay refused (`403`).
+- `opngw app connect [--authenticator] [--json]` prints the pairing link and its QR code in
+  Unicode half blocks; Enter makes a new code, `q` or Ctrl-C quits; `--json` prints
+  `{"url", "client", "expires_at"}` once. The link always points at the console's origin.
+- The audit entry `app.pairing` records `surface`: `console` or `cli`.

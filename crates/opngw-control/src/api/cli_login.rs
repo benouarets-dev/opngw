@@ -134,7 +134,10 @@ pub(super) async fn authenticate(
     if login.expires_at <= now || !login.api || login.management_token_id.is_some() {
         return Err(ApiError::unauthorized());
     }
-    if !super::apps::reachable(Surface::Tenant, method, path) {
+    // The person's own login may also make pairing codes for the apps (ADR-0163 addendum).
+    if !super::apps::reachable(Surface::Tenant, method, path)
+        && !super::apps::cli_pairing(method, path)
+    {
         return Err(ApiError::new(
             StatusCode::FORBIDDEN,
             "cli_scope",
@@ -165,6 +168,7 @@ pub(super) async fn authenticate(
         },
         token_hash,
         app_login: None,
+        via: super::Via::Cli,
     })
 }
 
