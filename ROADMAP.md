@@ -637,6 +637,11 @@ DNS).
     events through the Expo push service (ADR-0078, [guide](https://developers.opngw.com/administrators/mobile-app))
   - [x] Applications, deployments, traffic and security events of all tenants, deploy and
     redeploy (`opngw-app`)
+  - [x] Operator MFA through the mobile apps (ADR-0163): discovery document and QR/Universal-Link
+    pairing of the opngw app and Authenticator (console, `opngw app connect`), content-free
+    native push through APNs or the opngw relay with stored notifications, sign-in approval by
+    number matching for console and platform console (required for admins, recovery codes as
+    fallback)
   - [ ] App published in the App Store and Google Play (needs: App Store and Google Play
     developer accounts)
 - [x] Single-host installation (`install.sh`, Ubuntu/Debian amd64+arm64): control plane, consoles,
