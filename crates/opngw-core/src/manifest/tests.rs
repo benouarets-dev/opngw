@@ -148,7 +148,7 @@ fn reports_syntax_errors_with_positions() {
     assert_eq!(
         problems(&component("    kind: api\n    prt: 80\n")),
         [
-            "6:5: unknown field `prt`, expected one of kind, preset, build, image, start, release, port, protocol, replicas, resources, health, volumes, env, secrets, depends_on, routes, workflow, scale_to_zero, isolate, openapi, triggers, callers, dev"
+            "6:5: unknown field `prt`, expected one of kind, preset, build, image, start, release, port, protocol, replicas, resources, health, volumes, env, secrets, depends_on, routes, workflow, scale_to_zero, isolate, openapi, triggers, callers, dev, isolation"
         ]
     );
     let unknown_kind = problems(&component("    kind: job\n"));
