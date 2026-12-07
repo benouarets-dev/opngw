@@ -116,9 +116,31 @@ if [ "${OPNGW_SKIP_SKILLS:-0}" != 1 ]; then
   OPNGW_GATEWAY="$TARGET/debug/opngw-gateway" "$SKILLS/scripts/check.sh"
 fi
 
+# OPNGW_REGATE=1: the re-gate after opngw-merge rebased a branch whose full gate was green onto a
+# main whose new commits had full gates of their own. The slow ACME run against Pebble and the
+# fuzzing are skipped unless BOTH sides touched what they test: the branch's own changes
+# (OPNGW_REGATE_OLD_BASE..OPNGW_REGATE_BRANCH, as gated) and main's new commits
+# (OPNGW_REGATE_OLD_BASE..HEAD's main base). Release gates never set it.
+regate_skips() {
+  [ "${OPNGW_REGATE:-0}" = 1 ] && [ -n "${OPNGW_REGATE_OLD_BASE:-}" ] && [ -n "${OPNGW_REGATE_BRANCH:-}" ] || return 1
+  local new_base
+  new_base="$(git merge-base HEAD origin/main 2>/dev/null)" || return 1
+  if ! git diff --quiet "$OPNGW_REGATE_OLD_BASE" "$OPNGW_REGATE_BRANCH" -- "$@" 2>/dev/null &&
+     ! git diff --quiet "$OPNGW_REGATE_OLD_BASE" "$new_base" -- "$@" 2>/dev/null; then
+    return 1
+  fi
+  return 0
+}
+
 step "ACME: end to end against Pebble"
-scripts/pebble.sh
-OPNGW_PEBBLE="$PWD/.tools/pebble" cargo test -p opngw-gateway --test sync --locked -- --ignored acme
+if regate_skips crates/opngw-control/src/acme.rs crates/opngw-control/src/acme_server.rs crates/opngw-control/src/acme_server \
+    crates/opngw-control/src/api/acme.rs crates/opngw-control/src/store/acme.rs crates/opngw-control/src/store/acme_server.rs \
+    crates/opngw-control/src/store/platform_acme.rs crates/opngw-proxy/src/tls.rs crates/opngw-gateway/tests/sync.rs scripts/pebble.sh; then
+  echo "skipped: re-gate after a rebase (OPNGW_REGATE=1), not both the branch and main changed ACME code"
+else
+  scripts/pebble.sh
+  OPNGW_PEBBLE="$PWD/.tools/pebble" cargo test -p opngw-gateway --test sync --locked -- --ignored acme
+fi
 
 step "Rust: cargo deny"
 cargo deny --locked check
@@ -132,12 +154,16 @@ step "Fuzzing: short run per target (OPNGW_FUZZ_SECONDS, default 15)"
 # change; the gate must not leave the tree dirty (opngw-merge refuses a dirty tree), so the
 # lockfile is put back afterwards. Refresh it on purpose with `cargo update --manifest-path
 # fuzz/Cargo.toml` when you want the new resolution committed.
-cp fuzz/Cargo.lock "$TARGET/fuzz-Cargo.lock.keep"
-trap 'cp "$TARGET/fuzz-Cargo.lock.keep" "$ROOT/fuzz/Cargo.lock" 2>/dev/null || true' EXIT
-for target in $(cargo +nightly fuzz list --fuzz-dir fuzz); do
-  cargo +nightly fuzz run --fuzz-dir fuzz --target-dir "$TARGET/fuzz" "$target" -- \
-    -max_total_time="${OPNGW_FUZZ_SECONDS:-15}" -print_final_stats=0 2>&1 | tail -1
-done
+if regate_skips fuzz crates/opngw-core crates/opngw-pki crates/opngw-proxy crates/opngw-saml crates/opngw-waf; then
+  echo "skipped: re-gate after a rebase (OPNGW_REGATE=1), not both the branch and main changed fuzzed code"
+else
+  cp fuzz/Cargo.lock "$TARGET/fuzz-Cargo.lock.keep"
+  trap 'cp "$TARGET/fuzz-Cargo.lock.keep" "$ROOT/fuzz/Cargo.lock" 2>/dev/null || true' EXIT
+  for target in $(cargo +nightly fuzz list --fuzz-dir fuzz); do
+    cargo +nightly fuzz run --fuzz-dir fuzz --target-dir "$TARGET/fuzz" "$target" -- \
+      -max_total_time="${OPNGW_FUZZ_SECONDS:-15}" -print_final_stats=0 2>&1 | tail -1
+  done
+fi
 
 step "Secret scan"
 gitleaks dir --no-banner --redact --config .gitleaks.toml .
