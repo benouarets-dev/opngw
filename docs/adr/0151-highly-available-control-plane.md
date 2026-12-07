@@ -108,3 +108,21 @@ leader, so work queued on another instance is picked up within the renewal perio
 - The installation needs a highly available PostgreSQL for a highly available control plane;
   opngw does not run PostgreSQL replication itself (the compose `postgres` service is a single
   instance and documented as such).
+
+## Addendum 2026-12-07: jobs resume after a lost lease
+
+On TST the control database was write-locked for 30 s; the `jobs` lease could not be renewed and
+the jobs stopped (correctly, before another instance could take the lease). Two gaps showed:
+
+- The instance heartbeat after each renewal had no time limit; it waited 26 s for the lock, so the
+  loop stopped the jobs only after the database answered again. It is bounded like the renewal.
+- After a failed renewal the next attempt waited a whole renewal period (5 s). It comes after
+  1 s, so a short stall costs little of the grace period and stopped jobs resume as soon as the
+  database answers.
+
+Stopped jobs start again whenever the instance holds the lease again (renewed or taken back). The
+loss and the return are logged as events (`event = "jobs_lease_lost"`, `"jobs_lease_regained"`,
+with the reason `not_renewed` or `taken_over` and the pause), and the return is audited
+(`control.jobs.resume` on `control_instance:<id>`, with `stopped_at` and `paused_ms`). Work the
+pause delayed is caught up by the jobs themselves: cron fires within their catch-up window,
+deployments, queues and stream jobs from their stored state.
