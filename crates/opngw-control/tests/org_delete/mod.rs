@@ -173,6 +173,7 @@ async fn resources_block_until_a_platform_admin_cascades() {
     )
     .await;
     assert!(status.is_success(), "{status} {body}");
+    let operator_id = operator;
     let operator = session(&h.store, operator).await;
 
     let path = format!("/api/v1/organizations/{}", h.org);
@@ -204,12 +205,45 @@ async fn resources_block_until_a_platform_admin_cascades() {
     assert_eq!(body["diagnostics"]["blockers"], expected);
     assert!(h.store.organization(h.org).await.unwrap().is_some());
 
-    let (status, body) = call(
+    // On the platform surface it needs a fresh confirmation in the app (ADR-0164 addendum).
+    let (status, err) = call(
         &h.app,
         "DELETE",
         &path,
         Some(&operator),
         Some(json!({ "confirm": "acme", "cascade": true })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{err}");
+    assert_eq!(err["error"], "mfa_enrollment_required");
+    let console = tenant_session(&h.store, operator_id).await;
+    let app = super::deletions::enrolled_app(&h, &console).await;
+    let (status, err) = call(
+        &h.app,
+        "DELETE",
+        &path,
+        Some(&operator),
+        Some(json!({ "confirm": "acme", "cascade": true })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::PRECONDITION_REQUIRED, "{err}");
+    let step = &err["diagnostics"]["step_up"];
+    let challenge = step["challenge"].as_str().unwrap().to_owned();
+    let (status, answer) = bearer(
+        &h.tenant_app,
+        "POST",
+        &format!("/api/v1/app/mfa/challenges/{challenge}/approve"),
+        &app,
+        Some(json!({ "number": step["number"] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    let (status, body) = call(
+        &h.app,
+        "DELETE",
+        &path,
+        Some(&operator),
+        Some(json!({ "confirm": "acme", "cascade": true, "mfa_challenge": challenge })),
     )
     .await;
     assert_eq!(status, StatusCode::NO_CONTENT, "{body}");

@@ -18,6 +18,7 @@ mod changes;
 mod config;
 mod databases;
 pub mod db;
+mod deletions;
 mod directory_schema;
 mod dns_bindings;
 mod domains;
@@ -193,6 +194,7 @@ pub use acme::{
 };
 pub use acme_server::{AcmeServerStore, EabKey, Identifier, ServerAccount, ServerOrder};
 pub use config::{ConfigStore, SnapshotBuilder};
+pub use deletions::DeletionSchedule;
 pub use github::{GitHubApp, GitHubInstallation, GitHubStore, InstallationOwner};
 pub use hosting::{
     AppBuild, AppDeployment, AppPreview, AppSecret, AppSource, BuildSpec, DeploymentStatus,
@@ -491,6 +493,49 @@ pub trait Store:
         require_empty: bool,
         audit: AuditEntry,
     ) -> StoreResult<()>;
+
+    /// Scheduled and running deletions of tenants and organizations (ADR-0164 addendum).
+    async fn deletion_schedules(&self) -> StoreResult<Vec<DeletionSchedule>>;
+    /// One deletion.
+    async fn deletion_schedule(&self, id: Uuid) -> StoreResult<Option<DeletionSchedule>>;
+    /// The deletion that covers a tenant (its own or its organization's), or with `tenant` =
+    /// `None` the organization's own.
+    async fn deletion_of(
+        &self,
+        org: Uuid,
+        tenant: Option<Uuid>,
+    ) -> StoreResult<Option<DeletionSchedule>>;
+    /// Schedules a deletion; `Conflict` when one covers it already.
+    async fn schedule_deletion(
+        &self,
+        schedule: &DeletionSchedule,
+        audit: AuditEntry,
+    ) -> StoreResult<()>;
+    /// Cancels a deletion that has not started (`Rejected` once it runs).
+    async fn cancel_deletion(&self, id: Uuid, audit: AuditEntry) -> StoreResult<()>;
+    /// Claims a due deletion (or one whose lease ran out) for `owner` until `until`.
+    async fn claim_deletion(
+        &self,
+        id: Uuid,
+        owner: &str,
+        now: time::OffsetDateTime,
+        until: time::OffsetDateTime,
+    ) -> StoreResult<bool>;
+    /// Extends the lease of a running deletion held by `owner`.
+    async fn renew_deletion(
+        &self,
+        id: Uuid,
+        owner: &str,
+        until: time::OffsetDateTime,
+    ) -> StoreResult<bool>;
+    /// Claims the reminder of a deletion; false when it was sent.
+    async fn claim_deletion_reminder(
+        &self,
+        id: Uuid,
+        now: time::OffsetDateTime,
+    ) -> StoreResult<bool>;
+    /// Deletes one tenant with everything that belongs to it (ADR-0164 addendum).
+    async fn delete_tenant(&self, tenant: Uuid, audit: AuditEntry) -> StoreResult<()>;
 
     /// Tenants of an organization.
     async fn tenants(&self, org: Uuid) -> StoreResult<Vec<Tenant>>;

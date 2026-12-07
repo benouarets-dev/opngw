@@ -288,13 +288,18 @@ impl RunnerStore for SqliteStore {
         let current = version(current.ok_or(StoreError::NotFound)?)?;
         // Workloads of application deployments and standalone PostgreSQL instances (ADR-0081);
         // components that run on demand only while they have it (ADR-0087).
-        let specs: Vec<String> = sqlx::query_scalar(
+        // Tenants suspended while they wait for their deletion run nothing; their volumes stay
+        // (ADR-0164 addendum).
+        let specs: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
             "SELECT spec FROM runner_workloads w WHERE node_id = ?1 AND NOT EXISTS (SELECT 1 \
              FROM component_demand d WHERE d.application_id = w.application_id \
              AND d.environment = w.environment \
              AND d.component = json_extract(w.spec, '$.component') AND d.until IS NULL) \
-             UNION ALL SELECT spec FROM postgres_instances WHERE node_id = ?1",
-        )
+             AND w.tenant_id NOT IN ({suspended}) \
+             UNION ALL SELECT spec FROM postgres_instances WHERE node_id = ?1 \
+             AND tenant_id NOT IN ({suspended})",
+            suspended = super::deletions::DELETION_SUSPENDED_TENANTS
+        )))
         .bind(node.to_string())
         .fetch_all(&self.pool)
         .await?;

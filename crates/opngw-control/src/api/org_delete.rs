@@ -30,6 +30,9 @@ pub struct DeleteOrganization {
     /// Delete every resource of the organization first (applications, databases, buckets, …).
     #[serde(default)]
     pub cascade: bool,
+    /// On the platform surface: the approved step-up challenge of the app (ADR-0164 addendum);
+    /// without it the request answers 428 `mfa_confirmation_required`.
+    pub mfa_challenge: Option<Uuid>,
 }
 
 /// Resources of one kind that keep an organization.
@@ -129,6 +132,7 @@ pub async fn delete(
     State(state): State<AppStateRef>,
     authed: Authed,
     Path(org): Path<Uuid>,
+    headers: axum::http::HeaderMap,
     Json(input): Json<DeleteOrganization>,
 ) -> ApiResult<StatusCode> {
     let organization = deletable(&state, &authed, org).await?;
@@ -152,6 +156,19 @@ pub async fn delete(
             format!("the organization still has {list}; delete them first or cascade"),
         )
         .with_diagnostics(serde_json::json!({ "blockers": found })));
+    }
+    // A platform admin deletes now only with a fresh confirmation in the app (ADR-0164
+    // addendum); owners on the tenant surface confirm with the slug.
+    if state.surface == crate::domain::Surface::Platform {
+        super::mfa::require_step_up(
+            &state,
+            &authed,
+            "deletion",
+            input.mfa_challenge,
+            &format!("Delete the organization {} now?", organization.name),
+            &headers,
+        )
+        .await?;
     }
     let actor = Some(authed.actor.user.id);
     if input.cascade {
@@ -186,7 +203,7 @@ pub async fn delete(
 
 /// Deletes every resource of the organization through its own path: workloads first, then data,
 /// then what lives outside the installation. A failure stops it; running it again continues.
-async fn cascade(state: &AppState, actor: Option<Uuid>, org: Uuid) -> ApiResult<()> {
+pub(super) async fn cascade(state: &AppState, actor: Option<Uuid>, org: Uuid) -> ApiResult<()> {
     let tenants = state.store.tenants(org).await?;
     for tenant in tenants.iter().map(|t| t.id) {
         stop_workloads(state, actor, org, tenant).await?;
@@ -259,7 +276,7 @@ fn entry(
 }
 
 /// Applications (their workloads with them) and standalone PostgreSQL databases of a tenant.
-async fn stop_workloads(
+pub(super) async fn stop_workloads(
     state: &AppState,
     actor: Option<Uuid>,
     org: Uuid,
@@ -371,7 +388,7 @@ async fn delete_pipelines(
 }
 
 /// Pipelines and their objects, databases, buckets and provider-managed DNS records of a tenant.
-async fn delete_data(
+pub(super) async fn delete_data(
     state: &AppState,
     actor: Option<Uuid>,
     org: Uuid,

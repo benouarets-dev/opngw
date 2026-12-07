@@ -17,9 +17,14 @@ use crate::clock;
 
 /// Tenants whose organization is suspended while billing is on: the snapshot leaves their routing
 /// out (ADR-0110 §5); nothing is deleted.
+/// Also the tenants suspended while they wait for their deletion (ADR-0164 addendum; see
+/// `deletions::DELETION_SUSPENDED_TENANTS`, the same subquery).
 pub(super) const SUSPENDED_TENANTS: &str = "SELECT t.id FROM tenants t JOIN billing_accounts b \
      ON b.organization_id = t.organization_id WHERE b.state = 'suspended' \
-     AND EXISTS (SELECT 1 FROM billing_settings WHERE enabled = 1)";
+     AND EXISTS (SELECT 1 FROM billing_settings WHERE enabled = 1) \
+     UNION SELECT tenant_id FROM deletion_schedules WHERE suspend = 1 AND tenant_id IS NOT NULL \
+     UNION SELECT t.id FROM tenants t JOIN deletion_schedules s \
+     ON s.organization_id = t.organization_id WHERE s.kind = 'organization' AND s.suspend = 1";
 
 /// Requests and bytes of one tenant on one day, as reported by a gateway.
 #[derive(Debug, Clone, PartialEq, Eq)]

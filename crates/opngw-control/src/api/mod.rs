@@ -38,6 +38,7 @@ pub(crate) mod config;
 mod database_branches;
 mod databases;
 mod declarative;
+pub mod deletions;
 mod dev_bindings;
 mod discovery;
 mod dispatch;
@@ -608,6 +609,8 @@ async fn require_api_version(request: Request, next: Next) -> Response {
         account::recovery_login, tokens::list, tokens::create, tokens::revoke, tokens::current,
         organizations::list, organizations::create, organizations::get, organizations::rename,
         org_delete::deletion, org_delete::delete,
+        deletions::list, deletions::preview, deletions::create, deletions::cancel,
+        deletions::tenant_deletion, deletions::organization_deletion,
         organizations::tenants, organizations::create_tenant, organizations::regions,
         domains::list, domains::add, domains::verify, domains::set_home, domains::remove,
         organizations::set_region,
@@ -1519,11 +1522,13 @@ pub fn router(state: AppStateRef) -> Router {
         .merge(github_oidc::routes())
         .merge(grants::routes())
         .merge(dev_bindings::routes())
+        .merge(deletions::routes())
         .merge(product_routes());
     let platform = state.surface == Surface::Platform;
     if platform {
         api = api
             .merge(platform_routes())
+            .merge(deletions::platform_routes())
             .merge(apps::platform_routes())
             .merge(billing::platform_routes())
             .merge(github::platform_routes())
@@ -1542,6 +1547,11 @@ pub fn router(state: AppStateRef) -> Router {
             .layer(middleware::from_fn_with_state(
                 Arc::clone(&state),
                 billing::gate,
+            ))
+            // Suspended for a scheduled deletion (ADR-0164 addendum): 423.
+            .layer(middleware::from_fn_with_state(
+                Arc::clone(&state),
+                deletions::gate,
             ));
     }
     let mut router = Router::new()
@@ -1664,6 +1674,10 @@ fn stream_routes(router: Router<AppStateRef>, state: &AppStateRef) -> Router<App
                 .layer(middleware::from_fn_with_state(
                     Arc::clone(state),
                     billing::gate,
+                ))
+                .layer(middleware::from_fn_with_state(
+                    Arc::clone(state),
+                    deletions::gate,
                 ))
                 .layer(middleware::from_fn_with_state(Arc::clone(state), guard)),
         )

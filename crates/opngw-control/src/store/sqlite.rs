@@ -1225,6 +1225,65 @@ impl Store for SqliteStore {
         Ok(())
     }
 
+    async fn deletion_schedules(&self) -> StoreResult<Vec<super::DeletionSchedule>> {
+        super::deletions::deletion_schedules(&self.pool).await
+    }
+
+    async fn deletion_schedule(&self, id: Uuid) -> StoreResult<Option<super::DeletionSchedule>> {
+        super::deletions::deletion(&self.pool, id).await
+    }
+
+    async fn deletion_of(
+        &self,
+        org: Uuid,
+        tenant: Option<Uuid>,
+    ) -> StoreResult<Option<super::DeletionSchedule>> {
+        super::deletions::deletion_of(&self.pool, org, tenant).await
+    }
+
+    async fn schedule_deletion(
+        &self,
+        schedule: &super::DeletionSchedule,
+        audit: AuditEntry,
+    ) -> StoreResult<()> {
+        super::deletions::schedule_deletion(&self.pool, schedule, audit).await
+    }
+
+    async fn cancel_deletion(&self, id: Uuid, audit: AuditEntry) -> StoreResult<()> {
+        super::deletions::cancel_deletion(&self.pool, id, audit).await
+    }
+
+    async fn claim_deletion(
+        &self,
+        id: Uuid,
+        owner: &str,
+        now: time::OffsetDateTime,
+        until: time::OffsetDateTime,
+    ) -> StoreResult<bool> {
+        super::deletions::claim_deletion(&self.pool, id, owner, now, until).await
+    }
+
+    async fn renew_deletion(
+        &self,
+        id: Uuid,
+        owner: &str,
+        until: time::OffsetDateTime,
+    ) -> StoreResult<bool> {
+        super::deletions::renew_deletion(&self.pool, id, owner, until).await
+    }
+
+    async fn claim_deletion_reminder(
+        &self,
+        id: Uuid,
+        now: time::OffsetDateTime,
+    ) -> StoreResult<bool> {
+        super::deletions::claim_reminder(&self.pool, id, now).await
+    }
+
+    async fn delete_tenant(&self, tenant: Uuid, audit: AuditEntry) -> StoreResult<()> {
+        super::deletions::delete_tenant(&self.pool, tenant, audit).await
+    }
+
     async fn organization_resources(&self, id: Uuid) -> StoreResult<Vec<(&'static str, i64)>> {
         super::org_delete::organization_resources(&self.pool, id).await
     }

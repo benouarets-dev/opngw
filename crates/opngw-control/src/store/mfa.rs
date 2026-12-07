@@ -110,6 +110,27 @@ pub trait MfaStore: Send + Sync + std::fmt::Debug {
         since: OffsetDateTime,
         audit: AuditEntry,
     ) -> StoreResult<bool>;
+    /// Stores a step-up challenge for one operation (`purpose`, e.g. `deletion`) of a session that
+    /// is signed in already: like [`MfaStore::create_mfa_challenge`], but the session keeps its
+    /// state (ADR-0164 addendum).
+    async fn create_step_up_challenge(
+        &self,
+        challenge: &MfaChallenge,
+        purpose: &str,
+        limit: i64,
+        since: OffsetDateTime,
+        audit: AuditEntry,
+    ) -> StoreResult<bool>;
+    /// Uses an approved step-up challenge of this person and session for `purpose`, created after
+    /// `since`, once; false when there is none.
+    async fn use_step_up_challenge(
+        &self,
+        id: Uuid,
+        user: Uuid,
+        session_hash: &[u8],
+        purpose: &str,
+        since: OffsetDateTime,
+    ) -> StoreResult<bool>;
     /// A challenge by id.
     async fn mfa_challenge(&self, id: Uuid) -> StoreResult<Option<MfaChallenge>>;
     /// Challenges of a person created after `since`, newest first.
@@ -346,6 +367,78 @@ impl MfaStore for SqliteStore {
         append_audit(&mut tx, audit).await?;
         tx.commit().await?;
         Ok(true)
+    }
+
+    async fn create_step_up_challenge(
+        &self,
+        challenge: &MfaChallenge,
+        purpose: &str,
+        limit: i64,
+        since: OffsetDateTime,
+        audit: AuditEntry,
+    ) -> StoreResult<bool> {
+        let mut tx = self.pool.begin_write().await?;
+        let recent: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM mfa_challenges WHERE user_id = ? AND created_at > ?",
+        )
+        .bind(challenge.user_id.to_string())
+        .bind(clock::format(since))
+        .fetch_one(&mut *tx)
+        .await?;
+        if recent >= limit {
+            return Ok(false);
+        }
+        sqlx::query(
+            "INSERT INTO mfa_challenges (id, user_id, session_hash, surface, number, numbers, \
+             status, browser, os, ip, location, created_at, expires_at, purpose) \
+             VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(challenge.id.to_string())
+        .bind(challenge.user_id.to_string())
+        .bind(&challenge.session_hash)
+        .bind(challenge.surface.as_str())
+        .bind(challenge.number)
+        .bind(
+            serde_json::to_string(&challenge.numbers)
+                .map_err(|e| StoreError::Invalid(e.to_string()))?,
+        )
+        .bind(challenge.browser.as_deref())
+        .bind(challenge.os.as_deref())
+        .bind(challenge.ip.as_deref())
+        .bind(challenge.location.as_deref())
+        .bind(clock::format(challenge.created_at))
+        .bind(clock::format(challenge.expires_at))
+        .bind(purpose)
+        .execute(&mut *tx)
+        .await?;
+        append_audit(&mut tx, audit).await?;
+        tx.commit().await?;
+        Ok(true)
+    }
+
+    async fn use_step_up_challenge(
+        &self,
+        id: Uuid,
+        user: Uuid,
+        session_hash: &[u8],
+        purpose: &str,
+        since: OffsetDateTime,
+    ) -> StoreResult<bool> {
+        let taken = sqlx::query(
+            "UPDATE mfa_challenges SET used_at = ? WHERE id = ? AND user_id = ? \
+             AND session_hash = ? AND purpose = ? AND status = 'approved' AND used_at IS NULL \
+             AND created_at > ?",
+        )
+        .bind(clock::format(clock::now()))
+        .bind(id.to_string())
+        .bind(user.to_string())
+        .bind(session_hash)
+        .bind(purpose)
+        .bind(clock::format(since))
+        .execute(&self.pool)
+        .await?
+        .rows_affected();
+        Ok(taken == 1)
     }
 
     async fn mfa_challenge(&self, id: Uuid) -> StoreResult<Option<MfaChallenge>> {

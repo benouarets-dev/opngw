@@ -739,3 +739,106 @@ pub async fn deny(
     }
     Ok(StatusCode::NO_CONTENT)
 }
+
+/// A step-up confirmation in the app for one operation (ADR-0164 addendum): the number the
+/// browser shows, and the id it sends back with the operation once the app approved.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct StepUp {
+    pub challenge: String,
+    pub number: i64,
+    pub expires_at: String,
+}
+
+/// How long an approved step-up confirmation can be used.
+pub(super) const STEP_UP_FRESH: time::Duration = time::Duration::minutes(10);
+
+/// Uses the approved step-up confirmation `challenge` of this browser session for `purpose`, or
+/// asks for one: 428 `mfa_confirmation_required` with a new challenge (pushed to the person's
+/// apps with `message`) in `diagnostics.step_up`. Tokens and app sessions get 403; a person
+/// without an app gets 403 `mfa_enrollment_required`.
+pub(super) async fn require_step_up(
+    state: &AppState,
+    authed: &Authed,
+    purpose: &str,
+    challenge: Option<Uuid>,
+    message: &str,
+    headers: &HeaderMap,
+) -> ApiResult<()> {
+    browser_only(authed)?;
+    let user = authed.actor.user.id;
+    if let Some(id) = challenge
+        && state
+            .apps
+            .mfa
+            .use_step_up_challenge(
+                id,
+                user,
+                &authed.token_hash,
+                purpose,
+                clock::now() - STEP_UP_FRESH,
+            )
+            .await?
+    {
+        return Ok(());
+    }
+    if !state.apps.mfa.mfa_enrolled(user).await? {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "mfa_enrollment_required",
+            "connect the opngw app to your account first: this needs a confirmation in the app",
+        ));
+    }
+    let client = ClientInfo::from_headers(headers);
+    let (number, numbers) = crate::mfa::numbers();
+    let now = clock::now();
+    let step = MfaChallenge {
+        id: Uuid::now_v7(),
+        user_id: user,
+        session_hash: authed.token_hash.clone(),
+        surface: state.surface,
+        number,
+        numbers,
+        status: "pending".to_owned(),
+        browser: client.browser,
+        os: client.os,
+        ip: client.ip,
+        location: None,
+        created_at: now,
+        expires_at: now + CHALLENGE_TTL,
+    };
+    let entry = AuditEntry::new(Some(user), "mfa.challenge", format!("user:{user}"))
+        .after(serde_json::json!({ "challenge": step.id, "purpose": purpose }));
+    if !state
+        .apps
+        .mfa
+        .create_step_up_challenge(&step, purpose, RATE_LIMIT, now - RATE_WINDOW, entry)
+        .await?
+    {
+        return Err(ApiError::new(
+            StatusCode::TOO_MANY_REQUESTS,
+            "mfa_rate_limited",
+            "too many confirmations requested; try again in a few minutes",
+        ));
+    }
+    state.apps.push.notify_user(
+        user,
+        "mfa_challenge",
+        crate::apps::Message {
+            title: "Confirm".to_owned(),
+            body: message.to_owned(),
+            data: BTreeMap::from([("challenge", step.id.to_string())]),
+        },
+    );
+    Err(ApiError::new(
+        StatusCode::PRECONDITION_REQUIRED,
+        "mfa_confirmation_required",
+        "confirm in the opngw app with the number shown, then send the request again with the challenge",
+    )
+    .with_diagnostics(serde_json::json!({
+        "step_up": StepUp {
+            challenge: step.id.to_string(),
+            number,
+            expires_at: clock::format(step.expires_at),
+        }
+    })))
+}
