@@ -261,3 +261,27 @@ fn limits() {
     assert_eq!(color(&json!("#abc")).unwrap(), [0xaa, 0xbb, 0xcc, 255]);
     assert_eq!(color(&json!("rgba(1,2,3,0)")).unwrap(), [1, 2, 3, 0]);
 }
+
+/// ADR-0131 addendum 2026-12-07: AVIF input, decoded in safe Rust (rav1d's port).
+#[test]
+fn avif_input_is_read_resized_and_passed_through() {
+    let avif = run(&png(48, 32, 200), "format=avif,quality=90", None)
+        .unwrap()
+        .body;
+    let i = info(&avif).unwrap();
+    assert_eq!((i.format, i.dimensions), ("image/avif", Some((48, 32))));
+    // Resized into PNG (the source has transparency and the client takes no AVIF).
+    let out = run(&avif, "width=24", Some("image/png")).unwrap();
+    assert_eq!(out.content_type, "image/png");
+    assert_eq!((out.width, out.height), (24, 16));
+    let decoded = image::load_from_memory(&out.body).unwrap().to_rgba8();
+    let alpha = decoded.get_pixel(12, 8)[3];
+    assert!((190..=210).contains(&alpha), "alpha {alpha}");
+    // Nothing to change: the AVIF itself.
+    let same = run(&avif, "format=avif", None).unwrap();
+    assert_eq!(same.body, avif);
+    // Not an AVIF after all.
+    let mut broken = avif.clone();
+    broken.truncate(broken.len() / 2);
+    assert_eq!(run(&broken, "width=10", None).unwrap_err().code, 9523);
+}

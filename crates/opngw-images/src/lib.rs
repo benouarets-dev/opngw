@@ -172,8 +172,8 @@ fn sniff(bytes: &[u8]) -> Result<ImageFormat, Error> {
         | ImageFormat::WebP
         | ImageFormat::Bmp
         | ImageFormat::Tiff
-        | ImageFormat::Ico => Ok(format),
-        ImageFormat::Avif => Err(Error::new(9520, "AVIF input is not supported (ADR-0131)")),
+        | ImageFormat::Ico
+        | ImageFormat::Avif => Ok(format),
         _ => Err(Error::new(9520, "image format is not supported")),
     }
 }
@@ -187,6 +187,7 @@ fn mime_of(format: ImageFormat) -> &'static str {
         ImageFormat::Bmp => "image/bmp",
         ImageFormat::Tiff => "image/tiff",
         ImageFormat::Ico => "image/x-icon",
+        ImageFormat::Avif => "image/avif",
         _ => "application/octet-stream",
     }
 }
@@ -213,19 +214,29 @@ pub fn info(bytes: &[u8]) -> Result<Info, Error> {
         });
     }
     let format = sniff(bytes)?;
-    let decoder = reader(bytes, format)
-        .into_decoder()
-        .map_err(|e| Error::new(9523, format!("cannot read the image: {e}")))?;
+    let dimensions = if format == ImageFormat::Avif {
+        let probe = zenavif::detect::probe(bytes)
+            .map_err(|e| Error::new(9523, format!("cannot read the image: {e}")))?;
+        (probe.width, probe.height)
+    } else {
+        reader(bytes, format)
+            .into_decoder()
+            .map_err(|e| Error::new(9523, format!("cannot read the image: {e}")))?
+            .dimensions()
+    };
     Ok(Info {
         format: mime_of(format),
         file_size: bytes.len(),
-        dimensions: Some(decoder.dimensions()),
+        dimensions: Some(dimensions),
     })
 }
 
 /// Decodes an image (its first frame), applying the EXIF orientation.
 fn decode(bytes: &[u8]) -> Result<(DynamicImage, ImageFormat), Error> {
     let format = sniff(bytes)?;
+    if format == ImageFormat::Avif {
+        return Ok((decode_avif(bytes)?, format));
+    }
     let mut decoder = reader(bytes, format)
         .into_decoder()
         .map_err(|e| Error::new(9523, format!("cannot read the image: {e}")))?;
@@ -240,6 +251,47 @@ fn decode(bytes: &[u8]) -> Result<(DynamicImage, ImageFormat), Error> {
         image.apply_orientation(o);
     }
     Ok((image, format))
+}
+
+/// Decodes an AVIF image (its first frame) with rav1d's safe Rust port (`zenavif`), bounded
+/// to [`MAX_PIXELS`] before any pixel is allocated.
+fn decode_avif(bytes: &[u8]) -> Result<DynamicImage, Error> {
+    use zenavif::PixelBuffer;
+    use zenpixels::PixelFormat;
+
+    let probe = zenavif::detect::probe(bytes)
+        .map_err(|e| Error::new(9523, format!("cannot read the image: {e}")))?;
+    if u64::from(probe.width) * u64::from(probe.height) > MAX_PIXELS {
+        return Err(Error::new(9413, "image is larger than 100 megapixels"));
+    }
+    let config = zenavif::DecoderConfig::new()
+        .threads(1)
+        .prefer_8bit(true)
+        .frame_size_limit(u32::try_from(MAX_PIXELS).unwrap_or(u32::MAX));
+    let buffer: PixelBuffer = zenavif::decode_with(bytes, &config, &zenavif::Unstoppable)
+        .map_err(|e| Error::new(9523, format!("cannot decode the image: {e}")))?;
+    let (w, h) = (buffer.width(), buffer.height());
+    let format = buffer.descriptor().format;
+    let bytes = buffer.copy_to_contiguous_bytes();
+    let wide = |b: &[u8]| -> Vec<u16> {
+        b.as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_ne_bytes(*c))
+            .collect()
+    };
+    let image = match format {
+        PixelFormat::Rgb8 => image::RgbImage::from_raw(w, h, bytes).map(DynamicImage::ImageRgb8),
+        PixelFormat::Rgba8 => image::RgbaImage::from_raw(w, h, bytes).map(DynamicImage::ImageRgba8),
+        PixelFormat::Rgb16 => {
+            image::ImageBuffer::from_raw(w, h, wide(&bytes)).map(DynamicImage::ImageRgb16)
+        }
+        PixelFormat::Rgba16 => {
+            image::ImageBuffer::from_raw(w, h, wide(&bytes)).map(DynamicImage::ImageRgba16)
+        }
+        _ => None,
+    };
+    image.ok_or_else(|| Error::new(9523, "cannot decode the image: unexpected pixel layout"))
 }
 
 /// Runs a transformation request.

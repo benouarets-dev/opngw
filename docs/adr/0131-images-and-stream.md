@@ -269,3 +269,18 @@ installation:
   <registry>/opngw-transcoder:<tag>` of the installed release, and `job_ca` when the ACME client
   trusts a private root. The host needs a DNS record pointing at the gateways (a wildcard record
   of the base domain covers it).
+
+## Addendum (2026-12-07): AVIF input
+
+AVIF input is decoded in safe Rust by `zenavif` on `rav1d-safe`, a fork of rav1d (the Rust
+port of dav1d) whose SIMD paths are checked safe Rust and that has a native Rust API. Our crates
+keep `unsafe_code = "forbid"`, and nothing has to be assembled or linked from C. The first frame
+is used, as for the other formats. The container's dimensions are checked against the 100
+megapixel limit before any pixel is decoded, and the decoder runs single-threaded inside the
+existing pools. `info` reads the dimensions from the container without decoding. AVIF without
+changes in its own format is passed through unchanged. Both crates are AGPL-3.0-only (or
+commercial), and `to_method` (CC0-1.0) is allowed for that crate only.
+
+HEIC input stays 9520: no HEVC decoder exists in Rust, and the C ones (libde265 through
+libheif) bring HEVC's patent pool. Lossy WebP output waits for a decision on vendored C
+(libwebp).

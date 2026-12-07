@@ -35,6 +35,9 @@ allow = [
   "Unicode-3.0",
   "Zlib",
 ]
+# to_method (via rav1d-safe, the AVIF decoder of opngw-images, ADR-0131): a public domain
+# dedication, compatible with AGPL-3.0; allowed for that crate only.
+exceptions = [{ allow = ["CC0-1.0"], crate = "to_method" }]
 
 [bans]
 multiple-versions = "warn"

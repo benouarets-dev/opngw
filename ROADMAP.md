@@ -1212,7 +1212,9 @@ Moved out of v0.2.0 to v0.2.2 (user decision 2026-12-06).
     (`[hosting.stream] listen`, the management API stays on loopback), `job_ca` for transcoders
     behind a private CA, `install.sh --stream-host`, `opngw-transcoder` in the lab builds
     (ADR-0131 addendum 2026-12-06)
-  - [ ] Lossy WebP output and AVIF/HEIC input (native codecs)
+  - [x] AVIF input in safe Rust (`zenavif` on `rav1d-safe`; ADR-0131 addendum 2026-12-07)
+  - [ ] Lossy WebP output (libwebp, awaiting the user's decision on vendored C); HEIC input stays
+    9520 (no HEVC decoder in Rust)
 - [ ] AI with bring your own key (user decision 2026-12-05; target: v0.2.3, user decision 2026-12-06): an `ai` binding and an AI gateway that forward to the tenant's own provider keys (Mistral, OpenAI, Anthropic, …) sealed in the vault, with usage, caching and rate limits; Cloudflare's `ai` binding maps onto it. Own GPU inference is not planned (vector search is pgvector, M31)
 - [ ] Analytics Engine-like event storage, Turnstile-like challenges, Pub/Sub
   - [x] Analytics Engine (ADR-0140): `kind: analytics_engine` and Wrangler
