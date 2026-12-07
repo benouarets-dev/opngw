@@ -61,6 +61,7 @@ pub mod login;
 mod metering;
 mod nodes;
 mod organizations;
+mod pipelines;
 mod pki;
 mod platform;
 mod portal;
@@ -761,6 +762,11 @@ async fn require_api_version(request: Request, next: Next) -> Response {
         stream::set_webhook, stream::delete_webhook, browser::egress, browser::set_egress, browser_live::sessions, browser_live::close, browser_live::live, browser_live::live_signed, browser_live::live_url,
         dev_bindings::relay,
         analytics_engine::query, analytics_engine::datasets,
+        pipelines::list_streams, pipelines::create_stream, pipelines::get_stream,
+        pipelines::update_stream, pipelines::delete_stream, pipelines::list_sinks,
+        pipelines::create_sink, pipelines::get_sink, pipelines::delete_sink,
+        pipelines::list_pipelines, pipelines::create_pipeline, pipelines::get_pipeline,
+        pipelines::delete_pipeline, pipelines::validate_sql, pipelines::ingest,
         exports::list, exports::create,
         exports::update, exports::delete, live::live, live::live_ws,
         registry::info, registry::repositories, registry::tags, registry::delete_manifest,
@@ -788,6 +794,7 @@ async fn require_api_version(request: Request, next: Next) -> Response {
          (name = "logs", description = "Traffic log, retention periods and log export"),
          (name = "browser", description = "Browser Run: limits of a tenant's browser sessions"),
          (name = "stream", description = "Stream: videos, uploads, signing keys and the webhook (Cloudflare's paths and envelope)"),
+         (name = "pipelines", description = "Pipelines: streams, sinks, pipelines and the ingest endpoint (Cloudflare's paths and envelope)"),
          (name = "realtime", description = "Realtime: TURN keys and credentials, SFU apps and sessions, usage"),
          (name = "analytics_engine", description = "Analytics Engine: datasets and the SQL API (ADR-0140)"))
 )]
@@ -1393,6 +1400,7 @@ fn portal_and_metering_routes() -> Router<AppStateRef> {
 }
 
 /// Builds the router with all routes, the origin guard and a 64 KiB body limit.
+#[allow(clippy::too_many_lines)] // one list of every route group
 pub fn router(state: AppStateRef) -> Router {
     let mut api = account_routes()
         .merge(organization_routes())
@@ -1441,7 +1449,8 @@ pub fn router(state: AppStateRef) -> Router {
         .merge(realtime::routes())
         .merge(realtime_sfu::routes())
         .merge(realtime_kit::routes())
-        .merge(analytics_engine::routes());
+        .merge(analytics_engine::routes())
+        .merge(pipelines::routes("/tenants/{tenant}/pipelines/v1"));
     let platform = state.surface == Surface::Platform;
     if platform {
         api = api
@@ -1501,6 +1510,8 @@ pub fn router(state: AppStateRef) -> Router {
         router = router.merge(Router::new().nest("/api/v1", cli_login::public_routes()));
         // GitHub Actions exchange their OIDC ID token: no credential, no `Origin` (ADR-0113).
         router = router.merge(Router::new().nest("/api/v1", github_oidc::public_routes()));
+        // Pipelines' HTTP ingest endpoint: the stream decides about credentials (ADR-0159 §2).
+        router = router.merge(Router::new().nest("/api/v1", pipelines::public_routes()));
         // The confirmation of an email routing destination (the console posts its token).
         router = router
             .merge(Router::new().nest("/api", email_routing::public_routes()))
@@ -1562,6 +1573,7 @@ fn stream_routes(router: Router<AppStateRef>, state: &AppStateRef) -> Router<App
             "/client/v4",
             stream::routes("/accounts/{tenant}/stream")
                 .merge(analytics_engine::cloudflare_routes())
+                .merge(pipelines::routes("/accounts/{tenant}/pipelines/v1"))
                 .layer(middleware::from_fn_with_state(
                     Arc::clone(state),
                     billing::gate,

@@ -67,6 +67,13 @@ similar = { version = "3.2", default-features = false, features = ["std"] }
 regex = { version = "1", default-features = false, features = ["std", "perf", "unicode"] }
 serde_json = "1"
 # Pinned: the control plane store's PostgreSQL shim reads `AnyArguments` values (ADR-0150 §2).
+# Pipelines' Parquet files and SQL per batch (ADR-0159): pure Rust, the same libsqlite3-sys as sqlx.
+parquet = { version = "60", default-features = false, features = ["arrow", "snap", "flate2-rust_backend", "lz4"] }
+arrow-array = "60"
+arrow-schema = "60"
+arrow-json = "60"
+rusqlite = { version = "0.43", features = ["column_decltype", "hooks", "limits"] }
+flate2 = "1"
 sqlx = { version = "=0.9.1", default-features = false, features = ["runtime-tokio", "any", "sqlite", "postgres", "time", "uuid", "migrate", "derive", "macros"] }
 sqlx-core = { version = "=0.9.1", default-features = false, features = ["any"] }
 thiserror = "2"

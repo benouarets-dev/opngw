@@ -37,6 +37,7 @@ pub mod migrate;
 mod nodes;
 mod object_backups;
 mod object_hosts;
+pub mod pipelines;
 mod pki;
 mod platform_acme;
 mod postgres_instances;

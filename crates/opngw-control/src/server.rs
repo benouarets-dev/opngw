@@ -635,6 +635,8 @@ fn spawn_jobs(
         tokio::spawn(crate::provisioning::run(Arc::clone(state), stop_rx.clone())),
         // Domains below `[domains] trusted_suffixes` (ADR-0115 §5).
         tokio::spawn(api::domain_trust::run(Arc::clone(state), stop_rx.clone())),
+        // Pipelines roll staged records into their sinks (ADR-0159 §4).
+        crate::pipelines::spawn(state, stop_rx.clone()),
         tokio::spawn(crate::stream::worker::run(
             Arc::clone(state),
             stop_rx.clone(),

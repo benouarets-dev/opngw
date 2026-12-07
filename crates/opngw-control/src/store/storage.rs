@@ -306,6 +306,10 @@ pub trait StorageStore: Send + Sync + std::fmt::Debug {
     fn stream(&self) -> Option<super::stream::StreamDb> {
         None
     }
+    /// The tenants' streams, sinks and pipelines (ADR-0159).
+    fn pipelines(&self) -> Option<super::pipelines::PipelinesDb> {
+        None
+    }
 }
 
 type DomainRow = (
@@ -485,6 +489,10 @@ fn version(raw: i64) -> StoreResult<u64> {
 impl StorageStore for SqliteStore {
     fn stream(&self) -> Option<super::stream::StreamDb> {
         Some(super::stream::StreamDb::new(self.pool.clone()))
+    }
+
+    fn pipelines(&self) -> Option<super::pipelines::PipelinesDb> {
+        Some(super::pipelines::PipelinesDb::new(self.pool.clone()))
     }
 
     async fn storage_buckets(

@@ -234,6 +234,10 @@ pub enum TokenScope {
     /// Upload, change and delete videos, keys, watermarks and the webhook.
     #[serde(rename = "stream:write")]
     StreamWrite,
+    /// Send records to the tenant's pipeline streams (Cloudflare's "Pipelines Send", ADR-0159
+    /// §2).
+    #[serde(rename = "pipelines:send")]
+    PipelinesSend,
 }
 
 impl TokenScope {
@@ -248,8 +252,13 @@ impl TokenScope {
             Self::AuditRead => Some(Permission::AuditRead),
             Self::PeopleRead => Some(Permission::PeopleRead),
             Self::PeopleManage => Some(Permission::PeopleManage),
-            // Only Stream's API counts these (ADR-0131 §4).
-            Self::RegistryPull | Self::RegistryPush | Self::StreamRead | Self::StreamWrite => None,
+            // Only Stream's API and the pipelines' ingest endpoint count these (ADR-0131 §4,
+            // ADR-0159 §2).
+            Self::RegistryPull
+            | Self::RegistryPush
+            | Self::StreamRead
+            | Self::StreamWrite
+            | Self::PipelinesSend => None,
         }
     }
 }

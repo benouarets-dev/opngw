@@ -1063,7 +1063,7 @@ through bindings, a common SDK and more load per node.
 - [ ] Pipelines as tables (v0.2.0): Parquet files and an Iceberg REST catalog on the same layout,
   SQL over them, Cloudflare's HTTP ingest endpoint and the stream/sink API (ADR-0136 §1
   follow-up; ADR-0159)
-  - [ ] Streams, sinks and pipelines (`pipelines/v1` API), the HTTP ingest endpoint, SQL per
+  - [x] Streams, sinks and pipelines (`pipelines/v1` API), the HTTP ingest endpoint, SQL per
     batch on SQLite, JSON and Parquet files rolled into the sink's bucket (ADR-0159 §1–§4)
   - [ ] An Iceberg REST catalog per bucket (R2 Data Catalog) and `r2_data_catalog` sinks
     (ADR-0159 §5)
