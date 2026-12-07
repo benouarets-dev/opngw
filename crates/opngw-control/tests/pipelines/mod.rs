@@ -258,7 +258,10 @@ async fn streams_sinks_and_pipelines_roll_records_into_files() {
         opngw_control::pipelines::roller::run_once(&h.state, later).await,
         2
     );
-    assert_eq!(objects(&h, "lake", "__pipelines/").await, Vec::<String>::new());
+    assert_eq!(
+        objects(&h, "lake", "__pipelines/").await,
+        Vec::<String>::new()
+    );
     let parquet: Vec<String> = objects(&h, "lake", "events/").await;
     assert_eq!(parquet.len(), 1, "{parquet:?}");
     assert!(parquet[0].starts_with("events/year="), "{}", parquet[0]);
