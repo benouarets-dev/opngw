@@ -3532,6 +3532,10 @@ async fn quotas_are_counted_across_gateways() {
         );
     }
     let (gw1, gw2) = (&gateways[0], &gateways[1]);
+    // Both run the route before anything is counted: waiting on one of them only let gw1 answer
+    // 404 under load.
+    synced(&control, gw1).await;
+    synced(&control, gw2).await;
     assert_eq!(
         eventually_ok(gw2, "/q/warmup").await,
         "q /q/warmup",
