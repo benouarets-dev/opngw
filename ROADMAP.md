@@ -26,7 +26,7 @@
 | [M15 – Infrastructure providers & internal DNS](#m15--infrastructure-providers--internal-dns) | 🟡 in progress (11/15) |
 | ~~[M16 – Kubernetes](#m16--kubernetes)~~ | struck (user decision 2026-12-05) |
 | [M17 – User directory](#m17--user-directory) | 🟢 done (20/20) |
-| [M18 – Application hosting](#m18--application-hosting) | 🟡 in progress (18/25) |
+| [M18 – Application hosting](#m18--application-hosting) | 🟡 in progress (19/25) |
 | [M19 – Data services](#m19--data-services) | 🟡 in progress (11/12) |
 | [M20 – Enterprise SSO for applications](#m20--enterprise-sso-for-applications) | 🟢 done (7/7) |
 | [M21 – Usage & billing](#m21--usage--billing) | 🟡 in progress (5/7) |
@@ -608,10 +608,13 @@ DNS).
   - [x] Roles, groups and profile fields of the directory from the manifest, applied and marked
     `managed_by` by every deployment (ADR-0076 addendum "directory schema")
   (pools from reported runner addresses, ADR-0054)
-- [ ] Builder nodes: rootless BuildKit, no control plane secrets, push to an external OCI registry
+- [x] Builder nodes: rootless BuildKit, no control plane secrets, push to an external OCI registry
   - [x] Rootless BuildKit on the single host, builds from the application's repository (token as
     a BuildKit secret only), push to the internal registry, deploy by digest (ADR-0057, ADR-0058)
-  - [ ] Dedicated builder nodes, external registries
+  - [x] Dedicated builder nodes, external registries: role `builder` that receives build jobs only,
+    least-loaded scheduling with the runner as fallback and reassignment, 55-minute build timeout,
+    tenant registries with write-only, vault-sealed passwords (audited), push login on tmpfs for
+    one build, runner pull logins, `install.sh --role builder` (ADR-0167)
 - [ ] Deployment nodes (role `runner`, setup keys); pluggable container runtime via `opngw-agent`
   (restricted operations, no privileged containers, image allowlist): Docker Engine for simple
   single-host setups and native `containerd` (gRPC + CNI, per-tenant namespaces, optional

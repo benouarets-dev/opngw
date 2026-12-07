@@ -16,6 +16,7 @@ mod browser;
 mod change_webhooks;
 mod changes;
 mod config;
+mod container_registries;
 mod databases;
 pub mod db;
 mod directory_schema;
@@ -191,6 +192,7 @@ pub use acme::{
 };
 pub use acme_server::{AcmeServerStore, EabKey, Identifier, ServerAccount, ServerOrder};
 pub use config::{ConfigStore, SnapshotBuilder};
+pub use container_registries::{ContainerRegistry, ContainerRegistryStore};
 pub use github::{GitHubApp, GitHubInstallation, GitHubStore, InstallationOwner};
 pub use hosting::{
     AppBuild, AppDeployment, AppPreview, AppSecret, AppSource, BuildSpec, DeploymentStatus,

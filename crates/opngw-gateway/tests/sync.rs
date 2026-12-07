@@ -5626,6 +5626,263 @@ async fn fake_github(manifest: String) -> String {
     format!("http://{addr}")
 }
 
+/// A builder node (ADR-0167) joined with a setup key of the role `builder`: its runner API client
+/// and its token.
+async fn join_builder(
+    dir: &Path,
+    control: &Control,
+) -> (
+    opngw_proto::runner::runner_client::RunnerClient<tonic::transport::Channel>,
+    String,
+) {
+    let (status, created) = call(
+        &control.app,
+        &control.session,
+        "POST",
+        "/api/v1/setup-keys",
+        Some(json!({ "name": "builder", "role": "builder", "ttl_hours": 1, "max_uses": 1 })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let mut sync = sync_client(dir, control).await;
+    let joined = join(&mut sync, created["secret"].as_str().unwrap())
+        .await
+        .unwrap();
+    // A builder holds no certificate (its only channel is the build stream).
+    let denied = sync
+        .certify(bearer(
+            opngw_proto::sync::CertifyRequest {
+                csr_pem: String::new(),
+                purpose: "node".into(),
+            },
+            &joined.token,
+        ))
+        .await
+        .unwrap_err();
+    assert_eq!(denied.code(), tonic::Code::PermissionDenied);
+    let ca = std::fs::read(dir.join("sync-ca.pem")).unwrap();
+    let channel = tonic::transport::Channel::from_shared(format!(
+        "https://localhost:{}",
+        control.sync_addr.port()
+    ))
+    .unwrap()
+    .tls_config(
+        tonic::transport::ClientTlsConfig::new()
+            .ca_certificate(tonic::transport::Certificate::from_pem(ca))
+            .domain_name("localhost"),
+    )
+    .unwrap()
+    .connect()
+    .await
+    .unwrap();
+    (
+        opngw_proto::runner::runner_client::RunnerClient::new(channel),
+        joined.token,
+    )
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn builder_nodes_take_builds_and_nothing_else() {
+    const PASSWORD: &str = "ghp_push_secret_42";
+    let digest = |c: char| format!("sha256:{}", c.to_string().repeat(64));
+    let manifest = "version: 1\nname: shop\ncomponents:\n  api:\n    kind: api\n    build:\n      dockerfile: Dockerfile\n      registry: ghcr\n      repository: acme/shop-api\n    port: 8080\n    routes:\n      - { host: shop.example.com, access: { public: true } }\n".to_owned();
+    let github = fake_github(manifest).await;
+    let dir = temp_dir("builders");
+    let control = control_inner(&dir, None, &github).await;
+    let (app, session) = (&control.app, control.session.as_str());
+    let base = format!("/api/tenants/{}/applications", control.tenant);
+    let (_stop, stop_rx) = watch::channel(false);
+    tokio::spawn(opngw_control::hosting::run(
+        Arc::clone(&control.state),
+        stop_rx,
+    ));
+    let (status, created) = call(
+        app,
+        session,
+        "POST",
+        &format!("{base}/import?api-version=1"),
+        Some(json!({ "repository": "https://github.com/acme/shop", "branch": "main", "token": "ghs_test" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let id = created["id"].as_str().unwrap().to_owned();
+    let deployments = format!("{base}/{id}/deployments?api-version=1");
+    let mut runner = FakeRunner::join(&dir, &control).await;
+
+    // Without the named registry the deployment is refused.
+    let (status, refused) = call(
+        app,
+        session,
+        "POST",
+        &deployments,
+        Some(json!({ "environment": "production" })),
+    )
+    .await;
+    assert!(status.is_client_error(), "{refused}");
+    assert!(refused.to_string().contains("build.registry"), "{refused}");
+    let (status, registry) = call(
+        app,
+        session,
+        "POST",
+        &format!(
+            "/api/tenants/{}/container-registries?api-version=1",
+            control.tenant
+        ),
+        Some(json!({ "name": "ghcr", "host": "ghcr.io", "username": "acme-bot", "password": PASSWORD })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{registry}");
+
+    let (mut builder, token) = join_builder(&dir, &control).await;
+    // Everything but the build calls is closed to a builder.
+    let watch = builder
+        .watch(bearer(
+            opngw_proto::runner::WatchRequest {
+                known_version: 0,
+                software_version: "0.1.6".into(),
+            },
+            &token,
+        ))
+        .await
+        .unwrap_err();
+    assert_eq!(watch.code(), tonic::Code::PermissionDenied);
+    let secrets = builder
+        .secrets(bearer(
+            opngw_proto::runner::SecretsRequest {
+                workload: "x".into(),
+            },
+            &token,
+        ))
+        .await
+        .unwrap_err();
+    assert_eq!(secrets.code(), tonic::Code::PermissionDenied);
+    let pull = builder
+        .pull_login(bearer(
+            opngw_proto::runner::PullLoginRequest {
+                workload: "x".into(),
+            },
+            &token,
+        ))
+        .await
+        .unwrap_err();
+    assert_eq!(pull.code(), tonic::Code::PermissionDenied);
+
+    let mut builds = builder
+        .builds(bearer(
+            opngw_proto::runner::BuildsRequest {
+                software_version: "0.1.6".into(),
+            },
+            &token,
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    // The stream counts as contact: the builder is online before the deployment starts.
+    let online = async {
+        loop {
+            let nodes = control.state.config.nodes().await.unwrap();
+            if nodes.iter().any(|n| {
+                n.role == opngw_core::NodeRole::Builder
+                    && n.software_version.as_deref() == Some("0.1.6")
+            }) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(10), online)
+        .await
+        .unwrap();
+    let (status, started) = call(
+        app,
+        session,
+        "POST",
+        &deployments,
+        Some(json!({ "environment": "production" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{started}");
+
+    // The builder (not the runner) gets the job with the push login for this build only.
+    let job = tokio::time::timeout(Duration::from_secs(10), builds.message())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(
+        job.image.starts_with("ghcr.io/acme/shop-api:"),
+        "{}",
+        job.image
+    );
+    let login = job.registry.clone().unwrap();
+    assert_eq!(
+        (
+            login.host.as_str(),
+            login.username.as_str(),
+            login.password.as_str()
+        ),
+        ("ghcr.io", "acme-bot", PASSWORD)
+    );
+    assert_eq!(job.timeout_seconds, 55 * 60);
+    builder
+        .build_result(bearer(
+            opngw_proto::runner::BuildReport {
+                id: job.id.clone(),
+                digest: digest('e'),
+                error: String::new(),
+                log: "#1 DONE".into(),
+            },
+            &token,
+        ))
+        .await
+        .unwrap();
+
+    // The runner runs the image from the external registry by digest and gets its pull login.
+    let services = runner.next().await;
+    let api = services.iter().find(|w| w.component == "api").unwrap();
+    assert_eq!(api.image, format!("ghcr.io/acme/shop-api@{}", digest('e')));
+    let login = runner
+        .client
+        .pull_login(bearer(
+            opngw_proto::runner::PullLoginRequest {
+                workload: api.id.clone(),
+            },
+            &runner.token,
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(
+        (login.host.as_str(), login.password.as_str()),
+        ("ghcr.io", PASSWORD)
+    );
+    runner.report(&services, "healthy").await;
+    let detail = deployment_status(
+        &control,
+        &format!(
+            "{base}/{id}/deployments/{}?api-version=1",
+            started["id"].as_str().unwrap()
+        ),
+        "succeeded",
+    )
+    .await;
+    // Nothing the API returns carries the password.
+    assert!(!detail.to_string().contains(PASSWORD), "{detail}");
+    let (_, list) = call(
+        app,
+        session,
+        "GET",
+        &format!(
+            "/api/tenants/{}/container-registries?api-version=1",
+            control.tenant
+        ),
+        None,
+    )
+    .await;
+    assert!(!list.to_string().contains(PASSWORD), "{list}");
+}
+
 #[tokio::test]
 #[allow(clippy::too_many_lines)]
 async fn applications_build_from_their_repository() {
@@ -5682,7 +5939,10 @@ async fn applications_build_from_their_repository() {
     let mut runner = FakeRunner::join(&dir, &control).await;
     let mut builds = runner
         .client
-        .builds(bearer(opngw_proto::runner::BuildsRequest {}, &runner.token))
+        .builds(bearer(
+            opngw_proto::runner::BuildsRequest::default(),
+            &runner.token,
+        ))
         .await
         .unwrap()
         .into_inner();
@@ -5886,7 +6146,10 @@ async fn builds_stream_their_output_while_they_run() {
     let runner = FakeRunner::join(&dir, &control).await;
     let mut client = runner.client.clone();
     let mut builds = client
-        .builds(bearer(opngw_proto::runner::BuildsRequest {}, &runner.token))
+        .builds(bearer(
+            opngw_proto::runner::BuildsRequest::default(),
+            &runner.token,
+        ))
         .await
         .unwrap()
         .into_inner();

@@ -27,6 +27,7 @@ use opngw_proto::runner::{
 use opngw_proto::runner::{
     ContainerJob, ContainerJobReport, ContainerJobReportResponse, ContainerJobsRequest,
 };
+use opngw_proto::runner::{PullLoginRequest, RegistryLogin};
 use tokio::sync::{mpsc, watch};
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Request, Response, Status};
@@ -716,6 +717,27 @@ impl RunnerService {
 
     /// The approved runner node behind the node token.
     async fn authenticate<T>(&self, request: &Request<T>) -> Result<Node, Status> {
+        let node = self.node(request).await?;
+        if node.role != NodeRole::Runner {
+            return Err(Status::permission_denied("only runner nodes run workloads"));
+        }
+        Ok(node)
+    }
+
+    /// The approved runner or builder node behind the node token: the build calls are the only
+    /// ones open to builder nodes (ADR-0167).
+    async fn authenticate_builds<T>(&self, request: &Request<T>) -> Result<Node, Status> {
+        let node = self.node(request).await?;
+        if !matches!(node.role, NodeRole::Runner | NodeRole::Builder) {
+            return Err(Status::permission_denied(
+                "only runner and builder nodes build images",
+            ));
+        }
+        Ok(node)
+    }
+
+    /// The approved node behind the node token.
+    async fn node<T>(&self, request: &Request<T>) -> Result<Node, Status> {
         let token = request
             .metadata()
             .get("authorization")
@@ -726,9 +748,6 @@ impl RunnerService {
             Ok(Some(node)) if !node.approved => Err(Status::failed_precondition(
                 "the node waits for approval in the console",
             )),
-            Ok(Some(node)) if node.role != NodeRole::Runner => {
-                Err(Status::permission_denied("only runner nodes run workloads"))
-            }
             Ok(Some(node)) => Ok(node),
             Ok(None) => Err(Status::unauthenticated("unknown node token")),
             Err(err) => {
@@ -1352,6 +1371,34 @@ fn container(
 
 impl RunnerService {
     /// The job for a build, with the source token opened for this build only.
+    /// The login of the external registry a build pushes to (ADR-0167), opened for this job.
+    async fn push_login(&self, build: &crate::store::AppBuild) -> Option<RegistryLogin> {
+        let id = build.spec.registry?;
+        let (hosting, vault) = self.secrets.as_ref()?;
+        let registry = match hosting.container_registry_by_id(id).await {
+            Ok(Some(registry)) => registry,
+            Ok(None) => {
+                tracing::warn!(build = %build.id, "the build's container registry is gone");
+                return None;
+            }
+            Err(err) => {
+                tracing::error!(error = %err, "cannot read a container registry");
+                return None;
+            }
+        };
+        match crate::hosting::open_registry_password(vault, id, &registry.sealed_password) {
+            Ok(password) => Some(RegistryLogin {
+                host: registry.host,
+                username: registry.username,
+                password,
+            }),
+            Err(err) => {
+                tracing::error!(error = %err, "cannot open a container registry password");
+                None
+            }
+        }
+    }
+
     async fn job(&self, build: crate::store::AppBuild) -> BuildJob {
         let mut git_token = String::new();
         if let Some((hosting, vault)) = &self.secrets
@@ -1378,7 +1425,10 @@ impl RunnerService {
                 }
             }
         }
+        let registry = self.push_login(&build).await;
         BuildJob {
+            registry,
+            timeout_seconds: crate::builders::BUILD_SECONDS,
             id: build.id.to_string(),
             repository: build.spec.repository,
             reference: build.spec.reference,
@@ -1917,8 +1967,17 @@ impl Runner for RunnerService {
         &self,
         request: Request<BuildsRequest>,
     ) -> Result<Response<Self::BuildsStream>, Status> {
-        let node = self.authenticate(&request).await?;
-        tracing::info!(node = %node.name, "runner takes builds");
+        let node = self.authenticate_builds(&request).await?;
+        tracing::info!(node = %node.name, role = node.role.as_str(), "node takes builds");
+        // Builder nodes do not watch assignments: this stream is their contact (ADR-0167).
+        let version = (node.role == NodeRole::Builder).then(|| {
+            request
+                .get_ref()
+                .software_version
+                .chars()
+                .take(64)
+                .collect::<String>()
+        });
         let service = self.clone();
         let mut changed = self.hub.changed.subscribe();
         let (tx, rx) = mpsc::channel(4);
@@ -1926,6 +1985,9 @@ impl Runner for RunnerService {
             // A runner that opens the stream again lost the builds it had taken.
             let mut restart = true;
             loop {
+                if let Some(version) = &version {
+                    let _ = service.nodes.node_seen(node.id, version).await;
+                }
                 match service.runners_builds(node.id, restart).await {
                     Ok(builds) => {
                         for build in builds {
@@ -1951,11 +2013,54 @@ impl Runner for RunnerService {
         Ok(Response::new(ReceiverStream::new(rx)))
     }
 
+    async fn pull_login(
+        &self,
+        request: Request<PullLoginRequest>,
+    ) -> Result<Response<RegistryLogin>, Status> {
+        let node = self.authenticate(&request).await?;
+        let workload = request.into_inner().workload;
+        let (hosting, vault) = self
+            .secrets
+            .as_ref()
+            .ok_or_else(|| Status::failed_precondition("the vault is not configured"))?;
+        let internal = |err: &dyn std::fmt::Display| {
+            tracing::error!(error = %err, "cannot read a pull login");
+            Status::internal("internal error")
+        };
+        let workload = self
+            .runners
+            .assigned_workload(node.id, &workload)
+            .await
+            .map_err(|e| internal(&e))?
+            .ok_or_else(|| Status::not_found("no such workload on this runner"))?;
+        let (Ok(tenant), Some(host)) = (
+            workload.tenant.parse::<Uuid>(),
+            crate::builders::image_host(&workload.image),
+        ) else {
+            return Ok(Response::new(RegistryLogin::default()));
+        };
+        let Some(registry) = hosting
+            .container_registry_for_host(tenant, host)
+            .await
+            .map_err(|e| internal(&e))?
+        else {
+            return Ok(Response::new(RegistryLogin::default()));
+        };
+        let password =
+            crate::hosting::open_registry_password(vault, registry.id, &registry.sealed_password)
+                .map_err(|e| internal(&e))?;
+        Ok(Response::new(RegistryLogin {
+            host: registry.host,
+            username: registry.username,
+            password,
+        }))
+    }
+
     async fn build_result(
         &self,
         request: Request<BuildReport>,
     ) -> Result<Response<BuildReportResponse>, Status> {
-        let node = self.authenticate(&request).await?;
+        let node = self.authenticate_builds(&request).await?;
         let report = request.into_inner();
         let id: Uuid = report
             .id
@@ -2002,7 +2107,7 @@ impl Runner for RunnerService {
         &self,
         request: Request<BuildOutputChunk>,
     ) -> Result<Response<BuildOutputResponse>, Status> {
-        let node = self.authenticate(&request).await?;
+        let node = self.authenticate_builds(&request).await?;
         let chunk = request.into_inner();
         let id: Uuid = chunk
             .id

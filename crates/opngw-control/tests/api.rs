@@ -30,6 +30,7 @@ use webauthn_rs::WebauthnBuilder;
 mod app_apis;
 mod apps;
 mod cli;
+mod container_registries;
 mod editor;
 mod org_delete;
 mod pipelines;

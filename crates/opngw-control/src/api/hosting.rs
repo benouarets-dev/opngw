@@ -1621,19 +1621,15 @@ async fn builds(
     if let Some(reference) = reference {
         reference.clone_into(&mut source.branch);
     }
+    // An online builder node takes the builds, else the deployment's runner (ADR-0167).
+    let (node, nodes) = crate::builders::target(state, node).await;
     // Runners build a generated Dockerfile from agent 0.1.6 on (ADR-0101).
-    let generates = state
-        .config
-        .nodes()
-        .await
-        .ok()
-        .and_then(|nodes| nodes.into_iter().find(|n| n.id == node))
-        .is_some_and(|n| {
-            crate::hosting::version_at_least(
-                n.software_version.as_deref(),
-                crate::hosting::PRESET_RUNNER,
-            )
-        });
+    let generates = nodes.into_iter().find(|n| n.id == node).is_some_and(|n| {
+        crate::hosting::version_at_least(
+            n.software_version.as_deref(),
+            crate::hosting::PRESET_RUNNER,
+        )
+    });
     let tenant = app.tenant_id.simple().to_string();
     let tag = deployment.simple().to_string();
     let now = crate::clock::now();
@@ -1643,15 +1639,29 @@ async fn builds(
         let Some(component) = manifest.components.iter().find(|c| &c.name == name) else {
             continue;
         };
-        let image = format!(
-            "{}/{}/{}/{}:{}",
-            registries.build_registry,
-            &tenant[tenant.len() - 12..],
-            app.name,
-            component.name,
-            &tag[tag.len() - 12..]
-        );
+        // An external registry of the tenant (ADR-0167): `build.registry` and `build.repository`.
+        let external = match external_registry(state, app.tenant_id, component).await {
+            Ok(external) => external,
+            Err(problem) => {
+                problems.push(problem);
+                continue;
+            }
+        };
+        let image = match &external {
+            Some((registry, repository)) => {
+                format!("{}/{repository}:{}", registry.host, &tag[tag.len() - 12..])
+            }
+            None => format!(
+                "{}/{}/{}/{}:{}",
+                registries.build_registry,
+                &tenant[tenant.len() - 12..],
+                app.name,
+                component.name,
+                &tag[tag.len() - 12..]
+            ),
+        };
         let spec = crate::hosting::build_spec(component, &source, image).map(|mut spec| {
+            spec.registry = external.as_ref().map(|(registry, _)| registry.id);
             // The Wrangler environment a Workers project builds for: a preview builds as its
             // base environment (ADR-0122 §4).
             if component.preset == Some(opngw_core::manifest::Preset::Wrangler) {
@@ -1697,6 +1707,28 @@ async fn builds(
         Ok(builds)
     } else {
         Err(problems)
+    }
+}
+
+/// The tenant's external registry a component's image is pushed to, with the repository.
+async fn external_registry(
+    state: &AppStateRef,
+    tenant: Uuid,
+    component: &opngw_core::manifest::Component,
+) -> Result<Option<(crate::store::ContainerRegistry, String)>, String> {
+    let opngw_core::manifest::Source::Build(build) = &component.source else {
+        return Ok(None);
+    };
+    let (Some(name), Some(repository)) = (&build.registry, &build.repository) else {
+        return Ok(None);
+    };
+    match state.hosting.container_registry_named(tenant, name).await {
+        Ok(Some(registry)) => Ok(Some((registry, repository.clone()))),
+        Ok(None) => Err(format!(
+            "components.{}.build.registry: the tenant has no container registry {name:?}",
+            component.name
+        )),
+        Err(e) => Err(format!("components.{}.build.registry: {e}", component.name)),
     }
 }
 

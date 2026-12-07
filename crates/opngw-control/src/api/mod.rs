@@ -7,6 +7,7 @@ mod app_apis;
 mod app_requests;
 mod applications;
 mod apps;
+mod container_registries;
 pub use apps::live_activity_token_is_valid;
 mod billing;
 mod environments;
@@ -679,7 +680,9 @@ async fn require_api_version(request: Request, next: Next) -> Response {
         secrets::list, secrets::create, secrets::replace, secrets::delete,
         applications::list, applications::create, applications::validate, applications::read,
         applications::update, applications::remove,
-        hosting::secrets, hosting::set_secret, hosting::delete_secret, hosting::deployments,
+        hosting::secrets, hosting::set_secret, hosting::delete_secret,
+        container_registries::list, container_registries::create, container_registries::update,
+        container_registries::delete, hosting::deployments,
         hosting::deploy, hosting::deployment, hosting::redeploy, hosting::restore_postgres,
         hosting::inputs,
         hosting::set_variable, hosting::delete_variable,
@@ -1477,6 +1480,7 @@ pub fn router(state: AppStateRef) -> Router {
         .merge(realm_sso::routes())
         .merge(applications::routes())
         .merge(hosting::routes())
+        .merge(container_registries::routes())
         .merge(workflows::routes())
         .merge(queues::routes())
         .merge(dispatch::routes())

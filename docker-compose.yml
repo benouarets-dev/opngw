@@ -222,6 +222,9 @@ services:
       # Isolate hosts and container jobs reach the resolver's shared view on the publish address
       # (the `dns` service publishes it there; ADR-0118 addendum 2026-12-06).
       OPNGW_DNS_SHARED_ADDRESS: ${OPNGW_BRIDGE_ADDRESS:-10.233.0.1}
+    # Registry logins of single builds for external registries (ADR-0167): in memory only.
+    tmpfs:
+      - /run/opngw-agent:uid=65532,gid=65532,mode=0700
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
       - shared:/shared:ro

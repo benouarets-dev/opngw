@@ -5,7 +5,9 @@ package opngw.runner.v1;
 
 // Authenticated like the sync API ("authorization: Bearer <node token>" over TLS) by a node in the
 // role `runner`. Enrollment, token rotation and the node certificate use the sync API (Join,
-// Rotate, Certify); runners cannot call the other sync methods.
+// Rotate, Certify); runners cannot call the other sync methods. Nodes in the role `builder`
+// (ADR-0167) may call only Builds, BuildResult and BuildOutput (and Join and Rotate of the sync
+// API).
 service Runner {
   // Streams the signed assignment once a version newer than `known_version` exists, and every
   // later version. An assignment is complete: workloads it no longer lists are removed.
@@ -22,6 +24,10 @@ service Runner {
   rpc Builds(BuildsRequest) returns (stream BuildJob);
   // Result of a build: the digest of the pushed image or the error, with the end of the log.
   rpc BuildResult(BuildReport) returns (BuildReportResponse);
+  // The login for pulling the image of one assigned workload from its tenant's external registry
+  // (ADR-0167), matched by the image's host; an empty host: none. The runner uses it for that pull
+  // only and keeps it in memory.
+  rpc PullLogin(PullLoginRequest) returns (RegistryLogin);
   // Log queries of the control plane: the runner opens the stream and answers each query by its
   // id with the recent output of a workload's containers (logs stay on the runner).
   rpc Logs(stream LogAnswer) returns (stream LogQuery);
@@ -509,7 +515,11 @@ message LogLine {
   string text = 4;
 }
 
-message BuildsRequest {}
+message BuildsRequest {
+  // Version of the node software; builder nodes report it here (they do not call Watch), and the
+  // call counts as contact every 30 seconds while the stream is open (ADR-0167).
+  string software_version = 1;
+}
 
 message BuildJob {
   string id = 1;
@@ -529,6 +539,24 @@ message BuildJob {
   // A generated Dockerfile (framework presets, ADR-0101); `dockerfile` is empty then. Runners
   // from agent 0.1.6 on build with it.
   string dockerfile_text = 9;
+  // Login of the push registry when `image` goes to a tenant's external registry (ADR-0167);
+  // empty: the installation's registry with the node's own login. The node keeps it only in
+  // memory and in a file on tmpfs for this one build, never in its arguments or logs.
+  RegistryLogin registry = 10;
+  // Seconds after which the node stops the build and reports it failed (0: its own default).
+  uint32 timeout_seconds = 11;
+}
+
+message PullLoginRequest {
+  string workload = 1;
+}
+
+// A login for an external container registry (ADR-0167).
+message RegistryLogin {
+  // Host (and port) of the registry, e.g. "ghcr.io".
+  string host = 1;
+  string username = 2;
+  string password = 3;
 }
 
 message BuildReport {
