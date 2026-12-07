@@ -71,3 +71,18 @@
   or expires. Binding sessions to a device key (App Attest, Play Integrity) is left for later.
 - Pending codes and notification state (cursor, de-duplication) live in memory: a restart drops
   sign-ins in progress and may repeat a certificate notice once.
+
+## Addendum 2026-12-07: native push replaces the Expo push service (ADR-0163)
+
+- Notifications go through APNs directly (`[push] provider = "apns"`, the installation's own app
+  build and `.p8` key) or through the opngw relay `https://apn.opngw.com` (`provider = "relay"`,
+  the default). The Expo push service is **deprecated**: registrations with an Expo token keep
+  being delivered, new apps register `apns` or `relay` tokens.
+- Every push carries the same generic alert ("New activity"); the content is stored per app
+  session and fetched by the app (`GET /api/v1/app/notifications`). The "Messages carry the event,
+  the application and environment names" rule above now applies to the stored notifications, not
+  to the push service.
+- `PUT /api/v1/app/push` gains `provider`, `environment` and `bundle_id`, and the event
+  `mfa_challenge`; `GET /api/v1/app/push/config` tells the app what to register.
+- Apps also connect by scanning a pairing QR code (`POST /api/v1/app/connect`), and the platform
+  surface lets app sessions use `/app/push`, `/app/notifications` and `/app/mfa`.

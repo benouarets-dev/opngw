@@ -1,0 +1,206 @@
+# ADR-0163: Operator MFA through the mobile apps, native APNs push and app discovery
+
+- **Status:** accepted
+- **Date:** 2026-12-07
+- **Context:** operators (people signing in to the console or the platform console) sign in with a
+  passkey, SSO or a recovery code. Platform admins and organization owners and admins hold the
+  keys of the installation and its organizations; one stolen passkey sync account or one SSO
+  session takeover reaches everything. The opngw iOS app and the separate Authenticator app are
+  in the operators' pockets anyway. ADR-0078 delivered the app's notifications through the Expo
+  push service, which sees push tokens and message texts and needs a third party in every
+  installation's path. The apps asked for the console's address by hand.
+
+  Related decisions: ADR-0009 (sessions), ADR-0017 (surfaces), ADR-0078 (app sign-in and
+  notifications; its push section is replaced by §3 here), ADR-0089 (CLI device login), ADR-0150
+  (portable control store SQL), ADR-0151 (several control plane instances).
+
+## Decision
+
+### 1. Discovery: `/.well-known/opngw-configuration`
+
+`GET /.well-known/opngw-configuration` (no credential) is served by both surfaces of
+opngw-control; the console proxies it on its origin like `/api/v1`, the platform console on its
+own:
+
+```json
+{
+  "version": 1,
+  "console": "https://console.example.com",
+  "platform": "https://platform.example.com",
+  "api": "https://console.example.com",
+  "registry": "registry.example.com",
+  "push": { "provider": "relay", "relay_url": "https://apn.opngw.com" }
+}
+```
+
+`api` is the base of `/api/v1` (the console origin, ADR-0078 "one origin"); `registry` is
+`[registry] public_host` or `null`; `push.provider` is `apns`, `relay` or `none` (the legacy Expo
+provider is reported as `none`: the native apps do not speak it), `relay_url` is set only for
+`relay`. The document holds only what any visitor of the console already sees. The apps never ask
+for a URL: they read this document from the origin of a pairing link (§2) or of a scanned QR code.
+
+### 2. Pairing by QR code and Universal Link
+
+The account page of the console offers **Connect the opngw app** and **Connect Authenticator**.
+Each asks `POST /api/v1/me/app-pairings` (`{"client": "app" | "authenticator"}`; a browser session
+only, also in the enrollment state of §5) for a one-time code and shows a QR code of
+`https://<console>/app/connect?code=…` or `https://<console>/authenticator/connect?code=…`. The
+Apple App Site Association of the console (`OPNGW_APPLE_APP_IDS`) hands these paths to the
+matching app; a desktop browser that opens the link gets a console page that asks to scan it with
+the phone.
+
+- Codes are 256 random bits, stored as SHA-256 in `app_pairings` (migration 0194, so every control
+  plane instance redeems them, ADR-0151), last **5 minutes**, work **once**, and remember the
+  client they were made for. A new code of the same person and client replaces the previous one.
+- The app redeems the code with `POST /api/v1/app/connect`
+  (`{"code", "device_name", "client"}`; no credential, no `Origin`) and gets the answer of
+  `POST /api/v1/app/token` (ADR-0078): `{"token": "opngw_app_…", "id", "expires_at"}`. An unknown,
+  used or expired code answers `400 {"error": "invalid_grant"}`; a code made for the other client
+  answers `409` and stays valid (the person scanned with the wrong app).
+- Pairing always creates a session of the **tenant surface**, even when the code was made in the
+  platform console: phones reach the console's origin, the platform API stays on its private
+  network (ADR-0017), and a tenant-surface session of a platform admin carries no platform rights.
+- Sessions remember their client (`app_logins.client`). Authenticator sessions reach only
+  `/app/*` (push, notifications, MFA challenges, signing out) and `GET /me`; the opngw app keeps
+  the reach of ADR-0078.
+- Audit: `app.pairing` (a code was made) and `app.login` (with the client).
+
+### 3. Push: native APNs or the opngw relay, content-free
+
+Notifications are delivered by APNs directly or through the relay `https://apn.opngw.com`
+(repository `opngw-apn`); the Expo push service is **deprecated** and kept only so registrations
+made before this decision keep working.
+
+```toml
+[push]
+provider = "relay"             # "apns" | "relay" | "expo" | "none" (default "relay")
+
+[push.apns]                    # provider = "apns": the installation's own build of the app
+key_file = "/etc/opngw/AuthKey_ABC123.p8"
+key_id = "ABC123"
+team_id = "TEAM123456"
+topics = ["com.example.opngw", "com.example.opngw.authenticator"]
+
+[push.relay]                   # provider = "relay": the published app
+url = "https://apn.opngw.com"  # default
+installation_key_file = "/var/lib/opngw/push-relay.key"  # default: next to signing_key
+```
+
+- **Registration.** `PUT /api/v1/app/push` (app session only) takes
+  `{"provider": "apns" | "relay" | "expo", "token", "environment": "sandbox" | "production",
+  "bundle_id", "events"}` and answers `204`; `DELETE` clears it. Events are
+  `deployment_failed`, `certificate_expiring`, `security_event` and `mfa_challenge`. An `apns`
+  token is the device token in hex and needs `[push.apns]` with the bundle id among its `topics`;
+  a `relay` token is the relay's opaque token (the server never sees the APNs token); `expo` is
+  the legacy Expo token (`ExponentPushToken[…]`). `provider` and `environment` may be left out
+  by old apps: an Expo token then means `expo`. `GET /api/v1/app/push/config` tells the app what
+  to register: `{"provider", "relay_url", "bundle_id", "events"}` (`bundle_id` is the first
+  `topics` entry for `apns`, `com.opngw.app` for `relay`, `null` otherwise).
+- **Delivery follows the registration**, not the current `provider`: a device registered through
+  the relay keeps working after a switch to `apns` until the app registers again. `provider =
+  "none"` (or the legacy `enabled = false`) sends nothing.
+- **Every push is content-free**, in every mode:
+
+  ```json
+  {"aps": {"alert": {"title": "opngw", "body": "New activity"}, "mutable-content": 1,
+           "sound": "default", "interruption-level": "time-sensitive"}, "opngw": {}}
+  ```
+
+  The app's Notification Service Extension fetches the real content (below) and replaces the
+  alert; without an answer in time the generic alert stays. Neither Apple, the relay nor Expo see
+  names, ids, numbers or addresses.
+- **Stored notifications.** Every event first stores a notification per app session that asked
+  for it (`app_notifications`, migration 0194): `title`, `body`, `category` (the event), `data`
+  (ids the app opens, e.g. `{"tenant": …}` or `{"challenge": …}`). The app reads them with
+  `GET /api/v1/app/notifications` (`{"notifications": [{id, title, body, category, data,
+  created_at}]}`, unacknowledged ones of the calling session from the last 10 minutes, newest
+  first) and drops them with `POST /api/v1/app/notifications/ack` (`{"ids": […]}`, `204`). Rows
+  older than a day are pruned when new ones are written.
+- **APNs directly** (`apns`): HTTP/2 to `api.push.apple.com` or `api.sandbox.push.apple.com` by
+  the registration's environment, `apns-push-type: alert`, `apns-priority: 10`, `apns-topic` = the
+  registered bundle id, and an ES256 provider token (`kid` = key id, `iss` = team id) refreshed
+  every 50 minutes. `410` and `400 BadDeviceToken` forget the device.
+- **Relay** (`relay`), the protocol `opngw-apn` implements:
+  - `POST {url}/v1/installations` `{"public_key": "<base64url of the raw 32-byte Ed25519 public
+    key>"}` → `201 {"installation_id": "…"}`. The control plane generates the key on first use
+    (PKCS#8, mode 0600, at `installation_key_file`) and keeps the id next to it
+    (`<file>.installation`). Nothing else identifies the installation.
+  - `POST {url}/v1/push` with the body `{"relay_token": "…"}` and the headers
+    `Date` (IMF-fixdate), `Content-Digest: sha-256=:<base64 of SHA-256(body)>:` (RFC 9530) and
+    `Authorization: Signature installation="<id>", signature="<base64url>"`, where the signature is
+    Ed25519 over `POST\n/v1/push\n<Date>\n<Content-Digest>`. The relay accepts ±5 minutes of skew.
+    `2xx` delivered; `410` forgets the device; `401` with `{"error": "unknown_installation"}` makes
+    the control plane register again once; `429` is logged.
+  - Several control plane instances may each register their own key; installations are
+    pseudonymous anyway.
+- Key material (the `.p8` key, the installation key) never appears in logs, API answers or the
+  repository; only paths are configured.
+
+### 4. MFA challenges
+
+An app session (bearer `opngw_app_…`, never a browser session, token or CLI login) answers
+challenges of its own person:
+
+- `GET /api/v1/app/mfa/challenges` → `{"challenges": [Challenge]}`, newest first (the last 24
+  hours, at most 50); `GET /api/v1/app/mfa/challenges/{id}` → `Challenge`, someone else's or an
+  unknown one is `404`.
+- `POST /api/v1/app/mfa/challenges/{id}/approve` `{"number": 42}` → `200 {"status": …}`. The
+  matching number approves; any other number **denies** (`200 {"status": "denied"}`); a challenge
+  is answered once, later calls return its final status (`approved`, `denied` or `expired`).
+- `POST /api/v1/app/mfa/challenges/{id}/deny` `{"report": bool}` → `204`; `report: true` also
+  records an account security event: the audit entry `mfa.report` (operators have no tenant,
+  so it is not a firewall event) and a warning in the control plane log.
+- `Challenge = {id, status: "pending"|"approved"|"denied"|"expired", surface: "console"|"platform",
+  account: <email>, client: {browser, os, ip, location}, numbers: [3 ints], created_at,
+  expires_at}`. `numbers` holds the browser's number (10–99) and two other distinct ones in random
+  order. Ids are UUIDs (within `[A-Za-z0-9_-]{1,128}`). `browser` and `os` come from the
+  sign-in request's `User-Agent`, `ip` from its `X-Forwarded-For` (the console proxy appends the
+  peer), `location` is `null` (the control plane has no GeoIP database).
+- A challenge expires after **2 minutes**. At most **5 challenges per account in 10 minutes**
+  are created; more answer `429`.
+- App sessions of both surfaces answer challenges of both surfaces: the person is the same, and
+  phones usually reach only the console's origin.
+- Audit: `mfa.challenge` (created), `mfa.approve`, `mfa.deny`, `mfa.report`, `mfa.bypass`.
+
+### 5. Sign-in with the app
+
+- **Enrolled** is an account with an unexpired app session registered for `mfa_challenge`.
+  **Required** are platform admins and super admins, and owners and admins of any organization.
+  Everyone else may enroll (connect an app and allow sign-in requests) and is then asked too.
+  `[mfa] required_for_admins = false` lifts the requirement (labs, development); enrolled accounts
+  are still asked.
+- After a passkey or SSO sign-in to either console, an enrolled account gets a session in the
+  state `challenge` (`sessions.mfa`, migration 0194). The control plane creates a challenge,
+  stores the notification ("Sign-in request", "Approve the sign-in of <email> to <host>?",
+  `{"challenge": id}`) for every app session of the person registered for `mfa_challenge` and
+  pushes to them. The sign-in answer carries `"mfa": "challenge"` beside the account.
+- A required account that is not enrolled gets a session in the state `enroll`: it may only
+  create pairing codes (§2), list its app sessions and read its MFA state. The console shows only
+  "Connect the opngw app" until an app of the person is registered for `mfa_challenge`; then it
+  sends a challenge to it (`POST /api/v1/auth/mfa/challenge`), and approving it makes the
+  session complete. Pairing therefore never needs more than the first factor once, at the first
+  enrollment; later devices are paired from a complete session.
+- A session in `challenge`, `enroll` or `denied` reaches only `GET /api/v1/auth/mfa`,
+  `POST /api/v1/auth/mfa/challenge`, `POST /api/v1/auth/logout` (and in `enroll` the pairing and
+  app session list); everything else answers `403 {"error": "mfa_required"}`. Approval in
+  the app clears the state in the same transaction. Denial (or a wrong number) puts the session
+  into `denied`: it cannot ask again and only signs out. An expired challenge may be replaced by a
+  new one (rate limit above).
+- The browser polls `GET /api/v1/auth/mfa` (every two seconds) →
+  `{"state": "none"|"challenge"|"enroll"|"denied", "account", "enrolled", "challenge": {id,
+  number, status, expires_at} | null}`. No SSE: the poll is cheap and survives proxies.
+- **Recovery codes bypass the challenge** (audit `mfa.bypass` beside `session.recovery`); a
+  required account without an app still lands in `enroll`.
+- Device approvals (`opngw login`, ADR-0089), app sign-ins (ADR-0078) and every other credential
+  endpoint need a complete session, so none of them sidesteps the challenge.
+- Existing sessions stay complete; the requirement applies at the next sign-in.
+
+## Consequences
+
+- A stolen passkey or SSO session alone no longer opens an admin's console; the phone with Face ID
+  is the second factor, and the number match defeats push fatigue.
+- Losing the phone means signing in with a recovery code and pairing the new phone.
+- Self-hosted installations need no Apple key: the relay wakes the app without learning anything
+  but a sealed token. Installations with their own app build talk to APNs themselves.
+- Stored notifications live up to a day in the control store; a restart loses nothing.
+- The platform console needs the same verify and enrollment pages as the console.
