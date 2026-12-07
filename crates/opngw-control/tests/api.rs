@@ -109,6 +109,12 @@ async fn session(store: &SqliteStore, user: Uuid) -> String {
 }
 
 thread_local! {
+    /// `[push]` of the next harness on this test's thread (default: switched off).
+    static PUSH: std::cell::RefCell<Option<opngw_control::config::PushConfig>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+thread_local! {
     /// `[domains] trusted_suffixes` of the next harness on this test's thread (ADR-0115 §5).
     static TRUSTED: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
 }
@@ -239,10 +245,12 @@ async fn harness_inner(
     let apps = Arc::new(
         opngw_control::apps::Apps::new(
             store.clone(),
-            &opngw_control::config::PushConfig {
-                enabled: false,
-                ..Default::default()
-            },
+            &PUSH
+                .with(|p| p.borrow_mut().take())
+                .unwrap_or(opngw_control::config::PushConfig {
+                    enabled: false,
+                    ..Default::default()
+                }),
         )
         .unwrap(),
     );

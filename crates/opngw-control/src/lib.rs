@@ -48,6 +48,7 @@ pub mod providers;
 mod provision;
 pub mod provisioning;
 pub mod public_buckets;
+pub mod push;
 pub mod queues;
 pub mod realm;
 pub mod realtime;

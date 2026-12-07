@@ -180,8 +180,14 @@ pub async fn state(config: &ControlConfig) -> Result<States, StartError> {
         .map(crate::registry::Registry::new)
         .transpose()
         .map_err(StartError::Registry)?;
+    // The relay installation key lives next to the signing key unless configured (ADR-0163 §3).
+    let mut push = config.push.clone();
+    if push.relay.installation_key_file.is_none() {
+        push.relay.installation_key_file =
+            Some(config.signing_key.with_file_name("push-relay.key"));
+    }
     let apps = Arc::new(
-        crate::apps::Apps::new(store.clone(), &config.push)
+        crate::apps::Apps::new(store.clone(), &push)
             .map_err(StartError::Push)?
             .with_platform_origin(config.platform_origin()),
     );

@@ -1,5 +1,5 @@
-//! The mobile app (ADR-0078): one-time codes of its browser sign-in (PKCE) and push notifications
-//! through the Expo push service.
+//! The mobile apps (ADR-0078, ADR-0163): one-time codes of the browser sign-in (PKCE), stored
+//! notifications and the content-free push that announces them.
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
@@ -32,11 +32,12 @@ const CODE_TTL: time::Duration = time::Duration::minutes(2);
 /// Pending codes at most (codes are cheap to ask for; the memory is not).
 const MAX_CODES: usize = 1000;
 
-/// Events the app can be notified about.
-pub const EVENTS: [&str; 3] = [
+/// Events the apps can be notified about.
+pub const EVENTS: [&str; 4] = [
     "deployment_failed",
     "certificate_expiring",
     "security_event",
+    "mfa_challenge",
 ];
 
 /// A sign-in the person approved in the console, waiting for the app to redeem it.
@@ -145,10 +146,12 @@ pub struct Message {
 #[derive(Serialize)]
 struct ExpoMessage<'a> {
     to: &'a str,
-    title: &'a str,
-    body: &'a str,
-    data: &'a BTreeMap<&'static str, String>,
+    title: &'static str,
+    body: &'static str,
+    data: serde_json::Value,
     sound: &'static str,
+    #[serde(rename = "mutableContent")]
+    mutable_content: bool,
 }
 
 #[derive(Deserialize)]
@@ -172,7 +175,9 @@ struct ExpoDetails {
     error: Option<String>,
 }
 
-/// Sends notifications to the app sign-ins of the people of a tenant.
+/// Stores notification contents for the app sessions that asked for an event and wakes their
+/// devices with the content-free push (ADR-0163 §3): APNs directly, the relay, or the deprecated
+/// Expo push service, whichever each device registered with.
 #[derive(Debug)]
 pub struct Push {
     config: PushConfig,
@@ -181,24 +186,35 @@ pub struct Push {
     access_token: Option<String>,
     store: Arc<dyn AppLoginStore>,
     http: HyperClient<HttpsConnector<HttpConnector>, Full<Bytes>>,
+    apns: Option<crate::push::apns::Apns>,
+    relay: crate::push::relay::Relay,
 }
 
 /// Messages per request (the Expo push service accepts 100).
 const BATCH: usize = 100;
 const TIMEOUT: Duration = Duration::from_secs(15);
+/// Stored notification contents are kept this long (the apps read the last ten minutes).
+const KEEP_NOTIFICATIONS: time::Duration = time::Duration::days(1);
+/// The apps get the notifications of this period.
+pub const NOTIFICATION_WINDOW: time::Duration = time::Duration::minutes(10);
 
 impl Push {
     /// A sender with the `[push]` settings.
     ///
     /// # Errors
     ///
-    /// Fails if the access token cannot be read.
+    /// Fails if the Expo access token cannot be read.
     pub fn new(config: &PushConfig, store: Arc<dyn AppLoginStore>) -> Result<Self, String> {
         let connector = HttpsConnectorBuilder::new()
             .with_webpki_roots()
             .https_or_http()
             .enable_http1()
             .build();
+        let key_file = config
+            .relay
+            .installation_key_file
+            .clone()
+            .unwrap_or_else(|| std::path::PathBuf::from("push-relay.key"));
         Ok(Self {
             config: config.clone(),
             enabled: config.effective_provider() != crate::config::PushProvider::None,
@@ -206,6 +222,8 @@ impl Push {
             access_token: config.access_token()?,
             store,
             http: HyperClient::builder(TokioExecutor::new()).build(connector),
+            apns: config.apns.clone().map(crate::push::apns::Apns::new),
+            relay: crate::push::relay::Relay::new(config.relay_url(), key_file),
         })
     }
 
@@ -221,12 +239,15 @@ impl Push {
         self.config.relay_url()
     }
 
+    /// The APNs sender, with `[push.apns]`.
+    #[must_use]
+    pub const fn apns(&self) -> Option<&crate::push::apns::Apns> {
+        self.apns.as_ref()
+    }
+
     /// Notifies, in the background, every app sign-in of the tenant's people that asked for
     /// `event`.
     pub fn notify(self: &Arc<Self>, tenant: Uuid, event: &'static str, message: Message) {
-        if !self.enabled {
-            return;
-        }
         let push = Arc::clone(self);
         tokio::spawn(async move {
             if let Err(error) = push.send(tenant, event, &message).await {
@@ -235,7 +256,17 @@ impl Push {
         });
     }
 
-    /// Sends `message` now; see [`Push::notify`].
+    /// Notifies, in the background, every app sign-in of one person that asked for `event`.
+    pub fn notify_user(self: &Arc<Self>, user: Uuid, event: &'static str, message: Message) {
+        let push = Arc::clone(self);
+        tokio::spawn(async move {
+            if let Err(error) = push.send_user(user, event, &message).await {
+                tracing::warn!(%user, event, error, "push notification not sent");
+            }
+        });
+    }
+
+    /// Stores and sends `message` now; see [`Push::notify`].
     ///
     /// # Errors
     ///
@@ -246,30 +277,124 @@ impl Push {
             .push_targets(tenant)
             .await
             .map_err(|e| e.to_string())?;
-        let mut tokens: Vec<String> = targets
-            .into_iter()
-            .filter(|t| t.events.iter().any(|e| e == event))
-            .filter_map(|t| t.push)
-            .filter(|p| p.provider == "expo")
-            .map(|p| p.token)
-            .collect();
-        tokens.sort();
-        tokens.dedup();
-        for chunk in tokens.chunks(BATCH) {
-            self.deliver(chunk, message).await?;
-        }
-        Ok(())
+        self.deliver_to(targets, event, message).await
     }
 
-    async fn deliver(&self, tokens: &[String], message: &Message) -> Result<(), String> {
+    /// Stores and sends `message` to one person's app sign-ins now; see [`Push::notify_user`].
+    ///
+    /// # Errors
+    ///
+    /// Fails if the recipients cannot be read or the push service cannot be reached.
+    pub async fn send_user(
+        &self,
+        user: Uuid,
+        event: &str,
+        message: &Message,
+    ) -> Result<(), String> {
+        let targets = self
+            .store
+            .user_push_targets(user)
+            .await
+            .map_err(|e| e.to_string())?;
+        self.deliver_to(targets, event, message).await
+    }
+
+    async fn deliver_to(
+        &self,
+        targets: Vec<crate::store::PushTarget>,
+        event: &str,
+        message: &Message,
+    ) -> Result<(), String> {
+        let targets: Vec<_> = targets
+            .into_iter()
+            .filter(|t| t.events.iter().any(|e| e == event))
+            .collect();
+        if targets.is_empty() {
+            return Ok(());
+        }
+        let now = clock::now();
+        let data = serde_json::Value::Object(
+            message
+                .data
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), serde_json::Value::String(v.clone())))
+                .collect(),
+        );
+        let stored: Vec<_> = targets
+            .iter()
+            .map(|t| crate::store::AppNotification {
+                id: Uuid::now_v7(),
+                app_login: t.login,
+                category: event.to_owned(),
+                title: message.title.clone(),
+                body: message.body.clone(),
+                data: data.clone(),
+                created_at: now,
+            })
+            .collect();
+        self.store
+            .add_app_notifications(&stored, now - KEEP_NOTIFICATIONS)
+            .await
+            .map_err(|e| e.to_string())?;
+        if !self.enabled {
+            return Ok(());
+        }
+        let mut expo = Vec::new();
+        let mut errors = Vec::new();
+        for registration in targets.into_iter().filter_map(|t| t.push) {
+            let outcome = match registration.provider.as_str() {
+                "apns" => match (&self.apns, registration.bundle_id.as_deref()) {
+                    (Some(apns), Some(topic)) => {
+                        apns.send(
+                            &registration.token,
+                            registration.environment.as_deref(),
+                            topic,
+                        )
+                        .await
+                    }
+                    _ => Err("APNs registration without [push.apns] or bundle id".to_owned()),
+                },
+                "relay" => self.relay.send(&registration.token).await,
+                _ => {
+                    expo.push(registration.token);
+                    continue;
+                }
+            };
+            match outcome {
+                Ok(crate::push::Delivery::Delivered) => {}
+                Ok(crate::push::Delivery::Gone) => self
+                    .store
+                    .clear_push_token(&registration.token)
+                    .await
+                    .map_err(|e| e.to_string())?,
+                Err(error) => errors.push(error),
+            }
+        }
+        expo.sort();
+        expo.dedup();
+        for chunk in expo.chunks(BATCH) {
+            if let Err(error) = self.deliver_expo(chunk).await {
+                errors.push(error);
+            }
+        }
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            errors.dedup();
+            Err(errors.join("; "))
+        }
+    }
+
+    async fn deliver_expo(&self, tokens: &[String]) -> Result<(), String> {
         let body: Vec<ExpoMessage<'_>> = tokens
             .iter()
             .map(|to| ExpoMessage {
                 to,
-                title: &message.title,
-                body: &message.body,
-                data: &message.data,
+                title: "opngw",
+                body: "New activity",
+                data: serde_json::json!({}),
                 sound: "default",
+                mutable_content: true,
             })
             .collect();
         let body = serde_json::to_vec(&body).map_err(|e| e.to_string())?;

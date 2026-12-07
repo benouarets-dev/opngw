@@ -98,6 +98,25 @@ pub struct PushTarget {
     pub events: Vec<String>,
 }
 
+/// The content of a notification of one app session (ADR-0163 §3); the push carries none.
+#[derive(Debug, Clone)]
+pub struct AppNotification {
+    /// Id.
+    pub id: Uuid,
+    /// The app session it is for.
+    pub app_login: Uuid,
+    /// The event, e.g. `deployment_failed` or `mfa_challenge`.
+    pub category: String,
+    /// Title.
+    pub title: String,
+    /// Text.
+    pub body: String,
+    /// Ids the app opens (a JSON object).
+    pub data: serde_json::Value,
+    /// Creation time.
+    pub created_at: OffsetDateTime,
+}
+
 /// What redeeming a pairing code found.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PairingTake {
@@ -155,6 +174,22 @@ pub trait AppLoginStore: Send + Sync + std::fmt::Debug {
     ) -> StoreResult<()>;
     /// Redeems a pairing code once for `client` (a code of the other client stays valid).
     async fn take_pairing(&self, code_hash: &[u8], client: AppClient) -> StoreResult<PairingTake>;
+    /// Unexpired sign-ins (both surfaces) of a user that asked for any event.
+    async fn user_push_targets(&self, user: Uuid) -> StoreResult<Vec<PushTarget>>;
+    /// Stores notification contents and prunes those older than `prune_before`.
+    async fn add_app_notifications(
+        &self,
+        notifications: &[AppNotification],
+        prune_before: OffsetDateTime,
+    ) -> StoreResult<()>;
+    /// Notifications of a sign-in created after `since`, newest first.
+    async fn app_notifications(
+        &self,
+        app_login: Uuid,
+        since: OffsetDateTime,
+    ) -> StoreResult<Vec<AppNotification>>;
+    /// Drops notifications of a sign-in.
+    async fn ack_app_notifications(&self, app_login: Uuid, ids: &[Uuid]) -> StoreResult<()>;
 }
 
 #[derive(FromRow)]
@@ -468,5 +503,105 @@ impl AppLoginStore for SqliteStore {
             return Ok(PairingTake::Unknown);
         }
         Ok(PairingTake::User(uuid(&user)?))
+    }
+
+    async fn user_push_targets(&self, user: Uuid) -> StoreResult<Vec<PushTarget>> {
+        type Row = (
+            String,
+            Option<String>,
+            String,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+        );
+        let rows: Vec<Row> = sqlx::query_as(
+            "SELECT id, push_token, push_events, push_provider, push_environment, push_bundle_id \
+             FROM app_logins WHERE user_id = ? AND push_events <> '[]' AND expires_at > ?",
+        )
+        .bind(user.to_string())
+        .bind(clock::format(clock::now()))
+        .fetch_all(&self.pool)
+        .await?;
+        rows.into_iter()
+            .map(|(id, token, list, provider, environment, bundle_id)| {
+                Ok(PushTarget {
+                    login: uuid(&id)?,
+                    push: registration(token, provider, environment, bundle_id),
+                    events: events(&list)?,
+                })
+            })
+            .collect()
+    }
+
+    async fn add_app_notifications(
+        &self,
+        notifications: &[AppNotification],
+        prune_before: OffsetDateTime,
+    ) -> StoreResult<()> {
+        let mut tx = self.pool.begin_write().await?;
+        sqlx::query("DELETE FROM app_notifications WHERE created_at < ?")
+            .bind(clock::format(prune_before))
+            .execute(&mut *tx)
+            .await?;
+        for n in notifications {
+            // The session may have ended meanwhile; its notification is then dropped.
+            sqlx::query(
+                "INSERT INTO app_notifications (id, app_login_id, category, title, body, data, \
+                 created_at) SELECT ?, id, ?, ?, ?, ?, ? FROM app_logins WHERE id = ?",
+            )
+            .bind(n.id.to_string())
+            .bind(&n.category)
+            .bind(&n.title)
+            .bind(&n.body)
+            .bind(n.data.to_string())
+            .bind(clock::format(n.created_at))
+            .bind(n.app_login.to_string())
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn app_notifications(
+        &self,
+        app_login: Uuid,
+        since: OffsetDateTime,
+    ) -> StoreResult<Vec<AppNotification>> {
+        let rows: Vec<(String, String, String, String, String, String)> = sqlx::query_as(
+            "SELECT id, category, title, body, data, created_at FROM app_notifications \
+             WHERE app_login_id = ? AND created_at > ? ORDER BY created_at DESC, id DESC LIMIT 100",
+        )
+        .bind(app_login.to_string())
+        .bind(clock::format(since))
+        .fetch_all(&self.pool)
+        .await?;
+        rows.into_iter()
+            .map(|(id, category, title, body, data, created_at)| {
+                Ok(AppNotification {
+                    id: uuid(&id)?,
+                    app_login,
+                    category,
+                    title,
+                    body,
+                    data: serde_json::from_str(&data)
+                        .map_err(|e| StoreError::Corrupt(e.to_string()))?,
+                    created_at: ts(&created_at)?,
+                })
+            })
+            .collect()
+    }
+
+    async fn ack_app_notifications(&self, app_login: Uuid, ids: &[Uuid]) -> StoreResult<()> {
+        let mut tx = self.pool.begin_write().await?;
+        for id in ids {
+            sqlx::query("DELETE FROM app_notifications WHERE app_login_id = ? AND id = ?")
+                .bind(app_login.to_string())
+                .bind(id.to_string())
+                .execute(&mut *tx)
+                .await?;
+        }
+        tx.commit().await?;
+        Ok(())
     }
 }

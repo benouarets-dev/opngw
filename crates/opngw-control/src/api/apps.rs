@@ -148,15 +148,75 @@ pub struct Discovery {
     pub push: DiscoveryPush,
 }
 
-/// Notifications of the calling app session.
+/// Push registration of the calling app session (ADR-0163 §3).
 #[derive(Debug, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct AppPushInput {
-    /// Expo push token, `ExponentPushToken[…]`.
+    /// `apns`, `relay` or the deprecated `expo`; may be left out with an Expo token.
+    #[serde(default)]
+    pub provider: Option<String>,
+    /// APNs device token (hex), the relay's opaque token, or `ExponentPushToken[…]`.
     pub token: String,
-    /// `deployment_failed`, `certificate_expiring`, `security_event`.
+    /// `sandbox` or `production` (required for `apns`).
+    #[serde(default)]
+    pub environment: Option<String>,
+    /// The app's bundle id (required for `apns`: one of `[push.apns] topics`).
+    #[serde(default)]
+    pub bundle_id: Option<String>,
+    /// `deployment_failed`, `certificate_expiring`, `security_event`, `mfa_challenge`.
     pub events: Vec<String>,
 }
+
+/// What the app registers (ADR-0163 §3).
+#[derive(Debug, Serialize, ToSchema)]
+pub struct AppPushConfig {
+    /// `apns`, `relay` or `none`.
+    pub provider: String,
+    /// The relay, with `relay` only.
+    pub relay_url: Option<String>,
+    /// The bundle id the calling app registers with (`null` with `none`).
+    pub bundle_id: Option<String>,
+    /// Events the app can ask for.
+    pub events: Vec<String>,
+}
+
+/// A stored notification of the calling app session.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct AppNotificationView {
+    /// Id (acknowledge it with `POST /api/v1/app/notifications/ack`).
+    pub id: Uuid,
+    /// Title.
+    pub title: String,
+    /// Text.
+    pub body: String,
+    /// The event, e.g. `mfa_challenge`.
+    pub category: String,
+    /// Ids the app opens, e.g. `{"challenge": "…"}`.
+    #[schema(value_type = Object)]
+    pub data: serde_json::Value,
+    /// Creation time (RFC 3339).
+    pub created_at: String,
+}
+
+/// Pending notifications of the calling app session.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct AppNotifications {
+    /// The last ten minutes, newest first.
+    pub notifications: Vec<AppNotificationView>,
+}
+
+/// Notifications the app has shown.
+#[derive(Debug, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AppNotificationsAck {
+    /// Their ids.
+    pub ids: Vec<String>,
+}
+
+/// Bundle id of the published opngw app (what the relay delivers to).
+const APP_BUNDLE: &str = "com.opngw.app";
+/// Bundle id of the published Authenticator.
+const AUTHENTICATOR_BUNDLE: &str = "com.opngw.authenticator";
 
 /// Errors of the token endpoint in the shape of RFC 6749 §5.2.
 fn grant_error(code: &'static str, message: &str) -> ApiError {
@@ -172,6 +232,9 @@ pub(super) fn routes() -> Router<AppStateRef> {
         .route("/me/app-logins/{id}", delete(revoke))
         .route("/app/session", delete(sign_out))
         .route("/app/push", put(set_push).delete(clear_push))
+        .route("/app/push/config", get(push_config))
+        .route("/app/notifications", get(notifications))
+        .route("/app/notifications/ack", post(ack_notifications))
 }
 
 /// The token endpoint: no credential and no `Origin` (the app is not a browser).
@@ -212,8 +275,15 @@ fn authenticator_reachable(method: &Method, path: &str) -> bool {
 }
 
 /// Paths an app session on the platform surface may use: the own account (read), signing out,
-/// and the platform's updates (ADR-0079), with everything below them.
-const PLATFORM_REACHABLE: [&str; 2] = ["/app/session", "/platform/updates"];
+/// the platform's updates (ADR-0079), notifications and sign-in requests (ADR-0163), with
+/// everything below them.
+const PLATFORM_REACHABLE: [&str; 5] = [
+    "/app/session",
+    "/platform/updates",
+    "/app/push",
+    "/app/notifications",
+    "/app/mfa",
+];
 
 fn under(path: &str, prefix: &str) -> bool {
     path.strip_prefix(prefix)
@@ -628,17 +698,7 @@ pub async fn set_push(
     Json(input): Json<AppPushInput>,
 ) -> ApiResult<StatusCode> {
     let id = app_login(&authed)?;
-    let token = input.token.trim();
-    let valid = ["ExponentPushToken[", "ExpoPushToken["]
-        .iter()
-        .any(|p| token.starts_with(p))
-        && token.ends_with(']')
-        && token.len() <= 200;
-    if !valid {
-        return Err(ApiError::bad_request(
-            "token must be an Expo push token (ExponentPushToken[…])",
-        ));
-    }
+    let registration = registration(&state, input.provider.as_deref(), &input)?;
     let mut events = Vec::new();
     for event in input.events {
         if !EVENTS.contains(&event.as_str()) {
@@ -654,17 +714,216 @@ pub async fn set_push(
     state
         .apps
         .store
-        .set_app_push(
-            id,
-            Some(&PushRegistration {
-                provider: "expo".to_owned(),
-                token: token.to_owned(),
-                environment: None,
-                bundle_id: None,
-            }),
-            &events,
-        )
+        .set_app_push(id, Some(&registration), &events)
         .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Checks a push registration (ADR-0163 §3).
+fn registration(
+    state: &AppStateRef,
+    provider: Option<&str>,
+    input: &AppPushInput,
+) -> ApiResult<PushRegistration> {
+    let token = input.token.trim();
+    let expo = ["ExponentPushToken[", "ExpoPushToken["]
+        .iter()
+        .any(|p| token.starts_with(p));
+    let provider = match provider.map(str::trim) {
+        Some(p) => p,
+        None if expo => "expo",
+        None => {
+            return Err(ApiError::bad_request(
+                "provider must be apns, relay or expo",
+            ));
+        }
+    };
+    let environment = match input.environment.as_deref().map(str::trim) {
+        None | Some("") => None,
+        Some(e @ ("sandbox" | "production")) => Some(e.to_owned()),
+        Some(_) => {
+            return Err(ApiError::bad_request(
+                "environment must be sandbox or production",
+            ));
+        }
+    };
+    let bundle_id = input
+        .bundle_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|b| !b.is_empty())
+        .map(str::to_owned);
+    if bundle_id.as_ref().is_some_and(|b| {
+        b.len() > 200
+            || !b
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || c == b'.' || c == b'-')
+    }) {
+        return Err(ApiError::bad_request(
+            "bundle_id is not a bundle identifier",
+        ));
+    }
+    match provider {
+        "expo" => {
+            if !(expo && token.ends_with(']') && token.len() <= 200) {
+                return Err(ApiError::bad_request(
+                    "token must be an Expo push token (ExponentPushToken[…])",
+                ));
+            }
+        }
+        "apns" => {
+            let Some(apns) = state.apps.push.apns() else {
+                return Err(ApiError::bad_request(
+                    "this installation does not send through APNs directly; see /api/v1/app/push/config",
+                ));
+            };
+            if token.is_empty()
+                || token.len() > 200
+                || !token.bytes().all(|b| b.is_ascii_hexdigit())
+            {
+                return Err(ApiError::bad_request(
+                    "token must be an APNs device token (hex)",
+                ));
+            }
+            if environment.is_none() {
+                return Err(ApiError::bad_request(
+                    "environment (sandbox or production) is required for apns",
+                ));
+            }
+            if !bundle_id.as_deref().is_some_and(|b| apns.allows_topic(b)) {
+                return Err(ApiError::bad_request(format!(
+                    "bundle_id must be one of {}",
+                    apns.topics().join(", ")
+                )));
+            }
+        }
+        "relay" => {
+            if token.is_empty()
+                || token.len() > 4096
+                || !token.bytes().all(|b| b.is_ascii_graphic())
+            {
+                return Err(ApiError::bad_request("token must be a relay token"));
+            }
+        }
+        _ => {
+            return Err(ApiError::bad_request(
+                "provider must be apns, relay or expo",
+            ));
+        }
+    }
+    Ok(PushRegistration {
+        provider: provider.to_owned(),
+        token: token.to_owned(),
+        environment,
+        bundle_id,
+    })
+}
+
+/// The client of the calling app session.
+async fn client_of(state: &AppStateRef, authed: &Authed) -> ApiResult<AppClient> {
+    let id = app_login(authed)?;
+    Ok(state
+        .apps
+        .store
+        .app_logins(authed.actor.user.id)
+        .await?
+        .into_iter()
+        .find(|l| l.id == id)
+        .map_or(AppClient::App, |l| l.client))
+}
+
+/// What the calling app registers: the provider, the relay and its bundle id (ADR-0163 §3).
+#[utoipa::path(get, path = "/api/v1/app/push/config", tag = "account",
+    responses((status = 200, body = AppPushConfig), (status = 403, body = super::ErrorBody)))]
+pub async fn push_config(
+    State(state): State<AppStateRef>,
+    authed: Authed,
+) -> ApiResult<Json<AppPushConfig>> {
+    use crate::config::PushProvider;
+    let client = client_of(&state, &authed).await?;
+    let authenticator = client == AppClient::Authenticator;
+    let published = if authenticator {
+        AUTHENTICATOR_BUNDLE
+    } else {
+        APP_BUNDLE
+    };
+    let (provider, relay_url, bundle_id) = match state.apps.push.provider() {
+        PushProvider::Apns => {
+            // An own build keeps its ids: the topic of the client's kind, else the published id.
+            let topic = state.apps.push.apns().and_then(|apns| {
+                apns.topics()
+                    .iter()
+                    .find(|t| t.ends_with(".authenticator") == authenticator)
+                    .cloned()
+            });
+            (
+                "apns",
+                None,
+                Some(topic.unwrap_or_else(|| published.to_owned())),
+            )
+        }
+        PushProvider::Relay => (
+            "relay",
+            Some(state.apps.push.relay_url()),
+            Some(published.to_owned()),
+        ),
+        PushProvider::Expo | PushProvider::None => ("none", None, None),
+    };
+    Ok(Json(AppPushConfig {
+        provider: provider.to_owned(),
+        relay_url,
+        bundle_id,
+        events: EVENTS.iter().map(|e| (*e).to_owned()).collect(),
+    }))
+}
+
+/// Pending notifications of the calling app session from the last ten minutes, newest first.
+#[utoipa::path(get, path = "/api/v1/app/notifications", tag = "account",
+    responses((status = 200, body = AppNotifications), (status = 403, body = super::ErrorBody)))]
+pub async fn notifications(
+    State(state): State<AppStateRef>,
+    authed: Authed,
+) -> ApiResult<Json<AppNotifications>> {
+    let id = app_login(&authed)?;
+    let since = clock::now() - crate::apps::NOTIFICATION_WINDOW;
+    let notifications = state
+        .apps
+        .store
+        .app_notifications(id, since)
+        .await?
+        .into_iter()
+        .map(|n| AppNotificationView {
+            id: n.id,
+            title: n.title,
+            body: n.body,
+            category: n.category,
+            data: n.data,
+            created_at: clock::format(n.created_at),
+        })
+        .collect();
+    Ok(Json(AppNotifications { notifications }))
+}
+
+/// Drops notifications the app has shown.
+#[utoipa::path(post, path = "/api/v1/app/notifications/ack", tag = "account",
+    request_body = AppNotificationsAck,
+    responses((status = 204), (status = 403, body = super::ErrorBody)))]
+pub async fn ack_notifications(
+    State(state): State<AppStateRef>,
+    authed: Authed,
+    Json(input): Json<AppNotificationsAck>,
+) -> ApiResult<StatusCode> {
+    let id = app_login(&authed)?;
+    if input.ids.len() > 1000 {
+        return Err(ApiError::bad_request("at most 1000 ids"));
+    }
+    // Ids of nothing (or of someone else's notifications) are ignored.
+    let ids: Vec<Uuid> = input
+        .ids
+        .iter()
+        .filter_map(|i| Uuid::parse_str(i.trim()).ok())
+        .collect();
+    state.apps.store.ack_app_notifications(id, &ids).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -724,6 +983,9 @@ mod tests {
             (&Method::POST, "/api/v1/platform/updates"),
             (&Method::PUT, "/api/v1/platform/updates/channel"),
             (&Method::DELETE, "/api/v1/app/session"),
+            (&Method::PUT, "/api/v1/app/push"),
+            (&get, "/api/v1/app/notifications"),
+            (&get, "/api/v1/app/mfa/challenges"),
         ] {
             assert!(reachable(Surface::Platform, method, path), "{path}");
         }
@@ -738,7 +1000,6 @@ mod tests {
             (&get, "/api/v1/organizations"),
             (&get, "/api/v1/me/tokens"),
             (&get, "/api/v1/me/app-logins"),
-            (&Method::PUT, "/api/v1/app/push"),
         ] {
             assert!(
                 !reachable(Surface::Platform, method, path),

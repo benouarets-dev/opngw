@@ -179,7 +179,6 @@ async fn the_platform_console_signs_the_app_in_for_updates_only() {
         ("GET", "/api/v1/platform/secrets"),
         ("GET", "/api/v1/organizations"),
         ("GET", "/api/v1/me/app-logins"),
-        ("PUT", "/api/v1/app/push"),
         ("DELETE", "/api/v1/me"),
     ] {
         let (status, body) = bearer(&h.app, method, path, &token, None).await;
@@ -343,10 +342,56 @@ async fn notifications_reach_the_devices_that_asked_for_them() {
         .collect();
     to.sort();
     assert_eq!(to, ["ExponentPushToken[a]", "ExponentPushToken[gone]"]);
+    // The push is content-free; the app fetches the content.
+    let sent = seen.lock().unwrap()[0].clone();
     assert_eq!(
-        seen.lock().unwrap()[0]["data"]["tenant"],
-        h.tenant.to_string()
+        (sent["title"].as_str(), sent["body"].as_str()),
+        (Some("opngw"), Some("New activity"))
     );
+    assert_eq!(sent["data"], json!({}));
+    let (status, pending) = bearer(
+        &h.tenant_app,
+        "GET",
+        "/api/v1/app/notifications",
+        &tokens[0],
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{pending}");
+    let list = pending["notifications"].as_array().unwrap();
+    assert_eq!(list.len(), 1, "{pending}");
+    assert_eq!(list[0]["title"], "api: deployment failed");
+    assert_eq!(list[0]["category"], "deployment_failed");
+    assert_eq!(list[0]["data"]["tenant"], h.tenant.to_string());
+    // Session 2 did not ask for failed deployments.
+    let (_, other) = bearer(
+        &h.tenant_app,
+        "GET",
+        "/api/v1/app/notifications",
+        &tokens[2],
+        None,
+    )
+    .await;
+    assert_eq!(other["notifications"], json!([]));
+    // Acknowledged notifications are gone.
+    let (status, _) = bearer(
+        &h.tenant_app,
+        "POST",
+        "/api/v1/app/notifications/ack",
+        &tokens[0],
+        Some(json!({ "ids": [list[0]["id"]] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (_, pending) = bearer(
+        &h.tenant_app,
+        "GET",
+        "/api/v1/app/notifications",
+        &tokens[0],
+        None,
+    )
+    .await;
+    assert_eq!(pending["notifications"], json!([]));
 
     // The device the service no longer knows is forgotten.
     let (_, logins) = call(
@@ -521,4 +566,501 @@ async fn a_pairing_code_connects_its_app_once() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "the opngw app keeps its reach");
+}
+
+/// A P-256 key in a `.p8` file like Apple's, and its public key.
+fn apns_key(dir: &std::path::Path) -> (std::path::PathBuf, Vec<u8>) {
+    use base64::engine::general_purpose::STANDARD;
+    use ring::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, KeyPair};
+    let rng = ring::rand::SystemRandom::new();
+    let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &rng).unwrap();
+    let key =
+        EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, pkcs8.as_ref(), &rng).unwrap();
+    let pem = format!(
+        "-----BEGIN PRIVATE KEY-----\n{}\n-----END PRIVATE KEY-----\n",
+        STANDARD.encode(pkcs8.as_ref())
+    );
+    let path = dir.join("AuthKey.p8");
+    std::fs::write(&path, pem).unwrap();
+    (path, key.public_key().as_ref().to_vec())
+}
+
+/// A fake APNs (HTTP/2 without TLS): records requests, `410` for the device `dead`.
+async fn fake_apns(seen: Arc<Mutex<Vec<(String, axum::http::HeaderMap, String)>>>) -> String {
+    let app = Router::new().route(
+        "/3/device/{device}",
+        axum::routing::post(
+            move |axum::extract::Path(device): axum::extract::Path<String>,
+                  headers: axum::http::HeaderMap,
+                  body: String| {
+                let seen = Arc::clone(&seen);
+                async move {
+                    seen.lock().unwrap().push((device.clone(), headers, body));
+                    if device == "dead" {
+                        (
+                            StatusCode::GONE,
+                            axum::Json(json!({ "reason": "Unregistered" })),
+                        )
+                    } else {
+                        (StatusCode::OK, axum::Json(json!({})))
+                    }
+                }
+            },
+        ),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    format!("http://{address}")
+}
+
+fn temp_dir() -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!("opngw-push-{}", Uuid::now_v7()));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+#[tokio::test]
+async fn apns_wakes_devices_with_the_content_free_payload() {
+    use opngw_control::store::AppLoginStore;
+    let h = harness(true).await;
+    let session = tenant_session(&h.store, admin(&h).await).await;
+    let dir = temp_dir();
+    let (key_file, public_key) = apns_key(&dir);
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let endpoint = fake_apns(Arc::clone(&seen)).await;
+    let config = opngw_control::config::PushConfig {
+        provider: Some(opngw_control::config::PushProvider::Apns),
+        apns: Some(opngw_control::config::ApnsConfig {
+            key_file,
+            key_id: "6DC997Z8Q5".into(),
+            team_id: "4RBG3Z66U3".into(),
+            topics: vec!["com.opngw.app".into(), "com.opngw.authenticator".into()],
+            endpoint: Some(Url::parse(&endpoint).unwrap()),
+        }),
+        ..Default::default()
+    };
+    let push = Arc::new(opngw_control::apps::Push::new(&config, h.store.clone()).unwrap());
+
+    let mut tokens = Vec::new();
+    for _ in 0..2 {
+        let code = approve(&h, &session).await;
+        let (_, body) = redeem(&h, &code, VERIFIER).await;
+        tokens.push(body["token"].as_str().unwrap().to_owned());
+    }
+    // The harness's API has no [push.apns]: registrations need it.
+    let register = |token: &str| {
+        json!({ "provider": "apns", "token": token, "environment": "sandbox",
+                "bundle_id": "com.opngw.app", "events": ["deployment_failed"] })
+    };
+    let (status, _) = bearer(
+        &h.tenant_app,
+        "PUT",
+        "/api/v1/app/push",
+        &tokens[0],
+        Some(register("ab12")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    // So the devices are registered through the store, as the API stores them.
+    let logins = h.store.app_logins(admin(&h).await).await.unwrap();
+    for (login, device) in logins.iter().zip(["ab12cd", "dead"]) {
+        h.store
+            .set_app_push(
+                login.id,
+                Some(&opngw_control::store::PushRegistration {
+                    provider: "apns".into(),
+                    token: device.into(),
+                    environment: Some("sandbox".into()),
+                    bundle_id: Some("com.opngw.app".into()),
+                }),
+                &["deployment_failed".to_owned()],
+            )
+            .await
+            .unwrap();
+    }
+    let message = opngw_control::apps::Message {
+        title: "api: deployment failed".into(),
+        body: "The deployment to production failed.".into(),
+        data: std::collections::BTreeMap::from([("tenant", h.tenant.to_string())]),
+    };
+    push.send(h.tenant, "deployment_failed", &message)
+        .await
+        .unwrap();
+    let requests = seen.lock().unwrap().clone();
+    assert_eq!(requests.len(), 2);
+    for (_, headers, body) in &requests {
+        assert_eq!(body, opngw_control::push::PAYLOAD);
+        assert_eq!(headers["apns-topic"], "com.opngw.app");
+        assert_eq!(headers["apns-push-type"], "alert");
+        assert_eq!(headers["apns-priority"], "10");
+        // The provider token is an ES256 JWT of the key.
+        let jwt = headers["authorization"]
+            .to_str()
+            .unwrap()
+            .strip_prefix("bearer ")
+            .unwrap();
+        let (input, signature) = jwt.rsplit_once('.').unwrap();
+        ring::signature::UnparsedPublicKey::new(
+            &ring::signature::ECDSA_P256_SHA256_FIXED,
+            &public_key,
+        )
+        .verify(
+            input.as_bytes(),
+            &URL_SAFE_NO_PAD.decode(signature).unwrap(),
+        )
+        .unwrap();
+        let header: Value = serde_json::from_slice(
+            &URL_SAFE_NO_PAD
+                .decode(input.split('.').next().unwrap())
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(header, json!({ "alg": "ES256", "kid": "6DC997Z8Q5" }));
+    }
+    // The gone device is forgotten, the other keeps its registration.
+    let with_push: Vec<_> = h
+        .store
+        .app_logins(admin(&h).await)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter_map(|l| l.push.map(|p| p.token))
+        .collect();
+    assert_eq!(with_push, ["ab12cd"]);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A stub of the relay: registers installations and checks the signature of each push.
+#[derive(Default)]
+struct RelayStub {
+    keys: Mutex<Vec<(String, Vec<u8>)>>,
+    pushes: Mutex<Vec<String>>,
+}
+
+async fn relay_stub(stub: Arc<RelayStub>) -> String {
+    use axum::routing::post;
+    let installations = Arc::clone(&stub);
+    let app = Router::new()
+        .route(
+            "/v1/installations",
+            post(move |axum::Json(body): axum::Json<Value>| {
+                let stub = Arc::clone(&installations);
+                async move {
+                    let key = URL_SAFE_NO_PAD
+                        .decode(body["public_key"].as_str().unwrap())
+                        .unwrap();
+                    assert_eq!(key.len(), 32);
+                    let id = format!("inst-{}", stub.keys.lock().unwrap().len() + 1);
+                    stub.keys.lock().unwrap().push((id.clone(), key));
+                    (
+                        StatusCode::CREATED,
+                        axum::Json(json!({ "installation_id": id })),
+                    )
+                }
+            }),
+        )
+        .route(
+            "/v1/push",
+            post(
+                move |headers: axum::http::HeaderMap, body: axum::body::Bytes| {
+                    let stub = Arc::clone(&stub);
+                    async move {
+                        let header = |name: &str| headers[name].to_str().unwrap().to_owned();
+                        let digest = header("content-digest");
+                        assert_eq!(digest, opngw_control::push::relay::content_digest(&body));
+                        let auth = header("authorization");
+                        let installation = auth.split('"').nth(1).unwrap().to_owned();
+                        let signature = auth.split('"').nth(3).unwrap();
+                        let key = stub
+                            .keys
+                            .lock()
+                            .unwrap()
+                            .iter()
+                            .find(|(id, _)| *id == installation)
+                            .map(|(_, key)| key.clone());
+                        let Some(key) = key else {
+                            return (
+                                StatusCode::UNAUTHORIZED,
+                                axum::Json(json!({ "error": "unknown_installation" })),
+                            );
+                        };
+                        let signed = opngw_control::push::relay::signing_string(
+                            "POST",
+                            "/v1/push",
+                            &header("date"),
+                            &digest,
+                        );
+                        ring::signature::UnparsedPublicKey::new(&ring::signature::ED25519, &key)
+                            .verify(
+                                signed.as_bytes(),
+                                &URL_SAFE_NO_PAD.decode(signature).unwrap(),
+                            )
+                            .unwrap();
+                        let body: Value = serde_json::from_slice(&body).unwrap();
+                        assert_eq!(body.as_object().unwrap().len(), 1, "the relay token only");
+                        let token = body["relay_token"].as_str().unwrap().to_owned();
+                        stub.pushes.lock().unwrap().push(token.clone());
+                        if token == "gone" {
+                            (
+                                StatusCode::GONE,
+                                axum::Json(json!({ "error": "unregistered" })),
+                            )
+                        } else {
+                            (StatusCode::ACCEPTED, axum::Json(json!({})))
+                        }
+                    }
+                },
+            ),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    format!("http://{address}")
+}
+
+#[tokio::test]
+async fn the_relay_gets_signed_pushes_of_relay_tokens_only() {
+    let h = harness(true).await;
+    let session = tenant_session(&h.store, admin(&h).await).await;
+    let stub = Arc::new(RelayStub::default());
+    let url = relay_stub(Arc::clone(&stub)).await;
+    let dir = temp_dir();
+    let key_file = dir.join("push-relay.key");
+    let config = opngw_control::config::PushConfig {
+        provider: Some(opngw_control::config::PushProvider::Relay),
+        relay: opngw_control::config::RelayConfig {
+            url: Url::parse(&url).unwrap(),
+            installation_key_file: Some(key_file.clone()),
+        },
+        ..Default::default()
+    };
+    let push = opngw_control::apps::Push::new(&config, h.store.clone()).unwrap();
+
+    let mut tokens = Vec::new();
+    for _ in 0..2 {
+        let code = approve(&h, &session).await;
+        let (_, body) = redeem(&h, &code, VERIFIER).await;
+        tokens.push(body["token"].as_str().unwrap().to_owned());
+    }
+    for (token, relay_token) in tokens.iter().zip(["sealed.relay-token_1", "gone"]) {
+        let (status, body) = bearer(
+            &h.tenant_app,
+            "PUT",
+            "/api/v1/app/push",
+            token,
+            Some(
+                json!({ "provider": "relay", "token": relay_token, "environment": "production",
+                         "bundle_id": "com.opngw.app", "events": ["security_event"] }),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    }
+    let message = opngw_control::apps::Message {
+        title: "Security events".into(),
+        body: "3 new security event(s) on the firewall".into(),
+        data: std::collections::BTreeMap::from([("tenant", h.tenant.to_string())]),
+    };
+    push.send(h.tenant, "security_event", &message)
+        .await
+        .unwrap();
+    let mut pushed = stub.pushes.lock().unwrap().clone();
+    pushed.sort();
+    assert_eq!(pushed, ["gone", "sealed.relay-token_1"]);
+    // The key was created (private) and the installation registered once.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&key_file).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+    assert_eq!(stub.keys.lock().unwrap().len(), 1);
+    let id = std::fs::read_to_string(dir.join("push-relay.key.installation")).unwrap();
+    assert_eq!(id, "inst-1");
+
+    // The relay forgot the installation: the control plane registers again once.
+    stub.keys.lock().unwrap().clear();
+    push.send(h.tenant, "security_event", &message)
+        .await
+        .unwrap();
+    assert_eq!(stub.keys.lock().unwrap()[0].0, "inst-1");
+    assert_eq!(
+        stub.pushes.lock().unwrap().len(),
+        3,
+        "the gone device was forgotten"
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn the_push_config_names_the_bundle_of_the_calling_app() {
+    let h = harness(true).await;
+    let session = tenant_session(&h.store, admin(&h).await).await;
+    let mut tokens = Vec::new();
+    for client in ["app", "authenticator"] {
+        let (_, pairing) = call(
+            &h.tenant_app,
+            "POST",
+            "/api/v1/me/app-pairings",
+            Some(&session),
+            Some(json!({ "client": client })),
+        )
+        .await;
+        let (_, body) = post_plain(
+            &h.tenant_app,
+            "/api/v1/app/connect",
+            json!({ "code": pairing["code"], "device_name": "Phone", "client": client }),
+        )
+        .await;
+        tokens.push(body["token"].as_str().unwrap().to_owned());
+    }
+    // The harness switches push off.
+    let (status, config) = bearer(
+        &h.tenant_app,
+        "GET",
+        "/api/v1/app/push/config",
+        &tokens[0],
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{config}");
+    assert_eq!(config["provider"], "none");
+    assert_eq!(config["bundle_id"], Value::Null);
+    assert!(
+        config["events"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("mfa_challenge"))
+    );
+    // Authenticator registers with the relay token like the app.
+    let (status, body) = bearer(
+        &h.tenant_app,
+        "PUT",
+        "/api/v1/app/push",
+        &tokens[1],
+        Some(
+            json!({ "provider": "relay", "token": "t", "environment": "sandbox",
+                     "bundle_id": "com.opngw.authenticator", "events": ["mfa_challenge"] }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    for bad in [
+        json!({ "provider": "fcm", "token": "t", "events": [] }),
+        json!({ "provider": "relay", "token": "t", "environment": "dev", "events": [] }),
+        json!({ "token": "abc", "events": [] }),
+        json!({ "provider": "relay", "token": "a b", "events": [] }),
+    ] {
+        let (status, _) = bearer(
+            &h.tenant_app,
+            "PUT",
+            "/api/v1/app/push",
+            &tokens[1],
+            Some(bad),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+}
+
+#[tokio::test]
+async fn each_app_registers_with_its_own_bundle_id() {
+    for (provider, relay_url) in [
+        (opngw_control::config::PushProvider::Apns, Value::Null),
+        (
+            opngw_control::config::PushProvider::Relay,
+            json!("https://apn.opngw.com"),
+        ),
+    ] {
+        PUSH.with(|p| {
+            *p.borrow_mut() = Some(opngw_control::config::PushConfig {
+                provider: Some(provider),
+                apns: Some(opngw_control::config::ApnsConfig {
+                    key_file: "/nonexistent/AuthKey.p8".into(),
+                    key_id: "6DC997Z8Q5".into(),
+                    team_id: "4RBG3Z66U3".into(),
+                    topics: vec!["com.opngw.app".into(), "com.opngw.authenticator".into()],
+                    endpoint: None,
+                }),
+                ..Default::default()
+            });
+        });
+        let h = harness(true).await;
+        let session = tenant_session(&h.store, admin(&h).await).await;
+        for (client, bundle) in [
+            ("app", "com.opngw.app"),
+            ("authenticator", "com.opngw.authenticator"),
+        ] {
+            let (_, pairing) = call(
+                &h.tenant_app,
+                "POST",
+                "/api/v1/me/app-pairings",
+                Some(&session),
+                Some(json!({ "client": client })),
+            )
+            .await;
+            let (_, body) = post_plain(
+                &h.tenant_app,
+                "/api/v1/app/connect",
+                json!({ "code": pairing["code"], "device_name": "Phone", "client": client }),
+            )
+            .await;
+            let token = body["token"].as_str().unwrap().to_owned();
+            let (status, config) = bearer(
+                &h.tenant_app,
+                "GET",
+                "/api/v1/app/push/config",
+                &token,
+                None,
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{config}");
+            assert_eq!(config["provider"], provider.as_str());
+            assert_eq!(config["relay_url"], relay_url);
+            assert_eq!(config["bundle_id"], bundle, "{provider:?} {client}");
+            // APNs registrations need a configured topic and an environment.
+            let register = |bundle_id: &str, environment: Option<&str>| {
+                json!({ "provider": "apns", "token": "ab12", "environment": environment,
+                        "bundle_id": bundle_id, "events": ["mfa_challenge"] })
+            };
+            let (status, _) = bearer(
+                &h.tenant_app,
+                "PUT",
+                "/api/v1/app/push",
+                &token,
+                Some(register("com.example.other", Some("sandbox"))),
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+            let (status, _) = bearer(
+                &h.tenant_app,
+                "PUT",
+                "/api/v1/app/push",
+                &token,
+                Some(register(bundle, None)),
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+            let (status, body) = bearer(
+                &h.tenant_app,
+                "PUT",
+                "/api/v1/app/push",
+                &token,
+                Some(register(bundle, Some("sandbox"))),
+            )
+            .await;
+            assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+        }
+        let (_, discovery) = call(
+            &h.tenant_app,
+            "GET",
+            "/.well-known/opngw-configuration",
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(discovery["push"]["provider"], provider.as_str());
+        assert_eq!(discovery["push"]["relay_url"], relay_url);
+    }
 }
