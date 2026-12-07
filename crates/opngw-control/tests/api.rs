@@ -31,6 +31,7 @@ mod app_apis;
 mod apps;
 mod cli;
 mod editor;
+mod org_delete;
 mod pipelines;
 mod postgres;
 mod realms;

@@ -37,6 +37,7 @@ pub mod migrate;
 mod nodes;
 mod object_backups;
 mod object_hosts;
+mod org_delete;
 pub mod pipelines;
 mod pki;
 mod platform_acme;
@@ -472,6 +473,17 @@ pub trait Store:
     /// Renames an organization.
     async fn rename_organization(&self, id: Uuid, name: &str, audit: AuditEntry)
     -> StoreResult<()>;
+    /// Resources that keep an organization from being deleted (ADR-0164): every kind with its
+    /// count, zero included.
+    async fn organization_resources(&self, id: Uuid) -> StoreResult<Vec<(&'static str, i64)>>;
+    /// Deletes an organization with its tenants, members, invitations and tokens (ADR-0164);
+    /// with `require_empty`, remaining resources refuse it. Audit records stay.
+    async fn delete_organization(
+        &self,
+        id: Uuid,
+        require_empty: bool,
+        audit: AuditEntry,
+    ) -> StoreResult<()>;
 
     /// Tenants of an organization.
     async fn tenants(&self, org: Uuid) -> StoreResult<Vec<Tenant>>;

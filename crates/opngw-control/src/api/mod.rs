@@ -61,6 +61,7 @@ mod live;
 pub mod login;
 mod metering;
 mod nodes;
+mod org_delete;
 mod organizations;
 mod pipelines;
 mod pki;
@@ -581,6 +582,7 @@ async fn require_api_version(request: Request, next: Next) -> Response {
         account::passkey_delete, account::generate_recovery_codes, account::recovery_status,
         account::recovery_login, tokens::list, tokens::create, tokens::revoke, tokens::current,
         organizations::list, organizations::create, organizations::get, organizations::rename,
+        org_delete::deletion, org_delete::delete,
         organizations::tenants, organizations::create_tenant, organizations::regions,
         domains::list, domains::add, domains::verify, domains::set_home, domains::remove,
         organizations::set_region,
@@ -981,8 +983,11 @@ fn organization_routes() -> Router<AppStateRef> {
     Router::new()
         .route(
             "/organizations/{org}",
-            get(organizations::get).patch(organizations::rename),
+            get(organizations::get)
+                .patch(organizations::rename)
+                .delete(org_delete::delete),
         )
+        .route("/organizations/{org}/deletion", get(org_delete::deletion))
         .route(
             "/organizations/{org}/tenants",
             get(organizations::tenants).post(organizations::create_tenant),

@@ -1215,6 +1215,19 @@ impl Store for SqliteStore {
         Ok(())
     }
 
+    async fn organization_resources(&self, id: Uuid) -> StoreResult<Vec<(&'static str, i64)>> {
+        super::org_delete::organization_resources(&self.pool, id).await
+    }
+
+    async fn delete_organization(
+        &self,
+        id: Uuid,
+        require_empty: bool,
+        audit: AuditEntry,
+    ) -> StoreResult<()> {
+        super::org_delete::delete_organization(&self.pool, id, require_empty, audit).await
+    }
+
     async fn rename_organization(
         &self,
         id: Uuid,

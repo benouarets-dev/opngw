@@ -164,7 +164,7 @@ async fn organization(
     Ok((org, rights))
 }
 
-fn upstream(err: UpstreamError) -> ApiError {
+pub(super) fn upstream(err: UpstreamError) -> ApiError {
     match err {
         UpstreamError::NotFound => ApiError::not_found(),
         UpstreamError::Failed(e) => {

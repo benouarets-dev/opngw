@@ -2415,6 +2415,19 @@ pub async fn delete_managed_dns_record(
 ) -> ApiResult<StatusCode> {
     let (org, scope) = tenant_scope(&state, &authed, tenant).await?;
     authed.require(Permission::ConfigWrite, scope)?;
+    remove_managed_dns_record(&state, Some(authed.actor.user.id), org, tenant, id).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Deletes a provider-managed DNS record at its provider, then its ownership row (also the
+/// organization deletion's cascade, ADR-0164).
+pub(super) async fn remove_managed_dns_record(
+    state: &super::AppState,
+    actor: Option<Uuid>,
+    org: Uuid,
+    tenant: Uuid,
+    id: Uuid,
+) -> ApiResult<()> {
     let record = state
         .acme
         .managed_dns_records(tenant)
@@ -2422,7 +2435,7 @@ pub async fn delete_managed_dns_record(
         .into_iter()
         .find(|record| record.id == id)
         .ok_or_else(ApiError::not_found)?;
-    let provider = record_provider(&state, tenant, record.dns_provider_id).await?;
+    let provider = record_provider(state, tenant, record.dns_provider_id).await?;
     let record = state
         .acme
         .begin_managed_dns_mutation(
@@ -2431,7 +2444,7 @@ pub async fn delete_managed_dns_record(
             "delete",
             None,
             AuditEntry::new(
-                Some(authed.actor.user.id),
+                actor,
                 "managed_dns.delete_begin",
                 format!("managed_dns:{id}"),
             )
@@ -2463,16 +2476,12 @@ pub async fn delete_managed_dns_record(
         .finish_managed_dns_delete(
             tenant,
             id,
-            AuditEntry::new(
-                Some(authed.actor.user.id),
-                "managed_dns.delete",
-                format!("managed_dns:{id}"),
-            )
-            .org(org)
-            .tenant(tenant),
+            AuditEntry::new(actor, "managed_dns.delete", format!("managed_dns:{id}"))
+                .org(org)
+                .tenant(tenant),
         )
         .await?;
-    Ok(StatusCode::NO_CONTENT)
+    Ok(())
 }
 
 /// DNS providers of a tenant (DNS-01).
