@@ -77,6 +77,19 @@ pub(super) fn management_routes(base: &str) -> Router<AppStateRef> {
     router
 }
 
+/// R2 SQL below `base` (`/tenants/{tenant}`, `/accounts/{tenant}`: R2 SQL's own host shape
+/// `/api/v1/accounts/{account}/r2-sql/query/{bucket}`, and Cloudflare's `/client/v4` paths).
+pub(super) fn sql_routes(base: &str) -> Router<AppStateRef> {
+    let mut router = Router::new();
+    for name in ["r2-sql", "basin-sql"] {
+        router = router.route(
+            &format!("{base}/{name}/query/{{bucket}}"),
+            post(sql_query).layer(axum::extract::DefaultBodyLimit::max(1024 * 1024)),
+        );
+    }
+    router
+}
+
 // ------------------------------------------------------------------------------- errors
 
 /// An error in the REST catalog's shape (`{"error": {"message", "type", "code"}}`).
@@ -100,6 +113,14 @@ impl From<CatalogError> for IcebergError {
             CatalogError::NotFound(t, m) => Self(StatusCode::NOT_FOUND, t, m),
             CatalogError::Conflict(t, m) => Self(StatusCode::CONFLICT, t, m),
             CatalogError::Invalid(m) => Self(StatusCode::BAD_REQUEST, "BadRequestException", m),
+            CatalogError::TooLarge(m) => {
+                Self(StatusCode::PAYLOAD_TOO_LARGE, "BadRequestException", m)
+            }
+            CatalogError::Unsupported(m) => Self(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "UnsupportedOperationException",
+                m,
+            ),
             CatalogError::Unavailable(m) => Self(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "ServiceUnavailableException",
@@ -842,4 +863,53 @@ pub async fn disable(
         .await;
     state.storage_hub.notify();
     Ok(ok(Value::Null))
+}
+
+// --------------------------------------------------------------------------------- R2 SQL
+
+/// Runs a statement over the bucket's catalog (ADR-0159 §6): `{ "query", "warehouse" }` answers
+/// `{ request_id, schema, rows, metrics }` in Cloudflare's envelope.
+#[utoipa::path(post, path = "/api/v1/tenants/{tenant}/r2-sql/query/{bucket}", tag = "iceberg",
+    params(("tenant" = Uuid, Path), ("bucket" = String, Path)),
+    responses((status = 200, description = "the rows, their schema and the scan's metrics")))]
+pub async fn sql_query(
+    State(state): State<AppStateRef>,
+    authed: Authed,
+    Path((tenant, bucket)): Path<(Uuid, String)>,
+    bytes: Bytes,
+) -> std::result::Result<Response, StreamError> {
+    access(&state, &authed, tenant, false).await?;
+    let body: Value = serde_json::from_slice(&bytes)
+        .map_err(|_| StreamError::bad_request("the body must be { \"query\": … }"))?;
+    let query = body
+        .get("query")
+        .and_then(Value::as_str)
+        .filter(|q| !q.trim().is_empty())
+        .ok_or_else(|| StreamError::bad_request("query is required"))?;
+    if let Some(w) = body.get("warehouse").and_then(Value::as_str)
+        && w != catalog::warehouse(tenant, &bucket)
+    {
+        return Err(StreamError::bad_request(format!(
+            "warehouse {w:?} is not this bucket's ({})",
+            catalog::warehouse(tenant, &bucket)
+        )));
+    }
+    let sql_error = |e: CatalogError| match e {
+        CatalogError::NotFound(_, m) => StreamError::new(StatusCode::NOT_FOUND, 40400, m),
+        CatalogError::Conflict(_, m) | CatalogError::Invalid(m) => {
+            StreamError::new(StatusCode::BAD_REQUEST, 40000, m)
+        }
+        CatalogError::TooLarge(m) => StreamError::new(StatusCode::PAYLOAD_TOO_LARGE, 41300, m),
+        CatalogError::Unsupported(m) => {
+            StreamError::new(StatusCode::UNPROCESSABLE_ENTITY, 42200, m)
+        }
+        CatalogError::Unavailable(m) => StreamError::new(StatusCode::SERVICE_UNAVAILABLE, 50300, m),
+    };
+    let ctx = Ctx::open(&state, tenant, &bucket)
+        .await
+        .map_err(sql_error)?;
+    let answer = crate::pipelines::sql::run(&ctx, query)
+        .await
+        .map_err(sql_error)?;
+    Ok(ok(answer.result(&Uuid::now_v7().simple().to_string())))
 }

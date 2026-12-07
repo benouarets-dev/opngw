@@ -48,6 +48,7 @@ apache-avro.workspace = true
 arrow-array.workspace = true
 arrow-schema.workspace = true
 arrow-json.workspace = true
+arrow-cast.workspace = true
 rusqlite.workspace = true
 flate2.workspace = true
 sqlx-core.workspace = true

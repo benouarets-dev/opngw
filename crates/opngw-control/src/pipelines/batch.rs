@@ -201,6 +201,23 @@ pub fn load(
     fields: &[Field],
     rows: &[Map<String, Value>],
 ) -> Result<(), String> {
+    load_at(conn, schema, table, fields, 0, rows)
+}
+
+/// [`load`] with column types whose field indexes start at `offset` (several tables loaded
+/// into one database: their fields counted in load order).
+///
+/// # Errors
+///
+/// SQLite refused.
+pub fn load_at(
+    conn: &Connection,
+    schema: Option<&str>,
+    table: &str,
+    fields: &[Field],
+    offset: usize,
+    rows: &[Map<String, Value>],
+) -> Result<(), String> {
     let name = schema.map_or_else(
         || quote(table),
         |s| format!("{}.{}", quote(s), quote(table)),
@@ -208,7 +225,7 @@ pub fn load(
     let columns: Vec<String> = fields
         .iter()
         .enumerate()
-        .map(|(i, f)| format!("{} {}", quote(f.name()), schema::decltype(f, i)))
+        .map(|(i, f)| format!("{} {}", quote(f.name()), schema::decltype(f, offset + i)))
         .collect();
     conn.execute(&format!("CREATE TABLE {name} ({})", columns.join(", ")), [])
         .map_err(|e| e.to_string())?;

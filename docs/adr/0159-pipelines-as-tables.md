@@ -154,13 +154,16 @@ reads and writes (ADR-0105), background jobs, a store.
 
 ### 6. SQL over the tables (R2 SQL)
 
-- `POST /api/v1/accounts/{tenant}/r2-sql/query/{bucket}` (and `basin-sql`), the body
+- `POST /api/v1/accounts/{tenant}/r2-sql/query/{bucket}` (R2 SQL's own path; tokens reach it
+  like `/tenants/{tenant}`), also below `/api/v1/tenants/{tenant}` and
+  `/client/v4/accounts/{tenant}`, and `basin-sql` for `r2-sql`; the body
   `{"query", "warehouse"}`, the answer Wrangler prints: `{"success", "errors", "messages",
   "result": {"request_id", "schema": [{"name", "type"}], "rows": [{…}], "metrics":
   {"r2_requests_count", "files_scanned", "bytes_scanned"}}}`. Needs `config:read`.
 - `SHOW DATABASES`/`SHOW NAMESPACES`, `SHOW TABLES IN <ns>` and `DESCRIBE <ns>.<table>` are
   answered from the catalog. Every other statement runs on SQLite as in §3: each
-  `<namespace>.<table>` the query names (outside strings and comments) is loaded from the
+  `<namespace>.<table>` the query names after `FROM`, `JOIN` or a comma of a `FROM` list
+  (one-level namespaces whose names are SQL identifiers) is loaded from the
   current snapshot's data files (Parquet through arrow) into an attached temporary database named
   after the namespace, then the query runs read-only with the same guards. Joins, subqueries,
   CTEs, set operations, window functions and aggregates come with SQLite; DataFusion-only syntax

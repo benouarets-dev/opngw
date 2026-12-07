@@ -73,6 +73,7 @@ apache-avro = { version = "0.23", default-features = false }
 arrow-array = "60"
 arrow-schema = "60"
 arrow-json = "60"
+arrow-cast = { version = "60", default-features = false }
 rusqlite = { version = "0.43", features = ["column_decltype", "hooks", "limits"] }
 flate2 = "1"
 sqlx = { version = "=0.9.1", default-features = false, features = ["runtime-tokio", "any", "sqlite", "postgres", "time", "uuid", "migrate", "derive", "macros"] }

@@ -8,6 +8,7 @@ pub mod files;
 pub mod iceberg;
 pub mod roller;
 pub mod schema;
+pub mod sql;
 
 use std::sync::Arc;
 

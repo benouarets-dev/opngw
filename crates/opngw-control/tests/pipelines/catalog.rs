@@ -263,7 +263,7 @@ async fn catalogs_keep_tables_and_sinks_append_to_them() {
         &format!("{base}/sinks"),
         Some(&h.admin),
         Some(json!({ "name": "clicks_table", "type": "r2_data_catalog",
-                     "config": { "bucket": "lake", "namespace": "web.raw", "table_name": "clicks",
+                     "config": { "bucket": "lake", "namespace": "web", "table_name": "clicks",
                                  "rolling_policy": { "interval_seconds": 1 } } })),
     )
     .await;
@@ -309,11 +309,11 @@ async fn catalogs_keep_tables_and_sinks_append_to_them() {
             1
         );
     }
-    let ns = "web\u{1f}raw";
+    let ns = "web";
     let (status, loaded) = call(
         &h.app,
         "GET",
-        &format!("{rest}/namespaces/web%1Fraw/tables/clicks"),
+        &format!("{rest}/namespaces/web/tables/clicks"),
         Some(&h.admin),
         None,
     )
@@ -353,6 +353,89 @@ async fn catalogs_keep_tables_and_sinks_append_to_them() {
         .unwrap();
     assert_eq!(at.value(0), 1_796_637_600_000_000);
     assert!(ctx.namespace(ns).await.unwrap().is_some());
+
+    // R2 SQL over the table: SHOW, DESCRIBE, SELECT with joins; at most the default limit.
+    let sql = |query: &str| json!({ "warehouse": warehouse, "query": query });
+    let r2_sql = format!("/api/v1/tenants/{t}/r2-sql/query/lake");
+    let (status, shown) = call(
+        &h.app,
+        "POST",
+        &r2_sql,
+        Some(&h.admin),
+        Some(sql("SHOW DATABASES")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{shown}");
+    assert_eq!(
+        shown["result"]["rows"],
+        json!([{ "namespace": "manual" }, { "namespace": "web" }])
+    );
+    let (_, tables) = call(
+        &h.app,
+        "POST",
+        &r2_sql,
+        Some(&h.admin),
+        Some(sql("SHOW TABLES IN web")),
+    )
+    .await;
+    assert_eq!(
+        tables["result"]["rows"],
+        json!([{ "namespace": "web", "table_name": "clicks" }])
+    );
+    let (_, described) = call(
+        &h.app,
+        "POST",
+        &r2_sql,
+        Some(&h.admin),
+        Some(sql("DESCRIBE web.clicks")),
+    )
+    .await;
+    assert_eq!(
+        described["result"]["rows"][0],
+        json!({ "column_name": "id", "data_type": "Int64", "is_nullable": "YES" })
+    );
+    let (status, selected) = call(
+        &h.app,
+        "POST",
+        &format!("/api/v1/accounts/{t}/r2-sql/query/lake"),
+        Some(&h.admin),
+        Some(sql("SELECT c.id, c.at, d.n FROM web.clicks c JOIN web.clicks d ON d.id = c.id ORDER BY c.id")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{selected}");
+    let result = &selected["result"];
+    assert_eq!(result["rows"].as_array().unwrap().len(), 3);
+    assert_eq!(
+        result["rows"][0],
+        json!({ "id": 1, "at": "2026-12-07T10:00:00Z", "n": 7 })
+    );
+    assert_eq!(
+        result["schema"][0],
+        json!({ "name": "id", "type": "Int64" })
+    );
+    assert_eq!(result["metrics"]["files_scanned"], json!(2));
+    let (_, counted) = call(
+        &h.app,
+        "POST",
+        &r2_sql,
+        Some(&h.admin),
+        Some(sql("SELECT count(*) AS n FROM web.clicks")),
+    )
+    .await;
+    assert_eq!(counted["result"]["rows"], json!([{ "n": 3 }]));
+    for bad in ["DELETE FROM web.clicks", "SELECT * FROM web.missing"] {
+        let (status, _) = call(&h.app, "POST", &r2_sql, Some(&h.admin), Some(sql(bad))).await;
+        assert!(status.is_client_error(), "{bad}: {status}");
+    }
+    let (status, _) = call(
+        &h.app,
+        "POST",
+        &r2_sql,
+        Some(&h.admin),
+        Some(json!({ "warehouse": "other_lake", "query": "SHOW DATABASES" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
 
     // Disabling forgets the catalog; the files stay.
     let (status, _) = call(

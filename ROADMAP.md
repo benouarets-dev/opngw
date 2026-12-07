@@ -31,7 +31,7 @@
 | [M20 – Enterprise SSO for applications](#m20--enterprise-sso-for-applications) | 🟢 done (7/7) |
 | [M21 – Usage & billing](#m21--usage--billing) | 🟡 in progress (5/7) |
 | [M22 – Managed DNS & Email Sending](#m22--managed-dns--email-sending) | 🟡 in progress (13/14) |
-| [M23 – Bindings & runtime](#m23--bindings--runtime) | 🟡 in progress (19/21) |
+| [M23 – Bindings & runtime](#m23--bindings--runtime) | 🟡 in progress (20/21) |
 | [M24 – KV & Queues](#m24--kv--queues) | 🟢 done (4/4) |
 | [M25 – Durable Objects & Workflows](#m25--durable-objects--workflows) | 🟢 done (6/6) |
 | [M26 – Email Routing](#m26--email-routing) | 🟡 in progress (5/6) |
@@ -1067,14 +1067,14 @@ through bindings, a common SDK and more load per node.
   batched into a bucket (ADR-0136 §1 and addendum: a hidden queue per pipeline consumed by the
   Worker itself, each batch of up to 100 records or 30 s one gzip NDJSON file under
   `<pipeline>/dt=…/hr=…/` in a hidden bucket, at least once)
-- [ ] Pipelines as tables (v0.2.0): Parquet files and an Iceberg REST catalog on the same layout,
+- [x] Pipelines as tables (v0.2.0): Parquet files and an Iceberg REST catalog on the same layout,
   SQL over them, Cloudflare's HTTP ingest endpoint and the stream/sink API (ADR-0136 §1
   follow-up; ADR-0159)
   - [x] Streams, sinks and pipelines (`pipelines/v1` API), the HTTP ingest endpoint, SQL per
     batch on SQLite, JSON and Parquet files rolled into the sink's bucket (ADR-0159 §1–§4)
   - [x] An Iceberg REST catalog per bucket (R2 Data Catalog) and `r2_data_catalog` sinks
     (ADR-0159 §5)
-  - [ ] SQL over the catalog's tables (R2 SQL, ADR-0159 §6)
+  - [x] SQL over the catalog's tables (R2 SQL, ADR-0159 §6)
 - [x] Tail Workers (Wrangler `tail_consumers`; v0.2.0): a Worker's `tail()` handler fed with the
   trace events (logs, exceptions, outcome, the event in Cloudflare's shape) of the Workers that
   name it, through a service binding per consumer (ADR-0134 §1)

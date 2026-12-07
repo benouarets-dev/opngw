@@ -3587,6 +3587,7 @@ dependencies = [
  "arc-swap",
  "argon2 0.6.0",
  "arrow-array",
+ "arrow-cast",
  "arrow-json",
  "arrow-schema",
  "async-trait",

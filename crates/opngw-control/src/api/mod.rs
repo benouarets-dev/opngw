@@ -777,6 +777,7 @@ async fn require_api_version(request: Request, next: Next) -> Response {
         iceberg::register_table, iceberg::load_table, iceberg::table_exists,
         iceberg::commit_table, iceberg::drop_table, iceberg::metrics, iceberg::rename_table,
         iceberg::list_catalogs, iceberg::get_catalog, iceberg::enable, iceberg::disable,
+        iceberg::sql_query,
         exports::list, exports::create,
         exports::update, exports::delete, live::live, live::live_ws,
         registry::info, registry::repositories, registry::tags, registry::delete_manifest,
@@ -1423,6 +1424,8 @@ fn product_routes() -> Router<AppStateRef> {
         .merge(pipelines::routes("/tenants/{tenant}/pipelines/v1"))
         .merge(iceberg::routes())
         .merge(iceberg::management_routes("/tenants/{tenant}"))
+        .merge(iceberg::sql_routes("/tenants/{tenant}"))
+        .merge(iceberg::sql_routes("/accounts/{tenant}"))
 }
 
 /// Builds the router with all routes, the origin guard and a 64 KiB body limit.
@@ -1607,6 +1610,7 @@ fn stream_routes(router: Router<AppStateRef>, state: &AppStateRef) -> Router<App
                 .merge(pipelines::routes("/accounts/{tenant}/pipelines/v1"))
                 .merge(turnstile::routes("/accounts/{tenant}/challenges/widgets"))
                 .merge(iceberg::management_routes("/accounts/{tenant}"))
+                .merge(iceberg::sql_routes("/accounts/{tenant}"))
                 .layer(middleware::from_fn_with_state(
                     Arc::clone(state),
                     billing::gate,

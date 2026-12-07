@@ -29,6 +29,10 @@ pub enum CatalogError {
     Conflict(&'static str, String),
     /// 400 (`BadRequestException`).
     Invalid(String),
+    /// 413: a query would read more than its limits.
+    TooLarge(String),
+    /// 422: the table needs what is not implemented (delete files).
+    Unsupported(String),
     /// 503.
     Unavailable(String),
 }
@@ -39,6 +43,8 @@ impl std::fmt::Display for CatalogError {
             Self::NotFound(_, m)
             | Self::Conflict(_, m)
             | Self::Invalid(m)
+            | Self::TooLarge(m)
+            | Self::Unsupported(m)
             | Self::Unavailable(m) => f.write_str(m),
         }
     }
@@ -447,7 +453,7 @@ impl Ctx {
                 .map_err(CatalogError::Unavailable)?;
             for e in entries {
                 if e.content != 0 {
-                    return Err(CatalogError::Invalid(
+                    return Err(CatalogError::Unsupported(
                         "the table has delete files, which are not applied".into(),
                     ));
                 }
@@ -660,12 +666,26 @@ fn empty_metadata() -> Value {
 ///
 /// A type pipelines do not write (date, time, map, …).
 pub fn fields_of(schema: &Value) -> Result<Vec<Field>, String> {
+    fields_in(schema, false)
+}
+
+/// Fields to read an Iceberg schema with: types pipelines do not write become `string` (dates,
+/// times, UUIDs) or `json` (maps).
+///
+/// # Errors
+///
+/// The schema has no fields.
+pub fn reading_fields(schema: &Value) -> Result<Vec<Field>, String> {
+    fields_in(schema, true)
+}
+
+fn fields_in(schema: &Value, lenient: bool) -> Result<Vec<Field>, String> {
     schema["fields"]
         .as_array()
         .ok_or("the schema has no fields")?
         .iter()
         .map(|f| {
-            let mut field = field_of(&f["type"])?;
+            let mut field = field_of(&f["type"], lenient)?;
             field.name = Some(f["name"].as_str().unwrap_or_default().to_owned());
             field.required = f["required"].as_bool().unwrap_or(false);
             Ok(field)
@@ -673,7 +693,7 @@ pub fn fields_of(schema: &Value) -> Result<Vec<Field>, String> {
         .collect()
 }
 
-fn field_of(t: &Value) -> Result<Field, String> {
+fn field_of(t: &Value, lenient: bool) -> Result<Field, String> {
     if let Some(name) = t.as_str() {
         let kind = match name {
             "boolean" => "bool",
@@ -702,13 +722,14 @@ fn field_of(t: &Value) -> Result<Field, String> {
                 return Ok(f);
             }
             other if other.starts_with("fixed[") => "binary",
+            _ if lenient => "string",
             other => return Err(format!("pipelines do not write Iceberg {other} columns")),
         };
         return Ok(Field::new("", kind));
     }
     match t["type"].as_str() {
         Some("list") => {
-            let mut items = field_of(&t["element"])?;
+            let mut items = field_of(&t["element"], lenient)?;
             items.required = t["element-required"].as_bool().unwrap_or(false);
             let mut f = Field::new("", "list");
             f.items = Some(Box::new(items));
@@ -716,9 +737,10 @@ fn field_of(t: &Value) -> Result<Field, String> {
         }
         Some("struct") => {
             let mut f = Field::new("", "struct");
-            f.fields = Some(fields_of(t)?);
+            f.fields = Some(fields_in(t, lenient)?);
             Ok(f)
         }
+        _ if lenient => Ok(Field::new("", "json")),
         other => Err(format!("pipelines do not write Iceberg {other:?} columns")),
     }
 }

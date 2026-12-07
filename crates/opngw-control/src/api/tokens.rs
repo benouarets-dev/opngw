@@ -93,14 +93,17 @@ pub struct TokenCreated {
 }
 
 /// Paths a token reaches: its tenant's endpoints except members and SSO (also in Cloudflare's
-/// form `/client/v4/accounts/<tenant>/…`), `/token`, and the registry of the tenant's
-/// organization (repositories, tags, deletion; the scopes decide).
+/// form `/client/v4/accounts/<tenant>/…` and R2 SQL's `/api/v1/accounts/<tenant>/…`), `/token`,
+/// and the registry of the tenant's organization (repositories, tags, deletion; the scopes
+/// decide).
 fn reachable(path: &str, tenant: Uuid, org: Uuid) -> bool {
     let path = path.strip_prefix("/api/v1").unwrap_or(path);
     // Cloudflare's paths of the tenant (`/client/v4/accounts/<tenant>/…`: Stream, Analytics
-    // Engine, Pipelines), as Wrangler and Cloudflare's SDKs call them with a token.
+    // Engine, Pipelines, R2 Data Catalog; `/api/v1/accounts/<tenant>/…`: R2 SQL's host), as
+    // Wrangler and Cloudflare's SDKs call them with a token.
     let path = path
         .strip_prefix("/client/v4/accounts/")
+        .or_else(|| path.strip_prefix("/accounts/"))
         .map_or_else(|| path.to_owned(), |rest| format!("/tenants/{rest}"));
     let path = path.as_str();
     if path == "/token" {
@@ -383,6 +386,8 @@ mod tests {
             (format!("/client/v4/accounts/{tenant}/stream"), true),
             (format!("/client/v4/accounts/{other}/stream"), false),
             (format!("/client/v4/accounts/{tenant}/members"), false),
+            (format!("/api/v1/accounts/{tenant}/r2-sql/query/lake"), true),
+            (format!("/api/v1/accounts/{other}/r2-sql/query/lake"), false),
         ] {
             assert_eq!(reachable(&path, tenant, org), ok, "{path}");
         }

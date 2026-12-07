@@ -81,7 +81,9 @@ impl Field {
         }
     }
 
-    fn unit(&self) -> &str {
+    /// The unit of a timestamp (default `millisecond`).
+    #[must_use]
+    pub fn unit(&self) -> &str {
         self.unit.as_deref().unwrap_or("millisecond")
     }
 }
