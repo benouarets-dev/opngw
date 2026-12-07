@@ -1088,6 +1088,7 @@ async fn report_all(h: &Harness, node: Uuid, containers: &[(&str, &str, &str)]) 
 #[tokio::test]
 #[allow(clippy::too_many_lines)] // one scenario
 async fn previews_branch_their_postgres_instances() {
+    const RETIRED: &str = "the preview is removed; its instance's backups are deleted next";
     use opngw_control::storage::BackupBucket;
     use opngw_control::store::{BranchStore as _, DatabaseStore as _, RetiredVolumeStore as _};
 
@@ -1393,8 +1394,9 @@ async fn previews_branch_their_postgres_instances() {
             .iter()
             .any(|e| e["name"] == "preview-pr-3");
         let (_, assigned) = h.store.assignment(node).await.map_err(|e| e.to_string())?;
-        // The hosting loop may still be inside `retire`, which marks the branch records last:
-        // only then does the grace period of their backups start.
+        // The hosting loop may still be inside `retire`, which marks the branch records last
+        // (with `branches::RETIRED`, private): only then does the grace period of their
+        // backups start.
         let branches = h
             .store
             .app_branches(app_id)
@@ -1407,7 +1409,7 @@ async fn previews_branch_their_postgres_instances() {
         let retired = !preview_branches.is_empty()
             && preview_branches
                 .iter()
-                .all(|b| b.message.as_deref() == Some(opngw_control::branches::RETIRED));
+                .all(|b| b.message.as_deref() == Some(RETIRED));
         (gone && retired && !assigned.iter().any(|w| w.id == preview))
             .then_some(())
             .ok_or_else(|| format!("{listed} {branches:?}"))
