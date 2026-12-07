@@ -41,7 +41,8 @@ pub(super) fn routes() -> Router<AppStateRef> {
 #[derive(Debug, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct DnsProviderChoice {
-    /// A DNS provider of the tenant (`/tenants/{tenant}/dns-providers`): Cloudflare or Technitium.
+    /// A DNS provider of the tenant (`/tenants/{tenant}/dns-providers`): Cloudflare, Technitium or
+    /// Hetzner.
     pub provider_id: Uuid,
 }
 

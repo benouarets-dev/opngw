@@ -411,7 +411,7 @@ pub struct DnsProvider {
     pub id: Uuid,
     /// Name.
     pub name: String,
-    /// `cloudflare`, `technitium` or `webhook`.
+    /// `cloudflare`, `hetzner`, `technitium` or `webhook`.
     pub kind: String,
     /// Webhook or Technitium URL.
     pub url: Option<String>,
@@ -445,13 +445,14 @@ impl TryFrom<DnsProviderRecord> for DnsProvider {
 pub struct DnsProviderRequest {
     /// Name, unique in the tenant.
     pub name: String,
-    /// `cloudflare`, `technitium` or `webhook`.
+    /// `cloudflare`, `hetzner`, `technitium` or `webhook`.
     pub kind: String,
     /// Webhook base URL (must start with a prefix allowed in `[acme] dns_webhooks`) or
     /// Technitium base URL (a prefix allowed in `[dns.technitium] allowed_urls`).
     #[serde(default)]
     pub url: Option<String>,
-    /// Cloudflare or Technitium API token, or webhook bearer token (optional for webhooks).
+    /// Cloudflare, Hetzner or Technitium API token, or webhook bearer token (optional for
+    /// webhooks).
     #[serde(default)]
     pub secret: String,
     /// Seconds to wait for propagation before validation (default 30, at most 600).
@@ -550,7 +551,7 @@ pub async fn save_dns_declarations(
             .filter(|provider| provider.tenant_id == tenant && dns::manages_records(&provider.kind))
             .ok_or_else(|| {
                 ApiError::bad_request(
-                    "DNS provider must be a Cloudflare or Technitium provider of this tenant",
+                    "DNS provider must be a Cloudflare, Hetzner or Technitium provider of this tenant",
                 )
             })?;
     }

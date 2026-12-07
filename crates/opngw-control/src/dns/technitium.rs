@@ -22,7 +22,7 @@ use super::{
 
 /// TTL of the records opngw creates (the Cloudflare adapter uses the same).
 const TTL: &str = "60";
-const MARKER: &str = "opngw-managed:";
+pub(super) const MARKER: &str = "opngw-managed:";
 
 /// One record as Technitium returns it, with what an update or delete has to send back.
 #[derive(Debug, Clone)]
@@ -55,7 +55,7 @@ impl Raw {
 }
 
 /// `<TYPE>-<operation id>` for a record that carries an opngw marker.
-fn record_id(kind: &str, comment: &str) -> Option<String> {
+pub(super) fn record_id(kind: &str, comment: &str) -> Option<String> {
     let operation = comment.strip_prefix(MARKER)?.parse::<Uuid>().ok()?;
     kind.bytes()
         .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
@@ -63,7 +63,7 @@ fn record_id(kind: &str, comment: &str) -> Option<String> {
 }
 
 /// A zone name as opngw stores it for a record (the "zone ID").
-fn valid_zone(zone: &str) -> bool {
+pub(super) fn valid_zone(zone: &str) -> bool {
     !zone.is_empty()
         && zone.len() <= 253
         && !zone.starts_with('.')
@@ -121,7 +121,7 @@ fn value_fields(
 }
 
 /// The MX preference: the canonical form's (ADR-0115), else the separate one (email), else 10.
-fn mx_preference(canonical: Option<&str>, separate: Option<u16>) -> Result<u16, String> {
+pub(super) fn mx_preference(canonical: Option<&str>, separate: Option<u16>) -> Result<u16, String> {
     canonical.map_or(Ok(separate.unwrap_or(10)), |p| {
         p.parse::<u16>()
             .map_err(|_| "invalid MX preference".to_owned())

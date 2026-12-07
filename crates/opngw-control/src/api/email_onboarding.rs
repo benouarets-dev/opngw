@@ -74,8 +74,8 @@ impl OnboardingPurpose {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum DnsChoice {
-    /// Through a DNS provider of the tenant (Cloudflare or Technitium): only new names, never a
-    /// record opngw did not create.
+    /// Through a DNS provider of the tenant (Cloudflare, Technitium or Hetzner): only new names,
+    /// never a record opngw did not create.
     Auto,
     /// The records are shown to be copied into the domain's DNS.
     Manual,

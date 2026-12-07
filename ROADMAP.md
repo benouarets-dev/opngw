@@ -23,7 +23,7 @@
 | [M12 – Bot management & DDoS](#m12--bot-management--ddos) | 🟢 done (5/5) |
 | [M13 – Edge delivery & programmability](#m13--edge-delivery--programmability) | 🟢 done (8/8) |
 | [M14 – Zero Trust access & DNS (optional)](#m14--zero-trust-access--dns-optional) | 🟢 done (3/3) |
-| [M15 – Infrastructure providers & internal DNS](#m15--infrastructure-providers--internal-dns) | 🟡 in progress (11/15) |
+| [M15 – Infrastructure providers & internal DNS](#m15--infrastructure-providers--internal-dns) | 🟡 in progress (12/15) |
 | ~~[M16 – Kubernetes](#m16--kubernetes)~~ | struck (user decision 2026-12-05) |
 | [M17 – User directory](#m17--user-directory) | 🟢 done (20/20) |
 | [M18 – Application hosting](#m18--application-hosting) | 🟡 in progress (18/25) |
@@ -425,7 +425,7 @@ Builds on M6 (setup keys, images, edge); can follow right after it.
   jobs on the bridge address, build steps on the build network's `.254` and the browsers' egress;
   upstreams `1.1.1.1`/`1.0.0.1` and their IPv6 addresses unless configured, `["system"]` for the
   host's, UDP with TCP fallback; `install.sh --dns-upstreams`/`--no-internal-dns` kept in `.env`)
-- [ ] Reuse tenant DNS-provider credentials beyond ACME DNS-01 through a provider-neutral record
+- [x] Reuse tenant DNS-provider credentials beyond ACME DNS-01 through a provider-neutral record
   API; start with Cloudflare, then add Hetzner DNS and a portable RFC 2136 or operator-approved
   webhook adapter. List, create and update by stable provider record ID; keep secrets write-only.
   - [x] Read-only Cloudflare preview for an exact tenant route hostname: compare desired A/AAAA/CNAME
@@ -457,7 +457,10 @@ Builds on M6 (setup keys, images, edge); can follow right after it.
     the tenant owns them (route/application hosts, verified domains, closest claim wins); domain
     verification records published through the tenant's provider and verified automatically;
     installation trust (`[domains] trusted_suffixes`) for lab installations.
-  - [ ] Add Hetzner DNS to the same record contract.
+  - [x] Add Hetzner DNS to the same record contract (ADR-0165; kind `hetzner` through the
+    Hetzner Cloud API, zones by walking up the name, only opngw's values in a record set added or
+    removed, marker in the value's `comment` and IDs derived from it like Technitium, 429/5xx
+    retried with backoff, actions polled; tests against a local mock of the API).
 - [x] Deployment configuration can reference a DNS provider and zone and declare the public
   A/AAAA/CNAME records for its gateway or application hostnames. Show a diff before apply, verify
   zone ownership, reconcile idempotently and track the exact records opngw created. A conflict

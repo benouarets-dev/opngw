@@ -2,7 +2,7 @@
 //!
 //! Providers belong to a tenant; their credentials are sealed with the vault and only opened by
 //! the ACME client while an order runs, or for managed records (route records, ADR-0065;
-//! automatic email DNS, ADR-0108 §13). Three kinds exist:
+//! automatic email DNS, ADR-0108 §13). Four kinds exist:
 //!
 //! - `cloudflare` – Cloudflare API with an API token (permission "Zone → DNS → Edit"); the zone is
 //!   found by walking up the name.
@@ -14,10 +14,12 @@
 //! - `technitium` – a Technitium DNS Server (ADR-0116) with an API token of a user that may edit
 //!   the zones; usually inside the LAN, so its base URL must start with one of the prefixes the
 //!   operator allows in `[dns.technitium] allowed_urls`, like webhooks.
+//! - `hetzner` – Hetzner DNS through the Hetzner Cloud API (ADR-0165) with an API token of a
+//!   Hetzner Console project (read and write); the zone is found by walking up the name.
 //!
 //! Every kind is an adapter of the provider-neutral [`RecordProvider`] trait in its own module:
-//! `dns/cloudflare.rs`, `dns/technitium.rs` and `dns/webhook.rs`. Cloudflare and Technitium manage
-//! records (`zone_for_name`, `records_at`, `ensure_managed_record`, `mutate_managed_record`);
+//! `dns/cloudflare.rs`, `dns/technitium.rs`, `dns/hetzner.rs` and `dns/webhook.rs`. Cloudflare,
+//! Technitium and Hetzner manage records (`zone_for_name`, `records_at`, `ensure_managed_record`, `mutate_managed_record`);
 //! webhooks only present and clean up DNS-01 challenges and refuse the record methods.
 //! [`Provider`] is the stored form callers use; [`Provider::records`] picks the adapter and its
 //! methods delegate to it. The shared rules – markers, ownership, record values and the preview
@@ -28,6 +30,7 @@
 //! if it manages records, [`manages_records`].
 
 mod cloudflare;
+mod hetzner;
 pub mod ownership;
 pub mod rdata;
 mod technitium;
@@ -37,7 +40,7 @@ use std::time::Duration;
 
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::body::Bytes;
-use hyper::{Method, Request, header};
+use hyper::{Method, Request, StatusCode, header};
 use hyper_rustls::{HttpsConnector, HttpsConnectorBuilder};
 use hyper_util::client::legacy::Client as HyperClient;
 use hyper_util::client::legacy::connect::HttpConnector;
@@ -479,12 +482,12 @@ pub fn txt_content(content: &str) -> String {
 }
 
 /// Kinds a tenant can configure.
-pub const KINDS: [&str; 3] = ["cloudflare", "technitium", "webhook"];
+pub const KINDS: [&str; 4] = ["cloudflare", "hetzner", "technitium", "webhook"];
 
 /// Whether providers of `kind` can list, create, update and delete records (not only DNS-01).
 #[must_use]
 pub fn manages_records(kind: &str) -> bool {
-    matches!(kind, "cloudflare" | "technitium")
+    matches!(kind, "cloudflare" | "hetzner" | "technitium")
 }
 /// Default wait between creating the records and asking the CA to validate.
 pub const DEFAULT_PROPAGATION: u64 = 30;
@@ -492,6 +495,8 @@ pub const DEFAULT_PROPAGATION: u64 = 30;
 pub const MAX_PROPAGATION: u64 = 600;
 /// Default Cloudflare API base.
 pub const CLOUDFLARE_API: &str = "https://api.cloudflare.com/client/v4";
+/// Hetzner Cloud API base (ADR-0165); tests build [`Provider::Hetzner`] with a local mock instead.
+pub const HETZNER_API: &str = "https://api.hetzner.cloud/v1";
 
 const TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_RESPONSE: usize = 256 * 1024;
@@ -542,6 +547,8 @@ pub fn validate(
     match (kind, &settings.url) {
         ("cloudflare", None) => Ok(()),
         ("cloudflare", Some(_)) => Err("cloudflare providers take no URL".into()),
+        ("hetzner", None) => Ok(()),
+        ("hetzner", Some(_)) => Err("hetzner providers take no URL".into()),
         ("webhook", Some(url)) => url_allowed(url, allowed_webhooks, WEBHOOK_ALLOWLIST),
         ("webhook", None) => Err("webhook providers need a URL".into()),
         ("technitium", Some(url)) => url_allowed(url, allowed_technitium, TECHNITIUM_ALLOWLIST),
@@ -628,6 +635,13 @@ pub enum Provider {
         /// API token.
         token: String,
     },
+    /// Hetzner DNS through the Hetzner Cloud API (ADR-0165).
+    Hetzner {
+        /// API base without trailing `/` ([`HETZNER_API`]).
+        api: String,
+        /// API token of a Hetzner Console project (read and write).
+        token: String,
+    },
 }
 
 /// The record contract of a DNS provider adapter (ADR-0065, ADR-0115, ADR-0116): one public name
@@ -691,6 +705,7 @@ impl Provider {
             Self::Cloudflare { api, token } => Box::new(cloudflare::Api::new(client, api, token)),
             Self::Webhook { url, token } => Box::new(webhook::Api::new(client, url, token)),
             Self::Technitium { url, token } => Box::new(technitium::Api::new(client, url, token)),
+            Self::Hetzner { api, token } => Box::new(hetzner::Api::new(client, api, token)),
         }
     }
 
@@ -883,6 +898,10 @@ impl Provider {
                 api: cloudflare_api.trim_end_matches('/').to_owned(),
                 token: secret,
             }),
+            "hetzner" => Ok(Self::Hetzner {
+                api: HETZNER_API.to_owned(),
+                token: secret,
+            }),
             "webhook" => Ok(Self::Webhook {
                 url: settings
                     .url
@@ -982,21 +1001,41 @@ impl Client {
         token: &str,
         body: Option<&Value>,
     ) -> Result<Value, String> {
-        let mut request = Request::builder()
-            .method(method)
-            .uri(url)
-            .header(header::ACCEPT, "application/json");
-        if !token.is_empty() {
-            request = request.header(header::AUTHORIZATION, format!("Bearer {token}"));
-        }
-        let request = match body {
-            Some(b) => request
-                .header(header::CONTENT_TYPE, "application/json")
-                .body(Full::from(b.to_string())),
-            None => request.body(Full::default()),
-        }
-        .map_err(|e| e.to_string())?;
+        let request = json_request(method, url, token, body)?;
         self.send(url, request).await
+    }
+
+    /// Sends a JSON request and hands back the answer whatever its status, for adapters that retry
+    /// rate limits and server errors themselves (Hetzner, ADR-0165). Only transport failures are
+    /// errors; they name the URL, never the token or the request body.
+    async fn exchange(
+        &self,
+        method: Method,
+        url: &str,
+        token: &str,
+        body: Option<&Value>,
+    ) -> Result<Answer, String> {
+        let request = json_request(method, url, token, body)?;
+        let response = tokio::time::timeout(TIMEOUT, self.http.request(request))
+            .await
+            .map_err(|_| format!("{url}: timeout"))?
+            .map_err(|e| format!("{url}: {e}"))?;
+        let status = response.status();
+        let retry_after = response
+            .headers()
+            .get(header::RETRY_AFTER)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.trim().parse::<u64>().ok());
+        let bytes = Limited::new(response.into_body(), MAX_RESPONSE)
+            .collect()
+            .await
+            .map_err(|e| e.to_string())?
+            .to_bytes();
+        Ok(Answer {
+            status,
+            retry_after,
+            body: serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+        })
     }
 
     async fn send(&self, url: &str, request: Request<Full<Bytes>>) -> Result<Value, String> {
@@ -1016,6 +1055,38 @@ impl Client {
         }
         Ok(serde_json::from_slice(&bytes).unwrap_or(Value::Null))
     }
+}
+
+/// A JSON request with an optional bearer token.
+fn json_request(
+    method: Method,
+    url: &str,
+    token: &str,
+    body: Option<&Value>,
+) -> Result<Request<Full<Bytes>>, String> {
+    let mut request = Request::builder()
+        .method(method)
+        .uri(url)
+        .header(header::ACCEPT, "application/json");
+    if !token.is_empty() {
+        request = request.header(header::AUTHORIZATION, format!("Bearer {token}"));
+    }
+    match body {
+        Some(b) => request
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Full::from(b.to_string())),
+        None => request.body(Full::default()),
+    }
+    .map_err(|e| e.to_string())
+}
+
+/// One answer of [`Client::exchange`].
+struct Answer {
+    status: StatusCode,
+    /// Seconds of a numeric `Retry-After` header.
+    retry_after: Option<u64>,
+    /// The JSON body, or `null`.
+    body: Value,
 }
 
 #[cfg(test)]
