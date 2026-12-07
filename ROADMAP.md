@@ -4,7 +4,7 @@
 > Tick an item (`[x]`) in the same commit that completes it. A milestone is done when all items and its
 > outcome are ticked and `scripts/check.sh` passes.
 >
-> Last updated: 2026-12-06
+> Last updated: 2026-12-07
 
 | Milestone | Status |
 |---|---|
@@ -27,7 +27,7 @@
 | ~~[M16 – Kubernetes](#m16--kubernetes)~~ | struck (user decision 2026-12-05) |
 | [M17 – User directory](#m17--user-directory) | 🟢 done (20/20) |
 | [M18 – Application hosting](#m18--application-hosting) | 🟡 in progress (18/25) |
-| [M19 – Data services](#m19--data-services) | 🟡 in progress (10/12) |
+| [M19 – Data services](#m19--data-services) | 🟡 in progress (11/12) |
 | [M20 – Enterprise SSO for applications](#m20--enterprise-sso-for-applications) | 🟢 done (7/7) |
 | [M21 – Usage & billing](#m21--usage--billing) | 🟡 in progress (5/7) |
 | [M22 – Managed DNS & Email Sending](#m22--managed-dns--email-sending) | 🟡 in progress (13/14) |
@@ -749,7 +749,7 @@ managed PostgreSQL instances via `containerd`/Docker — for hosted applications
     sealed with the vault, secret shown once), storage node role (ADR-0061)
   - [x] Single-host installation: storage node, `s3.<domain>` platform route through the gateway
     (signed `Host` preserved, uploads beyond the node body limit) (ADR-0062)
-- [ ] Object storage engine: content-addressed chunks with checksums, replication within a region,
+- [x] Object storage engine: content-addressed chunks with checksums, replication within a region,
   repair, metadata per bucket shard in SQLite
   - [x] Replication within a region and repair: a replica set per bucket placed by the control
     plane (`[storage] replication_factor`, default 3), writes acknowledged by a majority, repair
@@ -758,9 +758,11 @@ managed PostgreSQL instances via `containerd`/Docker — for hosted applications
     with it (ADR-0139)
   - [x] Checksums: every 64 KiB chunk is authenticated (AES-256-GCM, ADR-0060) and checked again
     whenever a replica copies a blob
-  - [ ] Content-addressed chunks and metadata shards per bucket — deferred: deduplication only
-    within a bucket (data key per bucket), one SQLite database per node suffices for now
-    (ADR-0139)
+  - [x] Content-addressed chunks and metadata shards per bucket: FastCDC chunks named by a keyed
+    hash and stored once per bucket, a SQLite metadata shard per bucket split lazily from the node
+    database, chunk garbage collection, a scrub that repairs from replicas, replication of missing
+    chunks only, `chunks` capability per node; storage nodes need opngw-storage v0.3.0 and an
+    agent built with it (ADR-0161)
 - [x] Encryption at rest, versioning, lifecycle rules, quotas; public buckets and custom domains via
   the gateways
   - [x] Encryption at rest: AES-256-GCM per blob, key from the bucket's data key (ADR-0060)
