@@ -1,0 +1,33 @@
+# Path prefixes that make the fast gate (OPNGW_GATE_FAST=1, what opngw-gate and opngw-merge run)
+# include a slow step. A step runs when any file changed against origin/main starts with one of
+# its prefixes. Kept generous on purpose: when in doubt, add the path. The nightly gate and
+# scripts/release.sh always run every step (OPNGW_GATE_FAST unset).
+
+[acme]
+crates/opngw-control/src/acme
+crates/opngw-control/src/api/acme
+crates/opngw-control/src/store/acme
+crates/opngw-control/src/store/platform_acme
+crates/opngw-control/src/hosting
+crates/opngw-control/src/sync
+crates/opngw-control/src/api/certificates
+crates/opngw-control/src/store/certificates
+crates/opngw-gateway/
+crates/opngw-proxy/
+crates/opngw-pki/
+crates/opngw-core/src/config
+scripts/pebble.sh
+Cargo.lock
+Cargo.toml
+
+[fuzz]
+fuzz/
+crates/opngw-core/
+crates/opngw-pki/
+crates/opngw-proxy/
+crates/opngw-saml/
+crates/opngw-waf/
+crates/opngw-proto/
+crates/opngw-identity/
+Cargo.lock
+Cargo.toml

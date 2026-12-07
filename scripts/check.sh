@@ -38,6 +38,29 @@ require cargo-fuzz cargo-fuzz
 require cargo-nextest cargo-nextest
 rustup toolchain list | grep -q '^nightly' || { echo "missing: nightly toolchain (rustup toolchain install nightly)" >&2; exit 1; }
 
+# OPNGW_GATE_FAST=1 (set by opngw-gate and opngw-merge): the slow ACME run against Pebble and the
+# fuzzing run only when the change against origin/main touches a path listed for them in
+# scripts/gate-triggers.txt. Unset (the nightly gate, scripts/release.sh, a plain run of this
+# script) every step runs. Without origin/main to compare against, every step runs too.
+CHANGED=""
+CHANGED_KNOWN=0
+if [ "${OPNGW_GATE_FAST:-0}" = 1 ] && base="$(git merge-base HEAD origin/main 2>/dev/null)"; then
+  CHANGED="$( { git diff --name-only "$base" HEAD; git diff --name-only HEAD; } 2>/dev/null | sort -u)"
+  CHANGED_KNOWN=1
+fi
+# triggered <section>: true when a changed file starts with a prefix of [<section>], or when the
+# change is not known (full gate).
+triggered() {
+  [ "$CHANGED_KNOWN" = 1 ] || return 0
+  local prefix file
+  while IFS= read -r prefix; do
+    while IFS= read -r file; do
+      [ -n "$file" ] && [[ "$file" == "$prefix"* ]] && return 0
+    done <<<"$CHANGED"
+  done < <(awk -v s="[$1]" '/^\[/{on=($0==s); next} on && !/^#/ && NF' scripts/gate-triggers.txt)
+  return 1
+}
+
 # All build output goes below one directory: CARGO_TARGET_DIR when set (opngw-slot on the dev
 # host keeps one per worktree, so a gate only rebuilds what changed), else target/.
 TARGET="${CARGO_TARGET_DIR:-$ROOT/target}"
@@ -90,26 +113,6 @@ if [ -z "${OPNGW_CLI:-}" ] && [ "${OPNGW_SKIP_CLI:-0}" != 1 ]; then
   export OPNGW_CLI="$TARGET/opngw-cli/debug/opngw"
 fi
 
-step "Rust: tests"
-# SQLite here; the PostgreSQL run of the store tests is the next step. cargo-nextest runs the tests
-# of all test binaries in parallel, each in its own process; it does not run doc tests, so they
-# follow with cargo test --doc.
-env -u OPNGW_TEST_POSTGRES_URL cargo nextest run --workspace --locked --no-fail-fast
-env -u OPNGW_TEST_POSTGRES_URL cargo test --workspace --locked --doc
-
-step "Rust: control plane store against PostgreSQL (ADR-0150 §6)"
-if [ -n "${OPNGW_TEST_POSTGRES_URL:-}" ]; then
-  # The store's unit tests and the integration tests that open a store, each test on its own
-  # database opngw_test_<uuid> of that server; the databases are dropped afterwards.
-  status=0
-  OPNGW_TEST_POSTGRES_URL="$OPNGW_TEST_POSTGRES_URL" cargo nextest run -p opngw-control --locked \
-    --no-fail-fast --lib --test api --test billing --test email --test email_routing --test github --test provisioning || status=$?
-  scripts/pg-test-dbs.sh drop "$OPNGW_TEST_POSTGRES_URL" || true
-  [ "$status" = 0 ] || exit "$status"
-else
-  echo "skipped: OPNGW_TEST_POSTGRES_URL is not set (the dev host and the release gate set it)"
-fi
-
 step "install.sh: kept settings"
 scripts/install-settings-test.sh >/dev/null
 
@@ -121,12 +124,6 @@ missing="$(grep -oE '^\s+- [a-z-]+:/(var/lib/opngw[a-z-]*|shared)' docker-compos
 if [ -n "$missing" ]; then
   echo "not in deploy/docker/state-dirs.txt: $missing" >&2
   exit 1
-fi
-
-if [ "${OPNGW_SKIP_SKILLS:-0}" != 1 ]; then
-  step "Agent skills: installer and starters"
-  cargo build -q -p opngw-gateway --locked
-  OPNGW_GATEWAY="$TARGET/debug/opngw-gateway" "$SKILLS/scripts/check.sh"
 fi
 
 # OPNGW_REGATE=1: the re-gate after opngw-merge rebased a branch whose full gate was green onto a
@@ -145,14 +142,83 @@ regate_skips() {
   return 0
 }
 
-step "ACME: end to end against Pebble"
-if regate_skips crates/opngw-control/src/acme.rs crates/opngw-control/src/acme_server.rs crates/opngw-control/src/acme_server \
-    crates/opngw-control/src/api/acme.rs crates/opngw-control/src/store/acme.rs crates/opngw-control/src/store/acme_server.rs \
-    crates/opngw-control/src/store/platform_acme.rs crates/opngw-proxy/src/tls.rs crates/opngw-gateway/tests/sync.rs scripts/pebble.sh; then
-  echo "skipped: re-gate after a rebase (OPNGW_REGATE=1), not both the branch and main changed ACME code"
-else
-  scripts/pebble.sh
-  OPNGW_PEBBLE="$PWD/.tools/pebble" cargo test -p opngw-gateway --test sync --locked -- --ignored acme
+step "Rust: build the tests"
+# Everything the parallel steps below run is built here once, so they only run binaries and never
+# wait on each other for Cargo's build lock.
+cargo nextest run --workspace --locked --no-run
+[ "${OPNGW_SKIP_SKILLS:-0}" = 1 ] || cargo build -q -p opngw-gateway --locked
+
+# The SQLite tests, the PostgreSQL run of the store tests, the agent skills and the ACME run
+# against Pebble are independent of each other and run at the same time, each into its own log;
+# the logs are printed one after the other once all are done. The two test runs split the cores
+# (OPNGW_GATE_TEST_THREADS / OPNGW_GATE_PG_THREADS) so the machine is not oversubscribed.
+JOBS="$TARGET/gate-jobs"
+rm -rf "$JOBS"; mkdir -p "$JOBS"
+cores="$(nproc 2>/dev/null || echo 8)"
+pg_threads="${OPNGW_GATE_PG_THREADS:-$(( cores / 4 > 2 ? cores / 4 : 2 ))}"
+test_threads="${OPNGW_GATE_TEST_THREADS:-$(( cores - pg_threads > 2 ? cores - pg_threads : 2 ))}"
+job_names=()
+job() { # job <name> <command...>: runs in the background, its log and exit code under $JOBS
+  local n=${#job_names[@]}
+  job_names+=("$1"); shift
+  ( start=$SECONDS; set +e; "$@" >"$JOBS/$n.log" 2>&1; echo "$? $((SECONDS - start))" >"$JOBS/$n.rc" ) &
+}
+
+job_tests() {
+  # SQLite here; the PostgreSQL run of the store tests is its own job. cargo-nextest runs the tests
+  # of all test binaries in parallel, each in its own process; it does not run doc tests, so they
+  # follow with cargo test --doc.
+  env -u OPNGW_TEST_POSTGRES_URL cargo nextest run --workspace --locked --no-fail-fast --test-threads "$test_threads" &&
+    env -u OPNGW_TEST_POSTGRES_URL cargo test --workspace --locked --doc
+}
+job "Rust: tests" job_tests
+
+job_pg() {
+  if [ -n "${OPNGW_TEST_POSTGRES_URL:-}" ]; then
+    # The store's unit tests and the integration tests that open a store, each test on its own
+    # database opngw_test_<uuid> of that server; the databases are dropped afterwards.
+    local status=0
+    OPNGW_TEST_POSTGRES_URL="$OPNGW_TEST_POSTGRES_URL" cargo nextest run -p opngw-control --locked \
+      --no-fail-fast --test-threads "$pg_threads" --lib --test api --test billing --test email --test email_routing --test github --test provisioning || status=$?
+    scripts/pg-test-dbs.sh drop "$OPNGW_TEST_POSTGRES_URL" || true
+    return "$status"
+  fi
+  echo "skipped: OPNGW_TEST_POSTGRES_URL is not set (the dev host and the release gate set it)"
+}
+job "Rust: control plane store against PostgreSQL (ADR-0150 §6)" job_pg
+
+if [ "${OPNGW_SKIP_SKILLS:-0}" != 1 ]; then
+  job "Agent skills: installer and starters" env OPNGW_GATEWAY="$TARGET/debug/opngw-gateway" "$SKILLS/scripts/check.sh"
+fi
+
+job_acme() {
+  if regate_skips crates/opngw-control/src/acme.rs crates/opngw-control/src/acme_server.rs crates/opngw-control/src/acme_server \
+      crates/opngw-control/src/api/acme.rs crates/opngw-control/src/store/acme.rs crates/opngw-control/src/store/acme_server.rs \
+      crates/opngw-control/src/store/platform_acme.rs crates/opngw-proxy/src/tls.rs crates/opngw-gateway/tests/sync.rs scripts/pebble.sh; then
+    echo "skipped: re-gate after a rebase (OPNGW_REGATE=1), not both the branch and main changed ACME code"
+  elif ! triggered acme; then
+    echo "skipped: fast gate, no path of [acme] in scripts/gate-triggers.txt changed (runs nightly)"
+  else
+    scripts/pebble.sh
+    OPNGW_PEBBLE="$PWD/.tools/pebble" cargo test -p opngw-gateway --test sync --locked -- --ignored acme
+  fi
+}
+job "ACME: end to end against Pebble" job_acme
+
+wait
+step_done
+STEP_NAME=""
+failed=()
+for i in "${!job_names[@]}"; do
+  printf '\n\033[1;34m==> %s\033[0m\n' "${job_names[$i]}"
+  cat "$JOBS/$i.log"
+  read -r rc secs <"$JOBS/$i.rc" || { rc=1; secs=0; }
+  printf '\033[2m    %s: %ds\033[0m\n' "${job_names[$i]}" "$secs"
+  [ "$rc" = 0 ] || failed+=("${job_names[$i]}")
+done
+if [ ${#failed[@]} -gt 0 ]; then
+  printf '\nfailed: %s\n' "${failed[@]}" >&2
+  exit 1
 fi
 
 step "Rust: cargo deny"
@@ -169,6 +235,8 @@ step "Fuzzing: short run per target (OPNGW_FUZZ_SECONDS, default 15)"
 # fuzz/Cargo.toml` when you want the new resolution committed.
 if regate_skips fuzz crates/opngw-core crates/opngw-pki crates/opngw-proxy crates/opngw-saml crates/opngw-waf; then
   echo "skipped: re-gate after a rebase (OPNGW_REGATE=1), not both the branch and main changed fuzzed code"
+elif ! triggered fuzz; then
+  echo "skipped: fast gate, no path of [fuzz] in scripts/gate-triggers.txt changed (runs nightly, longer)"
 else
   cp fuzz/Cargo.lock "$TARGET/fuzz-Cargo.lock.keep"
   trap 'cp "$TARGET/fuzz-Cargo.lock.keep" "$ROOT/fuzz/Cargo.lock" 2>/dev/null || true' EXIT
