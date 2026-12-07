@@ -21,12 +21,14 @@ use crate::audit::AuditEntry;
 use crate::auth::{Token, hash_token};
 use crate::clock;
 use crate::domain::{Actor, Surface};
-use crate::store::AppLogin;
+use crate::store::{AppClient, AppLogin, PairingTake, PushRegistration};
 
 /// Prefix of app session tokens (lets secret scanners recognize them).
 pub(crate) const PREFIX: &str = "opngw_app_";
 /// An app session ends this long after its last use.
 const IDLE: Duration = Duration::days(90);
+/// How long a pairing code behind the console's QR code may be redeemed (ADR-0163 §2).
+const PAIRING_TTL: Duration = Duration::minutes(5);
 
 /// An approved sign-in for the app.
 #[derive(Debug, Deserialize, ToSchema)]
@@ -85,6 +87,65 @@ pub struct AppLoginView {
     pub push: bool,
     /// The session making this request.
     pub current: bool,
+    /// `app` or `authenticator`.
+    pub client: String,
+}
+
+/// A pairing code for the console's QR code.
+#[derive(Debug, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AppPairingInput {
+    /// `app` (the opngw app) or `authenticator`.
+    pub client: String,
+}
+
+/// A one-time pairing code and the link the QR code shows.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct AppPairingAnswer {
+    /// The code (redeemed by the app at `POST /api/v1/app/connect`).
+    pub code: String,
+    /// `https://<console>/app/connect?code=…` or `…/authenticator/connect?code=…`.
+    pub url: String,
+    /// Expiry (RFC 3339), five minutes.
+    pub expires_at: String,
+}
+
+/// Redemption of a pairing code by the app.
+#[derive(Debug, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AppConnectInput {
+    /// The code from the QR code or link.
+    pub code: String,
+    /// Device name shown in the session list, e.g. `Anna's iPhone`.
+    pub device_name: String,
+    /// `app` or `authenticator`; must match the code.
+    pub client: String,
+}
+
+/// Push settings of the installation (ADR-0163 §1).
+#[derive(Debug, Serialize, ToSchema)]
+pub struct DiscoveryPush {
+    /// `apns`, `relay` or `none`.
+    pub provider: String,
+    /// The relay, with `relay` only.
+    pub relay_url: Option<String>,
+}
+
+/// `/.well-known/opngw-configuration`: where the apps find the installation's parts.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct Discovery {
+    /// Format version, 1.
+    pub version: u32,
+    /// Origin of the console.
+    pub console: String,
+    /// Origin of the platform console.
+    pub platform: Option<String>,
+    /// Base of `/api/v1` (the console's origin).
+    pub api: String,
+    /// Host of the registry, if there is one.
+    pub registry: Option<String>,
+    /// Push settings.
+    pub push: DiscoveryPush,
 }
 
 /// Notifications of the calling app session.
@@ -106,6 +167,7 @@ fn grant_error(code: &'static str, message: &str) -> ApiError {
 pub(super) fn routes() -> Router<AppStateRef> {
     Router::new()
         .route("/me/app-logins/authorize", post(authorize))
+        .route("/me/app-pairings", post(create_pairing))
         .route("/me/app-logins", get(list))
         .route("/me/app-logins/{id}", delete(revoke))
         .route("/app/session", delete(sign_out))
@@ -114,12 +176,20 @@ pub(super) fn routes() -> Router<AppStateRef> {
 
 /// The token endpoint: no credential and no `Origin` (the app is not a browser).
 pub(super) fn public_routes() -> Router<AppStateRef> {
-    Router::new().route("/app/token", post(token))
+    Router::new()
+        .route("/app/token", post(token))
+        .route("/app/connect", post(connect))
+}
+
+/// `/.well-known/opngw-configuration` (no credential, ADR-0163 §1).
+pub(super) fn discovery_routes() -> Router<AppStateRef> {
+    Router::new().route("/.well-known/opngw-configuration", get(discovery))
 }
 
 /// Paths that stay with browser sessions (with everything below them).
-const SESSION_ONLY: [&str; 11] = [
+const SESSION_ONLY: [&str; 12] = [
     "/me/tokens",
+    "/me/app-pairings",
     "/me/passkeys",
     "/me/recovery-codes",
     "/me/app-logins",
@@ -131,6 +201,15 @@ const SESSION_ONLY: [&str; 11] = [
     "/device",
     "/token",
 ];
+
+/// Whether an Authenticator session may use a path: `/app/*` and reading `/me` (ADR-0163 §2).
+fn authenticator_reachable(method: &Method, path: &str) -> bool {
+    let path = path
+        .strip_prefix("/api/v1")
+        .or_else(|| path.strip_prefix("/api"))
+        .unwrap_or(path);
+    (path == "/me" && method == Method::GET) || under(path, "/app")
+}
 
 /// Paths an app session on the platform surface may use: the own account (read), signing out,
 /// and the platform's updates (ADR-0079), with everything below them.
@@ -183,6 +262,13 @@ pub(super) async fn authenticate(
     // Valid only on the surface whose console approved it, like a browser session.
     if login.expires_at <= now || login.surface != state.surface {
         return Err(ApiError::unauthorized());
+    }
+    if login.client == AppClient::Authenticator && !authenticator_reachable(method, path) {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "app_scope",
+            "Authenticator reaches only its sign-in requests; use the console",
+        ));
     }
     if !reachable(state.surface, method, path) {
         return Err(ApiError::new(
@@ -306,8 +392,9 @@ pub async fn token(
         created_at: now,
         last_used_at: None,
         expires_at: now + IDLE,
-        push_token: None,
+        push: None,
         push_events: Vec::new(),
+        client: AppClient::App,
     };
     let entry = AuditEntry::new(
         Some(approved.user),
@@ -322,6 +409,150 @@ pub async fn token(
         expires_at: clock::format(login.expires_at),
     })
     .into_response())
+}
+
+/// Makes a one-time pairing code for the console's QR code (a browser session only).
+#[utoipa::path(post, path = "/api/v1/me/app-pairings", tag = "account",
+    request_body = AppPairingInput,
+    responses((status = 200, body = AppPairingAnswer), (status = 400, body = super::ErrorBody)))]
+pub async fn create_pairing(
+    State(state): State<AppStateRef>,
+    authed: Authed,
+    Json(input): Json<AppPairingInput>,
+) -> ApiResult<Json<AppPairingAnswer>> {
+    if authed.actor.grant.is_some() || authed.app_login.is_some() {
+        return Err(ApiError::forbidden());
+    }
+    let client = AppClient::parse(input.client.trim())
+        .ok_or_else(|| ApiError::bad_request("client must be app or authenticator"))?;
+    let code = Token::generate();
+    let expires_at = clock::now() + PAIRING_TTL;
+    let user = authed.actor.user.id;
+    let entry = AuditEntry::new(Some(user), "app.pairing", format!("user:{user}"))
+        .after(serde_json::json!({ "client": client.as_str() }));
+    state
+        .apps
+        .store
+        .create_pairing(&code.hash, user, client, expires_at, entry)
+        .await?;
+    // Phones reach the console's origin; the platform API stays private (ADR-0163 §2).
+    let path = match client {
+        AppClient::App => "app/connect",
+        AppClient::Authenticator => "authenticator/connect",
+    };
+    let url = format!(
+        "{}/{path}?code={}",
+        state.tenant_origin.trim_end_matches('/'),
+        code.secret
+    );
+    Ok(Json(AppPairingAnswer {
+        code: code.secret,
+        url,
+        expires_at: clock::format(expires_at),
+    }))
+}
+
+/// Redeems a pairing code for an app session of the console (tenant surface).
+#[utoipa::path(post, path = "/api/v1/app/connect", tag = "account", request_body = AppConnectInput,
+    responses((status = 200, body = AppTokenAnswer), (status = 400, body = super::ErrorBody),
+              (status = 409, body = super::ErrorBody)))]
+pub async fn connect(
+    State(state): State<AppStateRef>,
+    Json(input): Json<AppConnectInput>,
+) -> ApiResult<Response> {
+    let unknown = || grant_error("invalid_grant", "the code is unknown, used or expired");
+    let client = AppClient::parse(input.client.trim())
+        .ok_or_else(|| ApiError::bad_request("client must be app or authenticator"))?;
+    if state.surface != Surface::Tenant {
+        return Err(unknown());
+    }
+    let user = match state
+        .apps
+        .store
+        .take_pairing(&hash_token(input.code.trim()), client)
+        .await?
+    {
+        PairingTake::Unknown => return Err(unknown()),
+        PairingTake::OtherClient => {
+            return Err(ApiError::new(
+                StatusCode::CONFLICT,
+                "client_mismatch",
+                "this code is for the other app",
+            ));
+        }
+        PairingTake::User(user) => user,
+    };
+    let name: String = input.device_name.trim().chars().take(100).collect();
+    let name = if name.is_empty() {
+        match client {
+            AppClient::App => "opngw app".to_owned(),
+            AppClient::Authenticator => "Authenticator".to_owned(),
+        }
+    } else {
+        name
+    };
+    let secret = format!("{PREFIX}{}", Token::generate().secret);
+    let now = clock::now();
+    let login = AppLogin {
+        id: Uuid::now_v7(),
+        token_hash: hash_token(&secret),
+        user_id: user,
+        surface: Surface::Tenant,
+        label: name,
+        created_at: now,
+        last_used_at: None,
+        expires_at: now + IDLE,
+        push: None,
+        push_events: Vec::new(),
+        client,
+    };
+    let entry = AuditEntry::new(Some(user), "app.login", format!("app-login:{}", login.id)).after(
+        serde_json::json!({ "label": login.label, "client": client.as_str(), "paired": true }),
+    );
+    state.apps.store.create_app_login(&login, entry).await?;
+    Ok(Json(AppTokenAnswer {
+        token: secret,
+        id: login.id,
+        expires_at: clock::format(login.expires_at),
+    })
+    .into_response())
+}
+
+/// Where the apps find the console, the API, the registry and the push relay (ADR-0163 §1).
+#[utoipa::path(get, path = "/.well-known/opngw-configuration", tag = "account",
+    responses((status = 200, body = Discovery)))]
+pub async fn discovery(State(state): State<AppStateRef>) -> Response {
+    use crate::config::PushProvider;
+    let console = state.tenant_origin.trim_end_matches('/').to_owned();
+    let platform = if state.surface == Surface::Platform {
+        Some(state.origin.trim_end_matches('/').to_owned())
+    } else {
+        state.apps.platform_origin.clone()
+    };
+    let provider = state.apps.push.provider();
+    let (provider, relay_url) = match provider {
+        PushProvider::Apns => ("apns", None),
+        PushProvider::Relay => ("relay", Some(state.apps.push.relay_url())),
+        // The native apps do not speak Expo (deprecated).
+        PushProvider::Expo | PushProvider::None => ("none", None),
+    };
+    let body = Discovery {
+        version: 1,
+        api: console.clone(),
+        console,
+        platform,
+        registry: state.registry.as_ref().map(|r| r.public_host.clone()),
+        push: DiscoveryPush {
+            provider: provider.to_owned(),
+            relay_url,
+        },
+    };
+    let mut response = Json(body).into_response();
+    response.headers_mut().insert(
+        axum::http::header::CACHE_CONTROL,
+        axum::http::HeaderValue::from_static("public, max-age=300"),
+    );
+    response
 }
 
 /// The own app sessions (unexpired) of this surface, newest first.
@@ -346,7 +577,8 @@ pub async fn list(
             created_at: clock::format(l.created_at),
             last_used_at: l.last_used_at.map(clock::format),
             expires_at: clock::format(l.expires_at),
-            push: l.push_token.is_some() && !l.push_events.is_empty(),
+            push: l.push.is_some() && !l.push_events.is_empty(),
+            client: l.client.as_str().to_owned(),
         })
         .collect();
     Ok(Json(logins))
@@ -422,7 +654,16 @@ pub async fn set_push(
     state
         .apps
         .store
-        .set_app_push(id, Some(token), &events)
+        .set_app_push(
+            id,
+            Some(&PushRegistration {
+                provider: "expo".to_owned(),
+                token: token.to_owned(),
+                environment: None,
+                bundle_id: None,
+            }),
+            &events,
+        )
         .await?;
     Ok(StatusCode::NO_CONTENT)
 }

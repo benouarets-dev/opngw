@@ -66,7 +66,11 @@ pub(super) async fn erase_user(pool: &Db, user: Uuid, audit: AuditEntry) -> Stor
         "DELETE FROM scim_users WHERE user_id = ?",
         "DELETE FROM management_tokens WHERE user_id = ?",
         "DELETE FROM registry_logins WHERE user_id = ?",
+        "DELETE FROM app_notifications WHERE app_login_id IN \
+         (SELECT id FROM app_logins WHERE user_id = ?)",
         "DELETE FROM app_logins WHERE user_id = ?",
+        "DELETE FROM app_pairings WHERE user_id = ?",
+        "DELETE FROM mfa_challenges WHERE user_id = ?",
         "DELETE FROM tenant_memberships WHERE user_id = ?",
         "DELETE FROM org_memberships WHERE user_id = ?",
     ] {

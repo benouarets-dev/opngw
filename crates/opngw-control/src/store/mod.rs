@@ -78,7 +78,9 @@ pub use app_requests::{
     MINUTE_DAYS as APP_REQUEST_MINUTE_DAYS,
 };
 pub use applications::{Application, ApplicationStore};
-pub use apps::{AppLogin, AppLoginStore, MAX_APP_LOGINS, PushTarget};
+pub use apps::{
+    AppClient, AppLogin, AppLoginStore, MAX_APP_LOGINS, PairingTake, PushRegistration, PushTarget,
+};
 pub use billing::{
     AccountRow as BillingAccountRow, BillingAccount, BillingPlan, BillingSettings, BillingStore,
     DailyUsage, DunningState, Invoice, InvoiceLine, InvoiceStatus, TenantUsageCount, UsageTotals,

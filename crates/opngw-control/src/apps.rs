@@ -175,6 +175,7 @@ struct ExpoDetails {
 /// Sends notifications to the app sign-ins of the people of a tenant.
 #[derive(Debug)]
 pub struct Push {
+    config: PushConfig,
     enabled: bool,
     endpoint: String,
     access_token: Option<String>,
@@ -199,12 +200,25 @@ impl Push {
             .enable_http1()
             .build();
         Ok(Self {
-            enabled: config.enabled,
+            config: config.clone(),
+            enabled: config.effective_provider() != crate::config::PushProvider::None,
             endpoint: config.endpoint.to_string(),
             access_token: config.access_token()?,
             store,
             http: HyperClient::builder(TokioExecutor::new()).build(connector),
         })
+    }
+
+    /// The provider new registrations use (ADR-0163 §3).
+    #[must_use]
+    pub fn provider(&self) -> crate::config::PushProvider {
+        self.config.effective_provider()
+    }
+
+    /// The relay URL without a trailing slash.
+    #[must_use]
+    pub fn relay_url(&self) -> String {
+        self.config.relay_url()
     }
 
     /// Notifies, in the background, every app sign-in of the tenant's people that asked for
@@ -235,7 +249,9 @@ impl Push {
         let mut tokens: Vec<String> = targets
             .into_iter()
             .filter(|t| t.events.iter().any(|e| e == event))
-            .map(|t| t.token)
+            .filter_map(|t| t.push)
+            .filter(|p| p.provider == "expo")
+            .map(|p| p.token)
             .collect();
         tokens.sort();
         tokens.dedup();
@@ -322,6 +338,8 @@ pub struct Apps {
     pub devices: crate::cli_login::Devices,
     /// Push notifications.
     pub push: Arc<Push>,
+    /// Origin of the platform console, for the discovery document (ADR-0163 §1).
+    pub platform_origin: Option<String>,
 }
 
 impl Apps {
@@ -336,7 +354,15 @@ impl Apps {
             store,
             codes: Codes::default(),
             devices: crate::cli_login::Devices::default(),
+            platform_origin: None,
         })
+    }
+
+    /// Names the platform console's origin in the discovery document.
+    #[must_use]
+    pub fn with_platform_origin(mut self, origin: String) -> Self {
+        self.platform_origin = Some(origin);
+        self
     }
 }
 

@@ -76,10 +76,10 @@ made before this decision keep working.
 provider = "relay"             # "apns" | "relay" | "expo" | "none" (default "relay")
 
 [push.apns]                    # provider = "apns": the installation's own build of the app
-key_file = "/etc/opngw/AuthKey_ABC123.p8"
+key_file = "/var/lib/opngw/apns/AuthKey.p8"
 key_id = "ABC123"
 team_id = "TEAM123456"
-topics = ["com.example.opngw", "com.example.opngw.authenticator"]
+topics = ["com.opngw.app", "com.opngw.authenticator"]
 
 [push.relay]                   # provider = "relay": the published app
 url = "https://apn.opngw.com"  # default
@@ -94,8 +94,10 @@ installation_key_file = "/var/lib/opngw/push-relay.key"  # default: next to sign
   a `relay` token is the relay's opaque token (the server never sees the APNs token); `expo` is
   the legacy Expo token (`ExponentPushToken[…]`). `provider` and `environment` may be left out
   by old apps: an Expo token then means `expo`. `GET /api/v1/app/push/config` tells the app what
-  to register: `{"provider", "relay_url", "bundle_id", "events"}` (`bundle_id` is the first
-  `topics` entry for `apns`, `com.opngw.app` for `relay`, `null` otherwise).
+  to register: `{"provider", "relay_url", "bundle_id", "events"}`. `bundle_id` follows the
+  session's client, for `apns` and `relay` alike: `com.opngw.app` for the opngw app,
+  `com.opngw.authenticator` for Authenticator (with `apns`, the `topics` entry ending in
+  `.authenticator` resp. the first other one, so own builds keep their ids); `null` with `none`.
 - **Delivery follows the registration**, not the current `provider`: a device registered through
   the relay keeps working after a switch to `apns` until the app registers again. `provider =
   "none"` (or the legacy `enabled = false`) sends nothing.

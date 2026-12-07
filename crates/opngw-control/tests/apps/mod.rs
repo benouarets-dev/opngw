@@ -381,3 +381,144 @@ async fn notifications_reach_the_devices_that_asked_for_them() {
         .unwrap();
     assert!(seen.lock().unwrap().is_empty());
 }
+
+/// `POST` as an app sends it: no cookie, no `Origin`.
+async fn post_plain(app: &Router, path: &str, body: Value) -> (StatusCode, Value) {
+    let request = Request::post(path)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(body.to_string()))
+        .unwrap();
+    let response = app.clone().oneshot(request).await.unwrap();
+    let status = response.status();
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    (
+        status,
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+    )
+}
+
+#[tokio::test]
+async fn the_discovery_document_names_the_installation_parts() {
+    let h = harness(true).await;
+    for app in [&h.tenant_app, &h.app] {
+        let (status, body) = call(app, "GET", "/.well-known/opngw-configuration", None, None).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["version"], 1);
+        assert_eq!(body["console"], ORIGIN);
+        assert_eq!(body["api"], ORIGIN);
+        assert!(body.get("registry").is_some());
+        // The harness switches push off.
+        assert_eq!(body["push"]["provider"], "none");
+        assert_eq!(body["push"]["relay_url"], Value::Null);
+    }
+}
+
+#[tokio::test]
+async fn a_pairing_code_connects_its_app_once() {
+    let h = harness(true).await;
+    let session = tenant_session(&h.store, admin(&h).await).await;
+    let (status, pairing) = call(
+        &h.tenant_app,
+        "POST",
+        "/api/v1/me/app-pairings",
+        Some(&session),
+        Some(json!({ "client": "authenticator" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{pairing}");
+    let code = pairing["code"].as_str().unwrap().to_owned();
+    assert_eq!(
+        pairing["url"],
+        format!("{ORIGIN}/authenticator/connect?code={code}")
+    );
+
+    // The wrong app gets 409 and the code stays valid.
+    let connect =
+        |client: &str| json!({ "code": code, "device_name": "Anna's iPhone", "client": client });
+    let (status, _) = post_plain(&h.tenant_app, "/api/v1/app/connect", connect("app")).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    // Not on the platform API.
+    let (status, _) = post_plain(&h.app, "/api/v1/app/connect", connect("authenticator")).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, body) = post_plain(
+        &h.tenant_app,
+        "/api/v1/app/connect",
+        connect("authenticator"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let token = body["token"].as_str().unwrap().to_owned();
+    assert!(token.starts_with("opngw_app_"));
+    let (status, body) = post_plain(
+        &h.tenant_app,
+        "/api/v1/app/connect",
+        connect("authenticator"),
+    )
+    .await;
+    assert_eq!(
+        (status, body["error"].as_str()),
+        (StatusCode::BAD_REQUEST, Some("invalid_grant")),
+        "single use"
+    );
+
+    // Authenticator reaches only /app/* and reading /me.
+    let (status, me) = bearer(&h.tenant_app, "GET", "/api/v1/me", &token, None).await;
+    assert_eq!(status, StatusCode::OK, "{me}");
+    let path = format!("/api/v1/tenants/{}/applications", h.tenant);
+    let (status, _) = bearer(&h.tenant_app, "GET", &path, &token, None).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (_, logins) = call(
+        &h.tenant_app,
+        "GET",
+        "/api/v1/me/app-logins",
+        Some(&session),
+        None,
+    )
+    .await;
+    assert_eq!(logins[0]["client"], "authenticator");
+    assert_eq!(logins[0]["label"], "Anna's iPhone");
+
+    // Only browser sessions make codes; a new code replaces the previous one.
+    let (status, _) = bearer(
+        &h.tenant_app,
+        "POST",
+        "/api/v1/me/app-pairings",
+        &token,
+        Some(json!({ "client": "app" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let mut codes = Vec::new();
+    for _ in 0..2 {
+        let (_, pairing) = call(
+            &h.app,
+            "POST",
+            "/api/v1/me/app-pairings",
+            Some(&h.admin),
+            Some(json!({ "client": "app" })),
+        )
+        .await;
+        // The platform console's QR code points at the console too.
+        assert!(
+            pairing["url"]
+                .as_str()
+                .unwrap()
+                .starts_with(&format!("{ORIGIN}/app/connect?code="))
+        );
+        codes.push(pairing["code"].as_str().unwrap().to_owned());
+    }
+    let body = |code: &str| json!({ "code": code, "device_name": "", "client": "app" });
+    let (status, _) = post_plain(&h.tenant_app, "/api/v1/app/connect", body(&codes[0])).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, answer) = post_plain(&h.tenant_app, "/api/v1/app/connect", body(&codes[1])).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    let (status, _) = bearer(
+        &h.tenant_app,
+        "GET",
+        &path,
+        answer["token"].as_str().unwrap(),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "the opngw app keeps its reach");
+}

@@ -180,8 +180,11 @@ pub async fn state(config: &ControlConfig) -> Result<States, StartError> {
         .map(crate::registry::Registry::new)
         .transpose()
         .map_err(StartError::Registry)?;
-    let apps =
-        Arc::new(crate::apps::Apps::new(store.clone(), &config.push).map_err(StartError::Push)?);
+    let apps = Arc::new(
+        crate::apps::Apps::new(store.clone(), &config.push)
+            .map_err(StartError::Push)?
+            .with_platform_origin(config.platform_origin()),
+    );
     let updates = Arc::new(crate::updates::Updates::new(
         config.updates.clone(),
         store.clone(),

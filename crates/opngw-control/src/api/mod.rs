@@ -786,7 +786,7 @@ async fn require_api_version(request: Request, next: Next) -> Response {
         cli_login::start, cli_login::token, cli_login::revoke, cli_login::install,
         cli_login::device, cli_login::approve, cli_login::deny,
         apps::authorize, apps::token, apps::list, apps::revoke, apps::sign_out, apps::set_push,
-        apps::clear_push, updates::status, updates::set_channel, updates::request,
+        apps::clear_push, apps::create_pairing, apps::connect, apps::discovery, updates::status, updates::set_channel, updates::request,
         updates::check, updates::set_auto,
     ),
     components(schemas(ErrorBody)),
@@ -1548,6 +1548,8 @@ pub fn router(state: AppStateRef) -> Router {
     // The app redeems its sign-in code without a credential and without an `Origin`, on the surface
     // whose console approved it (ADR-0078).
     router = router.merge(Router::new().nest("/api/v1", apps::public_routes()));
+    // Where the apps find the installation's parts: no credential (ADR-0163 §1).
+    router = router.merge(apps::discovery_routes());
     // Readiness for the updater's health gate (ADR-0079 addendum): no credential.
     router = router.route("/readyz", get(updates::ready));
     let challenges = turnstile::host(&state);

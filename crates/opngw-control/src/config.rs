@@ -184,33 +184,126 @@ fn default_releases_url() -> Url {
     Url::parse("https://api.github.com/repos/benouarets-dev/opngw/releases").expect("valid URL")
 }
 
-/// Push notifications to the mobile app through the Expo push service (ADR-0078).
+/// Push notifications to the mobile apps (ADR-0078, ADR-0163): APNs directly, the opngw relay, or
+/// the deprecated Expo push service. Every push is content-free; the apps fetch the content.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct PushConfig {
-    /// Whether notifications are sent at all.
+    /// What new registrations use (default `relay`); delivery follows each registration.
+    pub provider: Option<PushProvider>,
+    /// Legacy switch: `false` is `provider = "none"`.
     pub enabled: bool,
-    /// The push service's send endpoint.
+    /// The Expo push service's send endpoint (deprecated provider `expo`).
     pub endpoint: Url,
-    /// File with an access token of the push service (Expo "enhanced security"), if required.
+    /// File with an access token of the Expo push service ("enhanced security"), if required.
     pub access_token_file: Option<PathBuf>,
     /// Environment variable with that access token.
     pub access_token_env: Option<String>,
+    /// `[push.apns]`: the installation's own app build talks to APNs with this key.
+    pub apns: Option<ApnsConfig>,
+    /// `[push.relay]`: the opngw relay for the published apps.
+    pub relay: RelayConfig,
+}
+
+/// `[push] provider`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PushProvider {
+    /// APNs directly with the installation's `.p8` key (`[push.apns]`).
+    Apns,
+    /// The opngw relay (`[push.relay]`), default.
+    Relay,
+    /// The Expo push service (deprecated; kept for old registrations).
+    Expo,
+    /// No notifications.
+    None,
+}
+
+impl PushProvider {
+    /// Name in the API and the configuration.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Apns => "apns",
+            Self::Relay => "relay",
+            Self::Expo => "expo",
+            Self::None => "none",
+        }
+    }
+}
+
+/// `[push.apns]`: token-based APNs authentication (ADR-0163 §3).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApnsConfig {
+    /// The `.p8` key file (PKCS#8, P-256) from the Apple developer account.
+    pub key_file: PathBuf,
+    /// Its key id (10 characters).
+    pub key_id: String,
+    /// The team id (10 characters).
+    pub team_id: String,
+    /// Bundle ids (APNs topics) devices may register with; the first one is offered to the apps.
+    pub topics: Vec<String>,
+    /// Base URL instead of Apple's hosts (tests); `None` picks
+    /// `https://api.push.apple.com` or `https://api.sandbox.push.apple.com` by environment.
+    pub endpoint: Option<Url>,
+}
+
+/// `[push.relay]`: the push relay (`opngw-apn`, ADR-0163 §3).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct RelayConfig {
+    /// The relay, default `https://apn.opngw.com`.
+    pub url: Url,
+    /// The installation's Ed25519 key (PKCS#8), created on first use; default `push-relay.key`
+    /// next to `signing_key`.
+    pub installation_key_file: Option<PathBuf>,
+}
+
+/// The default relay.
+pub const DEFAULT_RELAY: &str = "https://apn.opngw.com";
+
+impl Default for RelayConfig {
+    fn default() -> Self {
+        Self {
+            #[allow(clippy::expect_used)] // a constant URL
+            url: Url::parse(DEFAULT_RELAY).expect("valid URL"),
+            installation_key_file: None,
+        }
+    }
 }
 
 impl Default for PushConfig {
     fn default() -> Self {
         Self {
+            provider: None,
             enabled: true,
             #[allow(clippy::expect_used)] // a constant URL
             endpoint: Url::parse("https://exp.host/--/api/v2/push/send").expect("valid URL"),
             access_token_file: None,
             access_token_env: None,
+            apns: None,
+            relay: RelayConfig::default(),
         }
     }
 }
 
 impl PushConfig {
+    /// The provider new registrations use: `none` when switched off, `relay` by default.
+    #[must_use]
+    pub fn effective_provider(&self) -> PushProvider {
+        if !self.enabled {
+            return PushProvider::None;
+        }
+        self.provider.unwrap_or(PushProvider::Relay)
+    }
+
+    /// The relay URL without a trailing slash.
+    #[must_use]
+    pub fn relay_url(&self) -> String {
+        self.relay.url.as_str().trim_end_matches('/').to_owned()
+    }
+
     /// The access token of the push service, if one is configured.
     ///
     /// # Errors
@@ -1071,6 +1164,23 @@ impl ControlConfig {
         }
         if self.push.access_token_file.is_some() && self.push.access_token_env.is_some() {
             return invalid("push: set at most one of access_token_file and access_token_env");
+        }
+        if !matches!(self.push.relay.url.scheme(), "https" | "http") {
+            return invalid("push.relay.url must be an http(s) URL");
+        }
+        match &self.push.apns {
+            Some(apns) => {
+                if apns.key_id.trim().is_empty() || apns.team_id.trim().is_empty() {
+                    return invalid("push.apns: key_id and team_id are required");
+                }
+                if apns.topics.is_empty() || apns.topics.iter().any(|t| t.trim().is_empty()) {
+                    return invalid("push.apns.topics: list the app's bundle ids");
+                }
+            }
+            None if self.push.provider == Some(PushProvider::Apns) => {
+                return invalid("push: provider = \"apns\" needs [push.apns]");
+            }
+            None => {}
         }
         for key in &self.setup_keys {
             if key.max_uses < 1 || key.valid_days < 1 {
