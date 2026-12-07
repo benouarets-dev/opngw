@@ -141,6 +141,9 @@ pub trait MfaStore: Send + Sync + std::fmt::Debug {
     ) -> StoreResult<()>;
     /// Whether the person has an unexpired app session registered for `mfa_challenge`.
     async fn mfa_enrolled(&self, user: Uuid) -> StoreResult<bool>;
+    /// The client kinds (`app`, `authenticator`) of the person's active app sessions registered
+    /// for sign-in requests, the most recently used first, each once.
+    async fn mfa_clients(&self, user: Uuid) -> StoreResult<Vec<String>>;
     /// The person's challenges created after `since`: how many, and when the oldest was.
     async fn mfa_challenge_window(
         &self,
@@ -640,6 +643,33 @@ impl MfaStore for SqliteStore {
         .fetch_all(&self.pool)
         .await?;
         rows.iter().map(|id| uuid(id)).collect()
+    }
+
+    async fn mfa_clients(&self, user: Uuid) -> StoreResult<Vec<String>> {
+        let rows: Vec<(String, String, Option<String>, String)> = sqlx::query_as(
+            "SELECT client, push_events, last_used_at, created_at FROM app_logins \
+             WHERE user_id = ? AND expires_at > ? AND push_events <> '[]' AND status = 'active'",
+        )
+        .bind(user.to_string())
+        .bind(clock::format(clock::now()))
+        .fetch_all(&self.pool)
+        .await?;
+        let mut registrations = Vec::new();
+        for (client, events, last_used, created) in rows {
+            let registered = serde_json::from_str::<Vec<String>>(&events)
+                .is_ok_and(|events| events.iter().any(|e| e == "mfa_challenge"));
+            if registered {
+                registrations.push((ts(last_used.as_deref().unwrap_or(&created))?, client));
+            }
+        }
+        registrations.sort_by_key(|r| std::cmp::Reverse(r.0));
+        let mut clients: Vec<String> = Vec::new();
+        for (_, client) in registrations {
+            if !clients.contains(&client) {
+                clients.push(client);
+            }
+        }
+        Ok(clients)
     }
 
     async fn mfa_enrolled(&self, user: Uuid) -> StoreResult<bool> {

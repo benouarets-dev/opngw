@@ -1,6 +1,6 @@
 //! Operator MFA through the mobile apps (ADR-0163 §4-5): the browser waits, the app answers.
 
-use opngw_control::store::{AppLoginStore, MfaStore, SessionMfa};
+use opngw_control::store::{AppClient, AppLoginStore, MfaStore, SessionMfa};
 
 use super::*;
 
@@ -973,4 +973,61 @@ async fn a_reused_replaced_or_expired_handoff_denies_the_sign_in() {
                 .as_deref()
                 .is_some_and(|a| a.contains("wrong_handoff"))
     }));
+}
+
+#[tokio::test]
+async fn the_browser_learns_which_apps_approve_the_most_recent_first() {
+    let h = harness(true).await;
+    let user = admin(&h).await;
+    let complete = tenant_session(&h.store, user).await;
+    let browser = waiting_session(&h, user, Some(SessionMfa::Challenge)).await;
+    assert_eq!(mfa_state(&h, &browser).await["apps"], json!([]));
+
+    enrolled_app(&h, &complete).await;
+    let authenticator = super::paired(&h, &complete, "authenticator").await;
+    let (status, body) = bearer(
+        &h.tenant_app,
+        "PUT",
+        "/api/v1/app/push",
+        &authenticator,
+        Some(
+            json!({ "provider": "relay", "token": "sealed", "environment": "production",
+                     "bundle_id": "com.opngw.authenticator", "events": ["mfa_challenge"] }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+
+    // Order by last use, set explicitly (requests within one second may tie).
+    let logins = h.store.app_logins(user).await.unwrap();
+    let login = |kind: AppClient| logins.iter().find(|l| l.client == kind).unwrap().clone();
+    let (app, auth) = (login(AppClient::App), login(AppClient::Authenticator));
+    let now = clock::now();
+    let touch = |id, minutes_ago: i64, expires| {
+        let store = h.store.clone();
+        async move {
+            store
+                .touch_app_login(id, now - time::Duration::minutes(minutes_ago), expires)
+                .await
+                .unwrap();
+        }
+    };
+    touch(app.id, 5, app.expires_at).await;
+    touch(auth.id, 1, auth.expires_at).await;
+    let state = mfa_state(&h, &browser).await;
+    assert_eq!(state["apps"], json!(["authenticator", "app"]));
+    touch(app.id, 0, app.expires_at).await;
+    let state = mfa_state(&h, &browser).await;
+    assert_eq!(state["apps"], json!(["app", "authenticator"]));
+    // Client kinds only: no device names, ids or push details.
+    let text = state.to_string();
+    for detail in [
+        app.id.to_string(),
+        auth.id.to_string(),
+        app.label,
+        auth.label,
+    ] {
+        assert!(detail.is_empty() || !text.contains(&detail), "{detail}");
+    }
+    assert!(!text.contains("sealed"));
 }

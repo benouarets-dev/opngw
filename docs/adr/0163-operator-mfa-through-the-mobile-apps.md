@@ -357,7 +357,10 @@ the app and picking it. A link hands the waiting sign-in over to the app instead
   system, address, time) and requires Face ID (or the device passcode) before it sends the
   approval. A link opened by a third party therefore still needs the owner's face on the owner's
   phone.
-- Console and platform show "Approve in the opngw app" only on mobile user agents and open the
-  link by themselves at most once per challenge.
+- `GET /api/v1/auth/mfa` names `apps`: the client kinds (`app`, `authenticator`) with an active
+  registration for sign-in requests, the most recently used first (kinds only, no device details).
+  Console and platform show the approve button only on mobile user agents, open the first app's
+  link (`opngw://` or `opngw-auth://`; `opngw://` when the list is empty) by themselves at most
+  once per challenge, and offer the other app as "Use … instead".
 - The audit entry `mfa.approve` (and `mfa.deny` for a wrong code, reason `wrong_handoff`) names
   `method`: `handoff` or `number`.

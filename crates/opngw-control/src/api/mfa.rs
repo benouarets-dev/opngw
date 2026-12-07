@@ -125,6 +125,9 @@ pub struct MfaState {
     pub account: String,
     /// Whether an app of the account is registered for sign-in requests.
     pub enrolled: bool,
+    /// The kinds of app registered for sign-in requests (`app`, `authenticator`), the most
+    /// recently used first: the same-device link opens the first (no device details).
+    pub apps: Vec<String>,
     /// The newest challenge of this session.
     pub challenge: Option<BrowserChallenge>,
     /// Seconds until a new sign-in request is possible, while the account is at the rate limit
@@ -369,6 +372,7 @@ async fn browser_state(state: &AppState, authed: &Authed) -> ApiResult<MfaState>
         state: session.mfa.map_or("none", SessionMfa::as_str).to_owned(),
         account: authed.actor.user.email.clone(),
         enrolled: state.apps.mfa.mfa_enrolled(user).await?,
+        apps: state.apps.mfa.mfa_clients(user).await?,
         challenge,
         retry_after: retry_after(state, user).await?,
     })
