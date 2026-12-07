@@ -91,6 +91,39 @@ service Runner {
   rpc BindingCalls(BindingCallsRequest) returns (stream BindingCall);
   // The answer to a binding call.
   rpc BindingCallResult(BindingCallAnswer) returns (BindingCallAnswerResponse);
+  // Component identities (ADR-0162 §2): the runner generates each component's key pair and sends
+  // a CSR; the control plane signs it with the workload CA for workloads assigned to the runner.
+  // Optional: a runner without it starts containers without an identity, and the runner treats
+  // `Unimplemented` from an older control plane the same way.
+  rpc Identities(IdentitiesRequest) returns (IdentitiesResponse);
+}
+
+message IdentitiesRequest {
+  repeated IdentityRequest requests = 1;
+}
+
+message IdentityRequest {
+  // Workload id from the assignment.
+  string workload = 1;
+  // PKCS#10 request (PEM); only its public key is used, names come from the assignment.
+  string csr_pem = 2;
+}
+
+message IdentitiesResponse {
+  // One per request, in the same order.
+  repeated ComponentIdentity identities = 1;
+}
+
+message ComponentIdentity {
+  string workload = 1;
+  // Certificate and workload CA (PEM), spiffe://opngw/component/<application>/<environment>/<component>.
+  string cert_pem = 2;
+  // The installation's root CA (PEM): peers' certificates chain to it.
+  string ca_pem = 3;
+  // Expiry (Unix seconds).
+  int64 not_after = 4;
+  // Empty when issued; otherwise why not (the other requests are unaffected).
+  string error = 5;
 }
 
 message ContainerJobsRequest {}

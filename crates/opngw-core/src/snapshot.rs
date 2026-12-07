@@ -98,6 +98,10 @@ pub struct ImageHost {
 /// <environment>` (ADR-0083).
 pub const ENVIRONMENT_IDENTITY: &str = "spiffe://opngw/environment/";
 
+/// URI SAN prefix of a component's identity: `spiffe://opngw/component/<application id>/
+/// <environment>/<component>` (ADR-0162 §2).
+pub const COMPONENT_IDENTITY: &str = "spiffe://opngw/component/";
+
 /// Suffix of the SNI that names a binding: `<binding>.binding.opngw`.
 pub const BINDING_SNI_SUFFIX: &str = ".binding.opngw";
 

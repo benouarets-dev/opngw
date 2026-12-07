@@ -334,6 +334,7 @@ async fn control_full(
         Arc::clone(&signer),
     )
     .with_secrets(store.clone(), Some(Arc::clone(&vault)))
+    .with_identities(store.clone(), Some(Arc::clone(&vault)))
     .with_backup(Some(opngw_control::databases::BackupTarget {
         endpoint: "http://storage:9000".into(),
         storage: store.clone(),
@@ -5018,6 +5019,97 @@ async fn runners_receive_the_internal_dns_zone() {
 
 /// M19: a bucket in `resources` is created with an access key that reaches only it; the
 /// components receive bucket, endpoint and key id as variables and the secret as a secret.
+#[tokio::test]
+async fn components_get_identities_for_their_own_keys() {
+    let dir = temp_dir("identities");
+    let control = control(&dir).await;
+    let (app, session) = (&control.app, control.session.as_str());
+    let (status, _) = call(app, session, "POST", "/api/v1/pki/setup", None).await;
+    assert_eq!(status, StatusCode::CREATED);
+    let (_stop, stop_rx) = watch::channel(false);
+    tokio::spawn(opngw_control::hosting::run(
+        Arc::clone(&control.state),
+        stop_rx,
+    ));
+    let base = format!("/api/tenants/{}/applications", control.tenant);
+    let manifest = format!(
+        "version: 1\nname: shop\ncomponents:\n  api:\n    kind: worker\n    image: ghcr.io/acme/shop@sha256:{}\n    port: 8080\n",
+        "a".repeat(64)
+    );
+    let (status, created) = call(
+        app,
+        session,
+        "POST",
+        &format!("{base}?api-version=1"),
+        Some(json!({ "manifest": manifest })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let id = created["id"].as_str().unwrap().to_owned();
+    let mut runner = FakeRunner::join(&dir, &control).await;
+    let (status, body) = call(
+        app,
+        session,
+        "POST",
+        &format!("{base}/{id}/deployments?api-version=1"),
+        Some(json!({ "environment": "production" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let workloads = runner.next().await;
+    let workload = workloads[0].id.clone();
+
+    // The runner keeps the key; the control plane signs its public key with the workload CA.
+    let key = rcgen::KeyPair::generate().unwrap();
+    let csr = rcgen::CertificateParams::new(vec!["evil.example".to_owned()])
+        .unwrap()
+        .serialize_request(&key)
+        .unwrap()
+        .pem()
+        .unwrap();
+    let request = |workload: &str| opngw_proto::runner::IdentityRequest {
+        workload: workload.to_owned(),
+        csr_pem: csr.clone(),
+    };
+    let identities = runner
+        .client
+        .identities(bearer(
+            opngw_proto::runner::IdentitiesRequest {
+                requests: vec![request(&workload), request("someone-else")],
+            },
+            &runner.token,
+        ))
+        .await
+        .unwrap()
+        .into_inner()
+        .identities;
+    assert_eq!(identities.len(), 2);
+    let issued = &identities[0];
+    assert_eq!(issued.error, "");
+    assert!(issued.ca_pem.contains("BEGIN CERTIFICATE"));
+    assert!(issued.not_after > time::OffsetDateTime::now_utc().unix_timestamp());
+    let (_, pem) = x509_parser::pem::parse_x509_pem(issued.cert_pem.as_bytes()).unwrap();
+    let cert = pem.parse_x509().unwrap();
+    assert_eq!(
+        cert.public_key().raw,
+        rcgen::PublicKeyData::subject_public_key_info(&key).as_slice()
+    );
+    let san = format!(
+        "{:?}",
+        cert.subject_alternative_name().unwrap().unwrap().value
+    );
+    assert!(
+        san.contains(&format!("spiffe://opngw/component/{id}/production/api")),
+        "{san}"
+    );
+    assert!(san.contains("\"api.production.shop.internal\""), "{san}");
+    assert!(!san.contains("evil.example"), "{san}");
+    assert!(cert.issuer().to_string().contains("opngw workload CA"));
+    // Only workloads assigned to the runner get one.
+    assert_eq!(identities[1].error, "no such workload on this runner");
+    assert_eq!(identities[1].cert_pem, "");
+}
+
 #[tokio::test]
 async fn applications_get_their_buckets() {
     let dir = temp_dir("app-buckets");

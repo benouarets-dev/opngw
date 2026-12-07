@@ -25,6 +25,9 @@ use opngw_proto::runner::{
     LiveViewMessage, LiveViewUrlRequest, LiveViewUrlResponse,
 };
 use opngw_proto::runner::{
+    ComponentIdentity, IdentitiesRequest, IdentitiesResponse, IdentityRequest,
+};
+use opngw_proto::runner::{
     ContainerJob, ContainerJobReport, ContainerJobReportResponse, ContainerJobsRequest,
 };
 use tokio::sync::{mpsc, watch};
@@ -485,6 +488,11 @@ pub struct RunnerService {
     bindings: Option<Arc<Bindings>>,
     /// The internal DNS zone runners answer (ADR-0118); `None`: off.
     internal_dns: Option<Arc<ZoneSettings>>,
+    /// Where component identities are signed (ADR-0162 §2); `None`: no PKI.
+    identities: Option<(
+        Arc<dyn crate::store::PkiStore>,
+        Arc<opngw_pki::vault::Vault>,
+    )>,
 }
 
 /// What the internal DNS zone of a runner is built from besides the store (ADR-0118).
@@ -522,6 +530,10 @@ const IDENTITY_DAYS: i64 = 90;
 const IDENTITY_RENEW: time::Duration = time::Duration::days(30);
 /// The binding set is sent again at least this often (renewed identities).
 const BINDINGS_REFRESH: Duration = Duration::from_hours(6);
+/// Validity of a component's identity (ADR-0162 §2); runners renew it with a new key pair.
+const COMPONENT_IDENTITY_DAYS: i64 = 7;
+/// Most identities one `Identities` call signs.
+const MAX_IDENTITY_REQUESTS: usize = 256;
 
 impl Bindings {
     #[must_use]
@@ -654,6 +666,95 @@ impl Bindings {
     }
 }
 
+/// Signs a component's identity (ADR-0162 §2) with the workload CA: the URI names the component,
+/// the DNS names are the component name and, when the application's name makes a valid one, its
+/// internal name (ADR-0118). Only the CSR's public key is used.
+async fn component_identity(
+    pki: &dyn crate::store::PkiStore,
+    vault: &opngw_pki::vault::Vault,
+    workload: &opngw_core::workload::Workload,
+    application_name: Option<&str>,
+    csr_pem: &str,
+) -> Result<ComponentIdentity, String> {
+    let ca = crate::ca::intermediate(
+        pki,
+        Some(vault),
+        crate::ca::WORKLOAD_CA,
+        "opngw workload CA",
+        "component identities",
+    )
+    .await
+    .map_err(|e| format!("workload CA: {e}"))?;
+    let root = ca
+        .parents
+        .last()
+        .map(opngw_pki::export::pem)
+        .ok_or_else(|| "incomplete CA hierarchy".to_owned())?;
+    let uri = format!(
+        "{}{}/{}/{}",
+        opngw_core::snapshot::COMPONENT_IDENTITY,
+        workload.application,
+        workload.environment,
+        workload.component
+    );
+    let mut names = vec![uri.clone()];
+    if crate::internal_dns::valid_name(&workload.component) {
+        names.push(workload.component.clone());
+    }
+    if let Some(application) = application_name {
+        let internal = format!(
+            "{}.{}.{application}.{}",
+            workload.component,
+            workload.environment,
+            crate::internal_dns::TENANT_ZONE
+        );
+        if crate::internal_dns::valid_name(&internal) {
+            names.push(internal);
+        }
+    }
+    let leaf = opngw_pki::LeafRequest {
+        // Server and client: the same certificate serves and calls (mTLS, ADR-0162 §3).
+        profile: opngw_pki::Profile::Node,
+        common_name: format!("opngw component {}", workload.component)
+            .chars()
+            .take(64)
+            .collect(),
+        subject_alt_names: names.clone(),
+        validity_days: COMPONENT_IDENTITY_DAYS,
+        key: opngw_pki::KeySource::Csr(csr_pem.to_owned()),
+    };
+    let issued = ca
+        .issue(&leaf, &opngw_pki::Revocation::default())
+        .map_err(|e| e.to_string())?;
+    let record = crate::store::StoredCert {
+        serial: issued.serial.clone(),
+        ca_id: crate::ca::WORKLOAD_CA.into(),
+        tenant_id: None,
+        profile: "node".into(),
+        common_name: leaf.common_name.clone(),
+        names,
+        cert_der: issued.cert.to_vec(),
+        not_after: issued.not_after,
+        created_at: crate::clock::now(),
+        created_by: None,
+        revoked_at: None,
+    };
+    pki.add_certificate(&record, None)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(ComponentIdentity {
+        workload: workload.id.clone(),
+        cert_pem: format!(
+            "{}{}",
+            opngw_pki::export::pem(&issued.cert),
+            opngw_pki::export::pem(&issued.chain[0])
+        ),
+        ca_pem: root,
+        not_after: issued.not_after.unix_timestamp(),
+        error: String::new(),
+    })
+}
+
 impl RunnerService {
     /// Hands out application secrets to runners (needs the vault).
     #[must_use]
@@ -688,6 +789,7 @@ impl RunnerService {
             postgres: None,
             bindings: None,
             internal_dns: None,
+            identities: None,
         }
     }
 
@@ -708,6 +810,17 @@ impl RunnerService {
     #[must_use]
     pub fn with_object_backups(mut self, interval: Option<time::Duration>) -> Self {
         self.objects_backup = interval;
+        self
+    }
+
+    /// Signs the component identities runners ask for (ADR-0162 §2); needs the vault.
+    #[must_use]
+    pub fn with_identities(
+        mut self,
+        pki: Arc<dyn crate::store::PkiStore>,
+        vault: Option<Arc<opngw_pki::vault::Vault>>,
+    ) -> Self {
+        self.identities = vault.map(|vault| (pki, vault));
         self
     }
 
@@ -2214,6 +2327,31 @@ impl Runner for RunnerService {
             .await?;
         Ok(Response::new(SecretsResponse { values }))
     }
+
+    async fn identities(
+        &self,
+        request: Request<IdentitiesRequest>,
+    ) -> Result<Response<IdentitiesResponse>, Status> {
+        let node = self.authenticate(&request).await?;
+        let requests = request.into_inner().requests;
+        if requests.len() > MAX_IDENTITY_REQUESTS {
+            return Err(Status::invalid_argument(format!(
+                "at most {MAX_IDENTITY_REQUESTS} identities per call"
+            )));
+        }
+        let (pki, vault) = self
+            .identities
+            .as_ref()
+            .ok_or_else(|| Status::failed_precondition("the PKI is not configured"))?;
+        let mut identities = Vec::with_capacity(requests.len());
+        for request in &requests {
+            identities.push(
+                self.identity((pki.as_ref(), vault.as_ref()), &node, request)
+                    .await?,
+            );
+        }
+        Ok(Response::new(IdentitiesResponse { identities }))
+    }
 }
 
 impl RunnerService {
@@ -2313,6 +2451,59 @@ impl RunnerService {
         }
         tracing::info!(node = %node.name, workload = workload.id, count = values.len(), "secrets handed out");
         Ok(values)
+    }
+
+    /// One component identity for a runner: only for a container component of an application
+    /// that is assigned to it. A refused or failed request is answered in its `error`.
+    async fn identity(
+        &self,
+        (pki, vault): (&dyn crate::store::PkiStore, &opngw_pki::vault::Vault),
+        node: &Node,
+        request: &IdentityRequest,
+    ) -> Result<ComponentIdentity, Status> {
+        let refused = |error: &str| ComponentIdentity {
+            workload: request.workload.clone(),
+            error: error.to_owned(),
+            ..ComponentIdentity::default()
+        };
+        let workload = self
+            .runners
+            .assigned_workload(node.id, &request.workload)
+            .await
+            .map_err(|err| {
+                tracing::error!(error = %err, "cannot read a runner's assignment");
+                Status::internal("internal error")
+            })?;
+        let Some(workload) = workload else {
+            return Ok(refused("no such workload on this runner"));
+        };
+        if workload.application.is_empty() || workload.isolate.is_some() || workload.postgres_backup
+        {
+            return Ok(refused("only application components have an identity"));
+        }
+        let names = self
+            .runners
+            .application_names(std::slice::from_ref(&workload.application))
+            .await
+            .unwrap_or_default();
+        match component_identity(
+            pki,
+            vault,
+            &workload,
+            names.get(&workload.application).map(String::as_str),
+            &request.csr_pem,
+        )
+        .await
+        {
+            Ok(identity) => {
+                tracing::info!(node = %node.name, workload = workload.id, "component identity issued");
+                Ok(identity)
+            }
+            Err(error) => {
+                tracing::warn!(node = %node.name, workload = workload.id, error, "component identity refused");
+                Ok(refused(&error))
+            }
+        }
     }
 }
 

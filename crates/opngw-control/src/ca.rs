@@ -54,3 +54,49 @@ pub async fn load(
     Authority::from_parts(CertificateDer::from(ca.cert_der.clone()), parents, &key)
         .map_err(|e| CaError::Internal(e.to_string()))
 }
+
+/// The CA of component identities (ADR-0162 §2), an intermediate under the root.
+pub const WORKLOAD_CA: &str = "workload";
+
+/// Loads an intermediate CA, creating it under the root on first use (the root key must be online
+/// then; the console's PKI page shows it like the others).
+///
+/// # Errors
+///
+/// Returns why the CA cannot be used or created.
+pub async fn intermediate(
+    pki: &dyn PkiStore,
+    vault: Option<&Vault>,
+    id: &str,
+    common_name: &str,
+    purpose: &str,
+) -> Result<Authority, CaError> {
+    match load(pki, vault, id).await {
+        Err(CaError::NotSetUp) => {}
+        loaded => return loaded,
+    }
+    let root = load(pki, vault, crate::api::ROOT_CA).await?;
+    let vault = vault.ok_or(CaError::NotConfigured)?;
+    let ca = root
+        .new_intermediate(common_name, opngw_pki::KeyAlgorithm::EcdsaP256, 1095)
+        .map_err(|e| CaError::Internal(e.to_string()))?;
+    let stored = crate::store::StoredCa {
+        id: id.into(),
+        parent_id: Some(crate::api::ROOT_CA.into()),
+        cert_der: ca.cert.to_vec(),
+        sealed_key: Some(
+            vault
+                .seal(&format!("ca:{id}"), &ca.key_pkcs8())
+                .map_err(|e| CaError::Internal(e.to_string()))?,
+        ),
+        crl_number: 0,
+        offline_crl: None,
+    };
+    let entry = crate::audit::AuditEntry::new(None, "pki.ca_create", format!("ca:{id}"))
+        .after(serde_json::json!({ "parent": crate::api::ROOT_CA, "purpose": purpose }));
+    if pki.add_authority(&stored, entry).await.is_ok() {
+        tracing::info!(ca = id, "intermediate CA created");
+    }
+    // Created here or concurrently by another caller.
+    load(pki, Some(vault), id).await
+}
