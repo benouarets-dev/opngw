@@ -32,6 +32,10 @@ use crate::store::{
 const POLL: Duration = Duration::from_secs(30);
 /// Characters of generated access key ids (no look-alikes).
 const KEY_ALPHABET: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+/// Characters of the first random character of a user's access key id: [`KEY_ALPHABET`]
+/// without the letters that follow `OGW` in derived keys (`OGWB…` backups, `OGWC` console,
+/// `OGWP` public and `OGWPGBACKUPS…`, `OGWS` signing), so a user's key never looks like one.
+const USER_KEY_FIRST: &[u8] = b"ADEFGHJKLMNQRTUVWXYZ23456789";
 
 /// Vault context of a bucket's data key.
 fn bucket_context(id: Uuid) -> String {
@@ -62,6 +66,18 @@ pub fn new_data_key(vault: &Vault, bucket: Uuid) -> Result<Vec<u8>, String> {
         .map_err(|e| e.to_string())
 }
 
+/// The id of a user's access key from 17 random bytes: `OGW` and 17 characters, the first
+/// from [`USER_KEY_FIRST`]. Keys made before kept any first character and stay valid.
+fn access_key_id(raw: &[u8; 17]) -> String {
+    let pick = |alphabet: &[u8], b: u8| char::from(alphabet[usize::from(b) % alphabet.len()]);
+    std::iter::once("OGW".to_owned())
+        .chain(raw.iter().enumerate().map(|(i, b)| {
+            let alphabet = if i == 0 { USER_KEY_FIRST } else { KEY_ALPHABET };
+            pick(alphabet, *b).to_string()
+        }))
+        .collect()
+}
+
 /// A new access key: its id (`OGW` and 17 characters, like AWS key ids), the secret (40
 /// characters) and the secret sealed for the store.
 ///
@@ -71,12 +87,7 @@ pub fn new_data_key(vault: &Vault, bucket: Uuid) -> Result<Vec<u8>, String> {
 pub fn new_access_key(vault: &Vault) -> Result<(String, String, Vec<u8>), String> {
     let mut raw = [0u8; 17];
     random(&mut raw)?;
-    let id: String =
-        std::iter::once("OGW".to_owned())
-            .chain(raw.iter().map(|b| {
-                char::from(KEY_ALPHABET[usize::from(*b) % KEY_ALPHABET.len()]).to_string()
-            }))
-            .collect();
+    let id = access_key_id(&raw);
     let mut secret = [0u8; 30];
     random(&mut secret)?;
     let secret = URL_SAFE_NO_PAD.encode(secret);
@@ -918,6 +929,28 @@ pub async fn run_placement(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn user_key_ids_never_look_like_derived_keys() {
+        assert_eq!(USER_KEY_FIRST.len() + 4, KEY_ALPHABET.len());
+        for b in *b"BCPS" {
+            assert!(KEY_ALPHABET.contains(&b) && !USER_KEY_FIRST.contains(&b));
+        }
+        // Every first byte, including those that picked B, C, P or S before.
+        for first in 0..=u8::MAX {
+            let mut raw = [first; 17];
+            raw[1..].fill(7);
+            let id = access_key_id(&raw);
+            assert_eq!(id.len(), 20, "{id}");
+            assert!(
+                !["OGWB", "OGWC", "OGWP", "OGWS"]
+                    .iter()
+                    .any(|p| id.starts_with(p)),
+                "{id}"
+            );
+            assert!(id[3..].bytes().all(|b| KEY_ALPHABET.contains(&b)), "{id}");
+        }
+    }
 
     #[test]
     fn access_keys_and_data_keys() {
