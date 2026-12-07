@@ -194,3 +194,17 @@ the 5 s busy timeout. The store now makes that rarer and gentler:
 - A store that stays busy past the timeout (SQLite `BUSY`/`LOCKED`, PostgreSQL serialization
   failure, deadlock or lock timeout, an exhausted pool) answers `503 busy` with `Retry-After: 2`
   instead of a `500`, so clients know the request is safe to retry.
+
+## Addendum 2026-12-07: slow transactions are logged with their caller
+
+On TST every writer of the control database waited 30 s for the write lock (and failed with
+`database is locked`), but no statement of the holder was slow: the time went into a commit
+(SQLite in WAL mode writes the frames at commit; a stalling disk blocks it) or between
+statements, which statement logging does not show. Every transaction of the store now records
+where it was started (`Db::begin_write`, `begin`, `begin_with` take `#[track_caller]`) and logs
+`slow transaction: other writers waited for it` with that place, how long it was held and how
+long its commit or rollback took when it held the lock for a second or longer, on SQLite and on
+PostgreSQL (where write transactions hold the installation-wide advisory lock).
+
+The store's rule stands: no network, object storage or KV I/O inside a transaction, and large
+writes in batches of at most 100 rows per transaction.

@@ -9,7 +9,9 @@
 
 use std::future::Future;
 use std::ops::{Deref, DerefMut};
+use std::panic::Location;
 use std::pin::Pin;
+use std::time::{Duration, Instant};
 
 use sqlx::any::{
     Any, AnyArguments, AnyQueryResult, AnyRow, AnyStatement, AnyTypeInfo, AnyTypeInfoKind,
@@ -94,18 +96,25 @@ impl Db {
     }
 
     /// Starts a write transaction: `BEGIN IMMEDIATE` on SQLite, `BEGIN` plus the
-    /// installation-wide advisory lock on PostgreSQL (ADR-0150 §3).
+    /// installation-wide advisory lock on PostgreSQL (ADR-0150 §3). A transaction that holds the
+    /// write lock for [`SLOW_TRANSACTION`] or longer (its commit included) is logged with the
+    /// place that started it.
     ///
     /// # Errors
     ///
     /// Returns the database error.
-    pub async fn begin_write(&self) -> Result<Tx, sqlx::Error> {
-        match self.engine {
-            Engine::Sqlite => Ok(Tx::new(
-                self.pool.begin_with("BEGIN IMMEDIATE").await?,
-                self.engine,
-            )),
-            Engine::Postgres => self.locked().await,
+    #[track_caller]
+    pub fn begin_write(&self) -> impl Future<Output = Result<Tx, sqlx::Error>> + Send + '_ {
+        let caller = Location::caller();
+        async move {
+            match self.engine {
+                Engine::Sqlite => Ok(Tx::new(
+                    self.pool.begin_with("BEGIN IMMEDIATE").await?,
+                    self.engine,
+                    caller,
+                )),
+                Engine::Postgres => self.locked(caller).await,
+            }
         }
     }
 
@@ -115,10 +124,14 @@ impl Db {
     /// # Errors
     ///
     /// Returns the database error.
-    pub async fn begin(&self) -> Result<Tx, sqlx::Error> {
-        match self.engine {
-            Engine::Sqlite => Ok(Tx::new(self.pool.begin().await?, self.engine)),
-            Engine::Postgres => self.locked().await,
+    #[track_caller]
+    pub fn begin(&self) -> impl Future<Output = Result<Tx, sqlx::Error>> + Send + '_ {
+        let caller = Location::caller();
+        async move {
+            match self.engine {
+                Engine::Sqlite => Ok(Tx::new(self.pool.begin().await?, self.engine, caller)),
+                Engine::Postgres => self.locked(caller).await,
+            }
         }
     }
 
@@ -127,12 +140,16 @@ impl Db {
     /// # Errors
     ///
     /// Returns the database error.
-    pub async fn begin_with(&self, _statement: &'static str) -> Result<Tx, sqlx::Error> {
-        self.begin_write().await
+    #[track_caller]
+    pub fn begin_with(
+        &self,
+        _statement: &'static str,
+    ) -> impl Future<Output = Result<Tx, sqlx::Error>> + Send + '_ {
+        self.begin_write()
     }
 
-    async fn locked(&self) -> Result<Tx, sqlx::Error> {
-        let mut tx = Tx::new(self.pool.begin().await?, self.engine);
+    async fn locked(&self, caller: &'static Location<'static>) -> Result<Tx, sqlx::Error> {
+        let mut tx = Tx::new(self.pool.begin().await?, self.engine, caller);
         sqlx::query("SELECT 1 FROM (SELECT pg_advisory_xact_lock(?)) AS write_lock")
             .bind(WRITE_LOCK)
             .execute(&mut *tx)
@@ -198,9 +215,9 @@ impl Db {
         if self.engine == Engine::Sqlite {
             return Ok(());
         }
-        let mut tx = self.locked().await?;
+        let mut tx = self.locked(Location::caller()).await?;
         sqlx::raw_sql(POSTGRES_COMPAT)
-            .execute(&mut *tx.0.connection())
+            .execute(&mut *tx.conn.connection())
             .await?;
         tx.commit().await
     }
@@ -240,16 +257,33 @@ impl DbConn {
     }
 }
 
+/// A transaction that holds the write lock this long or longer is logged (every other writer
+/// waits for it; on TST a commit stalled for 30 s on 2026-12-07 without a trace of who held it).
+pub const SLOW_TRANSACTION: Duration = Duration::from_secs(1);
+
 /// A transaction of the store; `&mut *tx` is an executor.
 #[derive(Debug)]
-pub struct Tx(DbConn);
+pub struct Tx {
+    conn: DbConn,
+    /// Where it was started, and since when it holds the transaction.
+    caller: &'static Location<'static>,
+    opened: Instant,
+}
 
 impl Tx {
-    const fn new(tx: Transaction<'static, Any>, engine: Engine) -> Self {
-        Self(DbConn {
-            inner: Inner::Tx(tx),
-            engine,
-        })
+    fn new(
+        tx: Transaction<'static, Any>,
+        engine: Engine,
+        caller: &'static Location<'static>,
+    ) -> Self {
+        Self {
+            conn: DbConn {
+                inner: Inner::Tx(tx),
+                engine,
+            },
+            caller,
+            opened: Instant::now(),
+        }
     }
 
     /// Commits the transaction.
@@ -258,10 +292,14 @@ impl Tx {
     ///
     /// Returns the database error.
     pub async fn commit(self) -> Result<(), sqlx::Error> {
-        match self.0.inner {
+        let (caller, opened) = (self.caller, self.opened);
+        let ending = Instant::now();
+        let result = match self.conn.inner {
             Inner::Tx(tx) => tx.commit().await,
             Inner::Pooled(_) => Ok(()),
-        }
+        };
+        slow_transaction(caller, opened, ending, "commit");
+        result
     }
 
     /// Rolls the transaction back.
@@ -270,23 +308,50 @@ impl Tx {
     ///
     /// Returns the database error.
     pub async fn rollback(self) -> Result<(), sqlx::Error> {
-        match self.0.inner {
+        let (caller, opened) = (self.caller, self.opened);
+        let ending = Instant::now();
+        let result = match self.conn.inner {
             Inner::Tx(tx) => tx.rollback().await,
             Inner::Pooled(_) => Ok(()),
-        }
+        };
+        slow_transaction(caller, opened, ending, "rollback");
+        result
     }
+}
+
+/// Logs a transaction that held the lock for [`SLOW_TRANSACTION`] or longer; returns whether it
+/// did. `ending` is when its commit or rollback started.
+fn slow_transaction(
+    caller: &'static Location<'static>,
+    opened: Instant,
+    ending: Instant,
+    end: &'static str,
+) -> bool {
+    let held = opened.elapsed();
+    if held < SLOW_TRANSACTION {
+        return false;
+    }
+    let end_ms = u64::try_from(ending.elapsed().as_millis()).unwrap_or(u64::MAX);
+    tracing::warn!(
+        caller = %caller,
+        held_ms = u64::try_from(held.as_millis()).unwrap_or(u64::MAX),
+        end,
+        end_ms,
+        "slow transaction: other writers waited for it"
+    );
+    true
 }
 
 impl Deref for Tx {
     type Target = DbConn;
     fn deref(&self) -> &DbConn {
-        &self.0
+        &self.conn
     }
 }
 
 impl DerefMut for Tx {
     fn deref_mut(&mut self) -> &mut DbConn {
-        &mut self.0
+        &mut self.conn
     }
 }
 
@@ -693,6 +758,54 @@ pub(crate) use text_enum;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Collects the log output of the current thread.
+    #[derive(Clone, Default)]
+    struct Captured(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Captured {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// A write transaction held for longer than [`SLOW_TRANSACTION`] (here by an artificial
+    /// delay before its commit) is logged with the place that started it; a quick one is not.
+    #[tokio::test]
+    async fn slow_write_transactions_are_logged_with_their_caller() {
+        let captured = Captured::default();
+        let writer = captured.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || writer.clone())
+            .with_ansi(false)
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+        let store = super::super::SqlStore::open_for_tests().await.unwrap();
+        let db = &store.pool;
+        let quick = db.begin_write().await.unwrap();
+        quick.commit().await.unwrap();
+        let logged = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
+        assert!(
+            !logged.contains("slow transaction"),
+            "a quick one is not logged: {logged}"
+        );
+        let line = line!() + 1;
+        let mut slow = db.begin_write().await.unwrap();
+        sqlx::query("CREATE TABLE slow_tx (x INTEGER)")
+            .execute(&mut *slow)
+            .await
+            .unwrap();
+        tokio::time::sleep(SLOW_TRANSACTION + Duration::from_millis(100)).await;
+        slow.commit().await.unwrap();
+        let logged = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
+        assert!(logged.contains("slow transaction"), "{logged}");
+        assert!(logged.contains(&format!("store/db.rs:{line}")), "{logged}");
+        assert!(logged.contains("end=\"commit\""), "{logged}");
+    }
 
     #[test]
     fn rewrites_placeholders_like_and_instr_outside_literals() {
