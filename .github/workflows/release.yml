@@ -210,7 +210,7 @@ jobs:
             mv "stage/bin/bin-$arch" "stage/bin/$arch"
             chmod 755 "stage/bin/$arch"/*
           done
-          for dir in var/lib/opngw shared var/lib/opngw-agent var/lib/opngw-storage var/lib/opngw-database; do
+          grep -v '^#' deploy/docker/state-dirs.txt | while read -r dir; do
             mkdir -p "stage/rootfs/$dir"
           done
       - uses: actions/download-artifact@v4

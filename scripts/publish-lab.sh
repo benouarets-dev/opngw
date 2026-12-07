@@ -184,8 +184,7 @@ host() {
   rm -rf "$stage" && mkdir -p "$stage/bin/amd64" "$stage/web"
   for b in opngw-control opngw-gateway opngw-edge; do cp "$work/target/opngw/release/$b" "$stage/bin/amd64/"; done
   cp "$work/target/agent/release/opngw-agent" "$stage/bin/amd64/"
-  for d in var/lib/opngw shared var/lib/opngw-agent var/lib/opngw-storage var/lib/opngw-database \
-    var/lib/opngw-bindings var/lib/opngw-objects; do mkdir -p "$stage/rootfs/$d"; done
+  grep -v '^#' "$ROOT/deploy/docker/state-dirs.txt" | while read -r d; do mkdir -p "$stage/rootfs/$d"; done
   for app in console platform login; do
     local s="$lab/$app" out="$stage/web/$app"
     mkdir -p "$out/.next"

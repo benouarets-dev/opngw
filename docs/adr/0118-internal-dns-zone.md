@@ -213,3 +213,16 @@ them.
   bound to port 53 on all addresses conflicts with that publication.
 - A workload created before the update keeps its resolver until it is recreated.
 - This supersedes the last consequence above ("Isolates and class hosts keep their own resolution").
+
+## Addendum 2026-12-07: the `dns` volume belongs to the runner's user
+
+The release images (`deploy/docker/release.Dockerfile`) took their state directories from lists in
+the build scripts that lacked `/var/lib/opngw-dns`, so the `dns` volume was created root-owned and
+the runner (uid 65532) could not write its file ("cannot write the DNS file", every 3 s on TST):
+containers had no internal DNS.
+
+- `deploy/docker/state-dirs.txt` is the one list of state directories for the release workflow,
+  `scripts/publish.sh` and `scripts/publish-lab.sh`; `scripts/check.sh` fails when a volume mount
+  of `docker-compose.yml` under `/var/lib/opngw*` or `/shared` is missing from it.
+- `install.sh` hands an existing root-owned `dns` volume to 65532 once (a volume takes its owner
+  from the image only when it is created).

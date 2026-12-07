@@ -113,6 +113,16 @@ fi
 step "install.sh: kept settings"
 scripts/install-settings-test.sh >/dev/null
 
+step "Release images: a state directory for every volume mount"
+# A named volume takes its owner from the image only for directories the image has (65532);
+# a mount path missing from deploy/docker/state-dirs.txt leaves its volume root-owned.
+missing="$(grep -oE '^\s+- [a-z-]+:/(var/lib/opngw[a-z-]*|shared)' docker-compose.yml | sed 's/.*:\///' \
+  | sort -u | grep -vxF -f <(grep -v '^#' deploy/docker/state-dirs.txt) || true)"
+if [ -n "$missing" ]; then
+  echo "not in deploy/docker/state-dirs.txt: $missing" >&2
+  exit 1
+fi
+
 if [ "${OPNGW_SKIP_SKILLS:-0}" != 1 ]; then
   step "Agent skills: installer and starters"
   cargo build -q -p opngw-gateway --locked

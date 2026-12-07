@@ -1639,6 +1639,16 @@ if [[ -n "$EXISTING_SUBNET" && "$EXISTING_SUBNET" != "$OPNGW_SUBNET" ]]; then
   docker network rm opngw >/dev/null
 fi
 
+# A volume takes its owner from the image only when it is created: installations whose images
+# lacked /var/lib/opngw-dns have a root-owned `dns` volume, which the runner (65532) cannot write
+# its DNS file to (internal DNS of containers broken). Hand it to the runner's user once.
+if docker volume inspect opngw_dns >/dev/null 2>&1 \
+    && [[ "$(docker run --rm -v opngw_dns:/d alpine:3.21 stat -c %u /d 2>/dev/null)" == "0" ]]; then
+  echo "Handing the dns volume to the runner's user (65532)..."
+  docker run --rm -u 0 -v opngw_dns:/d alpine:3.21 chown 65532:65532 /d \
+    || echo "Warning: the dns volume could not be handed over; containers get no internal DNS." >&2
+fi
+
 echo "Starting opngw stack..."
 if [[ -n "$OPNGW_UPDATER" ]]; then
   # The updater recreates itself last, after reporting the outcome (deploy/updater/updater.sh).

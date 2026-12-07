@@ -1,0 +1,12 @@
+# State directories of the release images (deploy/docker/release.Dockerfile, rootfs/), owned by
+# the non-root user 65532. A named volume mounted on one of them takes its owner from the image
+# when it is created, so every directory a volume is mounted on (docker-compose.yml) is listed
+# here: a missing one leaves its volume root-owned and unwritable for the services.
+var/lib/opngw
+shared
+var/lib/opngw-agent
+var/lib/opngw-storage
+var/lib/opngw-database
+var/lib/opngw-bindings
+var/lib/opngw-objects
+var/lib/opngw-dns

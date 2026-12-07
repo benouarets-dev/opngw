@@ -93,9 +93,8 @@ for arch in "${ARCHES[@]}"; do
     cargo zigbuild -q --release --locked --target "$target.$GLIBC" -p opngw-agent)
   cp "$ROOT/target/publish/cargo-agent/$target/release/opngw-agent" "$bin/"
 done
-# The bindings and objects directories as well: their volumes take the owner from the image.
-for dir in var/lib/opngw shared var/lib/opngw-agent var/lib/opngw-storage var/lib/opngw-database \
-  var/lib/opngw-bindings var/lib/opngw-objects; do
+# Every directory a volume is mounted on: the volume takes its owner from the image.
+grep -v '^#' "$ROOT/deploy/docker/state-dirs.txt" | while read -r dir; do
   mkdir -p "$WORK/stage/rootfs/$dir"
 done
 
