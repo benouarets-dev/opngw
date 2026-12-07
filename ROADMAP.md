@@ -677,7 +677,7 @@ DNS).
     buckets per component and minute and report them with their usage; minutes kept 2 days,
     hours 30 days; `GET …/applications/{id}/metrics?environment=&from=&to=&step=`,
     `opngw app metrics`, chart and per-component table on the console's overview (ADR-0158)
-- [ ] Console: "Applications" (connect repository, builds, environments, logs, secrets, rollback)
+- [x] Console: "Applications" (connect repository, builds, environments, logs, secrets, rollback)
   - [x] Deployments with status and containers, deploy with image digests, rollback, secrets
   - [x] Repository connection (import, token), builds with status and log tail
   - [x] Runtime logs on request (from the runner, not stored)
@@ -689,7 +689,7 @@ DNS).
   - [x] Applications are the only way to expose a service in the console (ADR-0082): the APIs,
     Routes, Targets, Target pools and Rollout pages are gone; firewall changes go live on save,
     no drafts outside applications
-  - [ ] OpenAPI document per `api` component (validation, versions, portal), route options
+  - [x] OpenAPI document per `api` component (validation, versions, portal), route options
     (`timeout`, `retries`, `cors`, `max_body`, `websocket`) and replica overrides from the
     console and the app (ADR-0082)
     - [x] `openapi:` validated at the gateway and served per environment, route options in the
@@ -697,7 +697,7 @@ DNS).
     - [x] API versions and developer-portal entries from `openapi:`: versions per environment
       from `info.version` with revisions, `GET …/apis`, `…/apis/versions`, `?version=` on the
       document, the console's APIs tab with the rendered reference (ADR-0082 addendum 2026-12-06)
-    - [ ] Replicas in the mobile app
+    - [x] Replicas in the mobile app (opngw-app 40caf62: manifest, override and running replicas as in the console)
 - [x] Management access of an application (ADR-0138): `kind: management_access` with people
   scopes, limited to the user directory of a sign-in resource; the deployment waits for a
   one-time approval (console `/grants`, `opngw deploy` link and code, `opngw grants`) and resumes;
