@@ -391,7 +391,8 @@ Options:
   --internal-dns                  Turn the internal DNS on again after --no-internal-dns
   --install-docker                Install Docker Engine (Ubuntu/Debian) without asking
   --allow-registries <list>       Image repositories the runner may pull from, comma separated
-                                  (default: localhost:5000,docker.io/library)
+                                  (default: localhost:5000,docker.io/library); opngw's
+                                  PostgreSQL images of the release are always allowed
   --non-interactive               Fail instead of prompting for missing required values
   --update                        Update an installation: fetch the newest release of the
                                   channel, keep every setting of the last run, pull (or

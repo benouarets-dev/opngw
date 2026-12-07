@@ -192,7 +192,9 @@ services:
       OPNGW_PUBLISH_ADDRESS: ${OPNGW_BRIDGE_ADDRESS:-10.233.0.1}
       # Application networks; opngw-firewall.service isolates this pool (ADR-0072).
       OPNGW_TENANT_SUBNETS: ${OPNGW_TENANT_SUBNETS:-10.234.0.0/16}
-      OPNGW_ALLOW_REGISTRIES: ${OPNGW_ALLOW_REGISTRIES:-localhost:5000,docker.io/library}
+      # Plus opngw's PostgreSQL images of this release, which install.sh pins for `kind: postgres`
+      # (ADR-0126 §1): they come from the release registry, not from the operator's list.
+      OPNGW_ALLOW_REGISTRIES: ${OPNGW_ALLOW_REGISTRIES:-localhost:5000,docker.io/library},${OPNGW_REGISTRY:-opngw}/postgres
       OPNGW_REGISTRY_AUTH: /etc/opngw/registry-auth.json
       OPNGW_BUILDKIT_ADDR: tcp://buildkit:1234
       # The bindings proxy (service `bindings`) and the directory it reads its configuration from.
