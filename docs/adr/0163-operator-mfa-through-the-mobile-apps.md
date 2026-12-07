@@ -208,6 +208,11 @@ challenges of its own person:
   endpoint need a complete session, so none of them sidesteps the challenge.
 - Existing sessions stay complete; the requirement applies at the next sign-in.
 
+- **Rate limit feedback** (2026-12-07): `429 rate_limited` of `POST /api/v1/auth/mfa/challenge`
+  carries `Retry-After` (seconds until the oldest request leaves the 10-minute window), and
+  `GET /api/v1/auth/mfa` names the same as `retry_after` while the account is at the limit, so the
+  page shows only a countdown and keeps its button disabled.
+
 ## Consequences
 
 - A stolen passkey or SSO session alone no longer opens an admin's console; the phone with Face ID

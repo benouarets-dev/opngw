@@ -6,7 +6,8 @@ use std::collections::BTreeMap;
 use axum::Json;
 use axum::Router;
 use axum::extract::{Path, State};
-use axum::http::{HeaderMap, Method, StatusCode};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
@@ -108,6 +109,9 @@ pub struct MfaState {
     pub enrolled: bool,
     /// The newest challenge of this session.
     pub challenge: Option<BrowserChallenge>,
+    /// Seconds until a new sign-in request is possible, while the account is at the rate limit
+    /// (5 in 10 minutes); `null` otherwise.
+    pub retry_after: Option<i64>,
 }
 
 /// Browser routes (a session, also an incomplete one).
@@ -294,6 +298,26 @@ async fn browser_state(state: &AppState, authed: &Authed) -> ApiResult<MfaState>
         account: authed.actor.user.email.clone(),
         enrolled: state.apps.mfa.mfa_enrolled(user).await?,
         challenge,
+        retry_after: retry_after(state, user).await?,
+    })
+}
+
+/// Seconds until the oldest challenge in the window leaves it, while the account is at the limit.
+async fn retry_after(state: &AppState, user: Uuid) -> ApiResult<Option<i64>> {
+    let now = clock::now();
+    let (count, oldest) = state
+        .apps
+        .mfa
+        .mfa_challenge_window(user, now - RATE_WINDOW)
+        .await?;
+    Ok(match oldest {
+        Some(oldest) if count >= RATE_LIMIT => {
+            let left = oldest + RATE_WINDOW - now;
+            // Rounded up, at least one second.
+            let millis = i64::try_from(left.whole_milliseconds()).unwrap_or(i64::MAX - 999);
+            Some((millis + 999).div_euclid(1000).max(1))
+        }
+        _ => None,
     })
 }
 
@@ -320,12 +344,13 @@ pub async fn state_of(
 /// once an app is connected.
 #[utoipa::path(post, path = "/api/v1/auth/mfa/challenge", tag = "account",
     responses((status = 200, body = MfaState), (status = 409, body = super::ErrorBody),
-              (status = 429, body = super::ErrorBody)))]
+              (status = 429, body = super::ErrorBody,
+               headers(("Retry-After" = i64, description = "Seconds until a new request is possible")))))]
 pub async fn challenge_again(
     State(state): State<AppStateRef>,
     headers: HeaderMap,
     authed: Authed,
-) -> ApiResult<Json<MfaState>> {
+) -> ApiResult<Response> {
     browser_only(&authed)?;
     let current = browser_state(&state, &authed).await?;
     let pending = current
@@ -354,13 +379,19 @@ pub async fn challenge_again(
     )
     .await?
     {
-        return Err(ApiError::new(
+        let seconds = retry_after(&state, user.id).await?.unwrap_or(1);
+        let mut response = ApiError::new(
             StatusCode::TOO_MANY_REQUESTS,
             "rate_limited",
-            "too many sign-in requests; try again in a few minutes",
-        ));
+            "too many sign-in requests; try again later",
+        )
+        .into_response();
+        response
+            .headers_mut()
+            .insert(header::RETRY_AFTER, HeaderValue::from(seconds));
+        return Ok(response);
     }
-    Ok(Json(browser_state(&state, &authed).await?))
+    Ok(Json(browser_state(&state, &authed).await?).into_response())
 }
 
 fn app_only(authed: &Authed) -> ApiResult<Uuid> {

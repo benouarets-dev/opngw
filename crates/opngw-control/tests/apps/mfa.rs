@@ -275,6 +275,35 @@ async fn sign_in_requests_are_rate_limited_per_account() {
     }
     assert_eq!(statuses[..5], [StatusCode::OK; 5]);
     assert_eq!(statuses[5], StatusCode::TOO_MANY_REQUESTS);
+
+    // The answer says when the oldest request leaves the ten-minute window, and so does the
+    // state the browser reads (no "no request yet" with an active button).
+    let browser = waiting_session(&h, user, Some(SessionMfa::Challenge)).await;
+    let request = Request::post("/api/v1/auth/mfa/challenge")
+        .header(header::COOKIE, format!("{SESSION_COOKIE}={browser}"))
+        .header(header::ORIGIN, ORIGIN)
+        .body(Body::empty())
+        .unwrap();
+    let response = h.tenant_app.clone().oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+    let after: i64 = response.headers()[header::RETRY_AFTER]
+        .to_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!((590..=600).contains(&after), "{after}");
+    let state = mfa_state(&h, &browser).await;
+    let left = state["retry_after"].as_i64().unwrap();
+    assert!((590..=600).contains(&left), "{state}");
+    assert!(state["challenge"].is_null());
+    // Below the limit there is nothing to wait for.
+    let other = waiting_session(&h, admin_two(&h).await, Some(SessionMfa::Challenge)).await;
+    assert!(mfa_state(&h, &other).await["retry_after"].is_null());
+}
+
+/// A second account (organization member) for per-account checks.
+async fn admin_two(h: &Harness) -> Uuid {
+    member(h, "two@example.com").await.0
 }
 
 #[tokio::test]

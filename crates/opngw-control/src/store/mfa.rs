@@ -141,6 +141,12 @@ pub trait MfaStore: Send + Sync + std::fmt::Debug {
     ) -> StoreResult<()>;
     /// Whether the person has an unexpired app session registered for `mfa_challenge`.
     async fn mfa_enrolled(&self, user: Uuid) -> StoreResult<bool>;
+    /// The person's challenges created after `since`: how many, and when the oldest was.
+    async fn mfa_challenge_window(
+        &self,
+        user: Uuid,
+        since: OffsetDateTime,
+    ) -> StoreResult<(i64, Option<OffsetDateTime>)>;
     /// Break-glass (`opngw-control mfa reset`): ends every app session and pairing of the person,
     /// their open sign-in requests and their browser sessions still waiting for an approval.
     /// Returns the number of app sessions ended.
@@ -368,6 +374,21 @@ impl MfaStore for SqliteStore {
             .execute(&self.pool)
             .await?;
         Ok(())
+    }
+
+    async fn mfa_challenge_window(
+        &self,
+        user: Uuid,
+        since: OffsetDateTime,
+    ) -> StoreResult<(i64, Option<OffsetDateTime>)> {
+        let (count, oldest): (i64, Option<String>) = sqlx::query_as(
+            "SELECT COUNT(*), MIN(created_at) FROM mfa_challenges WHERE user_id = ? AND created_at > ?",
+        )
+        .bind(user.to_string())
+        .bind(clock::format(since))
+        .fetch_one(&self.pool)
+        .await?;
+        Ok((count, opt_ts(oldest.as_deref())?))
     }
 
     async fn mfa_enrolled(&self, user: Uuid) -> StoreResult<bool> {
