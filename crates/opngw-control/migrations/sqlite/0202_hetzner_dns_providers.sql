@@ -1,5 +1,5 @@
 -- no-transaction
--- Hetzner DNS providers (ADR-0165). SQLite cannot change a CHECK constraint, so dns_providers is
+-- Hetzner DNS providers (ADR-0168). SQLite cannot change a CHECK constraint, so dns_providers is
 -- rebuilt as in 0124: certificates, managed records and DNS declarations reference it with
 -- ON DELETE RESTRICT, which would refuse the DROP while foreign keys are enforced; the rebuild
 -- therefore runs outside sqlx's transaction with foreign keys off, in its own transaction; the

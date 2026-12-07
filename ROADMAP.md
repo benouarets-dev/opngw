@@ -457,7 +457,7 @@ Builds on M6 (setup keys, images, edge); can follow right after it.
     the tenant owns them (route/application hosts, verified domains, closest claim wins); domain
     verification records published through the tenant's provider and verified automatically;
     installation trust (`[domains] trusted_suffixes`) for lab installations.
-  - [x] Add Hetzner DNS to the same record contract (ADR-0165; kind `hetzner` through the
+  - [x] Add Hetzner DNS to the same record contract (ADR-0168; kind `hetzner` through the
     Hetzner Cloud API, zones by walking up the name, only opngw's values in a record set added or
     removed, marker in the value's `comment` and IDs derived from it like Technitium, 429/5xx
     retried with backoff, actions polled; tests against a local mock of the API).

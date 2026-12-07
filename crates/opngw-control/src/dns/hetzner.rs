@@ -1,4 +1,4 @@
-//! Hetzner DNS (ADR-0165): the third adapter of the provider-neutral record contract, through the
+//! Hetzner DNS (ADR-0168): the third adapter of the provider-neutral record contract, through the
 //! Hetzner Cloud API (`https://api.hetzner.cloud/v1`, zones and record sets).
 //!
 //! Every call carries the API token of a Hetzner Console project (read and write) as a bearer

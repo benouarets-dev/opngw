@@ -37,7 +37,7 @@ impl From<&PlannedRecord> for Desired {
 
 /// The records of a DNS provider, as far as automatic DNS needs them: the provider-neutral
 /// contract every adapter implements (Cloudflare, Technitium DNS Server and Hetzner DNS,
-/// ADR-0108 §13, ADR-0116, ADR-0165). Provider specifics (zones, quoting, markers in comments)
+/// ADR-0108 §13, ADR-0116, ADR-0168). Provider specifics (zones, quoting, markers in comments)
 /// stay behind it.
 #[async_trait]
 pub trait RecordApi: Send + Sync {

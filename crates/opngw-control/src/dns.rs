@@ -14,7 +14,7 @@
 //! - `technitium` – a Technitium DNS Server (ADR-0116) with an API token of a user that may edit
 //!   the zones; usually inside the LAN, so its base URL must start with one of the prefixes the
 //!   operator allows in `[dns.technitium] allowed_urls`, like webhooks.
-//! - `hetzner` – Hetzner DNS through the Hetzner Cloud API (ADR-0165) with an API token of a
+//! - `hetzner` – Hetzner DNS through the Hetzner Cloud API (ADR-0168) with an API token of a
 //!   Hetzner Console project (read and write); the zone is found by walking up the name.
 //!
 //! Every kind is an adapter of the provider-neutral [`RecordProvider`] trait in its own module:
@@ -495,7 +495,7 @@ pub const DEFAULT_PROPAGATION: u64 = 30;
 pub const MAX_PROPAGATION: u64 = 600;
 /// Default Cloudflare API base.
 pub const CLOUDFLARE_API: &str = "https://api.cloudflare.com/client/v4";
-/// Hetzner Cloud API base (ADR-0165); tests build [`Provider::Hetzner`] with a local mock instead.
+/// Hetzner Cloud API base (ADR-0168); tests build [`Provider::Hetzner`] with a local mock instead.
 pub const HETZNER_API: &str = "https://api.hetzner.cloud/v1";
 
 const TIMEOUT: Duration = Duration::from_secs(30);
@@ -635,7 +635,7 @@ pub enum Provider {
         /// API token.
         token: String,
     },
-    /// Hetzner DNS through the Hetzner Cloud API (ADR-0165).
+    /// Hetzner DNS through the Hetzner Cloud API (ADR-0168).
     Hetzner {
         /// API base without trailing `/` ([`HETZNER_API`]).
         api: String,
@@ -1006,7 +1006,7 @@ impl Client {
     }
 
     /// Sends a JSON request and hands back the answer whatever its status, for adapters that retry
-    /// rate limits and server errors themselves (Hetzner, ADR-0165). Only transport failures are
+    /// rate limits and server errors themselves (Hetzner, ADR-0168). Only transport failures are
     /// errors; they name the URL, never the token or the request body.
     async fn exchange(
         &self,

@@ -1,5 +1,5 @@
 //! The adapter against an in-memory mock of the Hetzner Cloud DNS API (zones, record sets and
-//! actions). Tests against Hetzner itself are skipped by decision (ADR-0165).
+//! actions). Tests against Hetzner itself are skipped by decision (ADR-0168).
 #![allow(clippy::needless_pass_by_value, clippy::too_many_lines)]
 
 use std::collections::{HashMap, VecDeque};

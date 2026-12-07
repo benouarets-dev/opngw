@@ -1,4 +1,4 @@
-# ADR-0165: Hetzner DNS and the deployment DNS binding
+# ADR-0168: Hetzner DNS and the deployment DNS binding
 
 - **Status:** accepted
 - **Date:** 2026-12-07
