@@ -3115,8 +3115,8 @@ fn sign_in_resources_define_roles_groups_and_attributes() {
     );
 }
 
-/// ADR-0122 addendum 2026-12-07: the pack finds a Next.js build's OpenNext cache in a real
-/// `.open-next` layout and writes its KV entries, keyed as OpenNext keys them, for the entry
+/// ADR-0122 addendum 2026-12-07: the pack finds a Next.js build's `OpenNext` cache in a real
+/// `.open-next` layout and writes its KV entries, keyed as `OpenNext` keys them, for the entry
 /// module. Runs with `OPNGW_TEST_OPEN_NEXT`: a `node_modules` with `@opennextjs/cloudflare`.
 #[test]
 fn the_pack_lists_an_open_next_cache_to_populate() {
