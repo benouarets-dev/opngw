@@ -12,7 +12,20 @@ export PATH="/opt/homebrew/opt/rustup/bin:$HOME/.cargo/bin:$PATH"
 # Keep dev/test disk footprint and RAM usage minimal across all Cargo invocations.
 export CARGO_INCREMENTAL=0
 
-step() { printf '\n\033[1;34m==> %s\033[0m\n' "$*"; }
+# Each step prints how long the previous one took, and the total at the end (to see where the
+# gate spends its time).
+STEP_NAME=""
+STEP_START=$SECONDS
+step_done() {
+  [ -n "$STEP_NAME" ] && printf '\033[2m    %s: %ds\033[0m\n' "$STEP_NAME" "$((SECONDS - STEP_START))"
+  return 0
+}
+step() {
+  step_done
+  STEP_NAME="$*"
+  STEP_START=$SECONDS
+  printf '\n\033[1;34m==> %s\033[0m\n' "$*"
+}
 
 require() {
   command -v "$1" >/dev/null 2>&1 || { echo "missing: $1 (brew install $2)" >&2; exit 1; }
@@ -22,7 +35,12 @@ require cargo-deny cargo-deny
 require cargo-audit cargo-audit
 require gitleaks gitleaks
 require cargo-fuzz cargo-fuzz
+require cargo-nextest cargo-nextest
 rustup toolchain list | grep -q '^nightly' || { echo "missing: nightly toolchain (rustup toolchain install nightly)" >&2; exit 1; }
+
+# All build output goes below one directory: CARGO_TARGET_DIR when set (opngw-slot on the dev
+# host keeps one per worktree, so a gate only rebuilds what changed), else target/.
+TARGET="${CARGO_TARGET_DIR:-$ROOT/target}"
 
 step "Migrations: unique version numbers"
 # Two migrations with the same number are both applied under one version and break every
@@ -68,21 +86,24 @@ if [ -z "${OPNGW_CLI:-}" ] && [ "${OPNGW_SKIP_CLI:-0}" != 1 ]; then
     exit 1
   }
   step "opngw CLI for the end-to-end tests ($CLI_DIR)"
-  cargo build -q --locked --manifest-path "$CLI_DIR/Cargo.toml" --target-dir "$ROOT/target/opngw-cli"
-  export OPNGW_CLI="$ROOT/target/opngw-cli/debug/opngw"
+  cargo build -q --locked --manifest-path "$CLI_DIR/Cargo.toml" --target-dir "$TARGET/opngw-cli"
+  export OPNGW_CLI="$TARGET/opngw-cli/debug/opngw"
 fi
 
 step "Rust: tests"
-# SQLite here; the PostgreSQL run of the store tests is the next step.
-env -u OPNGW_TEST_POSTGRES_URL cargo test --workspace --locked
+# SQLite here; the PostgreSQL run of the store tests is the next step. cargo-nextest runs the tests
+# of all test binaries in parallel, each in its own process; it does not run doc tests, so they
+# follow with cargo test --doc.
+env -u OPNGW_TEST_POSTGRES_URL cargo nextest run --workspace --locked --no-fail-fast
+env -u OPNGW_TEST_POSTGRES_URL cargo test --workspace --locked --doc
 
 step "Rust: control plane store against PostgreSQL (ADR-0150 §6)"
 if [ -n "${OPNGW_TEST_POSTGRES_URL:-}" ]; then
   # The store's unit tests and the integration tests that open a store, each test on its own
   # database opngw_test_<uuid> of that server; the databases are dropped afterwards.
   status=0
-  OPNGW_TEST_POSTGRES_URL="$OPNGW_TEST_POSTGRES_URL" cargo test -p opngw-control --locked \
-    --lib --test api --test billing --test email --test email_routing --test github --test provisioning || status=$?
+  OPNGW_TEST_POSTGRES_URL="$OPNGW_TEST_POSTGRES_URL" cargo nextest run -p opngw-control --locked \
+    --no-fail-fast --lib --test api --test billing --test email --test email_routing --test github --test provisioning || status=$?
   scripts/pg-test-dbs.sh drop "$OPNGW_TEST_POSTGRES_URL" || true
   [ "$status" = 0 ] || exit "$status"
 else
@@ -92,7 +113,7 @@ fi
 if [ "${OPNGW_SKIP_SKILLS:-0}" != 1 ]; then
   step "Agent skills: installer and starters"
   cargo build -q -p opngw-gateway --locked
-  OPNGW_GATEWAY="${CARGO_TARGET_DIR:-$ROOT/target}/debug/opngw-gateway" "$SKILLS/scripts/check.sh"
+  OPNGW_GATEWAY="$TARGET/debug/opngw-gateway" "$SKILLS/scripts/check.sh"
 fi
 
 step "ACME: end to end against Pebble"
@@ -108,7 +129,7 @@ cargo audit --deny warnings
 
 step "Fuzzing: short run per target (OPNGW_FUZZ_SECONDS, default 15)"
 for target in $(cargo +nightly fuzz list --fuzz-dir fuzz); do
-  cargo +nightly fuzz run --fuzz-dir fuzz "$target" -- \
+  cargo +nightly fuzz run --fuzz-dir fuzz --target-dir "$TARGET/fuzz" "$target" -- \
     -max_total_time="${OPNGW_FUZZ_SECONDS:-15}" -print_final_stats=0 2>&1 | tail -1
 done
 
@@ -118,4 +139,5 @@ gitleaks dir --no-banner --redact --config .gitleaks.toml .
 step "Clean build artifacts"
 "$ROOT/scripts/clean.sh"
 
-printf '\n\033[1;32mAll gates green.\033[0m\n'
+step_done
+printf '\n\033[1;32mAll gates green\033[0m (%dm %ds).\n' "$((SECONDS / 60))" "$((SECONDS % 60))"
