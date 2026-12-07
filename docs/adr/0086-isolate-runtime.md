@@ -380,3 +380,18 @@ HTTPS request through the gateway wakes it, ten times):
 - Runners need agent support (`isolates`) and pull a second image when they host isolates.
 - The bindings proxy gains Unix-socket listeners per environment with isolates.
 - Isolates cannot use PostgreSQL bindings until the socket binding exists.
+
+## Addendum 2026-12-07: background pulls, bounded drain, implied `nodejs_compat`
+
+Found on TST (2026-12-06), where a slow disk stretched a single image pull to 15 minutes:
+
+- The runner pulls images (isolate bundles and containers) in the background. A reconcile
+  pass that meets an image still being pulled leaves that group's generations, or that
+  container, as they are and goes on with everything else. The pass after the pull ends runs at
+  once, not one tick later. A failed pull is reported once and then tried again.
+- The previous generation is removed once its successor has answered for the drain time (30 s),
+  as before, or at the latest 2 minutes after the successor first answered while it runs. A
+  health check that flaps on a stalling disk no longer keeps two generations running.
+- From compatibility date 2026-08-04, workerd enables `nodejs_compat` by default and warns at
+  every start when the flag is also set. The runner drops the flag for those dates; Workers
+  behave the same.
