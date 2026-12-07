@@ -6,7 +6,8 @@
 //! Under `/v1/environments/{application}/{environment}/realtime/{name}/`:
 //! - `POST turn/ice-servers {ttl?}` → `{iceServers}`
 //! - `POST sfu/sessions/new`, `POST sfu/sessions/{id}/tracks/new`, `PUT …/renegotiate`,
-//!   `PUT …/tracks/close`, `PUT …/tracks/update`, `GET sfu/sessions/{id}` (Cloudflare's bodies)
+//!   `PUT …/tracks/close`, `PUT …/tracks/update`, `POST …/datachannels/new`,
+//!   `GET sfu/sessions/{id}` (Cloudflare's bodies)
 //! - `POST meetings {title?}` → the meeting; `GET meetings/{id}`;
 //!   `POST meetings/{id}/participants {name, preset_name, custom_participant_id, picture?}` →
 //!   `{id, …, token}`; `POST meetings/{id}/participants/{pid}/token` → a new token
@@ -299,6 +300,10 @@ async fn call(
                 ),
                 ("PUT", [session, "tracks", "update"]) => sfu_response(
                     super::realtime_sfu::forward(&state, &app, "tracks/update", session, &body)
+                        .await,
+                ),
+                ("POST", [session, "datachannels", "new"]) => sfu_response(
+                    super::realtime_sfu::forward(&state, &app, "datachannels/new", session, &body)
                         .await,
                 ),
                 _ => failure(StatusCode::NOT_FOUND, "unknown_call", "no such call"),

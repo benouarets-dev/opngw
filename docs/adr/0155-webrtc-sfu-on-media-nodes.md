@@ -113,9 +113,8 @@ media off both, scales on its own and can still share a host with a runner.
   throttled to one per second and track.
 - Session ids are `<first 8 hex digits of the node id><uuid>`; the control plane routes later
   calls by that prefix. Placement: the tenant's region first, rendezvous hashing over the app id.
-- Data channels through the SFU are not implemented yet: `datachannels/new` answers `501
-  not_implemented`. Clients use a data channel on their own peer connection, or the meeting
-  WebSocket's chat (ADR-0156).
+- Data channels through the SFU: see the addendum "data channels" below (until then
+  `datachannels/new` answered `501 not_implemented`).
 - Recording: `POST /realtime/v1/apps/{app}/sessions/{session}/recordings {bucket, prefix?,
   tracks?}` (default prefix `recordings/`) and `DELETE …/recordings/{id}`. The node writes Ogg/Opus
   for audio, IVF for VP8/VP9/AV1 and an Annex B stream for H.264 and sends the bytes as
@@ -158,3 +157,26 @@ plane (found on the lab installation; the DEV e2e had called the control plane d
   PostgreSQL mirror); an instance republishes only when every other live instance reports its
   fingerprint, so the last instance of a rolling change publishes, and instances with differing
   settings log a warning instead of taking turns.
+
+## Addendum 2026-12-06: data channels
+
+`POST /realtime/v1/apps/{app}/sessions/{session}/datachannels/new` works like Cloudflare's:
+
+- `{dataChannels: [{location: "local", dataChannelName}]}` publishes a channel of the session;
+  `{location: "remote", sessionId, dataChannelName}` subscribes to another session's channel (same
+  app). Each entry of the answer's `dataChannels` carries the `id` the client opens its channel
+  with: `pc.createDataChannel(name, {negotiated: true, id})`; a failed entry carries `errorCode`
+  and `errorDescription` instead (`not_found` for an unknown channel). The session's peer
+  connection needs an SCTP transport: the client offers a data channel of its own (as Cloudflare's
+  examples do) with `sessions/new` or a later offer.
+- The media node opens a negotiated channel per entry on the session's peer connection (stream
+  ids from 512 up, away from the ids browsers give their own in-band channels; 256 channels per
+  session, names up to 128 characters). Every message of a published channel goes to all
+  subscribers' channels as text or binary, as sent. Subscribers get the publisher's delivery:
+  `ordered` (default true), `maxPacketLifeTime` or `maxRetransmits` given at publish time.
+- Backpressure never blocks the media path: a message a subscriber's SCTP buffer cannot take is
+  dropped for that subscriber; messages over 64 KiB (the SCTP default of browser peers) are
+  dropped. Forwarded and dropped messages are counted per app (the node's usage, beside bytes).
+- When the publisher closes its channel or its session ends, the subscribers' channels close.
+- The `realtime` binding passes `sfu/sessions/{id}/datachannels/new`; every SDK has
+  `newDataChannels` (`new_data_channels`, `NewDataChannels(Async)`).
