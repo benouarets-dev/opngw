@@ -110,6 +110,9 @@ else
   echo "skipped: OPNGW_TEST_POSTGRES_URL is not set (the dev host and the release gate set it)"
 fi
 
+step "install.sh: kept settings"
+scripts/install-settings-test.sh >/dev/null
+
 if [ "${OPNGW_SKIP_SKILLS:-0}" != 1 ]; then
   step "Agent skills: installer and starters"
   cargo build -q -p opngw-gateway --locked

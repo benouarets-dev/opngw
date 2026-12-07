@@ -186,7 +186,8 @@ SETTINGS=(BASE_DOMAIN CONSOLE_DOMAIN PLATFORM_DOMAIN STORAGE_DOMAIN DATABASE_DOM
   DNS_UPSTREAMS INTERNAL_DNS
   MAIL_HOSTNAME EMAIL_RELAY EMAIL_RELAY_TLS EMAIL_SPF SMTP_BIND
   CONTROL_DATABASE_URL CONTROL_POSTGRES CONTROL_REPLICAS STREAM_HOST APPLE_APP_IDS
-  PUSH_PROVIDER APNS_KEY_FILE APNS_KEY_ID APNS_TEAM_ID APNS_TOPICS PUSH_RELAY_URL)
+  PUSH_PROVIDER APNS_KEY_FILE APNS_KEY_ID APNS_TEAM_ID APNS_TOPICS PUSH_RELAY_URL
+  MFA_REQUIRED_FOR_ADMINS)
 if [[ -f "$ENV_FILE" ]]; then
   while IFS='=' read -r key value; do
     for setting in "${SETTINGS[@]}"; do
@@ -205,6 +206,9 @@ from_config() { # file sed-expression
 [[ -n "${ACME_EMAIL+x}" ]] || ACME_EMAIL="$(from_config control.toml 's/^contact = \["mailto:\(.*\)"\]$/\1/p')"
 [[ -n "${SYNC_HOST+x}" ]] || SYNC_HOST="$(from_config control.toml 's/^names = \["control", "\(.*\)"\]$/\1/p')"
 [[ -n "${REGION+x}" ]] || REGION="$(from_config gateway.toml 's/^region = "\(.*\)"$/\1/p')"
+# A value set by hand in control.toml survives too: an update must never switch the sign-in
+# approval back on behind the operator's back (that would lock out admins without an app).
+[[ -n "${MFA_REQUIRED_FOR_ADMINS+x}" ]] || MFA_REQUIRED_FOR_ADMINS="$(from_config control.toml 's/^required_for_admins = \(true\|false\)$/\1/p')"
 
 # Defaults (override via flags or environment variables)
 BASE_DOMAIN="${BASE_DOMAIN:-}"
@@ -228,6 +232,9 @@ APNS_KEY_ID="${APNS_KEY_ID:-}"
 APNS_TEAM_ID="${APNS_TEAM_ID:-}"
 APNS_TOPICS="${APNS_TOPICS:-com.opngw.app,com.opngw.authenticator}"
 PUSH_RELAY_URL="${PUSH_RELAY_URL:-https://apn.opngw.com}"
+# Sign-in approval in the opngw app (ADR-0163 §5) required for platform admins and organization
+# owners/admins; true unless a flag, the environment, .env or control.toml says otherwise.
+MFA_REQUIRED_FOR_ADMINS="${MFA_REQUIRED_FOR_ADMINS:-true}"
 SYNC_HOST="${SYNC_HOST:-}"
 ACME_EMAIL="${ACME_EMAIL:-}"
 REGION="${REGION:-eu}"
@@ -342,6 +349,9 @@ Options:
   --apns-topics <list>            Bundle ids devices may register with, comma separated (default:
                                   com.opngw.app,com.opngw.authenticator; kept)
   --push-relay-url <url>          The push relay (default https://apn.opngw.com, kept)
+  --mfa-required-for-admins <b>   true (default) or false: platform admins and organization
+                                  owners/admins must approve console sign-ins in the opngw app
+                                  (kept; also kept from a hand-edited control.toml)
   --registry-domain <fqdn>        Image registry of the organizations (default: registry.<domain>)
   --database-url <url>            Control plane database on an external PostgreSQL 14+
                                   (postgres://user:password@host:5432/db; default: SQLite)
@@ -453,6 +463,7 @@ while [[ $# -gt 0 ]]; do
     --apns-team-id) APNS_TEAM_ID="$2"; shift 2 ;;
     --apns-topics) APNS_TOPICS="$2"; shift 2 ;;
     --push-relay-url) PUSH_RELAY_URL="$2"; shift 2 ;;
+    --mfa-required-for-admins) MFA_REQUIRED_FOR_ADMINS="$2"; shift 2 ;;
     --sync-host) SYNC_HOST="$2"; shift 2 ;;
     --acme-email) ACME_EMAIL="$2"; shift 2 ;;
     --region) REGION="$2"; shift 2 ;;
@@ -550,6 +561,15 @@ case "$PUSH_PROVIDER" in
     exit 1
     ;;
 esac
+if [[ "$MFA_REQUIRED_FOR_ADMINS" != "true" && "$MFA_REQUIRED_FOR_ADMINS" != "false" ]]; then
+  echo "Error: --mfa-required-for-admins must be true or false." >&2
+  exit 1
+fi
+# Test hook (scripts/install-settings-test.sh): print the resolved settings and stop.
+if [[ "${OPNGW_INSTALL_PRINT_SETTINGS:-0}" == 1 ]]; then
+  echo "MFA_REQUIRED_FOR_ADMINS=${MFA_REQUIRED_FOR_ADMINS}"
+  exit 0
+fi
 if [[ ! "$PUSH_RELAY_URL" =~ ^https?://[A-Za-z0-9.:-]+(/[A-Za-z0-9._/-]*)?$ ]]; then
   echo "Error: --push-relay-url must be an http(s) URL." >&2
   exit 1
@@ -1102,6 +1122,7 @@ APNS_KEY_ID=${APNS_KEY_ID}
 APNS_TEAM_ID=${APNS_TEAM_ID}
 APNS_TOPICS=${APNS_TOPICS}
 PUSH_RELAY_URL=${PUSH_RELAY_URL}
+MFA_REQUIRED_FOR_ADMINS=${MFA_REQUIRED_FOR_ADMINS}
 CONSOLE_LETSENCRYPT=${CONSOLE_LETSENCRYPT}
 PLATFORM_LETSENCRYPT=${PLATFORM_LETSENCRYPT}
 
@@ -1308,6 +1329,10 @@ upstream_ca = "/etc/opngw/registry-ca.crt"
 upstream_password_env = "OPNGW_REGISTRY_PASSWORD"
 
 ${PUSH_SECTION}
+
+# Sign-in approval in the opngw app (ADR-0163 §5; --mfa-required-for-admins, kept on --update).
+[mfa]
+required_for_admins = ${MFA_REQUIRED_FOR_ADMINS}
 
 # The public realtime API (ADR-0155 addendum): https://${CONSOLE_DOMAIN}/realtime/v1 (TURN
 # credentials, the SFU API, meeting joins over WebSocket) goes from the gateway to this listener,
