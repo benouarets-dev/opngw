@@ -148,7 +148,7 @@ impl DnsBindingStore for SqliteStore {
         &self,
         application: Uuid,
         environment: &str,
-        binding: Option<(Uuid, &str)>,
+        binding: Option<(Uuid, &str, &str)>,
         audit: AuditEntry,
     ) -> StoreResult<bool> {
         let mut tx = self.pool.begin_write().await?;
