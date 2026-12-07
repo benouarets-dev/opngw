@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use arrow_array::RecordBatch;
 use parquet::arrow::ArrowWriter;
-use parquet::basic::{Compression, GzipLevel};
+use parquet::basic::{Compression, GzipLevel, ZstdLevel};
 use parquet::file::properties::WriterProperties;
 use serde_json::{Map, Value, json};
 
@@ -23,7 +23,7 @@ pub enum Format {
         decimal_strings: bool,
     },
     Parquet {
-        /// `uncompressed`, `snappy`, `gzip`, `zstd` (written as snappy) or `lz4`.
+        /// `uncompressed`, `snappy`, `gzip`, `zstd` or `lz4`.
         compression: String,
         row_group_bytes: Option<u64>,
     },
@@ -52,14 +52,13 @@ impl Format {
         }
     }
 
-    /// The format a sink's files are actually written in, as its API reports it, with a warning
-    /// for each configured setting that is written differently (ADR-0159 §4): Parquet's `zstd`
-    /// has no pure-Rust encoder here and is written as snappy, and an `r2_data_catalog` sink
-    /// always writes snappy Parquet (Iceberg data files).
+    /// The format a sink's files are written in, as its API reports it, with a warning for each
+    /// configured setting that is written differently: an `r2_data_catalog` sink always writes
+    /// Parquet (Iceberg data files) with the configured codec (default zstd, as Cloudflare's).
     #[must_use]
     pub fn written(kind: &str, format: Option<&Value>) -> (Value, Vec<String>) {
-        let configured = format
-            .filter(|f| !f.is_null())
+        let format = format.filter(|f| f.is_object());
+        let compression = format
             .and_then(|f| f.get("compression"))
             .and_then(Value::as_str);
         let mut warnings = Vec::new();
@@ -69,29 +68,20 @@ impl Format {
                 warnings
                     .push("json not supported for catalog sinks, written as parquet".to_owned());
             }
-            if let Some(c) = configured.filter(|c| *c != "snappy") {
-                warnings.push(format!("{c} not supported, written as snappy"));
-            }
-            return (
-                json!({ "type": "parquet", "compression": "snappy" }),
-                warnings,
-            );
+            let codec = compression.filter(|_| !json).unwrap_or("zstd");
+            return (json!({ "type": "parquet", "compression": codec }), warnings);
         }
-        let Some(mut view) = format.filter(|f| f.is_object()).cloned() else {
-            return (
-                json!({ "type": "parquet", "compression": "snappy" }),
-                warnings,
-            );
-        };
-        if view.get("type").and_then(Value::as_str) == Some("parquet")
-            && matches!(configured, None | Some("zstd"))
-        {
-            if configured == Some("zstd") {
-                warnings.push("zstd not supported, written as snappy".to_owned());
-            }
-            view["compression"] = json!("snappy");
-        }
+        let view = format
+            .cloned()
+            .unwrap_or_else(|| json!({ "type": "parquet", "compression": "zstd" }));
         (view, warnings)
+    }
+
+    /// The Parquet codec an `r2_data_catalog` sink writes (default zstd).
+    #[must_use]
+    pub fn catalog_compression(format: Option<&Value>) -> String {
+        let (written, _) = Self::written("r2_data_catalog", format);
+        written["compression"].as_str().unwrap_or("zstd").to_owned()
     }
 
     /// Checks a sink's `format` object.
@@ -184,11 +174,11 @@ pub fn write(
     }
 }
 
-/// The Parquet codec of a sink's compression; `zstd` has no pure-Rust encoder in the parquet
-/// crate and is written as snappy (ADR-0159 §4).
+/// The Parquet codec of a sink's compression (ADR-0159 §4).
 fn codec(compression: &str) -> Compression {
     match compression {
         "uncompressed" => Compression::UNCOMPRESSED,
+        "zstd" => Compression::ZSTD(ZstdLevel::default()),
         "gzip" => Compression::GZIP(GzipLevel::default()),
         "lz4" => Compression::LZ4_RAW,
         _ => Compression::SNAPPY,
@@ -270,44 +260,23 @@ mod tests {
 
     #[test]
     fn sinks_report_the_codec_they_write() {
-        let (format, warnings) = Format::written(
-            "r2",
-            Some(&json!({ "type": "parquet", "compression": "zstd" })),
+        let zstd = json!({ "type": "parquet", "compression": "zstd" });
+        assert_eq!(Format::written("r2", Some(&zstd)), (zstd.clone(), vec![]));
+        assert_eq!(Format::written("r2", None), (zstd.clone(), vec![]));
+        let gzip = json!({ "type": "parquet", "compression": "gzip" });
+        assert_eq!(Format::written("r2", Some(&gzip)), (gzip.clone(), vec![]));
+        assert_eq!(
+            Format::written("r2_data_catalog", None),
+            (zstd.clone(), vec![])
         );
         assert_eq!(
-            format,
-            json!({ "type": "parquet", "compression": "snappy" })
+            Format::written("r2_data_catalog", Some(&json!({ "type": "json" }))),
+            (
+                zstd,
+                vec!["json not supported for catalog sinks, written as parquet".to_owned()]
+            )
         );
-        assert_eq!(
-            warnings,
-            vec!["zstd not supported, written as snappy".to_owned()]
-        );
-        let (format, warnings) = Format::written(
-            "r2",
-            Some(&json!({ "type": "parquet", "compression": "gzip" })),
-        );
-        assert_eq!(format, json!({ "type": "parquet", "compression": "gzip" }));
-        assert_eq!(warnings, Vec::<String>::new());
-        let (format, warnings) = Format::written("r2", None);
-        assert_eq!(
-            format,
-            json!({ "type": "parquet", "compression": "snappy" })
-        );
-        assert_eq!(warnings, Vec::<String>::new());
-        let (format, warnings) = Format::written(
-            "r2_data_catalog",
-            Some(&json!({ "type": "parquet", "compression": "zstd" })),
-        );
-        assert_eq!(
-            format,
-            json!({ "type": "parquet", "compression": "snappy" })
-        );
-        assert_eq!(
-            warnings,
-            vec!["zstd not supported, written as snappy".to_owned()]
-        );
-        let (_, warnings) = Format::written("r2_data_catalog", None);
-        assert_eq!(warnings, Vec::<String>::new());
+        assert_eq!(Format::catalog_compression(Some(&gzip)), "gzip");
     }
 
     fn fields() -> Vec<Field> {
@@ -345,10 +314,15 @@ mod tests {
             let ids = schema::Ids::from([("id".to_owned(), 1)]);
             let bytes = write(&format, &fields(), &rows(), Some(&ids)).unwrap();
             assert_eq!(&bytes[..4], b"PAR1");
-            let reader = ParquetRecordBatchReaderBuilder::try_new(Bytes::from(bytes))
-                .unwrap()
-                .build()
-                .unwrap();
+            let builder = ParquetRecordBatchReaderBuilder::try_new(Bytes::from(bytes)).unwrap();
+            // Each file names the codec it was written with: zstd is zstd, not a stand-in.
+            let written = builder.metadata().row_group(0).column(0).compression();
+            assert_eq!(
+                std::mem::discriminant(&written),
+                std::mem::discriminant(&codec(compression)),
+                "{compression}"
+            );
+            let reader = builder.build().unwrap();
             let batches: Vec<RecordBatch> = reader.map(Result::unwrap).collect();
             assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 2);
             assert_eq!(batches[0].num_columns(), 7);

@@ -328,11 +328,13 @@ async fn append_to_table(
             Err(e) => return Err(failed(e)),
         }
     }
+    let compression = files::Format::catalog_compression(plan.sink.definition.get("format"));
     ctx.append(
         &namespace,
         &table,
         first_name,
         (&output.fields, &output.rows),
+        &compression,
     )
     .await
     .map_err(failed)

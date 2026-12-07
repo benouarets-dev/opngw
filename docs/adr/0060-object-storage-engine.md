@@ -31,7 +31,7 @@ nodes only serve data.
   be swapped. Bodies are accepted as a signed SHA-256 (checked after reading), unsigned, or
   `aws-chunked` with signed chunks (each checked against the chained signature) or unsigned
   chunks, with or without a trailer (the trailer signature is checked when chunks are signed).
-  `Content-MD5` and `x-amz-checksum-{crc32,crc32c,sha1,sha256}` (header or trailer) are verified
+  `Content-MD5` and `x-amz-checksum-{crc32,crc32c,crc64nvme,sha1,sha256}` (header or trailer) are verified
   before an object is recorded. The implementation is checked against the AWS documentation's
   test vectors and with boto3 and the AWS CLI.
 - **Encryption at rest:** every blob has its own AES-256-GCM key, derived with HKDF-SHA256 from

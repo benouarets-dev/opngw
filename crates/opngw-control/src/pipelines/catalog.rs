@@ -483,9 +483,10 @@ impl Ctx {
         name: &str,
         batch: &str,
         output: (&[Field], &[Map<String, Value>]),
+        compression: &str,
     ) -> Result<(), CatalogError> {
         for _ in 0..3 {
-            match self.append_once(ns, name, batch, output).await {
+            match self.append_once(ns, name, batch, output, compression).await {
                 Err(CatalogError::Conflict("CommitFailedException", _)) => {}
                 other => return other,
             }
@@ -503,6 +504,7 @@ impl Ctx {
         name: &str,
         batch: &str,
         (fields, rows): (&[Field], &[Map<String, Value>]),
+        compression: &str,
     ) -> Result<(), CatalogError> {
         let (_, metadata) = self.load(ns, name).await?;
         let parent = iceberg::snapshot(&metadata);
@@ -544,7 +546,7 @@ impl Ctx {
         }
         let ids = iceberg::ids(&schema);
         let format = files::Format::Parquet {
-            compression: "snappy".into(),
+            compression: compression.to_owned(),
             row_group_bytes: None,
         };
         let body = tokio::task::spawn_blocking(move || {

@@ -465,8 +465,8 @@ async fn delete_object(
 
 // --------------------------------------------------------------------------------- sinks
 
-/// A sink as the API shows it. `format` is the format its files are actually written in;
-/// `warnings` names configured settings written differently (e.g. Parquet `zstd` as snappy).
+/// A sink as the API shows it. `format` is the format its files are written in; `warnings`
+/// names configured settings written differently (JSON for a catalog sink is Parquet).
 fn sink_view(s: &Object) -> Value {
     let d = &s.definition;
     let kind = d.get("type").and_then(Value::as_str).unwrap_or_default();
@@ -645,8 +645,7 @@ pub async fn create_sink(
         .get("format")
         .filter(|f| !f.is_null())
         .cloned()
-        // Wrangler's default is zstd, which is written as snappy: the default is what is written.
-        .unwrap_or_else(|| json!({ "type": "parquet", "compression": "snappy" }));
+        .unwrap_or_else(|| json!({ "type": "parquet", "compression": "zstd" }));
     files::Format::check(&format).map_err(StreamError::bad_request)?;
     let fields = schema_of(&body)?;
     let config = sink_config(&state, tenant, kind, body.get("config")).await?;

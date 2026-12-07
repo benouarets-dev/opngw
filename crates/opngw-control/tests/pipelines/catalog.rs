@@ -415,6 +415,12 @@ async fn catalogs_keep_tables_and_sinks_append_to_them() {
     let first = files.iter().find(|f| f.records == 2).unwrap();
     let bytes = ctx.read(&first.path).await.unwrap();
     let reader = ParquetRecordBatchReaderBuilder::try_new(bytes).unwrap();
+    // The sink names no format: data files are zstd Parquet (Cloudflare's default), which R2 SQL
+    // reads below.
+    assert!(matches!(
+        reader.metadata().row_group(0).column(0).compression(),
+        parquet::basic::Compression::ZSTD(_)
+    ));
     let schema = reader.schema().clone();
     assert_eq!(schema.field(0).metadata()["PARQUET:field_id"], "1");
     assert_eq!(

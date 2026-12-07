@@ -68,7 +68,7 @@ regex = { version = "1", default-features = false, features = ["std", "perf", "u
 serde_json = "1"
 # Pinned: the control plane store's PostgreSQL shim reads `AnyArguments` values (ADR-0150 §2).
 # Pipelines' Parquet files and SQL per batch (ADR-0159): pure Rust, the same libsqlite3-sys as sqlx.
-parquet = { version = "60", default-features = false, features = ["arrow", "snap", "flate2-rust_backend", "lz4"] }
+parquet = { version = "60", default-features = false, features = ["arrow", "snap", "flate2-rust_backend", "lz4", "zstd"] }
 apache-avro = { version = "0.23", default-features = false }
 arrow-array = "60"
 arrow-schema = "60"

@@ -107,11 +107,13 @@ reads and writes (ADR-0105), background jobs, a store.
   between the write and the deletes rewrites the same object with the same or more records, so
   a file does not appear twice; delivery is at least once (as ADR-0136).
 - **Formats:** `json` (NDJSON, `compression` `uncompressed` or `gzip`) and `parquet` with the
-  `parquet` and `arrow` crates (Apache-2.0, pure Rust): `compression` `uncompressed`, `snappy`,
-  `gzip` (miniz_oxide) or `lz4` (LZ4_RAW, lz4_flex). **`zstd`** (Wrangler's default) has no
-  pure-Rust encoder in the parquet crate; such sinks keep the `zstd` they were given and their
-  files are written with `snappy`, which each file names in its own metadata (every Parquet
-  reader follows it); the documentation states it. `row_group_bytes` bounds row groups (estimated from the batch's size).
+  `parquet` and `arrow` crates (Apache-2.0): `compression` `uncompressed`, `snappy`,
+  `gzip` (miniz_oxide), `lz4` (LZ4_RAW, lz4_flex) or **`zstd`** (Wrangler's default, also the
+  default here). zstd goes through the parquet crate's `zstd` feature (zstd-sys, the C
+  reference library, built by `cc` like libsqlite3-sys; checked for aarch64-gnu and x86_64-musl
+  as well): an exception to the pure-Rust rule, as for SQLite, because the format's default codec
+  is zstd and R2 SQL must read what other Iceberg writers (PyIceberg, Spark) write with it.
+  `r2_data_catalog` sinks write the sink's Parquet codec (default zstd). `row_group_bytes` bounds row groups (estimated from the batch's size).
 - **Buckets** are the tenant's own (`config.bucket` must name one); `account_id`,
   `credentials` and `token` of the sink config are accepted and not stored: the control plane
   writes with the tenant's console key (ADR-0105) and never answers secrets.
@@ -147,7 +149,7 @@ reads and writes (ADR-0105), background jobs, a store.
   exist (unpartitioned, field ids depth first from 1, unsigned integers as `long`, timestamps as
   `timestamptz` in microseconds). A table that exists must be unpartitioned and have a column of
   a written type for each output column it receives (by name). Each roll writes one Parquet data
-  file (snappy) with the table's field ids and commits an append snapshot: a manifest and a
+  file (the sink's codec, default zstd) with the table's field ids and commits an append snapshot: a manifest and a
   manifest list in Avro (`apache-avro`, Apache-2.0, pure Rust, default features off: null and
   deflate codecs; manifests written by others with snappy are refused) carrying Iceberg's
   manifest schemas with their field ids, and the next metadata file. The snapshot's summary
