@@ -1500,6 +1500,16 @@ async fn previews_get_their_own_buckets_and_sign_in() {
     )
     .await;
     assert_eq!(status, StatusCode::CREATED, "{runner}");
+    // Buckets need a storage node (ADR-0166 §4).
+    let (status, _) = call(
+        &h.app,
+        "POST",
+        "/api/v1/nodes",
+        Some(&h.admin),
+        Some(json!({ "name": "storage-1", "role": "storage" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
     let (status, app) = call(
         &h.app,
         "POST",

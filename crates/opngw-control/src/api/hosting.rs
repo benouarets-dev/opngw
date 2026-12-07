@@ -1355,6 +1355,38 @@ async fn organization_images(
     })
 }
 
+/// Refuses a deployment whose resources need what the installation does not have, with every
+/// missing capability at once: `422 runtime_incompatible` with `diagnostics` (ADR-0166 §4).
+async fn preflight(
+    state: &AppStateRef,
+    manifest: &opngw_core::manifest::Manifest,
+) -> ApiResult<()> {
+    let capabilities = crate::runtime_compat::capabilities(state).await?;
+    let found =
+        crate::runtime_compat::check(manifest, &capabilities, &|r| format!("resources.{r}"));
+    if found.is_empty() {
+        return Ok(());
+    }
+    let message = format!(
+        "this installation cannot serve the deployment's resources:\n{}",
+        found
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("\n")
+    );
+    let diagnostics: Vec<super::wrangler::DiagnosticView> = found
+        .into_iter()
+        .map(super::wrangler::diagnostic_view)
+        .collect();
+    Err(ApiError::new(
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "runtime_incompatible",
+        message,
+    )
+    .with_diagnostics(serde_json::to_value(diagnostics).unwrap_or_default()))
+}
+
 async fn start(
     state: &AppStateRef,
     deployer: &Deployer<'_>,
@@ -1421,6 +1453,9 @@ pub(super) async fn start_at(
     )
     .await
     .map_err(|e| invalid(vec![e]))?;
+    // Before anything is provisioned: what the resources need from the installation (ADR-0166
+    // §4). Only new deployments are checked; running ones are never touched.
+    preflight(state, &manifest).await?;
     let variables = match crate::hosting::prepare(
         state,
         (app.tenant_id, app.id),

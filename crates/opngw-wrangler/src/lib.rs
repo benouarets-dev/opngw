@@ -29,8 +29,8 @@ pub const READ_FILES: [&str; 6] = [
     ".dev.vars.example",
     "cloudflare.config.ts",
 ];
-/// The compatibility date of the workerd release opngw's runners ship (`opngw-workerd`).
-pub const WORKERD_DATE: &str = "2026-11-13";
+/// The compatibility date of the workerd release opngw's runners ship (ADR-0166 §2).
+pub use opngw_core::workers_runtime::WORKERD_DATE;
 /// Where the catalog's codes are explained.
 pub const DOCS: &str = "https://developers.opngw.com/reference/wrangler";
 /// The component every translated Worker becomes.
@@ -1758,6 +1758,17 @@ fn translate_config(
     }
     if let Some(main) = main {
         args.insert("WRANGLER_MAIN".into(), main.to_owned());
+    }
+    // The pack checks the bundle's `node:` imports against them (ADR-0166 §3).
+    let flags: Vec<&str> = config
+        .get("compatibility_flags")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
+    if !flags.is_empty() {
+        args.insert("WRANGLER_FLAGS".into(), Value::from(flags).to_string());
     }
     if let Some(assets) = assets {
         args.insert(

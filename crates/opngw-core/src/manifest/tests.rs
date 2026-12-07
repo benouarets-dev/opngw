@@ -3212,3 +3212,126 @@ fn a_worker_without_replicas_is_built_for_its_image() {
         );
     }
 }
+
+/// The pack checks the bundle's external imports against the shipped workerd (ADR-0166 §3): a
+/// stand-in Wrangler writes the bundle and esbuild's metafile.
+fn pack_with_imports(
+    name: &str,
+    imports: &[&str],
+    flags: Option<&str>,
+) -> (bool, String, std::path::PathBuf) {
+    let dir =
+        std::env::temp_dir().join(format!("opngw-pack-runtime-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let (app, out) = (dir.join("app"), dir.join("out"));
+    let bin = app.join("node_modules/.bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    std::fs::create_dir_all(app.join("node_modules/wrangler")).unwrap();
+    std::fs::write(
+        app.join("node_modules/wrangler/package.json"),
+        r#"{"name":"wrangler","version":"4.0.0"}"#,
+    )
+    .unwrap();
+    let inputs: Vec<serde_json::Value> = imports
+        .iter()
+        .map(|p| serde_json::json!({ "path": p, "kind": "import-statement", "external": true }))
+        .collect();
+    let meta = serde_json::json!({ "inputs": { "src/index.js": { "imports": inputs } } });
+    let wrangler = format!(
+        "#!/usr/bin/env node\nconst fs = require('node:fs');\nconst a = process.argv;\n\
+         const out = a[a.indexOf('--outdir') + 1];\nfs.mkdirSync(out, {{ recursive: true }});\n\
+         fs.writeFileSync(out + '/index.js', 'export default {{ fetch() {{ return new Response(\"ok\"); }} }};\\n');\n\
+         if (a.includes('--metafile')) fs.writeFileSync(a[a.indexOf('--metafile') + 1], {meta:?});\n",
+        meta = meta.to_string()
+    );
+    let script = bin.join("wrangler");
+    std::fs::write(&script, wrangler).unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    std::fs::write(dir.join("pack.mjs"), wrangler_pack()).unwrap();
+    let mut command = std::process::Command::new("node");
+    command
+        .arg(dir.join("pack.mjs"))
+        .current_dir(&app)
+        .env("OPNGW_PACK_OUT", &out)
+        .env("WRANGLER_MAIN", "src/index.js");
+    if let Some(flags) = flags {
+        command.env("WRANGLER_FLAGS", flags);
+    }
+    let output = command.output().unwrap();
+    (
+        output.status.success(),
+        String::from_utf8_lossy(&output.stderr).into_owned(),
+        out,
+    )
+}
+
+#[test]
+fn the_pack_refuses_imports_the_shipped_workerd_cannot_run() {
+    let (ok, stderr, _) = pack_with_imports(
+        "refused",
+        &[
+            "cloudflare:sockets",
+            "node:fs",
+            "cloudflare:nope",
+            "cloudflare:ai",
+            "node:nope",
+        ],
+        None,
+    );
+    assert!(!ok, "{stderr}");
+    assert!(
+        stderr.contains(
+            "opngw: node_module_without_compat: module:node:fs: imported by src/index.js; node:fs needs Node.js compatibility: set compatibility_flags = [\"nodejs_compat\"]"
+        ),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("opngw: unsupported_runtime_module: module:cloudflare:nope:"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("opngw: unsupported_runtime_module: module:cloudflare:ai:"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("M30"), "{stderr}");
+    assert!(
+        stderr.contains("opngw: unsupported_node_module: module:node:nope:"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("module:cloudflare:sockets"), "{stderr}");
+    assert!(
+        stderr
+            .contains("https://developers.opngw.com/reference/wrangler#node_module_without_compat")
+    );
+}
+
+#[test]
+fn the_pack_reports_the_imports_of_a_compatible_worker() {
+    let (ok, stderr, out) = pack_with_imports(
+        "accepted",
+        &[
+            "cloudflare:sockets",
+            "node:fs",
+            "path",
+            "cloudflare:workers",
+        ],
+        Some(r#"["nodejs_compat"]"#),
+    );
+    assert!(ok, "{stderr}");
+    let report: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(out.join("opngw/runtime.json")).unwrap()).unwrap();
+    assert_eq!(report["workerd"], crate::workers_runtime::WORKERD_VERSION);
+    assert_eq!(report["imports"]["node:fs"], "src/index.js");
+    assert_eq!(report["imports"]["path"], "src/index.js");
+    assert_eq!(report["diagnostics"], serde_json::json!([]));
+    // Without the flag a bare Node built-in is a Node module too.
+    let (ok, stderr, _) = pack_with_imports("bare", &["path"], None);
+    assert!(!ok);
+    assert!(
+        stderr.contains("module:path: imported by src/index.js; node:path needs"),
+        "{stderr}"
+    );
+}

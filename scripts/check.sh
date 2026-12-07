@@ -81,6 +81,9 @@ if [ -d "$mig/postgres" ]; then
   [ -z "$unpaired" ] || { echo "migrations without their SQLite/PostgreSQL twin (ADR-0150 §5): $unpaired" >&2; exit 1; }
 fi
 
+step "Workers runtime catalog matches the shipped workerd (ADR-0166 §2)"
+python3 scripts/workers-runtime.py --check
+
 step "Rust: formatting"
 cargo fmt --all --check
 cargo fmt --manifest-path fuzz/Cargo.toml --check

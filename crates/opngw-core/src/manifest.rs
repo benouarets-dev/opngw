@@ -302,11 +302,12 @@ const WRANGLER_PACK: &str = include_str!("manifest/wrangler-pack.mjs");
 
 /// Build arguments the `wrangler` preset's Dockerfile reads (ADR-0122 §4); the control plane
 /// adds `OPNGW_ENVIRONMENT`.
-pub const WRANGLER_ARGS: [&str; 7] = [
+pub const WRANGLER_ARGS: [&str; 8] = [
     "OPNGW_ENVIRONMENT",
     "WRANGLER_CONFIG",
     "WRANGLER_DEFERRED",
     "WRANGLER_MAIN",
+    "WRANGLER_FLAGS",
     "WRANGLER_ENVS",
     "WRANGLER_ASSETS",
     "WRANGLER_D1",
@@ -322,7 +323,7 @@ pub const WRANGLER_ARGS: [&str; 7] = [
 /// (`ECONNREFUSED 127.0.0.1:4173`).
 fn wrangler_dockerfile(build: Option<&str>) -> String {
     use base64::Engine as _;
-    let pack = base64::engine::general_purpose::STANDARD.encode(WRANGLER_PACK);
+    let pack = base64::engine::general_purpose::STANDARD.encode(local::wrangler_pack());
     let args = WRANGLER_ARGS.iter().fold(String::new(), |mut out, a| {
         out.push_str("ARG ");
         out.push_str(a);

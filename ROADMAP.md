@@ -600,9 +600,16 @@ DNS).
   - [x] Runtime gaps closed (ADR-0122 addendum A3): R2 multipart uploads, service binding RPC and
     named entrypoints, the Cache API, version metadata, rate limits, Secrets Store, Analytics
     Engine, mTLS certificates, renamed Durable Object classes; D1 `dump()` fails as on Cloudflare
-- [ ] Treat Wrangler configuration compatibility and Workers runtime compatibility separately:
+- [x] Treat Wrangler configuration compatibility and Workers runtime compatibility separately:
   validate Cloudflare-specific APIs against available opngw runtimes/bindings (M19 for storage,
   queues and databases); unsupported behavior is reported before deployment.
+  - [x] Runtime catalog generated from the shipped workerd (`scripts/workers-runtime.py`, gate
+    `--check`); the build refuses imports workerd or opngw cannot run (`unsupported_runtime_module`,
+    `node_module_without_compat`, `unsupported_node_module`, from esbuild's metafile) (ADR-0166)
+  - [x] Preflight of new deployments and of the translation against the installation's
+    capabilities (`binding_unavailable`, `422 runtime_incompatible`); running deployments stay
+    (ADR-0166 §4)
+  - [ ] Local runtime check: `opngw translate --bundle` (later)
 - [ ] ~~Workflow components support scheduled, event/queue and explicit API invocation without a
   mandatory public route; track runs, retries, timeouts and per-run logs separately from services.~~
   Redundant: workflows and cron run on demand (M23) with durable steps, retries and a run history

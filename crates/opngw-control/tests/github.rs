@@ -149,7 +149,8 @@ async fn harness(github: &str) -> Harness {
                 build_registry: "registry:5000".into(),
                 pull_registry: "localhost:5000".into(),
                 storage_endpoint: None,
-                database_endpoint: None,
+                // D1 databases of translated Workers projects are reachable (ADR-0166 §4).
+                database_endpoint: Some("http://database:9100".into()),
                 backup_endpoint: None,
                 storage_quota_bytes: None,
                 public_buckets: None,
@@ -1443,6 +1444,18 @@ async fn workers_projects_are_imported_and_translated_without_opngw_yaml() {
     let github = fake_github(pem, public_key, Arc::new(Mutex::new(MANIFEST.into()))).await;
     let h = harness(&github).await;
     let tenant = format!("/api/v1/tenants/{}", h.tenant);
+    // R2 and D1 need a storage and a database node (ADR-0166 §4).
+    for role in ["storage", "database"] {
+        let (status, node) = call(
+            &h.app,
+            "POST",
+            "/api/v1/nodes",
+            Some(&h.admin),
+            Some(json!({ "name": format!("{role}-1"), "role": role })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{node}");
+    }
 
     // The dry run, with the files themselves and from the repository.
     let (status, t) = call(

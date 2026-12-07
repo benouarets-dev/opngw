@@ -12,7 +12,7 @@ use uuid::Uuid;
 
 use super::config::tenant_scope;
 use super::environments::join_path;
-use super::{ApiError, ApiResult, AppStateRef, Authed};
+use super::{ApiError, ApiResult, AppState, AppStateRef, Authed};
 use crate::domain::Permission;
 
 /// Most files a translation request carries, and their size together.
@@ -265,7 +265,42 @@ pub async fn translate(
     let input_files = opngw_wrangler::Input { files, host };
     let translation = opngw_wrangler::translate(&input_files);
     let translation = with_build_output(translation, &input_files, input.build_output)?;
+    let translation = with_installation(&state, translation).await?;
     Ok(Json(translation.into()))
+}
+
+/// The translation with what this installation cannot serve, on the Wrangler key each resource
+/// came from (ADR-0166 §4).
+async fn with_installation(
+    state: &AppState,
+    mut translation: opngw_wrangler::Translation,
+) -> ApiResult<opngw_wrangler::Translation> {
+    let Some(manifest) = translation
+        .manifest
+        .as_deref()
+        .and_then(|m| opngw_core::manifest::parse(m).ok())
+    else {
+        return Ok(translation);
+    };
+    let capabilities = crate::runtime_compat::capabilities(state).await?;
+    let mapping = translation.mapping.clone();
+    let path_of = |resource: &str| {
+        let target = format!("resources.{resource}");
+        mapping
+            .iter()
+            .find(|m| {
+                m.opngw
+                    .as_deref()
+                    .is_some_and(|o| o == target || o.starts_with(&format!("{target}.")))
+            })
+            .map_or(target.clone(), |m| m.wrangler.clone())
+    };
+    let found = crate::runtime_compat::check(&manifest, &capabilities, &path_of);
+    if !found.is_empty() {
+        translation.ok = false;
+        translation.diagnostics.extend(found);
+    }
+    Ok(translation)
 }
 
 /// A cf CLI project's translation once its build ran (ADR-0122 addendum 2026-12-05): the

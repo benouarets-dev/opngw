@@ -37,6 +37,7 @@ mod postgres;
 mod realms;
 mod registry;
 mod reserved;
+mod runtime_compat;
 mod skills;
 mod updates;
 

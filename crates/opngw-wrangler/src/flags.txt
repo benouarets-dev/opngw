@@ -81,6 +81,7 @@ disable_validate_workflow_entrypoint -
 disable_weak_ref -
 disallow_eval_during_startup -
 disallow_importable_env -
+do_not_bind_asynclocalstorage_snapshot_to-request -
 do_not_capture_async_api_throws -
 do_not_set_tostring_tag -
 do_not_strip_bom_in_read_all_text -
@@ -154,6 +155,7 @@ fetch_standard_url -
 fetch_treats_unknown_protocols_as_http -
 fetcher_has_get_put_delete -
 fetcher_no_get_put_delete -
+fixup-transform-stream-backpressure -
 formdata_parser_converts_files_to_strings -
 formdata_parser_supports_files -
 global_fetch_private_origin -
@@ -242,6 +244,7 @@ nodejs_zlib -
 non_pedantic_wpt -
 nonclass_entrypoint_reuses_ctx_across_invocations -
 offpeak_location_hint x
+original-transform-stream-backpressure -
 pedantic_wpt -
 pipe_to_backward_propagation -
 precise_timers x

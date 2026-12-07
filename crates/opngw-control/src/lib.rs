@@ -57,6 +57,7 @@ pub mod regional;
 pub mod registry;
 pub mod retention;
 pub mod runner;
+pub mod runtime_compat;
 pub mod scale;
 pub mod schema;
 pub mod scim;

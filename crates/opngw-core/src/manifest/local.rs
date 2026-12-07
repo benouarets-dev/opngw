@@ -84,10 +84,18 @@ pub(super) const WRANGLER_BUILD: &str = "if node -e 'const s = require(\"./packa
      if [ -f pnpm-lock.yaml ]; then pnpm run build; \
      elif [ -f yarn.lock ]; then yarn run build; else npm run build; fi; fi";
 
-/// The Wrangler pack script (ADR-0122 §4); it writes to `OPNGW_PACK_OUT`, default `/out`.
+/// The Wrangler pack script (ADR-0122 §4) with the Workers runtime catalog it checks imports
+/// against (ADR-0166 §3); it writes to `OPNGW_PACK_OUT`, default `/out`.
 #[must_use]
-pub fn wrangler_pack() -> &'static str {
-    super::WRANGLER_PACK
+pub fn wrangler_pack() -> String {
+    super::WRANGLER_PACK.replacen(
+        "const RUNTIME = null; // opngw:runtime-catalog",
+        &format!(
+            "const RUNTIME = {};",
+            crate::workers_runtime::pack_catalog()
+        ),
+        1,
+    )
 }
 
 /// Paths of the Dockerfile's build stage, rewritten to the developer's output directory: Go

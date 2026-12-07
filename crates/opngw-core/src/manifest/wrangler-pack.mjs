@@ -14,7 +14,11 @@
 import { execFileSync } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
+
+// The Workers runtime catalog of the shipped workerd (ADR-0166 §2), filled in by opngw.
+const RUNTIME = null; // opngw:runtime-catalog
 
 const fail = (code, message) => {
   console.error(`opngw: ${code}: ${message} (https://developers.opngw.com/reference/wrangler#${code})`);
@@ -183,6 +187,18 @@ if (deferred && !redirected) {
 const local = path.join(app, "node_modules", ".bin", "wrangler");
 const [command, prefix] = fs.existsSync(local) ? [local, []] : ["npx", ["--yes", "wrangler@4"]];
 const args = [...prefix, "deploy", "--dry-run", "--outdir", OUT_WORKER];
+// esbuild's metafile names every external import with the module that imports it (ADR-0166 §3);
+// Wrangler has `--metafile` since version 3.
+const METAFILE = path.join(os.tmpdir(), `opngw-metafile-${process.pid}.json`);
+const localMajor = (() => {
+  try {
+    const pkg = JSON.parse(fs.readFileSync(path.join(app, "node_modules", "wrangler", "package.json"), "utf8"));
+    return Number(String(pkg.version).split(".")[0]);
+  } catch {
+    return null;
+  }
+})();
+if (!fs.existsSync(local) || (localMajor ?? 0) >= 3) args.push("--metafile", METAFILE);
 const environment = process.env.OPNGW_ENVIRONMENT ?? "";
 const environments = (process.env.WRANGLER_ENVS ?? "").split(",").filter(Boolean);
 if (!redirected) {
@@ -275,6 +291,65 @@ if (!main) {
 const mainText = fs.readFileSync(index, "utf8");
 if (main && !/\bexport\b/.test(mainText) && /addEventListener\(\s*["']fetch["']/.test(mainText)) {
   fail("service_worker_format", "the Worker uses the service-worker format; opngw runs ES modules (export default { fetch })");
+}
+
+// Runtime compatibility (ADR-0166 §3): every external import of the bundle against the modules
+// of the shipped workerd, with the compatibility flags the Worker runs with.
+if (main && RUNTIME) {
+  const flags = new Set(redirected ? redirected.compatibility_flags ?? [] : json("WRANGLER_FLAGS", []));
+  const imports = new Map();
+  const note = (specifier, by) => {
+    if (!imports.has(specifier)) imports.set(specifier, by);
+  };
+  if (fs.existsSync(METAFILE)) {
+    const meta = JSON.parse(fs.readFileSync(METAFILE, "utf8"));
+    for (const [input, info] of Object.entries(meta.inputs ?? {})) {
+      for (const i of info.imports ?? []) if (i.external) note(i.path, input);
+    }
+    fs.rmSync(METAFILE, { force: true });
+  } else {
+    // Not bundled by Wrangler here (a framework's build output): the modules' import specifiers.
+    const pattern = /(?:\bimport\s*\(\s*|\bimport\s+|\bfrom\s*)["']((?:node|cloudflare):[^"']+)["']/g;
+    const walk = (dir) => {
+      for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+        const file = path.join(dir, entry.name);
+        if (entry.isDirectory()) walk(file);
+        else if (/\.m?js$/.test(entry.name)) {
+          for (const m of fs.readFileSync(file, "utf8").matchAll(pattern)) note(m[1], path.relative(OUT_WORKER, file));
+        }
+      }
+    };
+    walk(OUT_WORKER);
+  }
+  const modules = new Set(RUNTIME.modules);
+  const builtin = (name) => modules.has(`node:${name}`) && !name.startsWith("_");
+  const nodeFlag = RUNTIME.node_flags.some((f) => flags.has(f));
+  const diagnostics = [];
+  const report = (code, specifier, by, message) =>
+    diagnostics.push({ level: "error", path: `module:${specifier}`, code, message: `imported by ${by}; ${message}`, docs: `${RUNTIME.docs}#${code}` });
+  for (const [specifier, by] of [...imports].sort()) {
+    const node = specifier.startsWith("node:") ? specifier : builtin(specifier.split("/")[0]) ? `node:${specifier}` : null;
+    if (specifier.startsWith("cloudflare:")) {
+      if (RUNTIME.unsupported[specifier]) report("unsupported_runtime_module", specifier, by, RUNTIME.unsupported[specifier]);
+      else if (!modules.has(specifier)) {
+        report("unsupported_runtime_module", specifier, by, `workerd ${RUNTIME.workerd} has no module ${specifier}; remove the import (the cloudflare: modules opngw runs: ${RUNTIME.modules.filter((m) => m.startsWith("cloudflare:") && !RUNTIME.unsupported[m]).join(", ")})`);
+      }
+    } else if (node) {
+      const als = node === "node:async_hooks" && flags.has(RUNTIME.als_flag);
+      if (!modules.has(node)) {
+        report("unsupported_node_module", specifier, by, `workerd ${RUNTIME.workerd} has no module ${node}; remove the import or use a package that does not need it`);
+      } else if (!nodeFlag && !als) {
+        report("node_module_without_compat", specifier, by, `${node} needs Node.js compatibility: set compatibility_flags = ["nodejs_compat"] in the Wrangler configuration`);
+      }
+    }
+  }
+  fs.mkdirSync(OUT_OPNGW, { recursive: true });
+  fs.writeFileSync(
+    path.join(OUT_OPNGW, "runtime.json"),
+    JSON.stringify({ workerd: RUNTIME.workerd, imports: Object.fromEntries([...imports].sort()), diagnostics }),
+  );
+  for (const d of diagnostics) console.error(`opngw: ${d.code}: ${d.path}: ${d.message} (${d.docs})`);
+  if (diagnostics.length > 0) process.exit(1);
 }
 
 // Static assets with their manifest (Cloudflare's limits: 20 000 files, 25 MiB each).
