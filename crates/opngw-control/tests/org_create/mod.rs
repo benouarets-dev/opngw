@@ -65,7 +65,16 @@ async fn people_create_organizations_with_self_service() {
     let person = tenant_session(&h.store, member_id).await;
     let create = |session: String, body: Value| {
         let app = h.tenant_app.clone();
-        async move { call(&app, "POST", "/api/v1/organizations", Some(&session), Some(body)).await }
+        async move {
+            call(
+                &app,
+                "POST",
+                "/api/v1/organizations",
+                Some(&session),
+                Some(body),
+            )
+            .await
+        }
     };
 
     // Slugs are unique and validated as everywhere.
@@ -116,9 +125,22 @@ async fn people_create_organizations_with_self_service() {
         &h.tenant_app,
         "POST",
         "/api/v1/me/tokens",
-        Some(&tenant_session(&h.store, h.store.user_by_email("admin@example.com").await.unwrap().unwrap().id).await),
-        Some(json!({ "name": "pipeline", "tenant_id": h.tenant, "scopes": ["config:read"],
-            "expires_in_days": 30 })),
+        Some(
+            &tenant_session(
+                &h.store,
+                h.store
+                    .user_by_email("admin@example.com")
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .id,
+            )
+            .await,
+        ),
+        Some(
+            json!({ "name": "pipeline", "tenant_id": h.tenant, "scopes": ["config:read"],
+            "expires_in_days": 30 }),
+        ),
     )
     .await;
     assert_eq!(status, StatusCode::CREATED, "{token}");
