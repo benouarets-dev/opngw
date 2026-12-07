@@ -3114,3 +3114,72 @@ fn sign_in_resources_define_roles_groups_and_attributes() {
             .any(|p| p.contains("at most 100 groups"))
     );
 }
+
+/// ADR-0122 addendum 2026-12-07: the pack finds a Next.js build's OpenNext cache in a real
+/// `.open-next` layout and writes its KV entries, keyed as OpenNext keys them, for the entry
+/// module. Runs with `OPNGW_TEST_OPEN_NEXT`: a `node_modules` with `@opennextjs/cloudflare`.
+#[test]
+fn the_pack_lists_an_open_next_cache_to_populate() {
+    let Some(modules) = std::env::var_os("OPNGW_TEST_OPEN_NEXT") else {
+        eprintln!(
+            "skipped: set OPNGW_TEST_OPEN_NEXT to a node_modules with @opennextjs/cloudflare"
+        );
+        return;
+    };
+    let dir = std::env::temp_dir().join(format!("opngw-pack-open-next-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let (app, out) = (dir.join("app"), dir.join("out"));
+    let write = |path: &str, text: &str| {
+        let file = app.join(path);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(file, text).unwrap();
+    };
+    std::os::unix::fs::symlink(&modules, {
+        std::fs::create_dir_all(&app).unwrap();
+        app.join("node_modules")
+    })
+    .unwrap();
+    write(
+        ".open-next/.build/open-next.config.edge.mjs",
+        "import kv from \"@opennextjs/cloudflare/overrides/incremental-cache/kv-incremental-cache\";\n\
+         export default { default: { override: { incrementalCache: async () => kv } } };\n",
+    );
+    write(".open-next/assets/index.html", "home");
+    write(
+        ".open-next/cache/B1/route-cache/APP_PAGE/1ee2/$/legal.cache",
+        "{\"type\":\"app\"}",
+    );
+    write(".open-next/cache/__fetch/B1/717e", "{\"kind\":\"FETCH\"}");
+    write(".open-next/cache/B1/stray.txt", "not an entry");
+    std::fs::write(dir.join("pack.mjs"), wrangler_pack()).unwrap();
+    let status = std::process::Command::new("node")
+        .arg(dir.join("pack.mjs"))
+        .current_dir(&app)
+        .env("OPNGW_PACK_OUT", &out)
+        .env("WRANGLER_ASSETS", r#"{"directory":".open-next/assets"}"#)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let populate: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(out.join("opngw/populate.json")).unwrap()).unwrap();
+    let kv = &populate["kv"];
+    assert_eq!(kv["binding"], "NEXT_INC_CACHE_KV");
+    let entries = kv["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 2, "{populate}");
+    // OpenNext's key: `incremental-cache/<build id>/<sha256 of the path>.<cache type>`.
+    let keys: Vec<&str> = entries.iter().map(|e| e["key"].as_str().unwrap()).collect();
+    assert_eq!(
+        keys,
+        [
+            "incremental-cache/B1/70e23c635e8affcccc70c19b8ce3a565ea8d75cd8675b546180a673c828bd971.cache",
+            "incremental-cache/B1/195f6ef779c346900c3bf636e0ffc83a799726c7fc385454511c937ac4a61688.fetch",
+        ]
+    );
+    for entry in entries {
+        let file = out
+            .join("opngw/populate")
+            .join(entry["file"].as_str().unwrap());
+        assert!(file.is_file(), "{entry}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

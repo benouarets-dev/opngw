@@ -453,3 +453,36 @@ The assets worker answers the `html_handling` redirects (`/x` ↔ `/x/`, `/x.htm
 from the deployment's settings and never changes while it serves, so browsers and crawlers may
 cache it, and the method and body are kept as with 307. This is a deliberate difference from
 Cloudflare; `_redirects` rules keep the status they name.
+
+## Addendum 2026-12-07: populating OpenNext's cache
+
+A Next.js app built with OpenNext expects its deploy to run `opennextjs-cloudflare populateCache`,
+which writes the build's prerendered pages and fetch results (`.open-next/cache`) into the
+incremental cache before the first request. Without it every prerendered page is rendered again
+on its first request, and `fetch` caches start empty. That command cannot run in the pack: it
+calls Wrangler through the project's package manager against Cloudflare's KV/R2 API (or local
+Miniflare state), neither of which is an opngw environment.
+
+- **The pack** finds the build's compiled configuration (`.open-next/.build/open-next.config.edge.mjs`)
+  and, in a child `node` process with a 60-second timeout (a project's configuration cannot hang
+  the pack), resolves the configured incremental and tag cache by their names, using the
+  project's own `@opennextjs/cloudflare` for the binding names, the cache directory and
+  `computeCacheKey`. So the keys are those the app's runtime reads, whatever OpenNext version
+  the project pins. A KV or R2 cache's entries go to `/opngw/populate.json`
+  (`{"kv"|"r2": {"binding", "entries": [{"key", "file"}]}, "d1"?: {"binding", "sql"}}`) with
+  their values in `/opngw/populate/<n>`. The static assets cache is copied into the assets
+  (`cdn-cgi/_next_cache`), as `populateCache` does, but only when it is the configured cache. The
+  D1 tag cache gets its `revalidations` table. A failed probe logs a line and packs without
+  population.
+- **A cap of 25 MiB** for the values (the per-asset limit): entries beyond it are left to the
+  first requests, which render them as without population; the pack says how many.
+- **The runner** archives the values under `p/<worker>` and serves them as a read-only disk bound
+  only to the entry module (`OPNGW_POPULATE`, removed from the Worker's `env`); the values never
+  enter the module graph or the Worker's memory limit at load.
+- **The entry module** writes before the first request of an isolate, once: **missing keys only**
+  (KV: one `list` per build prefix; R2: `head` per key). It never overwrites: the keys carry the
+  build id, so a new deploy gets keys of its own, and a key already present was written by the
+  app itself (a revalidation), which is newer than the build's copy. Writing missing keys again in
+  every new isolate is idempotent. A failure is logged, and the request proceeds; the next isolate
+  tries again.
+- `opngw dev` does the same with its local bindings.

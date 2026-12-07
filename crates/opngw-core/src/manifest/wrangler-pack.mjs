@@ -1,6 +1,7 @@
 // opngw-pack.mjs (opngw ADR-0122 §4): runs Wrangler's own dry-run deploy and packs its output
 // for an opngw isolate: the modules into <out>/worker (main module index.js), the static assets
-// and their manifest into <out>/opngw, D1 migrations into <out>/opngw/d1.json (<out>: /out).
+// and their manifest into <out>/opngw, D1 migrations into <out>/opngw/d1.json, an OpenNext
+// cache to populate into <out>/opngw/populate.json and <out>/opngw/populate/ (<out>: /out).
 // Inputs (build arguments of the generated Dockerfile): WRANGLER_CONFIG (the file),
 // WRANGLER_MAIN, WRANGLER_ASSETS (the `assets` block as JSON), WRANGLER_D1 (JSON list of
 // {binding, dir, table}), OPNGW_ENVIRONMENT and WRANGLER_ENVS (comma list).
@@ -288,6 +289,106 @@ const TYPES = {
   mp4: "video/mp4", webm: "video/webm", mp3: "audio/mpeg", wav: "audio/wav", csv: "text/csv",
   md: "text/markdown; charset=utf-8", zip: "application/zip",
 };
+// OpenNext's incremental cache (ADR-0122 addendum 2026-12-07): what `opennextjs-cloudflare
+// populateCache` would write before a deploy. A child process (a timeout, so a project's config
+// cannot hang the pack) reads the build's compiled OpenNext configuration and, with the project's
+// own OpenNext (its exported computeCacheKey, binding names and cache directory), the cache
+// entries of .open-next/cache. The static assets cache is copied into the assets; KV and R2
+// entries go to <out>/opngw/populate.json with their values in <out>/opngw/populate/<n>, which the
+// entry module writes when missing before the first request; the D1 tag cache gets its table.
+const POPULATE_CAP = 25 << 20;
+const OPEN_NEXT_PROBE = String.raw`
+import fs from "node:fs";
+import path from "node:path";
+import { pathToFileURL } from "node:url";
+const config = (await import(pathToFileURL(process.env.OPNGW_OPEN_NEXT_CONFIG).href)).default ?? {};
+const name = async (v) => (typeof v === "function" ? (await v())?.name : v && typeof v === "object" ? v.name : v) ?? null;
+const override = config.default?.override ?? {};
+const dangerous = config.dangerous ?? {};
+const incremental = dangerous.disableIncrementalCache ? null : await name(override.incrementalCache);
+const tag = dangerous.disableIncrementalCache || dangerous.disableTagCache ? null : await name(override.tagCache);
+const pkg = "@opennextjs/cloudflare/overrides/";
+const own = async (module) => import(pkg + module).catch(() => ({}));
+const kv = await own("incremental-cache/kv-incremental-cache");
+const r2 = await own("incremental-cache/r2-incremental-cache");
+const assets = await own("incremental-cache/static-assets-incremental-cache");
+const d1 = await own("tag-cache/d1-next-tag-cache");
+const out = { incremental, tag, staticDir: incremental === assets.NAME ? assets.CACHE_DIR : null, entries: [] };
+if (tag && tag === d1.NAME) out.d1 = d1.BINDING_NAME;
+const store = incremental && incremental === kv.NAME ? kv : incremental && incremental === r2.NAME ? r2 : null;
+if (store) {
+  out.store = store === kv ? "kv" : "r2";
+  out.binding = store.BINDING_NAME;
+  const { computeCacheKey } = await import(pkg + "internal");
+  const prefix = process.env[store.PREFIX_ENV_NAME];
+  const base = process.env.OPNGW_OPEN_NEXT_CACHE;
+  const walk = (dir) => fs.readdirSync(dir, { withFileTypes: true }).flatMap((e) => (e.isDirectory() ? walk(path.join(dir, e.name)) : e.isFile() ? [path.join(dir, e.name)] : []));
+  for (const file of fs.existsSync(base) ? walk(base).sort() : []) {
+    const rel = path.relative(base, file).split(path.sep).join("/");
+    const fetch = rel.startsWith("__fetch/");
+    const [buildId, ...parts] = (fetch ? rel.slice("__fetch/".length) : rel.replace(/\.cache$/, "")).split("/");
+    if (!buildId || parts.length === 0 || (!fetch && !rel.endsWith(".cache"))) continue;
+    out.entries.push({ file: rel, key: computeCacheKey("/" + parts.join("/"), { prefix, buildId, cacheType: fetch ? "fetch" : "cache" }) });
+  }
+}
+process.stdout.write(JSON.stringify(out));
+`;
+const openNextConfig = path.join(app, ".open-next", ".build", "open-next.config.edge.mjs");
+// `opngw dev` packs into the same directory each time: no entries of an earlier build.
+fs.rmSync(path.join(OUT_OPNGW, "populate"), { recursive: true, force: true });
+fs.rmSync(path.join(OUT_OPNGW, "populate.json"), { force: true });
+if (!redirected && fs.existsSync(openNextConfig)) {
+  const cache = path.join(app, ".open-next", "cache");
+  let probe = null;
+  try {
+    probe = JSON.parse(
+      execFileSync(process.execPath, ["--input-type=module", "-e", OPEN_NEXT_PROBE], {
+        cwd: app,
+        timeout: 60_000,
+        maxBuffer: 64 << 20,
+        stdio: ["ignore", "pipe", "inherit"],
+        env: { ...process.env, OPNGW_OPEN_NEXT_CONFIG: openNextConfig, OPNGW_OPEN_NEXT_CACHE: cache },
+      }).toString(),
+    );
+  } catch (error) {
+    console.log(`opngw: the OpenNext cache is not populated (${error.message.split("\n")[0]})`);
+  }
+  const populate = {};
+  if (probe?.staticDir && fs.existsSync(cache)) {
+    fs.cpSync(cache, path.join(app, ".open-next", "assets", probe.staticDir), { recursive: true });
+    console.log(`opngw: OpenNext static assets cache in ${probe.staticDir}`);
+  }
+  if (probe?.store && probe.entries.length > 0) {
+    const dir = path.join(OUT_OPNGW, "populate");
+    fs.mkdirSync(dir, { recursive: true });
+    const entries = [];
+    let total = 0;
+    for (const entry of probe.entries) {
+      const size = fs.statSync(path.join(cache, entry.file)).size;
+      if (total + size > POPULATE_CAP) {
+        console.log(`opngw: the OpenNext cache exceeds ${POPULATE_CAP >> 20} MiB; ${probe.entries.length - entries.length} of ${probe.entries.length} entries are left to the first requests`);
+        break;
+      }
+      total += size;
+      const file = String(entries.length);
+      fs.copyFileSync(path.join(cache, entry.file), path.join(dir, file));
+      entries.push({ key: entry.key, file });
+    }
+    populate[probe.store] = { binding: probe.binding, entries };
+    console.log(`opngw: ${entries.length} OpenNext cache entries for ${probe.binding}`);
+  }
+  // The D1 tag cache's table, as OpenNext 1.x's populateCache creates it.
+  if (probe?.d1) {
+    populate.d1 = {
+      binding: probe.d1,
+      sql: "CREATE TABLE IF NOT EXISTS revalidations (tag TEXT NOT NULL, revalidatedAt INTEGER NOT NULL, stale INTEGER, expire INTEGER default NULL, UNIQUE(tag) ON CONFLICT REPLACE)",
+    };
+  }
+  if (Object.keys(populate).length > 0) {
+    fs.writeFileSync(path.join(OUT_OPNGW, "populate.json"), JSON.stringify(populate));
+  }
+}
+
 if (assetsBlock && assetsBlock.directory) {
   const base = redirected ? redirectedDir : app;
   const dir = path.resolve(base, assetsBlock.directory);
