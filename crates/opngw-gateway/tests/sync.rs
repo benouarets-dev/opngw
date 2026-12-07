@@ -3928,33 +3928,49 @@ async fn database_nodes_receive_databases_and_token_hashes() {
     assert_eq!(next_message(&mut stream).await.databases.len(), 0);
 }
 
-/// A storage state without the platform bucket of database backups and its key.
+/// Ids of the keys the control plane derives itself, known exactly so the helpers below never
+/// mistake a user's key for one of them by its id's look.
+struct DerivedKeys {
+    /// The platform buckets' backup keys.
+    platform: Vec<String>,
+    /// The tenant's console key (ADR-0105).
+    console: String,
+}
+
+/// Ids of the buckets' signing keys (ADR-0127 addendum) in `state`, first generation.
+fn signing_ids(state: &opngw_proto::storage::StorageState) -> Vec<String> {
+    state
+        .buckets
+        .iter()
+        .map(|b| opngw_control::storage::signing_key_id(b.id.parse().unwrap(), 0))
+        .collect()
+}
+
+/// A storage state without the platform buckets of backups, their keys and the buckets'
+/// signing keys.
 fn tenant_only(
     mut state: opngw_proto::storage::StorageState,
+    derived: &DerivedKeys,
 ) -> opngw_proto::storage::StorageState {
+    // Signing keys are checked on their own.
+    let signing = signing_ids(&state);
     state.buckets.retain(|b| !b.name.starts_with("opngw-"));
-    // Buckets' signing keys (ADR-0127 addendum) are checked on their own.
-    state.keys.retain(|k| {
-        !k.id.starts_with("OGWBACKUPS")
-            && !k.id.starts_with("OGWPGBACKUPS")
-            && !k.id.starts_with("OGWS")
-    });
+    state
+        .keys
+        .retain(|k| !derived.platform.contains(&k.id) && !signing.contains(&k.id));
     state
 }
 
 /// The state without the tenant's console key (ADR-0105), and that key.
 fn console_key(
     mut state: opngw_proto::storage::StorageState,
-) -> (
+    derived: &DerivedKeys,
+) -> Option<(
     opngw_proto::storage::AccessKey,
     opngw_proto::storage::StorageState,
-) {
-    let at = state
-        .keys
-        .iter()
-        .position(|k| k.id.starts_with("OGWC"))
-        .unwrap();
-    (state.keys.remove(at), state)
+)> {
+    let at = state.keys.iter().position(|k| k.id == derived.console)?;
+    Some((state.keys.remove(at), state))
 }
 
 /// A TLS channel to the control plane's node APIs.
@@ -4331,7 +4347,18 @@ async fn storage_nodes_receive_buckets_and_access_keys() {
     assert_ne!(first.buckets[0].data_key, first.buckets[1].data_key);
     let backup_secret = first.keys[0].secret.clone();
     let postgres_secret = first.keys[1].secret.clone();
-    let first = tenant_only(first);
+    let derived = DerivedKeys {
+        platform: first.keys.iter().map(|k| k.id.clone()).collect(),
+        console: opngw_control::storage::console_credentials(
+            control.state.storage.as_ref(),
+            control.state.vault.as_ref().unwrap(),
+            control.tenant,
+        )
+        .await
+        .unwrap()
+        .0,
+    };
+    let first = tenant_only(first, &derived);
     assert!(first.buckets.is_empty() && first.keys.is_empty());
 
     let base = format!("/api/v1/tenants/{}/storage", control.tenant);
@@ -4404,18 +4431,22 @@ async fn storage_nodes_receive_buckets_and_access_keys() {
     let state = loop {
         let raw = next_state(&mut stream).await;
         // Every bucket gets a write key for signed URLs, limited to it (ADR-0127 addendum).
+        let signing_ids = signing_ids(&raw);
         let mut signing: Vec<String> = raw
             .keys
             .iter()
-            .filter(|k| k.id.starts_with("OGWS") && k.write && !k.all_buckets)
+            .filter(|k| signing_ids.contains(&k.id) && k.write && !k.all_buckets)
             .flat_map(|k| k.buckets.clone())
             .collect();
         signing.sort();
-        let state = tenant_only(raw);
+        let state = tenant_only(raw, &derived);
         if state.buckets.len() == 2 && state.keys.len() == 2 && signing == ["backups", "media"] {
             // The tenant's console key (ADR-0105) reaches all its buckets; the rest are its own keys.
-            let (console, state) = console_key(state);
-            if console.all_buckets && console.write && console.buckets.is_empty() {
+            if let Some((console, state)) = console_key(state, &derived)
+                && console.all_buckets
+                && console.write
+                && console.buckets.is_empty()
+            {
                 break state;
             }
         }
@@ -4439,11 +4470,11 @@ async fn storage_nodes_receive_buckets_and_access_keys() {
     )
     .await;
     assert_eq!(status, StatusCode::NO_CONTENT);
-    let state = tenant_only(next_state(&mut stream).await);
+    let state = tenant_only(next_state(&mut stream).await, &derived);
     assert_eq!(state.buckets.len(), 1);
     // Only the console key is left: the tenant still has a bucket.
     assert_eq!(state.keys.len(), 1, "a key without buckets reaches nothing");
-    assert!(state.keys[0].id.starts_with("OGWC"));
+    assert_eq!(state.keys[0].id, derived.console);
     // The database stream hands out the same backup key.
     let mut databases = opngw_proto::database::database_client::DatabaseClient::new(
         storage_channel(&dir, &control).await,
