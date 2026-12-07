@@ -238,7 +238,7 @@ PUSH_RELAY_URL="${PUSH_RELAY_URL:-https://apn.opngw.com}"
 # Sign-in approval in the opngw app (ADR-0163 §5) required for platform admins and organization
 # owners/admins; true unless a flag, the environment, .env or control.toml says otherwise.
 MFA_REQUIRED_FOR_ADMINS="${MFA_REQUIRED_FOR_ADMINS:-true}"
-# People create organizations themselves on the tenant console (ADR-0165); false unless a flag, the
+# People create organizations themselves through the tenant API and the CLI (ADR-0165); false unless a flag, the
 # environment, .env or control.toml says otherwise. Empty limit: no limit per person.
 ORG_SELF_SERVICE="${ORG_SELF_SERVICE:-false}"
 ORG_MAX_PER_USER="${ORG_MAX_PER_USER:-}"
@@ -370,7 +370,7 @@ Options:
                                   owners/admins must approve console sign-ins in the opngw app
                                   (kept; also kept from a hand-edited control.toml)
   --org-self-service <b>          true or false (default): signed-in people create organizations
-                                  themselves in the tenant console and the CLI; platform admins
+                                  themselves (tenant API, opngw org create); platform admins
                                   always can in the platform console (kept, also from control.toml)
   --org-max-per-user <n>          Organizations one person may own through self-service (default:
                                   no limit; kept)

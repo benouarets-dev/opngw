@@ -4,7 +4,7 @@
 - **Date:** 2026-12-07
 - **Context:** organizations were created only by platform admins in the platform console
   (`POST /api/v1/organizations` on the platform surface); the tenant surface answered 405. People
-  should be able to create their own organizations from the tenant console and the command line
+  should be able to create their own organizations through the tenant API and the command line
   tool where the operator allows it. Related decisions: ADR-0017 (platform and tenant surfaces),
   ADR-0089 (the command line tool's login), ADR-0163 (operator MFA), ADR-0164 (deleting
   organizations).
