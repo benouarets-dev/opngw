@@ -4030,6 +4030,7 @@ async fn storage_nodes_receive_placements_and_report_replicas() {
         replication_url: format!("http://10.0.0.{n}:9001"),
         buckets,
         software_version: "test".into(),
+        capabilities: vec!["chunks".into()],
     };
     // Addresses must be URLs.
     let mut bad = report(0, Vec::new());
@@ -4108,6 +4109,9 @@ async fn storage_nodes_receive_placements_and_report_replicas() {
     assert_eq!(placement.epoch, 1);
     assert_eq!(placement.replicas.len(), 3);
     assert!(placement.replicas.iter().all(|r| r.ready));
+    // Every replica reported the `chunks` capability: the bucket writes chunks (ADR-0161).
+    assert!(media.chunks);
+    assert_eq!(media.chunk_key.len(), 32);
     let primary = placement.replicas[0].node_id.clone();
     let token_of = |id: &str| nodes.iter().find(|(n, _)| n == id).unwrap().1.clone();
     let index_of = |id: &str| nodes.iter().position(|(n, _)| n == id).unwrap();
@@ -4130,6 +4134,9 @@ async fn storage_nodes_receive_placements_and_report_replicas() {
                 last_contact_ms: Some(100),
             })
             .collect(),
+        stored_bytes: 4096,
+        scrub_repaired: 1,
+        scrub_failed: 0,
     };
     storage
         .report(bearer(
@@ -4158,6 +4165,7 @@ async fn storage_nodes_receive_placements_and_report_replicas() {
                 s3_url: format!("http://10.0.0.{n}:9000"),
                 replication_url: format!("http://10.0.0.{n}:9001"),
                 buckets: Vec::new(),
+                capabilities: vec!["chunks".into()],
             };
             store
                 .storage_report(
@@ -4208,6 +4216,7 @@ async fn storage_nodes_receive_placements_and_report_replicas() {
                 s3_url: format!("http://10.0.0.{n}:9000"),
                 replication_url: format!("http://10.0.0.{n}:9001"),
                 buckets: Vec::new(),
+                capabilities: vec!["chunks".into()],
             };
             store
                 .storage_report(
