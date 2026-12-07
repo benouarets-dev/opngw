@@ -227,6 +227,7 @@ async fn control_full(
             github_web: github_api.into(),
             github_oidc: github_api.into(),
             internal_dns: opngw_control::internal_dns::InternalDnsConfig::default(),
+            sandbox: opngw_control::config::SandboxPolicy::default(),
         }),
         runners: store.clone(),
         runner_hub: Arc::default(),
