@@ -38,7 +38,7 @@
 | [M27 – Realtime & TURN](#m27--realtime--turn) | 🟢 done (5/5) |
 | [M28 – Browser Run](#m28--browser-run) | 🟢 done (4/4) |
 | [M29 – Global network (v0.2.2)](#m29--global-network-v022) | ⚪ not started (0/8) |
-| [M30 – More platform products](#m30--more-platform-products) | 🟡 in progress (1/3) |
+| [M30 – More platform products](#m30--more-platform-products) | 🟡 in progress (2/3) |
 | [M31 – Database platform (Supabase-style)](#m31--database-platform-supabase-style) | 🟡 in progress (12/13) |
 | [M32 – Vulnerability scanning & SBOM monitoring (v0.2.1)](#m32--vulnerability-scanning--sbom-monitoring-v021) | ⚪ not started (0/9) |
 | [M33 – Consoles, design system & developer sites](#m33--consoles-design-system--developer-sites) | 🟡 in progress (8/11) |
@@ -1232,7 +1232,7 @@ Moved out of v0.2.0 to v0.2.2 (user decision 2026-12-06).
   - [x] Lossy WebP output in pure Rust (`zenwebp`, within 3–7 % of libwebp's size at the same
     SSIM; ADR-0131 addendum 2026-12-07); HEIC input stays 9520 (no HEVC decoder in Rust)
 - [ ] AI with bring your own key (user decision 2026-12-05; target: v0.2.3, user decision 2026-12-06): an `ai` binding and an AI gateway that forward to the tenant's own provider keys (Mistral, OpenAI, Anthropic, …) sealed in the vault, with usage, caching and rate limits; Cloudflare's `ai` binding maps onto it. Own GPU inference is not planned (vector search is pgvector, M31)
-- [ ] Analytics Engine-like event storage, Turnstile-like challenges, Pub/Sub
+- [x] Analytics Engine-like event storage, Turnstile-like challenges, ~~Pub/Sub~~
   - [x] Analytics Engine (ADR-0140): `kind: analytics_engine` and Wrangler
     `analytics_engine_datasets`, `writeDataPoint` with Cloudflare's limits and errors in every SDK
     language and in isolates, one SQLite database per tenant on the database nodes
@@ -1245,7 +1245,8 @@ Moved out of v0.2.0 to v0.2.2 (user decision 2026-12-06).
     `[hosting.challenges] host` (`/turnstile/v0/`), a SHA-256 proof of work bound to the widget's
     domains with a difficulty per widget, single-use tokens for 300 s with idempotency keys,
     Cloudflare's test keys, no cookie or fingerprint (migration 0191), console page
-  - [ ] Pub/Sub
+  - ~~Pub/Sub~~ — struck: Cloudflare discontinued Pub/Sub (docs removed 2025-12-17,
+    cloudflare-docs ceff072); user decision 2026-12-07
 
 ## M31 – Database platform (Supabase-style)
 
