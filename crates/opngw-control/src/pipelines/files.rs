@@ -287,13 +287,13 @@ mod tests {
             Some(&json!({ "type": "parquet", "compression": "gzip" })),
         );
         assert_eq!(format, json!({ "type": "parquet", "compression": "gzip" }));
-        assert!(warnings.is_empty());
+        assert_eq!(warnings, Vec::<String>::new());
         let (format, warnings) = Format::written("r2", None);
         assert_eq!(
             format,
             json!({ "type": "parquet", "compression": "snappy" })
         );
-        assert!(warnings.is_empty());
+        assert_eq!(warnings, Vec::<String>::new());
         let (format, warnings) = Format::written(
             "r2_data_catalog",
             Some(&json!({ "type": "parquet", "compression": "zstd" })),
@@ -307,7 +307,7 @@ mod tests {
             vec!["zstd not supported, written as snappy".to_owned()]
         );
         let (_, warnings) = Format::written("r2_data_catalog", None);
-        assert!(warnings.is_empty());
+        assert_eq!(warnings, Vec::<String>::new());
     }
 
     fn fields() -> Vec<Field> {
