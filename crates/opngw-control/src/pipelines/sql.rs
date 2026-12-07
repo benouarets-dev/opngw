@@ -26,10 +26,10 @@ use super::schema::{self, Field};
 pub const DEFAULT_LIMIT: usize = 500;
 /// Most rows a query answers.
 pub const MAX_LIMIT: usize = 10_000;
-/// Most bytes of data files one query reads.
-pub const MAX_SCAN_BYTES: i64 = 1 << 30;
+/// Most bytes of data files one query reads (they and their rows are held in memory).
+pub const MAX_SCAN_BYTES: i64 = 256 << 20;
 /// Most rows of data files one query reads.
-pub const MAX_SCAN_ROWS: i64 = 10_000_000;
+pub const MAX_SCAN_ROWS: i64 = 2_000_000;
 
 /// What a statement asks.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -411,14 +411,15 @@ fn query(loaded: &[Loaded], sql: &str, limited: bool) -> Result<Rows, String> {
     let conn = batch::connection(&schemas, batch::DEADLINE)?;
     let mut sources: Vec<Field> = Vec::new();
     for l in loaded {
-        let mut rows = Vec::new();
-        for file in &l.files {
-            rows.extend(read_parquet(file.clone(), &l.fields)?);
-        }
         // Column types carry indexes into all loaded tables' fields, in load order.
         let offset = sources.len();
         sources.extend(l.fields.iter().cloned());
-        batch::load_at(&conn, Some(&l.namespace), &l.name, &l.fields, offset, &rows)?;
+        batch::load_at(&conn, Some(&l.namespace), &l.name, &l.fields, offset, &[])?;
+        // One file's rows in memory at a time.
+        for file in &l.files {
+            let rows = read_parquet(file.clone(), &l.fields)?;
+            batch::insert(&conn, Some(&l.namespace), &l.name, &l.fields, &rows)?;
+        }
     }
     let limit = if limited { MAX_LIMIT } else { DEFAULT_LIMIT };
     let wrapped = format!("SELECT * FROM ({sql}) LIMIT {limit}");

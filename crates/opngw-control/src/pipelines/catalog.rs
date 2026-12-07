@@ -415,8 +415,15 @@ impl Ctx {
             Err(StoreError::NotFound) => return Err(no_table(ns, name)),
             other => other?,
         }
-        if purge && let Some(location) = metadata["location"].as_str() {
-            let prefix = format!("{}/", self.key(location)?);
+        // Only the catalog's own layout is purged: a table placed elsewhere keeps its files.
+        let own = format!("__r2_data_catalog/{}/", self.catalog.id);
+        if purge
+            && let Some(location) = metadata["location"].as_str()
+            && let Ok(key) = self.key(location)
+            && key.len() > own.len()
+            && key.starts_with(&own)
+        {
+            let prefix = format!("{}/", key.trim_end_matches('/'));
             let (client, bucket) = (self.client.clone(), self.catalog.bucket.clone());
             tokio::spawn(async move {
                 for _ in 0..1000 {

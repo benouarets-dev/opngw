@@ -229,6 +229,25 @@ pub fn load_at(
         .collect();
     conn.execute(&format!("CREATE TABLE {name} ({})", columns.join(", ")), [])
         .map_err(|e| e.to_string())?;
+    insert(conn, schema, table, fields, rows)
+}
+
+/// Inserts canonical rows into a table [`load`] created.
+///
+/// # Errors
+///
+/// SQLite refused.
+pub fn insert(
+    conn: &Connection,
+    schema: Option<&str>,
+    table: &str,
+    fields: &[Field],
+    rows: &[Map<String, Value>],
+) -> Result<(), String> {
+    let name = schema.map_or_else(
+        || quote(table),
+        |s| format!("{}.{}", quote(s), quote(table)),
+    );
     if fields.is_empty() {
         return Ok(());
     }

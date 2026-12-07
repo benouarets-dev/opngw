@@ -122,9 +122,10 @@ reads and writes (ADR-0105), background jobs, a store.
   `basin-catalog`, and the same under `/api/v1/tenants/{tenant}`), `GET …/r2-catalog/{bucket}`,
   `POST …/disable`, `GET …/r2-catalog` (list). The catalog is a row of `pipeline_catalogs`
   (bucket, warehouse id). Its warehouse name is `<tenant id without dashes>_<bucket>` (Wrangler
-  splits it at the first `_`), its URI `<tenant origin>/api/v1/tenants/<tenant>/iceberg/<bucket>` (below `/tenants/<tenant>`,
-  where management tokens of the tenant reach).
-  Disabling keeps the files and forgets the tables.
+  splits it at the first `_`), its URI `<tenant origin>/api/v1/tenants/<tenant>/iceberg/<bucket>`
+  (below `/tenants/<tenant>`, where management tokens of the tenant reach).
+  Disabling keeps the files and forgets the tables; a purging drop removes files only below the
+  catalog's own `__r2_data_catalog/<warehouse id>/`.
 - **The REST catalog** implements the Iceberg REST catalog specification's core:
   `GET /v1/config`, namespaces (list, create, load, exists, drop when empty, properties),
   tables (list, create, load, exists, drop with or without purge, rename, commit with every
@@ -149,8 +150,9 @@ reads and writes (ADR-0105), background jobs, a store.
   file (snappy) with the table's field ids and commits an append snapshot: a manifest and a
   manifest list in Avro (`apache-avro`, Apache-2.0, pure Rust, default features off: null and
   deflate codecs; manifests written by others with snappy are refused) carrying Iceberg's
-  manifest schemas with their field ids, and the next metadata file. The snapshot's summary carries `opngw.pipeline-batch=<first staged name>`; a
-  repeated roll whose batch is already the current snapshot's skips the commit.
+  manifest schemas with their field ids, and the next metadata file. The snapshot's summary
+  carries `opngw.pipeline-batch=<first staged name>`; a repeated roll whose batch is already the
+  current snapshot's skips the commit.
 
 ### 6. SQL over the tables (R2 SQL)
 
@@ -170,7 +172,7 @@ reads and writes (ADR-0105), background jobs, a store.
   (`ILIKE`, `::`, `QUALIFY`, `DISTINCT ON`, `GROUPING SETS`, struct field access) is not
   translated and fails with SQLite's message (`400`).
 - **Limits:** without a `LIMIT` of its own at the top level, 500 rows (Cloudflare's default);
-  at most 10,000 rows; at most 1 GiB of data files and 10,000,000 rows read per query (`413`
+  at most 10,000 rows; at most 256 MiB of data files and 2,000,000 rows read per query (`413`
   beyond); 30 s. Delete files (Iceberg v2 row deletes) are not applied: a table with delete
   files answers `422`.
 - Data is read by the control plane per query; there is no file pruning beyond reading only the
