@@ -83,6 +83,24 @@ pub struct DiagnosticView {
     pub docs: String,
 }
 
+/// One line of the import preview (ADR-0122 addendum 2026-12-07): a Wrangler key path and the
+/// `opngw.yaml` path it became, or why it was not imported.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct MappingView {
+    /// Key path in Wrangler's notation (`d1_databases[0]`, `vars.API_URL`, `env.staging`).
+    pub wrangler: String,
+    /// The `opngw.yaml` path (`resources.db`, `components.worker.env.API_URL`); null when not
+    /// imported.
+    pub opngw: Option<String>,
+    /// The diagnostic code on this path (why it was not imported, or a note on how).
+    pub code: Option<String>,
+    /// How it was imported, in a few words.
+    pub note: Option<String>,
+    /// The application a service binding or tail consumer reaches.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub application: Option<String>,
+}
+
 /// The translation (ADR-0122 §2).
 #[derive(Debug, Serialize, ToSchema)]
 pub struct TranslationView {
@@ -96,6 +114,8 @@ pub struct TranslationView {
     /// Dockerfile per built component; null with errors.
     pub dockerfiles: Option<BTreeMap<String, String>>,
     pub diagnostics: Vec<DiagnosticView>,
+    /// The field-by-field preview, ordered by Wrangler key path.
+    pub mapping: Vec<MappingView>,
     /// A cf CLI project without `build_output`: the manifest is provisional; deployments
     /// translate the configuration its build writes.
     pub deferred: bool,
@@ -110,6 +130,17 @@ impl From<opngw_wrangler::Translation> for TranslationView {
             manifest: t.manifest,
             dockerfiles: t.dockerfiles,
             diagnostics: t.diagnostics.into_iter().map(diagnostic_view).collect(),
+            mapping: t
+                .mapping
+                .into_iter()
+                .map(|m| MappingView {
+                    wrangler: m.wrangler,
+                    opngw: m.opngw,
+                    code: m.code.map(str::to_owned),
+                    note: m.note,
+                    application: m.application,
+                })
+                .collect(),
             deferred: t.deferred,
         }
     }

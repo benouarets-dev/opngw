@@ -244,9 +244,7 @@ fn send_email_maps_to_email_resources() {
             { "name": "WORSE", "allowed_destination_addresses": ["example.com"] },
         ]
     });
-    let mut out = Out {
-        diagnostics: Vec::new(),
-    };
+    let mut out = Out::default();
     let found = send_email(config.as_object().unwrap(), "", &mut out);
     assert_eq!(found.len(), 2);
     assert_eq!(found[0].name, "MAIL");

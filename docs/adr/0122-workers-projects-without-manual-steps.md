@@ -261,6 +261,7 @@ Errors refuse the translation; warnings and infos are shown. Codes (each with a 
 | `no_effect` | info | §3's list |
 | `secret_names` | info | names of `.dev.vars.example` |
 | `unknown_key` | warning | a key Wrangler does not have either (a typo stays visible) |
+| `env_key_ignored` | warning | an environment's own `routes`, `triggers`, `name`, build or compatibility keys, queue consumers (addendum 2026-12-07) |
 
 ### 9. Binding APIs: exact, and how gaps close
 
@@ -490,3 +491,51 @@ Miniflare state), neither of which is an opngw environment.
   every new isolate is idempotent. A failure is logged, and the request proceeds; the next isolate
   tries again.
 - `opngw dev` does the same with its local bindings.
+
+## Addendum 2026-12-07: the import preview and monorepos
+
+The late M18 migration path: before anything is written or deployed, an import shows what each
+Wrangler key becomes, and a monorepo with several Wrangler files is imported in one step.
+
+- **`mapping` in the translation** (additive in §2's answer; older clients ignore it): one entry
+  per Wrangler key path, ordered by path (`routes[2]` before `routes[10]`),
+  `{"wrangler", "opngw", "code", "note", "application"?}`. `opngw` is the `opngw.yaml` path the
+  key became (`name`, `components.worker.build.args.WRANGLER_MAIN`,
+  `components.worker.env.API_URL`, `secrets.API_KEY`, `components.worker.routes[1]`,
+  `components.worker.triggers.cron[0]`, `components.worker.triggers.queues[0]`,
+  `resources.<name>` for a binding, `components.<workflow>` for a workflow,
+  `environments.<env>` and `environments.<env>.components.worker.env.<var>`), or null when the
+  key was not imported; `code` is then the §8 diagnostic on that path. A diagnostic that is not
+  an error on a mapped path (`compatibility_date_clamped`) is kept as its `code` beside the
+  target. `note` says how in a few words (a label made of the name, a JSON variable, "no DNS
+  change" on routes, "the name only" on secrets). `application` is the application a service
+  binding or tail consumer reaches (the Worker's `service` as a label, so a sibling Worker of the
+  same monorepo is that sibling's application).
+- **Coverage.** Every top-level key, every element of a list and every environment has an entry
+  at or below its path: keys without an explicit target map to the resource whose `binding` they
+  declare, to the runner's variable (`containers` → `OPNGW_CONTAINERS`, `dispatch_namespaces`,
+  `pipelines`, `tail_consumers`), to the build (§3's build keys) or to `components.worker`
+  ("provided by the runner"). A test asserts this for a configuration with every kind.
+- **Environment keys are no longer dropped silently.** Until now an `env.<name>` section's keys
+  other than variables and bindings (its own `routes`, `route`, `triggers`, `name`, `main`,
+  `compatibility_*`, queue consumers, …) were ignored without a word. They are now warning
+  `env_key_ignored` (an opngw environment differs by branch, variables and bindings only; the top
+  level's apply), and `ai`, `vpc_services` and `unsafe` in an environment are
+  `unsupported_binding` as at the top level; §3's no-effect keys are info `no_effect` there too.
+- **Secrets.** Only names are imported: `secrets.required` becomes `secrets.<name>` and
+  `.dev.vars.example` contributes names to the `secret_names` info; its values are never read
+  into the result, and `.dev.vars` (the real values) is not among the files the translator
+  reads (`READ_FILES`). Tests assert that no value of either file appears anywhere in the
+  serialized translation.
+- **DNS.** The translation and the import write only the application; a route's host is a
+  route, not a DNS record (`note`: "no DNS change"). A test imports a project whose route lies in
+  one of the tenant's own DNS zones and asserts the zone is unchanged.
+- **Monorepos** (`opngw translate --all` in opngw-cli): walks the repository from the current
+  directory, honouring `.gitignore` and skipping `node_modules`, `.wrangler`, `.git`, `dist`,
+  `build`, `.open-next`, `.svelte-kit`, `.next`, `.output` and `.vercel`, and translates every
+  directory with a Wrangler file through the same endpoint. Each directory is one application
+  (§3) with its `path` relative to the repository root; two directories whose Workers have the
+  same application name are an error naming both paths. A service binding whose `application`
+  is a sibling's name is shown as that sibling's path; one that is not is shown as an
+  application that must exist in the tenant. `--write` writes each directory's `opngw.yaml`,
+  refusing (for all directories, before writing any) when one exists without `--force`.

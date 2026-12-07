@@ -26,7 +26,7 @@
 | [M15 – Infrastructure providers & internal DNS](#m15--infrastructure-providers--internal-dns) | 🟡 in progress (11/15) |
 | ~~[M16 – Kubernetes](#m16--kubernetes)~~ | struck (user decision 2026-12-05) |
 | [M17 – User directory](#m17--user-directory) | 🟢 done (20/20) |
-| [M18 – Application hosting](#m18--application-hosting) | 🟡 in progress (16/25) |
+| [M18 – Application hosting](#m18--application-hosting) | 🟡 in progress (17/25) |
 | [M19 – Data services](#m19--data-services) | 🟡 in progress (10/12) |
 | [M20 – Enterprise SSO for applications](#m20--enterprise-sso-for-applications) | 🟢 done (7/7) |
 | [M21 – Usage & billing](#m21--usage--billing) | 🟡 in progress (5/7) |
@@ -544,12 +544,19 @@ DNS).
     image and build-command escape hatches
   - [x] Builds generate the preset's Dockerfile (`Preset::dockerfile`, `BuildJob.dockerfile_text`;
     runners from agent 0.1.6, ADR-0101)
-- [ ] Late M18 migration path for `wrangler.jsonc` (and `wrangler.json`): parse JSONC, preview
+- [x] Late M18 migration path for `wrangler.jsonc` (and `wrangler.json`): parse JSONC, preview
   a field-by-field mapping to `opngw.yaml`, then import name/entry point, static assets, build,
   routes, environments, non-secret variables, secret references, service bindings and schedules
   where opngw equivalents exist. Support several Wrangler configs in one monorepo. Report every
   unsupported binding/compatibility flag before deployment; never silently drop it, import a
   secret value, or change DNS during import.
+  - [x] Field-by-field preview: `mapping` in `POST …/applications/translate` (Wrangler key path →
+    `opngw.yaml` path or the diagnostic code), shown by `opngw translate`; an environment's own
+    routes/triggers/name are warning `env_key_ignored` instead of dropped silently; tests for
+    secret names only and no DNS change; shown in the console's import (ADR-0122 addendum
+    2026-12-07)
+  - [x] Monorepos: `opngw translate --all` translates every directory with a Wrangler file (one
+    application per `path`, duplicate names refused, service bindings to siblings resolved)
 - [x] Workers projects deploy without manual steps (user decision 2026-12-04, v0.2.0): a
   repository with `wrangler.jsonc`/`wrangler.json`/`wrangler.toml` and no `opngw.yaml` is
   connected and deployed as it is — opngw translates the Wrangler configuration on every build

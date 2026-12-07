@@ -11,10 +11,12 @@ mod containers;
 mod dispatch;
 mod frameworks;
 mod jsonc;
+mod mapping;
 mod pipelines;
 mod runtime;
 
 pub use frameworks::{Framework, detect as detect_framework};
+pub use mapping::Mapping;
 
 /// Wrangler's configuration files in the order Wrangler looks for them.
 pub const CONFIG_FILES: [&str; 3] = ["wrangler.json", "wrangler.jsonc", "wrangler.toml"];
@@ -90,6 +92,9 @@ pub struct Translation {
     /// Dockerfile per built component (`None` with errors).
     pub dockerfiles: Option<BTreeMap<String, String>>,
     pub diagnostics: Vec<Diagnostic>,
+    /// The field-by-field preview: per Wrangler key path, the `opngw.yaml` path it became or
+    /// why it was not imported (ADR-0122 addendum 2026-12-07).
+    pub mapping: Vec<Mapping>,
     /// A cf CLI project (`cloudflare.config.ts` only): the build evaluates the configuration,
     /// and the manifest is provisional (one component that builds) until [`translate_built`]
     /// translates the configuration the build wrote.
@@ -116,8 +121,10 @@ pub fn config_file<'a>(present: impl Fn(&str) -> bool + 'a) -> Option<&'static s
     CONFIG_FILES.into_iter().find(|f| present(f))
 }
 
+#[derive(Default)]
 struct Out {
     diagnostics: Vec<Diagnostic>,
+    mapping: Vec<Mapping>,
 }
 
 impl Out {
@@ -325,6 +332,14 @@ struct Binding {
     resource_name: String,
     /// Where it was declared.
     path: String,
+}
+
+/// The application a service binding reaches.
+fn service_of(b: &Binding) -> Option<String> {
+    (kind_of(b) == "service")
+        .then(|| b.resource.get("application").and_then(Value::as_str))
+        .flatten()
+        .map(str::to_owned)
 }
 
 fn kind_of(b: &Binding) -> &str {
@@ -909,9 +924,7 @@ fn compatibility(config: &Map<String, Value>, out: &mut Out) -> Option<(String, 
 #[must_use]
 #[allow(clippy::too_many_lines)]
 pub fn translate(input: &Input) -> Translation {
-    let mut out = Out {
-        diagnostics: Vec::new(),
-    };
+    let mut out = Out::default();
     let framework = frameworks::detect(input.files.get("package.json").map(String::as_str));
     let Some(source) = config_file(|f| input.files.contains_key(f)) else {
         if input.files.contains_key("cloudflare.config.ts") {
@@ -993,6 +1006,11 @@ fn deferred(
     });
     let mut t = finish(Some(source), framework, out, built);
     t.deferred = true;
+    // The configuration is the build's: its mapping comes with the build's translation.
+    t.mapping = vec![
+        Mapping::to(source, format!("components.{COMPONENT}.build"))
+            .note("evaluated by the build; the build's configuration is mapped before deploying"),
+    ];
     t
 }
 
@@ -1022,6 +1040,10 @@ pub fn translate_built(input: &Input, built: &str, name: Option<&str>) -> Transl
         if !d.path.is_empty() {
             d.path = format!("{CF_CONFIG} (built): {}", d.path);
         }
+    }
+    t.mapping.retain(|m| m.code != Some("unknown_key"));
+    for m in &mut t.mapping {
+        m.wrangler = format!("{CF_CONFIG} (built): {}", m.wrangler);
     }
     t.source = Some(CF_CONFIG.to_owned());
     t
@@ -1098,6 +1120,7 @@ fn finish(
     built: Option<(String, BTreeMap<String, String>)>,
 ) -> Translation {
     out.diagnostics.sort_by_key(|d| d.level);
+    mapping::merge(&mut out.mapping, &out.diagnostics);
     let ok = !out.diagnostics.iter().any(|d| d.level == Level::Error) && built.is_some();
     let (manifest, dockerfiles) = match built {
         Some((m, d)) if ok => (Some(m), Some(d)),
@@ -1110,6 +1133,7 @@ fn finish(
         manifest,
         dockerfiles,
         diagnostics: out.diagnostics,
+        mapping: out.mapping,
         deferred: false,
     }
 }
@@ -1175,13 +1199,40 @@ fn translate_config(
             out.info("limits.subrequests", "no_effect", "has no effect on opngw");
         }
     }
+    let mut map: Vec<Mapping> = Vec::new();
     let name = config.get("name").and_then(Value::as_str).map(label);
+    if let (Some(original), Some(name)) = (config.get("name").and_then(Value::as_str), &name) {
+        let m = Mapping::to("name", "name");
+        map.push(if original == name {
+            m
+        } else {
+            m.note(format!("{original} as a label: {name}"))
+        });
+    }
     let storage = storage_classes(config, name.as_deref(), out);
     if name.is_none() {
         out.error("name", "invalid_config", "the Worker needs a name");
     }
     let compat = compatibility(config, out);
     let main = config.get("main").and_then(Value::as_str);
+    if main.is_some() {
+        map.push(
+            Mapping::to(
+                "main",
+                format!("components.{COMPONENT}.build.args.WRANGLER_MAIN"),
+            )
+            .note("bundled by Wrangler in the build"),
+        );
+    }
+    if config.contains_key("assets") {
+        map.push(
+            Mapping::to(
+                "assets",
+                format!("components.{COMPONENT}.build.args.WRANGLER_ASSETS"),
+            )
+            .note("served by the runner from the build's asset directory"),
+        );
+    }
     if main.is_some_and(|m| {
         std::path::Path::new(m)
             .extension()
@@ -1266,6 +1317,17 @@ fn translate_config(
         (found, json)
     };
     let (top_vars, top_json) = vars(config, "", out);
+    for k in top_vars.keys() {
+        let m = Mapping::to(
+            format!("vars.{k}"),
+            format!("components.{COMPONENT}.env.{k}"),
+        );
+        map.push(if top_json.contains(k) {
+            m.note("a JSON value: the Worker sees the parsed value")
+        } else {
+            m
+        });
+    }
     env.extend(top_vars);
     json_vars.extend(top_json);
     let mut secrets: BTreeMap<String, Value> = BTreeMap::new();
@@ -1280,6 +1342,10 @@ fn translate_config(
     {
         match s.as_str().filter(|s| is_identifier(s) && s.len() <= 64) {
             Some(s) => {
+                map.push(
+                    Mapping::to(format!("secrets.required[{i}]"), format!("secrets.{s}"))
+                        .note("the name only; set the value with opngw app secret set"),
+                );
                 secrets.insert(s.to_owned(), serde_json::json!({ "description": format!("{s} of the Worker (secrets.required in {source})") }));
                 secret_refs.insert(s.to_owned(), s.to_owned());
             }
@@ -1291,6 +1357,13 @@ fn translate_config(
         }
     }
     if let Some(example) = input.files.get(".dev.vars.example") {
+        map.push(Mapping {
+            wrangler: ".dev.vars.example".into(),
+            opngw: None,
+            code: None,
+            note: Some("secret names only; values are never read or imported".into()),
+            application: None,
+        });
         let names: Vec<&str> = example
             .lines()
             .filter_map(|l| l.split_once('=').map(|(k, _)| k.trim()))
@@ -1317,6 +1390,7 @@ fn translate_config(
         patterns.push((format!("routes[{i}]"), r.clone()));
     }
     for (path, r) in patterns {
+        let mapped_path = path.clone();
         let pattern = r
             .as_str()
             .or_else(|| r.get("pattern").and_then(Value::as_str));
@@ -1330,6 +1404,13 @@ fn translate_config(
                 if prefix != "/" {
                     route["prefix"] = Value::from(prefix);
                 }
+                map.push(
+                    Mapping::to(
+                        mapped_path,
+                        format!("components.{COMPONENT}.routes[{}]", routes.len()),
+                    )
+                    .note("no DNS change: point the host at opngw yourself"),
+                );
                 routes.push(route);
             }
             Err(e) => out.error(path, "route_pattern", e),
@@ -1349,6 +1430,12 @@ fn translate_config(
         .flatten()
         .filter_map(|c| c.as_str().map(str::to_owned))
         .collect();
+    for (i, _) in crons.iter().enumerate() {
+        map.push(Mapping::to(
+            format!("triggers.crons[{i}]"),
+            format!("components.{COMPONENT}.triggers.cron[{i}]"),
+        ));
+    }
     if crons.len() > opngw_core::manifest::MAX_CRON {
         out.error(
             "triggers.crons",
@@ -1360,6 +1447,11 @@ fn translate_config(
     // Bindings: the top level, then every environment's (a union by binding name).
     let mut workflows = Vec::new();
     let mut all = bindings(config, "", out, &mut workflows);
+    // Every declaration of a binding (top level and environments), for the mapping.
+    let mut declared: Vec<(String, String, Option<String>)> = all
+        .iter()
+        .map(|b| (b.path.clone(), b.name.clone(), service_of(b)))
+        .collect();
     let mut environments: BTreeMap<String, Value> = BTreeMap::new();
     let envs = config.get("env").and_then(Value::as_object);
     for (env_name, section) in envs.into_iter().flatten() {
@@ -1367,8 +1459,10 @@ fn translate_config(
             continue;
         };
         let at = format!("env.{env_name}.");
+        mapping::environment_keys(&at, section, out);
         let mut env_workflows = Vec::new();
         for b in bindings(section, &at, out, &mut env_workflows) {
+            declared.push((b.path.clone(), b.name.clone(), service_of(&b)));
             let existing = all
                 .iter()
                 .find(|a| a.name == b.name)
@@ -1395,6 +1489,22 @@ fn translate_config(
         let (env_vars, env_json) = vars(section, &at, out);
         if !env_json.is_empty() {
             out.warn(format!("{at}vars"), "not_enforced", "JSON values of an environment's vars arrive as JSON text; only the top level's become JSON bindings");
+        }
+        map.push(
+            Mapping::to(
+                format!("env.{env_name}"),
+                format!("environments.{}", label(env_name)),
+            )
+            .note(format!("deploys the branch {env_name}")),
+        );
+        for k in env_vars.keys() {
+            map.push(Mapping::to(
+                format!("{at}vars.{k}"),
+                format!(
+                    "environments.{}.components.{COMPONENT}.env.{k}",
+                    label(env_name)
+                ),
+            ));
         }
         let mut entry = serde_json::json!({ "branch": env_name });
         if !env_vars.is_empty() {
@@ -1529,8 +1639,19 @@ fn translate_config(
             };
             consumed_queues.push(label(queue));
             if c.get("type").and_then(Value::as_str) == Some("http_pull") {
+                map.push(
+                    Mapping::to(path, format!("resources.{}", label(queue)))
+                        .note("a pull consumer: the queue without a push trigger"),
+                );
                 continue;
             }
+            map.push(Mapping::to(
+                path,
+                format!(
+                    "components.{COMPONENT}.triggers.queues[{}]",
+                    consumers.len()
+                ),
+            ));
             let mut consumer = serde_json::json!({ "queue": label(queue) });
             let n = |k: &str| c.get(k).and_then(Value::as_u64);
             if let Some(v) = n("max_batch_size") {
@@ -1564,6 +1685,7 @@ fn translate_config(
         .chain(container_builds.iter().map(|b| b.component.clone()))
         .collect();
     let mut resources: BTreeMap<String, Value> = BTreeMap::new();
+    let mut resource_of: BTreeMap<String, String> = BTreeMap::new();
     for b in &all {
         // Producers of one queue share the resource (a queue is one resource).
         if kind_of(b) == "queue"
@@ -1571,6 +1693,7 @@ fn translate_config(
                 .get(&b.resource_name)
                 .is_some_and(|r| r["kind"] == "queue" && r.get("binding").is_none())
         {
+            resource_of.insert(b.name.clone(), b.resource_name.clone());
             continue;
         }
         let mut name = b.resource_name.clone();
@@ -1580,6 +1703,7 @@ fn translate_config(
             n += 1;
         }
         taken.insert(name.clone());
+        resource_of.insert(b.name.clone(), name.clone());
         let mut resource = b.resource.clone();
         resource.insert("binding".into(), Value::from(b.name.clone()));
         resources.insert(name, Value::Object(resource));
@@ -1664,6 +1788,54 @@ fn translate_config(
     if !d1.is_empty() {
         args.insert("WRANGLER_D1".into(), Value::from(d1).to_string());
     }
+
+    for (path, binding, application) in declared {
+        let Some(resource) = resource_of.get(&binding) else {
+            continue;
+        };
+        let mut m = Mapping::to(path.clone(), format!("resources.{resource}"));
+        if let Some(application) = application {
+            m.note = Some(format!(
+                "service binding {binding} to the application {application}"
+            ));
+            m.application = Some(application);
+        } else if let Some((component, _, _)) = workflows.iter().find(|w| w.2 == path) {
+            m.opngw = Some(format!("components.{component}"));
+            m.note = Some(format!(
+                "a workflow component; binding {binding} is resources.{resource}"
+            ));
+        } else {
+            m.note = Some(format!("binding {binding}"));
+        }
+        map.push(m);
+    }
+    if let Some((date, flags)) = &compat {
+        let m = Mapping::to(
+            "compatibility_date",
+            format!("components.{COMPONENT}.isolate.compatibility_date"),
+        );
+        map.push(if date.as_str() > WORKERD_DATE {
+            m.note(format!("clamped to {WORKERD_DATE}"))
+        } else {
+            m
+        });
+        for (i, flag) in config
+            .get("compatibility_flags")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .enumerate()
+        {
+            if let Some(j) = flags.iter().position(|f| Some(f.as_str()) == flag.as_str()) {
+                map.push(Mapping::to(
+                    format!("compatibility_flags[{i}]"),
+                    format!("components.{COMPONENT}.isolate.compatibility_flags[{j}]"),
+                ));
+            }
+        }
+    }
+    mapping::cover(config, &resources, &out.diagnostics, &mut map);
+    out.mapping = map;
 
     let (date, flags) = compat?;
     let name = name?;

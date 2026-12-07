@@ -1468,6 +1468,25 @@ async fn workers_projects_are_imported_and_translated_without_opngw_yaml() {
             .unwrap()
             .starts_with("FROM node:22")
     );
+    // The field-by-field preview (ADR-0122 addendum 2026-12-07).
+    let mapped = |t: &Value, path: &str| {
+        t["mapping"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["wrangler"] == path)
+            .cloned()
+            .unwrap_or_else(|| panic!("no mapping for {path}: {t}"))
+    };
+    assert_eq!(
+        mapped(&t, "d1_databases[0]")["opngw"],
+        "resources.edge-db",
+        "{t}"
+    );
+    assert_eq!(
+        mapped(&t, "main")["opngw"],
+        "components.worker.build.args.WRANGLER_MAIN"
+    );
     let (status, t) = call(
         &h.tenant_app,
         "POST",
@@ -1491,6 +1510,9 @@ async fn workers_projects_are_imported_and_translated_without_opngw_yaml() {
     assert_eq!(t["ok"], false);
     assert!(t["manifest"].is_null());
     assert_eq!(t["diagnostics"][0]["path"], "ai");
+    let ai = mapped(&t, "ai");
+    assert!(ai["opngw"].is_null(), "{t}");
+    assert_eq!(ai["code"], "unsupported_binding");
     assert_eq!(
         t["diagnostics"][0]["docs"],
         "https://developers.opngw.com/reference/wrangler#unsupported_binding"
@@ -1504,6 +1526,19 @@ async fn workers_projects_are_imported_and_translated_without_opngw_yaml() {
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // The tenant's zone of the route's host: importing never changes DNS.
+    let (status, zone) = call(
+        &h.tenant_app,
+        "POST",
+        &format!("{tenant}/dns/zones"),
+        Some(&h.owner),
+        Some(json!({ "name": "example.com" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{zone}");
+    let zone_path = format!("{tenant}/dns/zones/{}", zone["id"].as_str().unwrap());
+    let (_, before) = call(&h.tenant_app, "GET", &zone_path, Some(&h.owner), None).await;
 
     // Imported as it is: the Wrangler file is translated, the host kept as its route.
     let (status, app) = call(
@@ -1535,4 +1570,7 @@ async fn workers_projects_are_imported_and_translated_without_opngw_yaml() {
     );
     assert!(manifest.contains("preset: wrangler"), "{app}");
     assert!(manifest.contains("host: edge.example.com"), "{app}");
+    let (status, after) = call(&h.tenant_app, "GET", &zone_path, Some(&h.owner), None).await;
+    assert_eq!(status, StatusCode::OK, "{after}");
+    assert_eq!(before, after, "the import changed DNS");
 }
