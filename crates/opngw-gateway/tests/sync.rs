@@ -178,6 +178,7 @@ async fn control_full(
                 created_at: clock::now(),
                 persistent: false,
                 surface: opngw_control::domain::Surface::Platform,
+                mfa: None,
             },
             AuditEntry::new(Some(admin.id), "session.create", "test"),
         )
