@@ -103,6 +103,7 @@ async fn harness(name: &str) -> Harness {
                 created_at: now,
                 persistent: false,
                 surface: Surface::Tenant,
+                mfa: None,
             },
             AuditEntry::new(Some(admin.id), "session.create", "test"),
         )

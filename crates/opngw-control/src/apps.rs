@@ -465,6 +465,10 @@ pub struct Apps {
     pub push: Arc<Push>,
     /// Origin of the platform console, for the discovery document (ADR-0163 §1).
     pub platform_origin: Option<String>,
+    /// Sign-in requests answered in the apps (ADR-0163 §4).
+    pub mfa: Arc<dyn crate::store::MfaStore>,
+    /// Platform admins and organization owners and admins must connect an app (`[mfa]`).
+    pub mfa_required: bool,
 }
 
 impl Apps {
@@ -473,14 +477,28 @@ impl Apps {
     /// # Errors
     ///
     /// Fails if the push access token cannot be read.
-    pub fn new(store: Arc<dyn AppLoginStore>, push: &PushConfig) -> Result<Self, String> {
+    pub fn new<S>(store: Arc<S>, push: &PushConfig) -> Result<Self, String>
+    where
+        S: AppLoginStore + crate::store::MfaStore + 'static,
+    {
+        let mfa: Arc<dyn crate::store::MfaStore> = store.clone();
+        let store: Arc<dyn AppLoginStore> = store;
         Ok(Self {
             push: Arc::new(Push::new(push, Arc::clone(&store))?),
             store,
             codes: Codes::default(),
             devices: crate::cli_login::Devices::default(),
             platform_origin: None,
+            mfa,
+            mfa_required: true,
         })
+    }
+
+    /// Whether admins must connect an app (`[mfa] required_for_admins`).
+    #[must_use]
+    pub const fn with_mfa_required(mut self, required: bool) -> Self {
+        self.mfa_required = required;
+        self
     }
 
     /// Names the platform console's origin in the discovery document.

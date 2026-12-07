@@ -46,6 +46,9 @@ pub struct ControlConfig {
     /// Sessions.
     #[serde(default)]
     pub sessions: SessionConfig,
+    /// Operator MFA through the mobile apps (ADR-0163 §5).
+    #[serde(default)]
+    pub mfa: MfaConfig,
     /// PKCS#8 file of the Ed25519 key that signs configuration snapshots (created on first start).
     pub signing_key: PathBuf,
     /// Sync API for the nodes; without it, deployments are stored but not distributed.
@@ -938,6 +941,23 @@ pub struct DatabaseConfig {
     /// Size of the PostgreSQL connection pool (default 16; SQLite uses 8).
     #[serde(default)]
     pub max_connections: Option<u32>,
+}
+
+/// `[mfa]`: sign-in approval in the mobile apps (ADR-0163 §5).
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct MfaConfig {
+    /// Platform admins and organization owners and admins must connect an app (default `true`);
+    /// `false` for labs and development. Enrolled accounts are asked either way.
+    pub required_for_admins: bool,
+}
+
+impl Default for MfaConfig {
+    fn default() -> Self {
+        Self {
+            required_for_admins: true,
+        }
+    }
 }
 
 /// Session lifetimes.

@@ -189,7 +189,8 @@ pub async fn state(config: &ControlConfig) -> Result<States, StartError> {
     let apps = Arc::new(
         crate::apps::Apps::new(store.clone(), &push)
             .map_err(StartError::Push)?
-            .with_platform_origin(config.platform_origin()),
+            .with_platform_origin(config.platform_origin())
+            .with_mfa_required(config.mfa.required_for_admins),
     );
     let updates = Arc::new(crate::updates::Updates::new(
         config.updates.clone(),

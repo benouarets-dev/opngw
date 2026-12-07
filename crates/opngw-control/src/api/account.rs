@@ -22,7 +22,7 @@ use crate::domain::{
     Actor, OrgRole, Organization, Permission, Scope, Surface, Tenant, TenantRole, User,
     normalize_email,
 };
-use crate::store::{Bootstrap, Session, StoredPasskey};
+use crate::store::{Bootstrap, Session, SessionMfa, StoredPasskey};
 
 // ----------------------------------------------------------------------------- DTOs
 
@@ -235,12 +235,17 @@ pub(super) fn stored_passkey(
     })
 }
 
-/// Creates a session and returns the response headers that set its cookie.
+/// Creates a session and returns the response headers that set its cookie, and its MFA state
+/// (ADR-0163 §5): an enrolled account waits for the app's approval (unless `recovery`), a required
+/// one without an app may only enroll.
 pub(super) async fn start_session(
     state: &AppState,
     user: Uuid,
     persistent: bool,
-) -> ApiResult<HeaderMap> {
+    request: &HeaderMap,
+    recovery: bool,
+) -> ApiResult<(HeaderMap, Option<SessionMfa>)> {
+    let mfa = super::mfa::session_state(state, user, recovery).await?;
     let token = Token::generate();
     let now = clock::now();
     let (lifetime, _) = state.sessions.limits(persistent);
@@ -248,24 +253,55 @@ pub(super) async fn start_session(
         .store
         .create_session(
             &Session {
-                token_hash: token.hash,
+                token_hash: token.hash.clone(),
                 user_id: user,
                 expires_at: now + lifetime,
                 last_seen_at: now,
                 created_at: now,
                 persistent,
                 surface: state.surface,
+                mfa,
             },
-            AuditEntry::new(Some(user), "session.create", format!("user:{user}"))
-                .after(serde_json::json!({ "persistent": persistent })),
+            AuditEntry::new(Some(user), "session.create", format!("user:{user}")).after(
+                serde_json::json!({ "persistent": persistent, "mfa": mfa.map(SessionMfa::as_str) }),
+            ),
         )
         .await?;
+    if mfa == Some(SessionMfa::Challenge) {
+        super::mfa::start(state, user, &token.hash, request).await?;
+    }
     let mut headers = HeaderMap::new();
     let cookie = auth::session_cookie(&token.secret, lifetime.whole_seconds());
     if let Ok(value) = HeaderValue::from_str(&cookie) {
         headers.insert(header::SET_COOKIE, value);
     }
-    Ok(headers)
+    Ok((headers, mfa))
+}
+
+/// The answer of a sign-in: the account, and `"mfa": "challenge" | "enroll"` while the session is
+/// incomplete.
+#[derive(Serialize)]
+struct SignedIn {
+    #[serde(flatten)]
+    me: Me,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    mfa: Option<&'static str>,
+}
+
+/// Starts a session and answers with the account (ADR-0163 §5: and its MFA state).
+pub(super) async fn signed_in(
+    state: &AppState,
+    user: Uuid,
+    persistent: bool,
+    request: &HeaderMap,
+    recovery: bool,
+) -> ApiResult<Response> {
+    let (headers, mfa) = start_session(state, user, persistent, request, recovery).await?;
+    let body = SignedIn {
+        me: me_view(state, user).await?,
+        mfa: mfa.map(SessionMfa::as_str),
+    };
+    Ok((headers, Json(body)).into_response())
 }
 
 /// Builds the [`Me`] view of an actor.
@@ -393,6 +429,7 @@ pub async fn setup_start(
     responses((status = 200, body = Me, description = "Signed in; sets the session cookie")))]
 pub async fn setup_finish(
     State(state): State<AppStateRef>,
+    request: HeaderMap,
     Json(body): Json<RegistrationFinish>,
 ) -> ApiResult<Response> {
     let Some(Ceremony::Setup {
@@ -439,8 +476,7 @@ pub async fn setup_finish(
     // Also deletes the setup token.
     state.store.bootstrap(&data).await?;
     tracing::info!(user = %data.user.id, "initial setup completed");
-    let headers = start_session(&state, user_id, true).await?;
-    Ok((headers, Json(me_view(&state, user_id).await?)).into_response())
+    signed_in(&state, user_id, true, &request, false).await
 }
 
 // ----------------------------------------------------------------------------- sign-in
@@ -529,6 +565,7 @@ async fn home_idp(state: &AppState, email: &str) -> ApiResult<Option<Uuid>> {
               (status = 401, body = super::ErrorBody)))]
 pub async fn login_finish(
     State(state): State<AppStateRef>,
+    request: HeaderMap,
     Json(body): Json<LoginFinish>,
 ) -> ApiResult<Response> {
     let Some(Ceremony::Login {
@@ -554,8 +591,7 @@ pub async fn login_finish(
         .store
         .update_passkey(id, &credential, clock::now())
         .await?;
-    let headers = start_session(&state, user_id, persistent).await?;
-    Ok((headers, Json(me_view(&state, user_id).await?)).into_response())
+    signed_in(&state, user_id, persistent, &request, false).await
 }
 
 /// Signs out the current session.
@@ -806,6 +842,7 @@ pub async fn recovery_status(
               (status = 401, body = super::ErrorBody)))]
 pub async fn recovery_login(
     State(state): State<AppStateRef>,
+    request: HeaderMap,
     Json(body): Json<RecoveryLogin>,
 ) -> ApiResult<Response> {
     let email = normalize_email(&body.email).ok_or_else(ApiError::sign_in_failed)?;
@@ -830,8 +867,7 @@ pub async fn recovery_login(
         return Err(ApiError::sign_in_failed());
     }
     tracing::warn!(user = %user.id, "signed in with a recovery code");
-    let headers = start_session(&state, user.id, body.stay_signed_in).await?;
-    Ok((headers, Json(me_view(&state, user.id).await?)).into_response())
+    signed_in(&state, user.id, body.stay_signed_in, &request, true).await
 }
 
 #[cfg(test)]

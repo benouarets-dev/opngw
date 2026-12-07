@@ -33,6 +33,7 @@ mod instances;
 mod internal_dns;
 mod leases;
 mod management_grants;
+mod mfa;
 pub mod migrate;
 mod nodes;
 mod object_backups;
@@ -123,6 +124,7 @@ pub use github_oidc::{
 };
 pub use internal_dns::{InternalDnsStore, ZoneNode};
 pub use management_grants::{GrantFilter, GrantRequest, ManagementGrant, ManagementGrantStore};
+pub use mfa::{MfaAnswer, MfaChallenge, MfaStore, SessionMfa};
 pub use object_backups::{
     ObjectBackup, ObjectBackupDue, ObjectBackupOutcome, ObjectBackupStore, ObjectRestore,
     ObjectRestoreState, ObjectStorage, ObjectTransfer,
@@ -270,6 +272,8 @@ pub struct Session {
     pub persistent: bool,
     /// Console the session was created in.
     pub surface: crate::domain::Surface,
+    /// MFA state (ADR-0163 §5); `None` is a complete session.
+    pub mfa: Option<SessionMfa>,
 }
 
 /// A management API token (ADR-0034); only the hash of the secret is stored.

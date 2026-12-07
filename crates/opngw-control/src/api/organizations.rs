@@ -13,9 +13,7 @@ use time::OffsetDateTime;
 use utoipa::{IntoParams, ToSchema};
 use uuid::Uuid;
 
-use super::account::{
-    CeremonyStarted, Me, RegistrationFinish, me_view, start_session, stored_passkey,
-};
+use super::account::{CeremonyStarted, Me, RegistrationFinish, me_view, signed_in, stored_passkey};
 use super::{ApiError, ApiResult, AppState, AppStateRef, Authed};
 use crate::audit::{AuditEntry, AuditRecord};
 use crate::auth::{self, Ceremony, Token};
@@ -861,6 +859,7 @@ pub async fn invitation_start(
 pub async fn invitation_finish(
     State(state): State<AppStateRef>,
     Path(token): Path<String>,
+    headers: axum::http::HeaderMap,
     Json(body): Json<RegistrationFinish>,
 ) -> ApiResult<Response> {
     let invitation = pending_invitation(&state, &token).await?;
@@ -903,8 +902,7 @@ pub async fn invitation_finish(
             entry,
         )
         .await?;
-    let headers = start_session(&state, user_id, true).await?;
-    Ok((headers, Json(me_view(&state, user_id).await?)).into_response())
+    signed_in(&state, user_id, true, &headers, false).await
 }
 
 /// Accepts an invitation with the signed-in account (e-mail must match).

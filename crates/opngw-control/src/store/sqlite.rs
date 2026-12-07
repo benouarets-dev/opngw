@@ -310,6 +310,7 @@ struct SessionRow {
     #[sqlx(try_from = "crate::store::db::Flag")]
     persistent: bool,
     surface: String,
+    mfa: Option<String>,
 }
 
 impl SessionRow {
@@ -324,6 +325,14 @@ impl SessionRow {
             surface: crate::domain::Surface::parse(&self.surface).ok_or_else(|| {
                 StoreError::Corrupt(format!("session surface {:?}", self.surface))
             })?,
+            mfa: self
+                .mfa
+                .as_deref()
+                .map(|m| {
+                    super::SessionMfa::parse(m)
+                        .ok_or_else(|| StoreError::Corrupt(format!("session mfa {m:?}")))
+                })
+                .transpose()?,
         })
     }
 }
@@ -952,8 +961,8 @@ impl Store for SqliteStore {
         let now = clock::format(clock::now());
         let mut tx = self.pool.begin_write().await?;
         sqlx::query(
-            "INSERT INTO sessions (token_hash, user_id, created_at, expires_at, last_seen_at, persistent, surface) \
-             VALUES (?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO sessions (token_hash, user_id, created_at, expires_at, last_seen_at, persistent, surface, mfa) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(&session.token_hash)
         .bind(session.user_id.to_string())
@@ -962,6 +971,7 @@ impl Store for SqliteStore {
         .bind(clock::format(session.last_seen_at))
         .bind(session.persistent)
         .bind(session.surface.as_str())
+        .bind(session.mfa.map(super::SessionMfa::as_str))
         .execute(&mut *tx)
         .await?;
         // Opportunistic cleanup of expired sessions.
@@ -976,7 +986,7 @@ impl Store for SqliteStore {
 
     async fn session(&self, token_hash: &[u8]) -> StoreResult<Option<Session>> {
         let row: Option<SessionRow> = sqlx::query_as(
-            "SELECT token_hash, user_id, expires_at, last_seen_at, created_at, persistent, surface FROM sessions WHERE token_hash = ?",
+            "SELECT token_hash, user_id, expires_at, last_seen_at, created_at, persistent, surface, mfa FROM sessions WHERE token_hash = ?",
         )
         .bind(token_hash)
         .fetch_optional(&self.pool)
@@ -986,7 +996,7 @@ impl Store for SqliteStore {
 
     async fn user_sessions(&self, user: Uuid) -> StoreResult<Vec<Session>> {
         let rows: Vec<SessionRow> = sqlx::query_as(
-            "SELECT token_hash, user_id, expires_at, last_seen_at, created_at, persistent, surface FROM sessions \
+            "SELECT token_hash, user_id, expires_at, last_seen_at, created_at, persistent, surface, mfa FROM sessions \
              WHERE user_id = ? AND expires_at > ? ORDER BY last_seen_at DESC",
         )
         .bind(user.to_string())

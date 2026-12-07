@@ -79,6 +79,7 @@ async fn session(store: &SqliteStore, user: Uuid, surface: Surface) -> String {
                 created_at: clock::now(),
                 persistent: false,
                 surface,
+                mfa: None,
             },
             AuditEntry::new(Some(user), "session.create", "test"),
         )

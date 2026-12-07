@@ -1,0 +1,520 @@
+//! Operator MFA through the mobile apps (ADR-0163 §4-5): the browser's side of a sign-in waiting
+//! for the app (`/auth/mfa`) and the app's side answering it (`/app/mfa/challenges`).
+
+use std::collections::BTreeMap;
+
+use axum::Json;
+use axum::Router;
+use axum::extract::{Path, State};
+use axum::http::{HeaderMap, Method, StatusCode};
+use axum::routing::{get, post};
+use serde::{Deserialize, Serialize};
+use utoipa::ToSchema;
+use uuid::Uuid;
+
+use super::{ApiError, ApiResult, AppState, AppStateRef, Authed, Via};
+use crate::audit::AuditEntry;
+use crate::clock;
+use crate::domain::Surface;
+use crate::mfa::{CHALLENGE_TTL, ClientInfo, LIST_WINDOW, RATE_LIMIT, RATE_WINDOW};
+use crate::store::{MfaAnswer, MfaChallenge, SessionMfa};
+
+/// The sign-in's client as the app shows it.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct ChallengeClient {
+    /// e.g. `Safari`.
+    pub browser: Option<String>,
+    /// e.g. `macOS`.
+    pub os: Option<String>,
+    /// The client's address.
+    pub ip: Option<String>,
+    /// Where the address is (no GeoIP database: `null`).
+    pub location: Option<String>,
+}
+
+/// A sign-in request for the app.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct ChallengeView {
+    /// Id.
+    pub id: String,
+    /// `pending`, `approved`, `denied` or `expired`.
+    pub status: String,
+    /// `console` or `platform`.
+    pub surface: String,
+    /// The account's e-mail address.
+    pub account: String,
+    /// The sign-in's browser, system and address.
+    pub client: ChallengeClient,
+    /// Three numbers, one of them shown in the browser, in random order.
+    pub numbers: Vec<i64>,
+    /// Creation time (RFC 3339).
+    pub created_at: String,
+    /// Expiry (RFC 3339), two minutes after creation.
+    pub expires_at: String,
+}
+
+/// The app's sign-in requests.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct ChallengeList {
+    /// The last 24 hours, newest first.
+    pub challenges: Vec<ChallengeView>,
+}
+
+/// Approval with the number the browser shows.
+#[derive(Debug, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ApproveInput {
+    /// The number picked in the app.
+    pub number: i64,
+}
+
+/// The final status of an answered challenge.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct ApproveAnswer {
+    /// `approved`, `denied` or `expired`.
+    pub status: String,
+}
+
+/// Denial of a sign-in request.
+#[derive(Debug, Default, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DenyInput {
+    /// Also record it as an account security event ("this was not me").
+    #[serde(default)]
+    pub report: bool,
+}
+
+/// The browser's view of its challenge.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct BrowserChallenge {
+    /// Id.
+    pub id: String,
+    /// The number to pick in the app.
+    pub number: i64,
+    /// `pending`, `approved`, `denied` or `expired`.
+    pub status: String,
+    /// Expiry (RFC 3339).
+    pub expires_at: String,
+}
+
+/// The MFA state of the browser session (poll every two seconds while it waits).
+#[derive(Debug, Serialize, ToSchema)]
+pub struct MfaState {
+    /// `none` (complete), `challenge`, `enroll` or `denied`.
+    pub state: String,
+    /// The account's e-mail address.
+    pub account: String,
+    /// Whether an app of the account is registered for sign-in requests.
+    pub enrolled: bool,
+    /// The newest challenge of this session.
+    pub challenge: Option<BrowserChallenge>,
+}
+
+/// Browser routes (a session, also an incomplete one).
+pub(super) fn routes() -> Router<AppStateRef> {
+    Router::new()
+        .route("/auth/mfa", get(state_of))
+        .route("/auth/mfa/challenge", post(challenge_again))
+        .route("/app/mfa/challenges", get(list))
+        .route("/app/mfa/challenges/{id}", get(show))
+        .route("/app/mfa/challenges/{id}/approve", post(approve))
+        .route("/app/mfa/challenges/{id}/deny", post(deny))
+}
+
+fn api_path(path: &str) -> &str {
+    path.strip_prefix("/api/v1")
+        .or_else(|| path.strip_prefix("/api"))
+        .unwrap_or(path)
+}
+
+/// What an incomplete session may reach (ADR-0163 §5).
+pub(super) fn pending_reachable(mfa: SessionMfa, method: &Method, path: &str) -> bool {
+    let path = api_path(path);
+    if path == "/auth/mfa" || path == "/auth/mfa/challenge" || path == "/auth/logout" {
+        return true;
+    }
+    mfa == SessionMfa::Enroll
+        && ((path == "/me/app-pairings" && method == Method::POST)
+            || (path == "/me/app-logins" && method == Method::GET))
+}
+
+/// The answer to requests of an incomplete session.
+pub(super) fn mfa_required() -> ApiError {
+    ApiError::new(
+        StatusCode::FORBIDDEN,
+        "mfa_required",
+        "approve the sign-in in the opngw app first",
+    )
+}
+
+const fn surface_name(surface: Surface) -> &'static str {
+    match surface {
+        Surface::Tenant => "console",
+        Surface::Platform => "platform",
+    }
+}
+
+fn host_of(origin: &str) -> String {
+    url::Url::parse(origin)
+        .ok()
+        .and_then(|u| u.host_str().map(str::to_owned))
+        .unwrap_or_else(|| origin.to_owned())
+}
+
+/// Creates a challenge for the waiting session `session_hash` and wakes the person's apps.
+/// `Ok(false)` when the account asked too often.
+async fn create_challenge(
+    state: &AppState,
+    user: Uuid,
+    email: &str,
+    session_hash: &[u8],
+    client: &ClientInfo,
+) -> ApiResult<bool> {
+    let (number, numbers) = crate::mfa::numbers();
+    let now = clock::now();
+    let challenge = MfaChallenge {
+        id: Uuid::now_v7(),
+        user_id: user,
+        session_hash: session_hash.to_vec(),
+        surface: state.surface,
+        number,
+        numbers,
+        status: "pending".to_owned(),
+        browser: client.browser.clone(),
+        os: client.os.clone(),
+        ip: client.ip.clone(),
+        location: None,
+        created_at: now,
+        expires_at: now + CHALLENGE_TTL,
+    };
+    let entry = AuditEntry::new(Some(user), "mfa.challenge", format!("user:{user}")).after(
+        serde_json::json!({ "challenge": challenge.id, "surface": surface_name(state.surface) }),
+    );
+    if !state
+        .apps
+        .mfa
+        .create_mfa_challenge(&challenge, RATE_LIMIT, now - RATE_WINDOW, entry)
+        .await?
+    {
+        return Ok(false);
+    }
+    state.apps.push.notify_user(
+        user,
+        "mfa_challenge",
+        crate::apps::Message {
+            title: "Sign-in request".to_owned(),
+            body: format!(
+                "Approve the sign-in of {email} to {}?",
+                host_of(&state.origin)
+            ),
+            data: BTreeMap::from([("challenge", challenge.id.to_string())]),
+        },
+    );
+    Ok(true)
+}
+
+/// The MFA state a new session of `user` starts in, and, for `challenge`, its challenge: an
+/// enrolled account is asked (unless a recovery code was used), a required one without an app may
+/// only enroll.
+pub(super) async fn session_state(
+    state: &AppState,
+    user: Uuid,
+    recovery: bool,
+) -> ApiResult<Option<SessionMfa>> {
+    let (person, orgs, _) = state
+        .store
+        .user_with_memberships(user)
+        .await?
+        .ok_or_else(ApiError::sign_in_failed)?;
+    let enrolled = state.apps.mfa.mfa_enrolled(user).await?;
+    if enrolled && recovery {
+        state
+            .store
+            .record_audit(
+                AuditEntry::new(Some(user), "mfa.bypass", format!("user:{user}"))
+                    .after(serde_json::json!({ "with": "recovery_code" })),
+            )
+            .await?;
+        return Ok(None);
+    }
+    if enrolled {
+        return Ok(Some(SessionMfa::Challenge));
+    }
+    if state.apps.mfa_required && crate::mfa::required(&person, &orgs) {
+        return Ok(Some(SessionMfa::Enroll));
+    }
+    Ok(None)
+}
+
+/// Starts the challenge of a session created in the `challenge` state.
+pub(super) async fn start(
+    state: &AppState,
+    user: Uuid,
+    session_hash: &[u8],
+    headers: &HeaderMap,
+) -> ApiResult<()> {
+    let email = state
+        .store
+        .user_with_memberships(user)
+        .await?
+        .map(|(u, _, _)| u.email)
+        .unwrap_or_default();
+    // Rate-limited: the session waits without a challenge and the browser may ask again later.
+    create_challenge(
+        state,
+        user,
+        &email,
+        session_hash,
+        &ClientInfo::from_headers(headers),
+    )
+    .await?;
+    Ok(())
+}
+
+async fn browser_state(state: &AppState, authed: &Authed) -> ApiResult<MfaState> {
+    let session = state
+        .store
+        .session(&authed.token_hash)
+        .await?
+        .ok_or_else(ApiError::unauthorized)?;
+    let user = authed.actor.user.id;
+    let challenge = state
+        .apps
+        .mfa
+        .session_mfa_challenge(&authed.token_hash)
+        .await?
+        .map(|c| BrowserChallenge {
+            id: c.id.to_string(),
+            number: c.number,
+            status: c.status_at(clock::now()).to_owned(),
+            expires_at: clock::format(c.expires_at),
+        });
+    Ok(MfaState {
+        state: session.mfa.map_or("none", SessionMfa::as_str).to_owned(),
+        account: authed.actor.user.email.clone(),
+        enrolled: state.apps.mfa.mfa_enrolled(user).await?,
+        challenge,
+    })
+}
+
+fn browser_only(authed: &Authed) -> ApiResult<()> {
+    if authed.via == Via::Session {
+        Ok(())
+    } else {
+        Err(ApiError::forbidden())
+    }
+}
+
+/// The MFA state of the calling browser session and its newest challenge.
+#[utoipa::path(get, path = "/api/v1/auth/mfa", tag = "account",
+    responses((status = 200, body = MfaState), (status = 401, body = super::ErrorBody)))]
+pub async fn state_of(
+    State(state): State<AppStateRef>,
+    authed: Authed,
+) -> ApiResult<Json<MfaState>> {
+    browser_only(&authed)?;
+    Ok(Json(browser_state(&state, &authed).await?))
+}
+
+/// Sends a new sign-in request to the apps: after the previous one expired, or, while enrolling,
+/// once an app is connected.
+#[utoipa::path(post, path = "/api/v1/auth/mfa/challenge", tag = "account",
+    responses((status = 200, body = MfaState), (status = 409, body = super::ErrorBody),
+              (status = 429, body = super::ErrorBody)))]
+pub async fn challenge_again(
+    State(state): State<AppStateRef>,
+    headers: HeaderMap,
+    authed: Authed,
+) -> ApiResult<Json<MfaState>> {
+    browser_only(&authed)?;
+    let current = browser_state(&state, &authed).await?;
+    let pending = current
+        .challenge
+        .as_ref()
+        .is_some_and(|c| c.status == "pending");
+    let allowed = match current.state.as_str() {
+        "challenge" => !pending,
+        "enroll" => current.enrolled,
+        _ => false,
+    };
+    if !allowed {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "no_challenge",
+            "this session cannot ask for a sign-in request now",
+        ));
+    }
+    let user = &authed.actor.user;
+    if !create_challenge(
+        &state,
+        user.id,
+        &user.email,
+        &authed.token_hash,
+        &ClientInfo::from_headers(&headers),
+    )
+    .await?
+    {
+        return Err(ApiError::new(
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate_limited",
+            "too many sign-in requests; try again in a few minutes",
+        ));
+    }
+    Ok(Json(browser_state(&state, &authed).await?))
+}
+
+fn app_only(authed: &Authed) -> ApiResult<Uuid> {
+    match (authed.via, authed.app_login) {
+        (Via::App, Some(id)) => Ok(id),
+        _ => Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "app_only",
+            "only the app's own session can do this",
+        )),
+    }
+}
+
+/// The id of a path, or 404 (`[A-Za-z0-9_-]{1,128}` and a UUID).
+fn challenge_id(id: &str) -> ApiResult<Uuid> {
+    let shaped = !id.is_empty()
+        && id.len() <= 128
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+    shaped
+        .then(|| Uuid::parse_str(id).ok())
+        .flatten()
+        .ok_or_else(ApiError::not_found)
+}
+
+fn view(challenge: &MfaChallenge, account: &str) -> ChallengeView {
+    ChallengeView {
+        id: challenge.id.to_string(),
+        status: challenge.status_at(clock::now()).to_owned(),
+        surface: surface_name(challenge.surface).to_owned(),
+        account: account.to_owned(),
+        client: ChallengeClient {
+            browser: challenge.browser.clone(),
+            os: challenge.os.clone(),
+            ip: challenge.ip.clone(),
+            location: challenge.location.clone(),
+        },
+        numbers: challenge.numbers.clone(),
+        created_at: clock::format(challenge.created_at),
+        expires_at: clock::format(challenge.expires_at),
+    }
+}
+
+async fn own_challenge(state: &AppState, authed: &Authed, id: &str) -> ApiResult<MfaChallenge> {
+    let id = challenge_id(id)?;
+    state
+        .apps
+        .mfa
+        .mfa_challenge(id)
+        .await?
+        .filter(|c| c.user_id == authed.actor.user.id)
+        .ok_or_else(ApiError::not_found)
+}
+
+/// The person's sign-in requests of the last 24 hours, newest first.
+#[utoipa::path(get, path = "/api/v1/app/mfa/challenges", tag = "account",
+    responses((status = 200, body = ChallengeList), (status = 403, body = super::ErrorBody)))]
+pub async fn list(
+    State(state): State<AppStateRef>,
+    authed: Authed,
+) -> ApiResult<Json<ChallengeList>> {
+    app_only(&authed)?;
+    let challenges = state
+        .apps
+        .mfa
+        .mfa_challenges(authed.actor.user.id, clock::now() - LIST_WINDOW, 50)
+        .await?
+        .iter()
+        .map(|c| view(c, &authed.actor.user.email))
+        .collect();
+    Ok(Json(ChallengeList { challenges }))
+}
+
+/// One sign-in request of the person.
+#[utoipa::path(get, path = "/api/v1/app/mfa/challenges/{id}", tag = "account",
+    params(("id" = String, Path)),
+    responses((status = 200, body = ChallengeView), (status = 404, body = super::ErrorBody)))]
+pub async fn show(
+    State(state): State<AppStateRef>,
+    authed: Authed,
+    Path(id): Path<String>,
+) -> ApiResult<Json<ChallengeView>> {
+    app_only(&authed)?;
+    let challenge = own_challenge(&state, &authed, &id).await?;
+    Ok(Json(view(&challenge, &authed.actor.user.email)))
+}
+
+/// Approves a sign-in request with the number the browser shows; another number denies it.
+#[utoipa::path(post, path = "/api/v1/app/mfa/challenges/{id}/approve", tag = "account",
+    params(("id" = String, Path)), request_body = ApproveInput,
+    responses((status = 200, body = ApproveAnswer), (status = 404, body = super::ErrorBody)))]
+pub async fn approve(
+    State(state): State<AppStateRef>,
+    authed: Authed,
+    Path(id): Path<String>,
+    Json(input): Json<ApproveInput>,
+) -> ApiResult<Json<ApproveAnswer>> {
+    let login = app_only(&authed)?;
+    let challenge = own_challenge(&state, &authed, &id).await?;
+    let user = authed.actor.user.id;
+    let matched = input.number == challenge.number;
+    let (answer, action) = if matched {
+        (MfaAnswer::Approve, "mfa.approve")
+    } else {
+        (MfaAnswer::Deny, "mfa.deny")
+    };
+    let entry =
+        AuditEntry::new(Some(user), action, format!("user:{user}")).after(serde_json::json!({
+            "challenge": challenge.id,
+            "app_login": login,
+            "surface": surface_name(challenge.surface),
+            "reason": if matched { "approved" } else { "wrong_number" },
+        }));
+    let status = state
+        .apps
+        .mfa
+        .answer_mfa_challenge(challenge.id, user, answer, login, entry)
+        .await?;
+    Ok(Json(ApproveAnswer { status }))
+}
+
+/// Denies a sign-in request; `report` also records an account security event.
+#[utoipa::path(post, path = "/api/v1/app/mfa/challenges/{id}/deny", tag = "account",
+    params(("id" = String, Path)), request_body = DenyInput,
+    responses((status = 204), (status = 404, body = super::ErrorBody)))]
+pub async fn deny(
+    State(state): State<AppStateRef>,
+    authed: Authed,
+    Path(id): Path<String>,
+    body: Option<Json<DenyInput>>,
+) -> ApiResult<StatusCode> {
+    let login = app_only(&authed)?;
+    let report = body.is_some_and(|Json(b)| b.report);
+    let challenge = own_challenge(&state, &authed, &id).await?;
+    let user = authed.actor.user.id;
+    let action = if report { "mfa.report" } else { "mfa.deny" };
+    let entry =
+        AuditEntry::new(Some(user), action, format!("user:{user}")).after(serde_json::json!({
+            "challenge": challenge.id,
+            "app_login": login,
+            "surface": surface_name(challenge.surface),
+            "ip": challenge.ip,
+            "browser": challenge.browser,
+            "os": challenge.os,
+        }));
+    state
+        .apps
+        .mfa
+        .answer_mfa_challenge(challenge.id, user, MfaAnswer::Deny, login, entry)
+        .await?;
+    if report {
+        tracing::warn!(%user, challenge = %challenge.id, ip = challenge.ip.as_deref().unwrap_or("-"),
+            "sign-in request reported as not made by the account holder");
+    }
+    Ok(StatusCode::NO_CONTENT)
+}

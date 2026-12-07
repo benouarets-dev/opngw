@@ -4,12 +4,12 @@
 use axum::Json;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
-use axum::response::{IntoResponse, Response};
+use axum::response::Response;
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 use uuid::Uuid;
 
-use super::account::{me_view, start_session};
+use super::account::signed_in;
 use super::{ApiError, ApiResult, AppState, AppStateRef, Authed};
 use crate::audit::AuditEntry;
 use crate::clock;
@@ -542,6 +542,7 @@ pub async fn set_group_roles(
     responses((status = 200, body = super::account::Me), (status = 401, body = super::ErrorBody)))]
 pub async fn finish(
     State(state): State<AppStateRef>,
+    headers: axum::http::HeaderMap,
     Json(body): Json<SsoFinish>,
 ) -> ApiResult<Response> {
     let (request, idp, sealed) = take_request(&state, &body.state, &body.browser).await?;
@@ -582,7 +583,7 @@ pub async fn finish(
         )
         .await
         .map_err(|e| failed(&e))?;
-    complete(&state, &request, &idp, &identity).await
+    complete(&state, &request, &idp, &identity, &headers).await
 }
 
 /// Completes a SAML sign-in: verifies the response and starts a session, under the same rules as
@@ -591,6 +592,7 @@ pub async fn finish(
     responses((status = 200, body = super::account::Me), (status = 401, body = super::ErrorBody)))]
 pub async fn finish_saml(
     State(state): State<AppStateRef>,
+    headers: axum::http::HeaderMap,
     Json(body): Json<SamlFinish>,
 ) -> ApiResult<Response> {
     let (request, idp, _) = take_request(&state, &body.state, &body.browser).await?;
@@ -607,7 +609,7 @@ pub async fn finish_saml(
             clock::now().unix_timestamp(),
         )
         .map_err(|e| rejected(&idp, &e.to_string()))?;
-    complete(&state, &request, &idp, &identity).await
+    complete(&state, &request, &idp, &identity, &headers).await
 }
 
 /// Id of the authentication request (an XML name cannot start with a digit).
@@ -646,6 +648,7 @@ async fn complete(
     request: &SsoRequest,
     idp: &IdentityProvider,
     identity: &oidc::Identity,
+    headers: &axum::http::HeaderMap,
 ) -> ApiResult<Response> {
     let roles = state.sso.group_roles(idp.id).await?;
     let mut decision = crate::sso::decide(&roles, identity.groups.as_deref());
@@ -678,8 +681,7 @@ async fn complete(
         }
     }
     tracing::info!(user = %user_id, idp = %idp.id, "signed in with SSO");
-    let headers = start_session(state, user_id, request.persistent).await?;
-    Ok((headers, Json(me_view(state, user_id).await?)).into_response())
+    signed_in(state, user_id, request.persistent, headers, false).await
 }
 
 /// Rejects an SSO sign-in (the reason is logged, the browser learns nothing).

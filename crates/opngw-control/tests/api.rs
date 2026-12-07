@@ -100,6 +100,7 @@ async fn session(store: &SqliteStore, user: Uuid) -> String {
                 created_at: clock::now(),
                 persistent: false,
                 surface: Surface::Platform,
+                mfa: None,
             },
             AuditEntry::new(Some(user), "session.create", "test"),
         )
@@ -2651,6 +2652,7 @@ async fn idle_session(
                 created_at: now - idle,
                 persistent,
                 surface: Surface::Platform,
+                mfa: None,
             },
             AuditEntry::new(Some(user), "session.create", "test"),
         )
@@ -2822,6 +2824,7 @@ async fn tenant_session(store: &SqliteStore, user: Uuid) -> String {
                 created_at: now,
                 persistent: false,
                 surface: Surface::Tenant,
+                mfa: None,
             },
             AuditEntry::new(Some(user), "session.create", "test"),
         )

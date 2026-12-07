@@ -40,6 +40,7 @@ pub mod live;
 pub mod mail;
 pub mod management_access;
 pub mod media;
+pub mod mfa;
 pub mod node_status;
 pub mod pipelines;
 pub mod postgres;

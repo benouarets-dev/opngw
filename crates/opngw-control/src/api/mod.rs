@@ -13,6 +13,7 @@ mod github;
 mod github_oidc;
 mod grants;
 mod hosting;
+mod mfa;
 mod objects;
 mod queues;
 pub mod workflow_bindings;
@@ -502,6 +503,12 @@ impl FromRequestParts<AppStateRef> for Authed {
         if now - session.last_seen_at > Duration::minutes(1) {
             state.store.touch_session(&token_hash, now).await?;
         }
+        // An incomplete sign-in reaches only its MFA endpoints (ADR-0163 §5).
+        if let Some(mfa) = session.mfa
+            && !mfa::pending_reachable(mfa, &parts.method, parts.uri.path())
+        {
+            return Err(mfa::mfa_required());
+        }
         let (user, orgs, tenants) = state
             .store
             .user_with_memberships(session.user_id)
@@ -806,7 +813,9 @@ async fn require_api_version(request: Request, next: Next) -> Response {
         apps::authorize, apps::token, apps::list, apps::revoke, apps::sign_out, apps::set_push,
         apps::clear_push, apps::create_pairing, apps::connect, apps::discovery, apps::push_config, apps::notifications,
         apps::ack_notifications, apps::pairing_status, apps::pairing_state,
-        apps::confirm_pairing, apps::cancel_pairing, apps::devices, apps::remove_device, apps::user_devices, updates::status, updates::set_channel, updates::request,
+        apps::confirm_pairing, apps::cancel_pairing, apps::devices, apps::remove_device, apps::user_devices,
+        mfa::state_of, mfa::challenge_again, mfa::list, mfa::show,
+        mfa::approve, mfa::deny, updates::status, updates::set_channel, updates::request,
         updates::check, updates::set_auto,
     ),
     components(schemas(ErrorBody)),
@@ -1506,7 +1515,8 @@ pub fn router(state: AppStateRef) -> Router {
             .merge(billing::platform_routes())
             .merge(github::platform_routes())
             .merge(email_mta::platform_routes())
-            .merge(apps::routes());
+            .merge(apps::routes())
+            .merge(mfa::routes());
     } else {
         // Tenant members see their organizations; creating them is a platform task.
         api = api
@@ -1514,6 +1524,7 @@ pub fn router(state: AppStateRef) -> Router {
             .merge(registry::routes())
             .merge(cli_login::routes())
             .merge(apps::routes())
+            .merge(mfa::routes())
             // Unpaid organizations become read-only (ADR-0110); the platform is never gated.
             .layer(middleware::from_fn_with_state(
                 Arc::clone(&state),

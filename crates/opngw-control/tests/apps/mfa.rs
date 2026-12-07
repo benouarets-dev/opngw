@@ -1,0 +1,359 @@
+//! Operator MFA through the mobile apps (ADR-0163 §4-5): the browser waits, the app answers.
+
+use opngw_control::store::SessionMfa;
+
+use super::*;
+
+/// A session of the tenant console in an MFA state, as a sign-in creates it.
+async fn waiting_session(h: &Harness, user: Uuid, mfa: Option<SessionMfa>) -> String {
+    let token = Token::generate();
+    let now = clock::now();
+    h.store
+        .create_session(
+            &Session {
+                token_hash: token.hash,
+                user_id: user,
+                expires_at: now + clock::hours(1),
+                last_seen_at: now,
+                created_at: now,
+                persistent: false,
+                surface: Surface::Tenant,
+                mfa,
+            },
+            AuditEntry::new(Some(user), "session.create", "test"),
+        )
+        .await
+        .unwrap();
+    token.secret
+}
+
+/// Connects the opngw app through a pairing code and registers it for sign-in requests.
+async fn enrolled_app(h: &Harness, session: &str) -> String {
+    let token = super::paired(h, session, "app").await;
+    let (status, body) = bearer(
+        &h.tenant_app,
+        "PUT",
+        "/api/v1/app/push",
+        &token,
+        Some(
+            json!({ "provider": "relay", "token": "sealed", "environment": "production",
+                     "bundle_id": "com.opngw.app", "events": ["mfa_challenge"] }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    token
+}
+
+async fn mfa_state(h: &Harness, session: &str) -> Value {
+    let (status, body) = call(
+        &h.tenant_app,
+        "GET",
+        "/api/v1/auth/mfa",
+        Some(session),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    body
+}
+
+async fn ask(h: &Harness, session: &str) -> (StatusCode, Value) {
+    call(
+        &h.tenant_app,
+        "POST",
+        "/api/v1/auth/mfa/challenge",
+        Some(session),
+        None,
+    )
+    .await
+}
+
+#[tokio::test]
+async fn the_app_approves_a_sign_in_with_the_browsers_number() {
+    let h = harness(true).await;
+    let user = admin(&h).await;
+    let complete = tenant_session(&h.store, user).await;
+    let app = enrolled_app(&h, &complete).await;
+
+    // A browser session waits for the app; it reaches nothing else.
+    let browser = waiting_session(&h, user, Some(SessionMfa::Challenge)).await;
+    let (status, body) = call(&h.tenant_app, "GET", "/api/v1/me", Some(&browser), None).await;
+    assert_eq!(
+        (status, body["error"].as_str()),
+        (StatusCode::FORBIDDEN, Some("mfa_required"))
+    );
+    let (status, _) = call(
+        &h.tenant_app,
+        "POST",
+        "/api/v1/me/app-pairings",
+        Some(&browser),
+        Some(json!({ "client": "app" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, body) = ask(&h, &browser).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["state"], "challenge");
+    assert_eq!(body["enrolled"], true);
+    let number = body["challenge"]["number"].as_i64().unwrap();
+    let id = body["challenge"]["id"].as_str().unwrap().to_owned();
+    assert!((10..=99).contains(&number));
+    // A pending challenge is not replaced.
+    let (status, _) = ask(&h, &browser).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+
+    // The app reads the notification and the challenge.
+    let (_, pending) = bearer(
+        &h.tenant_app,
+        "GET",
+        "/api/v1/app/notifications",
+        &app,
+        None,
+    )
+    .await;
+    let note = &pending["notifications"][0];
+    assert_eq!(note["title"], "Sign-in request");
+    assert_eq!(note["category"], "mfa_challenge");
+    assert_eq!(
+        note["body"],
+        "Approve the sign-in of admin@example.com to localhost?"
+    );
+    assert_eq!(note["data"]["challenge"], id.as_str());
+    let (status, list) = bearer(
+        &h.tenant_app,
+        "GET",
+        "/api/v1/app/mfa/challenges",
+        &app,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{list}");
+    let challenge = &list["challenges"][0];
+    assert_eq!(challenge["id"], id.as_str());
+    assert_eq!(challenge["status"], "pending");
+    assert_eq!(challenge["surface"], "console");
+    assert_eq!(challenge["account"], "admin@example.com");
+    assert_eq!(challenge["client"]["location"], Value::Null);
+    let numbers: Vec<i64> = serde_json::from_value(challenge["numbers"].clone()).unwrap();
+    assert_eq!(numbers.len(), 3);
+    assert!(numbers.contains(&number));
+    // Browser sessions cannot answer.
+    let path = format!("/api/v1/app/mfa/challenges/{id}");
+    let (status, _) = call(&h.tenant_app, "GET", &path, Some(&complete), None).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    for bad in ["nope", "a/b", &"x".repeat(129)] {
+        let (status, _) = bearer(
+            &h.tenant_app,
+            "GET",
+            &format!("/api/v1/app/mfa/challenges/{bad}"),
+            &app,
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{bad}");
+    }
+
+    let approve = format!("{path}/approve");
+    let (status, answer) = bearer(
+        &h.tenant_app,
+        "POST",
+        &approve,
+        &app,
+        Some(json!({ "number": number })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!(answer["status"], "approved");
+    // Answered once: a later wrong number does not change it.
+    let (_, answer) = bearer(
+        &h.tenant_app,
+        "POST",
+        &approve,
+        &app,
+        Some(json!({ "number": number + 1 })),
+    )
+    .await;
+    assert_eq!(answer["status"], "approved");
+    // The browser's session is complete.
+    assert_eq!(mfa_state(&h, &browser).await["state"], "none");
+    let (status, _) = call(&h.tenant_app, "GET", "/api/v1/me", Some(&browser), None).await;
+    assert_eq!(status, StatusCode::OK);
+
+    let actions: Vec<String> = h
+        .store
+        .audit_export(None)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|r| r.action)
+        .collect();
+    assert!(actions.contains(&"mfa.challenge".to_owned()));
+    assert!(actions.contains(&"mfa.approve".to_owned()));
+}
+
+#[tokio::test]
+async fn a_wrong_number_or_a_report_denies_the_sign_in() {
+    let h = harness(true).await;
+    let user = admin(&h).await;
+    let complete = tenant_session(&h.store, user).await;
+    let app = enrolled_app(&h, &complete).await;
+
+    let browser = waiting_session(&h, user, Some(SessionMfa::Challenge)).await;
+    let (_, body) = ask(&h, &browser).await;
+    let number = body["challenge"]["number"].as_i64().unwrap();
+    let id = body["challenge"]["id"].as_str().unwrap().to_owned();
+    let wrong = if number == 99 { 10 } else { number + 1 };
+    let (status, answer) = bearer(
+        &h.tenant_app,
+        "POST",
+        &format!("/api/v1/app/mfa/challenges/{id}/approve"),
+        &app,
+        Some(json!({ "number": wrong })),
+    )
+    .await;
+    assert_eq!(
+        (status, answer["status"].as_str()),
+        (StatusCode::OK, Some("denied"))
+    );
+    let state = mfa_state(&h, &browser).await;
+    assert_eq!(state["state"], "denied");
+    assert_eq!(state["challenge"]["status"], "denied");
+    // A denied session cannot ask again; it only signs out.
+    let (status, _) = ask(&h, &browser).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let (status, _) = call(&h.tenant_app, "GET", "/api/v1/me", Some(&browser), None).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // "This was not me": denied and reported.
+    let browser = waiting_session(&h, user, Some(SessionMfa::Challenge)).await;
+    let (_, body) = ask(&h, &browser).await;
+    let id = body["challenge"]["id"].as_str().unwrap().to_owned();
+    let (status, _) = bearer(
+        &h.tenant_app,
+        "POST",
+        &format!("/api/v1/app/mfa/challenges/{id}/deny"),
+        &app,
+        Some(json!({ "report": true })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert_eq!(mfa_state(&h, &browser).await["state"], "denied");
+    let records = h.store.audit_export(None).await.unwrap();
+    assert!(records.iter().any(|r| r.action == "mfa.report"));
+    assert!(records.iter().any(|r| r.action == "mfa.deny"));
+
+    // An unknown challenge (or someone else's) is not found.
+    let (status, _) = bearer(
+        &h.tenant_app,
+        "GET",
+        &format!("/api/v1/app/mfa/challenges/{}", Uuid::now_v7()),
+        &app,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn sign_in_requests_are_rate_limited_per_account() {
+    let h = harness(true).await;
+    let user = admin(&h).await;
+    let complete = tenant_session(&h.store, user).await;
+    enrolled_app(&h, &complete).await;
+    let mut statuses = Vec::new();
+    for _ in 0..6 {
+        let browser = waiting_session(&h, user, Some(SessionMfa::Challenge)).await;
+        statuses.push(ask(&h, &browser).await.0);
+    }
+    assert_eq!(statuses[..5], [StatusCode::OK; 5]);
+    assert_eq!(statuses[5], StatusCode::TOO_MANY_REQUESTS);
+}
+
+#[tokio::test]
+async fn a_required_admin_without_an_app_enrolls_first() {
+    let h = harness(true).await;
+    let user = admin(&h).await;
+    // A recovery code signs the super admin in; without an app the session may only enroll.
+    let (status, set) = call(
+        &h.tenant_app,
+        "POST",
+        "/api/v1/me/recovery-codes",
+        Some(&tenant_session(&h.store, user).await),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{set}");
+    let code = set["codes"][0].as_str().unwrap().to_owned();
+    let request = Request::post("/api/v1/auth/recovery")
+        .header(header::ORIGIN, ORIGIN)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            json!({ "email": "admin@example.com", "code": code }).to_string(),
+        ))
+        .unwrap();
+    let response = h.tenant_app.clone().oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let cookie = response.headers()[header::SET_COOKIE]
+        .to_str()
+        .unwrap()
+        .to_owned();
+    let browser = cookie
+        .split(';')
+        .next()
+        .unwrap()
+        .split_once('=')
+        .unwrap()
+        .1
+        .to_owned();
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    let me: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(me["mfa"], "enroll");
+    assert_eq!(me["user"]["email"], "admin@example.com");
+
+    let state = mfa_state(&h, &browser).await;
+    assert_eq!(
+        (state["state"].as_str(), state["enrolled"].as_bool()),
+        (Some("enroll"), Some(false))
+    );
+    let (status, _) = call(&h.tenant_app, "GET", "/api/v1/me", Some(&browser), None).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    // Nothing to approve with yet.
+    let (status, _) = ask(&h, &browser).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    // Connecting the app works from the enrollment state.
+    let app = enrolled_app(&h, &browser).await;
+    assert_eq!(mfa_state(&h, &browser).await["enrolled"], true);
+    let (status, body) = ask(&h, &browser).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["state"], "challenge");
+    let id = body["challenge"]["id"].as_str().unwrap();
+    let number = body["challenge"]["number"].as_i64().unwrap();
+    let (_, answer) = bearer(
+        &h.tenant_app,
+        "POST",
+        &format!("/api/v1/app/mfa/challenges/{id}/approve"),
+        &app,
+        Some(json!({ "number": number })),
+    )
+    .await;
+    assert_eq!(answer["status"], "approved");
+    let (status, _) = call(&h.tenant_app, "GET", "/api/v1/me", Some(&browser), None).await;
+    assert_eq!(status, StatusCode::OK);
+
+    // Enrolled now: a recovery code bypasses the challenge (audited).
+    let request = Request::post("/api/v1/auth/recovery")
+        .header(header::ORIGIN, ORIGIN)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            json!({ "email": "admin@example.com", "code": set["codes"][1] }).to_string(),
+        ))
+        .unwrap();
+    let response = h.tenant_app.clone().oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    let me: Value = serde_json::from_slice(&bytes).unwrap();
+    assert!(me.get("mfa").is_none(), "{me}");
+    let records = h.store.audit_export(None).await.unwrap();
+    assert!(records.iter().any(|r| r.action == "mfa.bypass"));
+}
