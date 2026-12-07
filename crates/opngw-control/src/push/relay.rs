@@ -101,7 +101,7 @@ pub fn content_digest(body: &[u8]) -> String {
 impl Relay {
     /// A sender to the relay at `url` with the installation key at `key_file`.
     #[must_use]
-    pub fn new(url: String, key_file: PathBuf) -> Self {
+    pub fn new(url: &str, key_file: PathBuf) -> Self {
         let connector = HttpsConnectorBuilder::new()
             .with_webpki_roots()
             .https_or_http()

@@ -23,7 +23,7 @@ use crate::config::ApnsConfig;
 const PRODUCTION: &str = "https://api.push.apple.com";
 const SANDBOX: &str = "https://api.sandbox.push.apple.com";
 /// Apple accepts a provider token for an hour and refuses refreshing more than every 20 minutes.
-const TOKEN_LIFETIME: Duration = Duration::from_secs(50 * 60);
+const TOKEN_LIFETIME: Duration = Duration::from_mins(50);
 const TIMEOUT: Duration = Duration::from_secs(15);
 
 /// A sender to APNs.

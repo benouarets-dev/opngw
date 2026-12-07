@@ -223,7 +223,7 @@ impl Push {
             store,
             http: HyperClient::builder(TokioExecutor::new()).build(connector),
             apns: config.apns.clone().map(crate::push::apns::Apns::new),
-            relay: crate::push::relay::Relay::new(config.relay_url(), key_file),
+            relay: crate::push::relay::Relay::new(&config.relay_url(), key_file),
         })
     }
 
