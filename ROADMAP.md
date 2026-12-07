@@ -619,7 +619,7 @@ DNS).
   (M25), not as permanently running containers (PLATFORM.md §3.6, §4)
 - [x] Optional deployment DNS binding: choose a configured provider and zone, publish only the
   application's declared public hostnames, and report DNS sync status alongside deployment status.
-  As built (ADR-0165 §3): `environments.<env>.dns: {provider, zone}` in `opngw.yaml` or `PATCH
+  As built (ADR-0168 §3): `environments.<env>.dns: {provider, zone}` in `opngw.yaml` or `PATCH
   /tenants/{tenant}/applications/{id}/environments/{environment}`; CNAME to `[hosting] dns_target`
   or A/AAAA of `dns_addresses` (always at a zone's apex); only owned hosts in the zone, diffed
   against the provider and the ownership table (no writes on an unchanged redeploy); removals only

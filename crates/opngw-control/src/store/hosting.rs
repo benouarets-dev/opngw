@@ -218,7 +218,7 @@ pub struct AppDeployment {
 }
 
 /// Includes the API versions of `api` components ([`super::ApiVersionStore`]) and the deployment
-/// DNS binding ([`super::DnsBindingStore`], ADR-0165 §3).
+/// DNS binding ([`super::DnsBindingStore`], ADR-0168 §3).
 #[async_trait]
 pub trait HostingStore:
     super::ApiVersionStore + super::DnsBindingStore + Send + Sync + std::fmt::Debug

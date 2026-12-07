@@ -2094,7 +2094,7 @@ async fn reconcile_orphaned_managed_dns(
         }
         // Records with a purpose (records API, verification, application environments) are
         // their own declaration and never orphans of the tenant configuration (ADR-0115,
-        // ADR-0165 §3).
+        // ADR-0168 §3).
         if record.purpose.is_some() {
             continue;
         }

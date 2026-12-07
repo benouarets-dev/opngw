@@ -1,4 +1,4 @@
-//! The deployment DNS binding (ADR-0165 §3): an application environment names a DNS provider of
+//! The deployment DNS binding (ADR-0168 §3): an application environment names a DNS provider of
 //! its tenant and a zone, and after every successful deployment the control plane publishes the
 //! environment's route hosts there.
 //!
@@ -831,7 +831,7 @@ async fn apply_declared(
 }
 
 /// Publishes the hosts of a live deployment through its environment's binding and stores the
-/// deployment's DNS status (ADR-0165 §3). Environments the deployed manifest no longer has lose
+/// deployment's DNS status (ADR-0168 §3). Environments the deployed manifest no longer has lose
 /// their binding and records. `None` for deployments without a binding and records (previews
 /// included).
 ///
@@ -1026,7 +1026,7 @@ where
     Option::<T>::deserialize(deserializer).map(Some)
 }
 
-/// The DNS binding of an environment (ADR-0165 §3).
+/// The DNS binding of an environment (ADR-0168 §3).
 #[derive(Debug, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct DnsBindingInput {
@@ -1152,7 +1152,7 @@ pub(super) async fn binding_views(
         .collect())
 }
 
-/// Changes an environment's settings: its deployment DNS binding (ADR-0165 §3). Setting one
+/// Changes an environment's settings: its deployment DNS binding (ADR-0168 §3). Setting one
 /// publishes the live deployment's hosts, removing one withdraws the records opngw wrote for it;
 /// both run in the background and show in the deployment's DNS status.
 #[utoipa::path(patch, path = "/api/v1/tenants/{tenant}/applications/{id}/environments/{environment}",
@@ -1273,7 +1273,7 @@ pub async fn update_environment(
     }))
 }
 
-/// Publishes a deployment's hosts in DNS again (ADR-0165 §3) and answers its DNS status: only
+/// Publishes a deployment's hosts in DNS again (ADR-0168 §3) and answers its DNS status: only
 /// the environment's live deployment, and only with a DNS binding (or records left to withdraw).
 #[utoipa::path(post,
     path = "/api/v1/tenants/{tenant}/applications/{id}/deployments/{deployment}/dns-sync",

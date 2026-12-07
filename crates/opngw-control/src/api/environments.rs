@@ -848,7 +848,7 @@ pub struct EnvironmentView {
     /// (`kind` `oidc`, mode `empty`: an own user directory, `shared`: an own client of the
     /// base's) (ADR-0120 addendum); empty for other environments.
     pub resources: Vec<DatabaseBranchView>,
-    /// The deployment DNS binding (ADR-0165 §3): the provider and zone its hosts are published
+    /// The deployment DNS binding (ADR-0168 §3): the provider and zone its hosts are published
     /// in; none without one.
     pub dns: Option<super::app_dns::DnsBindingView>,
 }

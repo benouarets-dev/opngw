@@ -601,7 +601,7 @@ pub async fn remove(
         .await?;
     // Runners remove the containers of the deleted application.
     state.runner_hub.notify();
-    // Its DNS records go with it (ADR-0165 §3): only those opngw owns and that hold its value.
+    // Its DNS records go with it (ADR-0168 §3): only those opngw owns and that hold its value.
     super::app_dns::spawn_withdraw_application(
         std::sync::Arc::clone(&state),
         (org, tenant, Some(authed.actor.user.id)),

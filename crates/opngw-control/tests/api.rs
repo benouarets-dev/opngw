@@ -319,7 +319,7 @@ async fn harness_inner(
                     challenges: None,
                     internal_dns: opngw_control::internal_dns::InternalDnsConfig::default(),
                     sandbox: opngw_control::config::SandboxPolicy::default(),
-                    // Application environments may bind DNS (ADR-0165 §3).
+                    // Application environments may bind DNS (ADR-0168 §3).
                     dns_target: Some("gateways.example.net".into()),
                     dns_addresses: Vec::new(),
                 }
@@ -11654,7 +11654,7 @@ async fn dns_binding_setup(h: &Harness, manifest: &str) -> (String, Uuid) {
     )
 }
 
-/// ADR-0165 §3: the deployment DNS binding of an environment is set and removed through the API,
+/// ADR-0168 §3: the deployment DNS binding of an environment is set and removed through the API,
 /// only with a provider of the tenant (another tenant's is not found), and only when the operator
 /// says where hosts point.
 #[tokio::test]

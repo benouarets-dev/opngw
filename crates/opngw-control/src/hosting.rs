@@ -2003,7 +2003,7 @@ async fn step(state: &Arc<AppState>, d: &AppDeployment) -> Result<(), String> {
                         {
                             tracing::warn!(deployment = %d.id, error = %err, "API versions not recorded");
                         }
-                        // Its hosts in DNS (ADR-0165 §3), off the driver's path: a provider
+                        // Its hosts in DNS (ADR-0168 §3), off the driver's path: a provider
                         // failure becomes the deployment's DNS status, never its failure.
                         crate::api::app_dns::spawn_sync(Arc::clone(state), d.clone());
                     }

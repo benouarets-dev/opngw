@@ -1,4 +1,4 @@
--- The deployment DNS binding (ADR-0165 §3): an application environment names a DNS provider of
+-- The deployment DNS binding (ADR-0168 §3): an application environment names a DNS provider of
 -- its tenant and a zone; after every successful deployment the control plane publishes the
 -- environment's route hosts there. The records themselves go into managed_dns_records with the
 -- purpose `application:<application id>:<environment>`.

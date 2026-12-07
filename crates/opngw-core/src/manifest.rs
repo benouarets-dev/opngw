@@ -2255,12 +2255,12 @@ pub struct Environment {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scale_to_zero: Option<ScaleToZero>,
     /// DNS provider and zone that publish the environment's route hosts after every successful
-    /// deployment (ADR-0165 §3); `None`: opngw writes no DNS records for it.
+    /// deployment (ADR-0168 §3); `None`: opngw writes no DNS records for it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dns: Option<EnvironmentDns>,
 }
 
-/// The deployment DNS binding of an environment (ADR-0165 §3): a DNS provider of the tenant, by
+/// The deployment DNS binding of an environment (ADR-0168 §3): a DNS provider of the tenant, by
 /// name, and the zone the environment's route hosts lie in.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EnvironmentDns {
@@ -6520,7 +6520,7 @@ impl Check {
         hosts
     }
 
-    /// `environments.<name>.dns` (ADR-0165 §3): a provider name and a zone (a domain without
+    /// `environments.<name>.dns` (ADR-0168 §3): a provider name and a zone (a domain without
     /// wildcard). Previews are not published: their hosts change with every pull request.
     fn environment_dns(
         &mut self,

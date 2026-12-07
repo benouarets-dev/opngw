@@ -479,12 +479,12 @@ pub struct HostingConfig {
     /// Without it they answer below the console origin's `/api/v1/turnstile/v0/`.
     #[serde(default)]
     pub challenges: Option<crate::turnstile::ChallengesConfig>,
-    /// Where application hosts point in DNS (ADR-0165 §3): a host name, e.g.
+    /// Where application hosts point in DNS (ADR-0168 §3): a host name, e.g.
     /// `gateways.example.net`; environments with a DNS binding get CNAME records to it. Hosts at
     /// a zone's apex need [`HostingConfig::dns_addresses`] instead.
     #[serde(default)]
     pub dns_target: Option<String>,
-    /// The gateways' public addresses (ADR-0165 §3), at most one IPv4 and one IPv6 address:
+    /// The gateways' public addresses (ADR-0168 §3), at most one IPv4 and one IPv6 address:
     /// environments with a DNS binding get A and AAAA records for hosts at a zone's apex, and for
     /// every host when `dns_target` is not set.
     #[serde(default)]
@@ -504,7 +504,7 @@ pub struct HostingConfig {
 pub const OBJECTS_BACKUP_MINUTES: u32 = 15;
 
 impl HostingConfig {
-    /// Whether application environments can be published in DNS (ADR-0165 §3): a target host
+    /// Whether application environments can be published in DNS (ADR-0168 §3): a target host
     /// name or addresses are configured.
     #[must_use]
     pub fn publishes_dns(&self) -> bool {

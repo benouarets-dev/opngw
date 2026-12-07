@@ -478,7 +478,7 @@ pub struct DeploymentView {
     /// What the status does not tell, e.g. routes the gateways withhold (`routes_withheld`)
     /// although the deployment `succeeded`; empty for failed and superseded deployments.
     pub warnings: Vec<crate::hosting::DeploymentWarning>,
-    /// DNS status of the deployment's hosts (ADR-0165 §3; only on single reads, and only once
+    /// DNS status of the deployment's hosts (ADR-0168 §3; only on single reads, and only once
     /// its environment's DNS binding was synced).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub dns: Option<crate::store::DeploymentDnsStatus>,

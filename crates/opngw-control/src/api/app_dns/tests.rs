@@ -1,5 +1,5 @@
 //! The deployment DNS sync against an in-memory record provider that counts its writes
-//! (ADR-0165 §3).
+//! (ADR-0168 §3).
 #![allow(clippy::too_many_lines)]
 
 use std::collections::HashMap;

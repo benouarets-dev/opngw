@@ -1,4 +1,4 @@
-//! The deployment DNS binding (ADR-0165 §3, migration 0198): which DNS provider and zone an
+//! The deployment DNS binding (ADR-0168 §3, migration 0198): which DNS provider and zone an
 //! application environment publishes its route hosts through, and the DNS status of each
 //! deployment. The records themselves are rows of `managed_dns_records` (ADR-0115) with the
 //! purpose `application:<application id>:<environment>`.
@@ -44,7 +44,7 @@ pub struct DnsRecordStatus {
     pub detail: Option<String>,
 }
 
-/// The DNS status of a deployment (ADR-0165 §3).
+/// The DNS status of a deployment (ADR-0168 §3).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
 pub struct DeploymentDnsStatus {
     /// `synced`, `pending`, `conflict` or `error`.
