@@ -545,10 +545,8 @@ pub fn validate(
         ));
     }
     match (kind, &settings.url) {
-        ("cloudflare", None) => Ok(()),
-        ("cloudflare", Some(_)) => Err("cloudflare providers take no URL".into()),
-        ("hetzner", None) => Ok(()),
-        ("hetzner", Some(_)) => Err("hetzner providers take no URL".into()),
+        ("cloudflare" | "hetzner", None) => Ok(()),
+        ("cloudflare" | "hetzner", Some(_)) => Err(format!("{kind} providers take no URL")),
         ("webhook", Some(url)) => url_allowed(url, allowed_webhooks, WEBHOOK_ALLOWLIST),
         ("webhook", None) => Err("webhook providers need a URL".into()),
         ("technitium", Some(url)) => url_allowed(url, allowed_technitium, TECHNITIUM_ALLOWLIST),
