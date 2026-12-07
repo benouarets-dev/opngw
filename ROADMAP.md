@@ -10,7 +10,7 @@
 |---|---|
 | [M0 – Foundation](#m0--foundation) | 🟢 done (12/12) |
 | [M1 – Gateway MVP](#m1--gateway-mvp) | 🟡 in progress (11/12) |
-| [M2 – Control plane & console basics](#m2--control-plane--console-basics) | 🟢 done (17/17) |
+| [M2 – Control plane & console basics](#m2--control-plane--console-basics) | 🟢 done (18/18) |
 | [M3 – Authentication & identity header](#m3--authentication--identity-header) | 🟢 done (9/9) |
 | [M4 – PKI, mTLS & ACME](#m4--pki-mtls--acme) | 🟢 done (12/12) |
 | [M5 – Protection features & WAF core](#m5--protection-features--waf-core) | 🟢 done (16/16) |
@@ -103,6 +103,9 @@ once those are available.
 - [x] Deleting organizations: owners and platform admins, confirmed with the slug; blockers (409) or
       a cascade through the resources' own delete paths; audit entry kept (ADR-0164); tenant console
       danger zone, platform console, `opngw org delete`
+- [x] Self-service organizations: `[organizations] self_service` (default off) and `max_per_user`,
+      `POST /api/v1/organizations` on the tenant surface for interactive sign-ins, `opngw org create`,
+      `install.sh --org-self-service` (ADR-0165)
 - [x] Deleting tenants and organizations from the platform console, immediately or on a date
       (requested 2026-12-07): a platform admin deletes a single tenant (not only a whole
       organization), either now or scheduled for a deletion date; until that date the tenant or
