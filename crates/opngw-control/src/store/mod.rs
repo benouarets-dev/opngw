@@ -80,8 +80,8 @@ pub use app_requests::{
 };
 pub use applications::{Application, ApplicationStore};
 pub use apps::{
-    AppClient, AppLogin, AppLoginStore, AppNotification, MAX_APP_LOGINS, PairingTake,
-    PushRegistration, PushTarget,
+    AppClient, AppLogin, AppLoginStore, AppNotification, AppPairing, MAX_APP_LOGINS,
+    PairingOutcome, PairingScan, PushRegistration, PushTarget,
 };
 pub use billing::{
     AccountRow as BillingAccountRow, BillingAccount, BillingPlan, BillingSettings, BillingStore,

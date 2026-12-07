@@ -805,7 +805,8 @@ async fn require_api_version(request: Request, next: Next) -> Response {
         cli_login::device, cli_login::approve, cli_login::deny,
         apps::authorize, apps::token, apps::list, apps::revoke, apps::sign_out, apps::set_push,
         apps::clear_push, apps::create_pairing, apps::connect, apps::discovery, apps::push_config, apps::notifications,
-        apps::ack_notifications, updates::status, updates::set_channel, updates::request,
+        apps::ack_notifications, apps::pairing_status, apps::pairing_state,
+        apps::confirm_pairing, apps::cancel_pairing, apps::devices, apps::remove_device, apps::user_devices, updates::status, updates::set_channel, updates::request,
         updates::check, updates::set_auto,
     ),
     components(schemas(ErrorBody)),
@@ -907,6 +908,10 @@ fn platform_routes() -> Router<AppStateRef> {
         )
         .route("/platform/users/export", get(privacy::export_user))
         .route("/platform/users/erase", post(privacy::erase_user))
+        .route(
+            "/platform/users/{user}/app-devices",
+            get(apps::user_devices),
+        )
         .route(
             "/platform/idp",
             get(sso::platform_idp)

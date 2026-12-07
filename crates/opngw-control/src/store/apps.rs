@@ -85,6 +85,10 @@ pub struct AppLogin {
     pub push_events: Vec<String>,
     /// The app the session belongs to.
     pub client: AppClient,
+    /// Waits for the pairing's confirmation in the app (ADR-0163 addendum "confirmed pairing").
+    pub pending: bool,
+    /// When a QR pairing was confirmed.
+    pub paired_at: Option<OffsetDateTime>,
 }
 
 /// An app session to notify: the content is stored for it, the device (if registered) is woken.
@@ -117,15 +121,81 @@ pub struct AppNotification {
     pub created_at: OffsetDateTime,
 }
 
-/// What redeeming a pairing code found.
+/// A pairing code behind the console's QR code and what became of it.
+#[derive(Debug, Clone)]
+pub struct AppPairing {
+    /// Id the console follows.
+    pub id: Uuid,
+    /// The person.
+    pub user_id: Uuid,
+    /// The app it is for.
+    pub client: AppClient,
+    /// Where it was made: `console`, `platform` or `cli`.
+    pub surface: String,
+    /// `waiting`, `scanned`, `active`, `rejected` or `expired`.
+    pub status: String,
+    /// Creation time.
+    pub created_at: OffsetDateTime,
+    /// The code's expiry (scan before).
+    pub expires_at: OffsetDateTime,
+    /// The pending app session of the scan.
+    pub app_login: Option<Uuid>,
+    /// Device name the app sent.
+    pub device_name: Option<String>,
+    /// The number the console shows after the scan.
+    pub number: Option<i64>,
+    /// The three numbers the app offers.
+    pub numbers: Vec<i64>,
+    /// The scan.
+    pub scanned_at: Option<OffsetDateTime>,
+    /// Confirm before.
+    pub confirm_by: Option<OffsetDateTime>,
+}
+
+impl AppPairing {
+    /// The status as of `now`: an unscanned code or an unconfirmed scan past its time is `expired`.
+    #[must_use]
+    pub fn status_at(&self, now: OffsetDateTime) -> &str {
+        match self.status.as_str() {
+            "waiting" if self.expires_at <= now => "expired",
+            "scanned" if self.confirm_by.is_some_and(|by| by <= now) => "expired",
+            other => other,
+        }
+    }
+}
+
+/// What scanning a pairing code found.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PairingTake {
+pub enum PairingScan {
     /// Unknown, used or expired.
     Unknown,
     /// Made for the other client; it stays valid.
     OtherClient,
-    /// Redeemed (deleted) for this user.
-    User(Uuid),
+    /// Scanned: the pending app session of this user was stored.
+    Scanned(Uuid),
+}
+
+/// The answer to a pairing in the app.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PairingOutcome {
+    /// The right number: the device becomes active.
+    Active,
+    /// A wrong number: the session ends.
+    Rejected,
+    /// Not confirmed in time: the session ends.
+    Expired,
+}
+
+impl PairingOutcome {
+    /// Stored and API name.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Active => "active",
+            Self::Rejected => "rejected",
+            Self::Expired => "expired",
+        }
+    }
 }
 
 /// Persistence of the app sign-ins.
@@ -162,18 +232,47 @@ pub trait AppLoginStore: Send + Sync + std::fmt::Debug {
     async fn last_security_event(&self) -> StoreResult<i64>;
     /// Security events after an id, counted per tenant, with the newest id of each.
     async fn security_events_since(&self, after: i64) -> StoreResult<Vec<(Uuid, i64, i64)>>;
-    /// Stores a pairing code (its hash) for `client`, replacing earlier ones of the user and
-    /// client, and drops expired codes.
+    /// Stores a pairing code (its hash), replacing unscanned ones of the user and client, and
+    /// drops old ones.
     async fn create_pairing(
         &self,
+        pairing: &AppPairing,
         code_hash: &[u8],
-        user: Uuid,
-        client: AppClient,
-        expires_at: OffsetDateTime,
         audit: AuditEntry,
     ) -> StoreResult<()>;
-    /// Redeems a pairing code once for `client` (a code of the other client stays valid).
-    async fn take_pairing(&self, code_hash: &[u8], client: AppClient) -> StoreResult<PairingTake>;
+    /// Scans a pairing code once for `client` (a code of the other client stays valid): stores
+    /// `login` (pending, for the code's user) and the numbers on the pairing.
+    /// `audit` gets the code's user as actor.
+    #[allow(clippy::too_many_arguments)]
+    async fn scan_pairing(
+        &self,
+        code_hash: &[u8],
+        client: AppClient,
+        login: &AppLogin,
+        number: i64,
+        numbers: &[i64],
+        confirm_by: OffsetDateTime,
+        audit: AuditEntry,
+    ) -> StoreResult<PairingScan>;
+    /// A pairing by id.
+    async fn app_pairing(&self, id: Uuid) -> StoreResult<Option<AppPairing>>;
+    /// The pairing that made an app session.
+    async fn pairing_of_login(&self, login: Uuid) -> StoreResult<Option<AppPairing>>;
+    /// Answers a scanned pairing: activates its session, or ends it. Returns the final status
+    /// (an answered pairing keeps its first answer).
+    async fn finish_pairing(
+        &self,
+        id: Uuid,
+        outcome: PairingOutcome,
+        audit: AuditEntry,
+    ) -> StoreResult<String>;
+    /// Unexpired app sessions of a user (both surfaces), newest first, one page, and their count.
+    async fn app_devices(
+        &self,
+        user: Uuid,
+        limit: i64,
+        offset: i64,
+    ) -> StoreResult<(Vec<AppLogin>, i64)>;
     /// Unexpired sign-ins (both surfaces) of a user that asked for any event.
     async fn user_push_targets(&self, user: Uuid) -> StoreResult<Vec<PushTarget>>;
     /// Stores notification contents and prunes those older than `prune_before`.
@@ -208,6 +307,8 @@ struct LoginRow {
     push_provider: Option<String>,
     push_environment: Option<String>,
     push_bundle_id: Option<String>,
+    status: String,
+    paired_at: Option<String>,
 }
 
 fn events(text: &str) -> StoreResult<Vec<String>> {
@@ -252,14 +353,67 @@ impl LoginRow {
             client: AppClient::parse(&self.client).ok_or_else(|| {
                 StoreError::Corrupt(format!("app login client {:?}", self.client))
             })?,
+            pending: self.status == "pending",
+            paired_at: opt_ts(self.paired_at.as_deref())?,
         })
     }
+}
+
+#[derive(FromRow)]
+struct PairingRow {
+    id: String,
+    user_id: String,
+    client: String,
+    surface: String,
+    status: String,
+    created_at: String,
+    expires_at: String,
+    app_login_id: Option<String>,
+    device_name: Option<String>,
+    number: Option<i64>,
+    numbers: Option<String>,
+    scanned_at: Option<String>,
+    confirm_by: Option<String>,
+}
+
+impl PairingRow {
+    fn into_pairing(self) -> StoreResult<AppPairing> {
+        Ok(AppPairing {
+            id: uuid(&self.id)?,
+            user_id: uuid(&self.user_id)?,
+            client: AppClient::parse(&self.client).ok_or_else(|| {
+                StoreError::Corrupt(format!("app pairing client {:?}", self.client))
+            })?,
+            surface: self.surface,
+            status: self.status,
+            created_at: ts(&self.created_at)?,
+            expires_at: ts(&self.expires_at)?,
+            app_login: self.app_login_id.as_deref().map(uuid).transpose()?,
+            device_name: self.device_name,
+            number: self.number,
+            numbers: match self.numbers {
+                Some(text) => {
+                    serde_json::from_str(&text).map_err(|e| StoreError::Corrupt(e.to_string()))?
+                }
+                None => Vec::new(),
+            },
+            scanned_at: opt_ts(self.scanned_at.as_deref())?,
+            confirm_by: opt_ts(self.confirm_by.as_deref())?,
+        })
+    }
+}
+
+macro_rules! pairing_columns {
+    () => {
+        "id, user_id, client, surface, status, created_at, expires_at, app_login_id, device_name, \
+         number, numbers, scanned_at, confirm_by"
+    };
 }
 
 macro_rules! columns {
     () => {
         "id, token_hash, user_id, surface, label, created_at, last_used_at, expires_at, push_token, \
-         push_events, client, push_provider, push_environment, push_bundle_id"
+         push_events, client, push_provider, push_environment, push_bundle_id, status, paired_at"
     };
 }
 
@@ -269,7 +423,7 @@ impl AppLoginStore for SqliteStore {
         let mut tx = self.pool.begin_write().await?;
         sqlx::query(
             "INSERT INTO app_logins (id, token_hash, user_id, surface, label, created_at, \
-             expires_at, client) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+             expires_at, client, status, paired_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(login.id.to_string())
         .bind(&login.token_hash)
@@ -279,6 +433,8 @@ impl AppLoginStore for SqliteStore {
         .bind(clock::format(login.created_at))
         .bind(clock::format(login.expires_at))
         .bind(login.client.as_str())
+        .bind(if login.pending { "pending" } else { "active" })
+        .bind(login.paired_at.map(clock::format))
         .execute(&mut *tx)
         .await
         .map_err(super::sqlite::map_conflict)?;
@@ -395,7 +551,7 @@ impl AppLoginStore for SqliteStore {
         let rows: Vec<Row> = sqlx::query_as(
             "SELECT a.id, a.push_token, a.push_events, a.push_provider, a.push_environment, \
              a.push_bundle_id FROM app_logins a \
-             WHERE a.push_events <> '[]' AND a.surface = 'tenant' AND a.expires_at > ? AND ( \
+             WHERE a.push_events <> '[]' AND a.status = 'active' AND a.surface = 'tenant' AND a.expires_at > ? AND ( \
                a.user_id IN (SELECT user_id FROM tenant_memberships WHERE tenant_id = ?) \
                OR a.user_id IN (SELECT m.user_id FROM org_memberships m \
                  JOIN tenants t ON t.organization_id = m.organization_id \
@@ -439,31 +595,33 @@ impl AppLoginStore for SqliteStore {
 
     async fn create_pairing(
         &self,
+        pairing: &AppPairing,
         code_hash: &[u8],
-        user: Uuid,
-        client: AppClient,
-        expires_at: OffsetDateTime,
         audit: AuditEntry,
     ) -> StoreResult<()> {
         let now = clock::now();
         let mut tx = self.pool.begin_write().await?;
         sqlx::query(
-            "DELETE FROM app_pairings WHERE expires_at <= ? OR (user_id = ? AND client = ?)",
+            "DELETE FROM app_pairings WHERE (status = 'waiting' AND (expires_at <= ? \
+             OR (user_id = ? AND client = ?))) OR created_at <= ?",
         )
         .bind(clock::format(now))
-        .bind(user.to_string())
-        .bind(client.as_str())
+        .bind(pairing.user_id.to_string())
+        .bind(pairing.client.as_str())
+        .bind(clock::format(now - time::Duration::days(1)))
         .execute(&mut *tx)
         .await?;
         sqlx::query(
-            "INSERT INTO app_pairings (code_hash, user_id, client, created_at, expires_at) \
-             VALUES (?, ?, ?, ?, ?)",
+            "INSERT INTO app_pairings (id, code_hash, user_id, client, surface, status, \
+             created_at, expires_at) VALUES (?, ?, ?, ?, ?, 'waiting', ?, ?)",
         )
+        .bind(pairing.id.to_string())
         .bind(code_hash)
-        .bind(user.to_string())
-        .bind(client.as_str())
-        .bind(clock::format(now))
-        .bind(clock::format(expires_at))
+        .bind(pairing.user_id.to_string())
+        .bind(pairing.client.as_str())
+        .bind(&pairing.surface)
+        .bind(clock::format(pairing.created_at))
+        .bind(clock::format(pairing.expires_at))
         .execute(&mut *tx)
         .await?;
         append_audit(&mut tx, audit).await?;
@@ -471,38 +629,179 @@ impl AppLoginStore for SqliteStore {
         Ok(())
     }
 
-    async fn take_pairing(&self, code_hash: &[u8], client: AppClient) -> StoreResult<PairingTake> {
+    async fn scan_pairing(
+        &self,
+        code_hash: &[u8],
+        client: AppClient,
+        login: &AppLogin,
+        number: i64,
+        numbers: &[i64],
+        confirm_by: OffsetDateTime,
+        mut audit: AuditEntry,
+    ) -> StoreResult<PairingScan> {
+        let now = clock::now();
         let mut tx = self.pool.begin_write().await?;
-        let row: Option<(String, String, String)> = sqlx::query_as(
-            "SELECT user_id, client, expires_at FROM app_pairings WHERE code_hash = ?",
+        let row: Option<(String, String, String, String)> = sqlx::query_as(
+            "SELECT id, user_id, client, expires_at FROM app_pairings \
+             WHERE code_hash = ? AND status = 'waiting'",
         )
         .bind(code_hash)
         .fetch_optional(&mut *tx)
         .await?;
-        let Some((user, stored, expires_at)) = row else {
-            return Ok(PairingTake::Unknown);
+        let Some((id, user, stored, expires_at)) = row else {
+            return Ok(PairingScan::Unknown);
         };
-        if ts(&expires_at)? <= clock::now() {
-            sqlx::query("DELETE FROM app_pairings WHERE code_hash = ?")
-                .bind(code_hash)
-                .execute(&mut *tx)
-                .await?;
-            tx.commit().await?;
-            return Ok(PairingTake::Unknown);
+        if ts(&expires_at)? <= now {
+            return Ok(PairingScan::Unknown);
         }
         if stored != client.as_str() {
-            return Ok(PairingTake::OtherClient);
+            return Ok(PairingScan::OtherClient);
         }
-        let n = sqlx::query("DELETE FROM app_pairings WHERE code_hash = ?")
-            .bind(code_hash)
-            .execute(&mut *tx)
-            .await?
-            .rows_affected();
-        tx.commit().await?;
+        let user = uuid(&user)?;
+        let n = sqlx::query(
+            "UPDATE app_pairings SET status = 'scanned', scanned_at = ?, confirm_by = ?, \
+             number = ?, numbers = ?, device_name = ? \
+             WHERE id = ? AND status = 'waiting'",
+        )
+        .bind(clock::format(now))
+        .bind(clock::format(confirm_by))
+        .bind(number)
+        .bind(serde_json::to_string(numbers).unwrap_or_default())
+        .bind(&login.label)
+        .bind(&id)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
         if n == 0 {
-            return Ok(PairingTake::Unknown);
+            return Ok(PairingScan::Unknown);
         }
-        Ok(PairingTake::User(uuid(&user)?))
+        sqlx::query(
+            "INSERT INTO app_logins (id, token_hash, user_id, surface, label, created_at, \
+             expires_at, client, status) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending')",
+        )
+        .bind(login.id.to_string())
+        .bind(&login.token_hash)
+        .bind(user.to_string())
+        .bind(login.surface.as_str())
+        .bind(&login.label)
+        .bind(clock::format(login.created_at))
+        .bind(clock::format(login.expires_at))
+        .bind(login.client.as_str())
+        .execute(&mut *tx)
+        .await
+        .map_err(super::sqlite::map_conflict)?;
+        sqlx::query("UPDATE app_pairings SET app_login_id = ? WHERE id = ?")
+            .bind(login.id.to_string())
+            .bind(&id)
+            .execute(&mut *tx)
+            .await?;
+        audit.actor = Some(user);
+        append_audit(&mut tx, audit).await?;
+        tx.commit().await?;
+        Ok(PairingScan::Scanned(user))
+    }
+
+    async fn app_pairing(&self, id: Uuid) -> StoreResult<Option<AppPairing>> {
+        let row: Option<PairingRow> = sqlx::query_as(concat!(
+            "SELECT ",
+            pairing_columns!(),
+            " FROM app_pairings WHERE id = ?"
+        ))
+        .bind(id.to_string())
+        .fetch_optional(&self.pool)
+        .await?;
+        row.map(PairingRow::into_pairing).transpose()
+    }
+
+    async fn pairing_of_login(&self, login: Uuid) -> StoreResult<Option<AppPairing>> {
+        let row: Option<PairingRow> = sqlx::query_as(concat!(
+            "SELECT ",
+            pairing_columns!(),
+            " FROM app_pairings WHERE app_login_id = ? ORDER BY created_at DESC LIMIT 1"
+        ))
+        .bind(login.to_string())
+        .fetch_optional(&self.pool)
+        .await?;
+        row.map(PairingRow::into_pairing).transpose()
+    }
+
+    async fn finish_pairing(
+        &self,
+        id: Uuid,
+        outcome: PairingOutcome,
+        audit: AuditEntry,
+    ) -> StoreResult<String> {
+        let now = clock::now();
+        let mut tx = self.pool.begin_write().await?;
+        let row: Option<(String, Option<String>)> =
+            sqlx::query_as("SELECT status, app_login_id FROM app_pairings WHERE id = ?")
+                .bind(id.to_string())
+                .fetch_optional(&mut *tx)
+                .await?;
+        let Some((status, login)) = row else {
+            return Err(StoreError::NotFound);
+        };
+        if status != "scanned" {
+            return Ok(status);
+        }
+        sqlx::query(
+            "UPDATE app_pairings SET status = ?, answered_at = ? WHERE id = ? AND status = 'scanned'",
+        )
+        .bind(outcome.as_str())
+        .bind(clock::format(now))
+        .bind(id.to_string())
+        .execute(&mut *tx)
+        .await?;
+        if let Some(login) = login {
+            if outcome == PairingOutcome::Active {
+                sqlx::query("UPDATE app_logins SET status = 'active', paired_at = ? WHERE id = ?")
+                    .bind(clock::format(now))
+                    .bind(&login)
+                    .execute(&mut *tx)
+                    .await?;
+            } else {
+                sqlx::query("DELETE FROM app_logins WHERE id = ?")
+                    .bind(&login)
+                    .execute(&mut *tx)
+                    .await?;
+            }
+        }
+        append_audit(&mut tx, audit).await?;
+        tx.commit().await?;
+        Ok(outcome.as_str().to_owned())
+    }
+
+    async fn app_devices(
+        &self,
+        user: Uuid,
+        limit: i64,
+        offset: i64,
+    ) -> StoreResult<(Vec<AppLogin>, i64)> {
+        let now = clock::format(clock::now());
+        let total: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM app_logins WHERE user_id = ? AND expires_at > ?",
+        )
+        .bind(user.to_string())
+        .bind(&now)
+        .fetch_one(&self.pool)
+        .await?;
+        let rows: Vec<LoginRow> = sqlx::query_as(concat!(
+            "SELECT ",
+            columns!(),
+            " FROM app_logins WHERE user_id = ? AND expires_at > ? \
+              ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?"
+        ))
+        .bind(user.to_string())
+        .bind(&now)
+        .bind(limit)
+        .bind(offset)
+        .fetch_all(&self.pool)
+        .await?;
+        let devices = rows
+            .into_iter()
+            .map(LoginRow::into_login)
+            .collect::<StoreResult<_>>()?;
+        Ok((devices, total))
     }
 
     async fn user_push_targets(&self, user: Uuid) -> StoreResult<Vec<PushTarget>> {
@@ -516,7 +815,7 @@ impl AppLoginStore for SqliteStore {
         );
         let rows: Vec<Row> = sqlx::query_as(
             "SELECT id, push_token, push_events, push_provider, push_environment, push_bundle_id \
-             FROM app_logins WHERE user_id = ? AND push_events <> '[]' AND expires_at > ?",
+             FROM app_logins WHERE user_id = ? AND push_events <> '[]' AND status = 'active' AND expires_at > ?",
         )
         .bind(user.to_string())
         .bind(clock::format(clock::now()))

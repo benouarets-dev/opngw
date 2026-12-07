@@ -217,4 +217,46 @@ challenges of its own person:
 - `opngw app connect [--authenticator] [--json]` prints the pairing link and its QR code in
   Unicode half blocks; Enter makes a new code, `q` or Ctrl-C quits; `--json` prints
   `{"url", "client", "expires_at"}` once. The link always points at the console's origin.
-- The audit entry `app.pairing` records `surface`: `console` or `cli`.
+- The audit entry `app.pairing` records `surface`: `console`, `platform` or `cli`.
+
+## Addendum 2026-12-07: confirmed pairing and visible devices
+
+A scanned QR code alone no longer connects a device: someone who photographs the code from a
+screen would otherwise own a device of the account. The pairing completes only when the app picks
+the number the console shows after the scan.
+
+- `POST /api/v1/app/connect` still answers with the session token, but the session is **pending**.
+  A pending session reaches only `GET /api/v1/me`, `GET`/`DELETE /api/v1/app/pairing` and
+  `POST /api/v1/app/pairing/confirm` (and the public `/.well-known/opngw-configuration`);
+  everything else answers `403 {"error": "pairing_pending"}`. Pending sessions get no
+  notifications and do not count as enrolled for §5.
+- `POST /api/v1/me/app-pairings` answers `{id, code, url, client, expires_at}`. The console follows
+  `GET /api/v1/me/app-pairings/{id}` (every two seconds) →
+  `{id, client, status: "waiting"|"scanned"|"active"|"rejected"|"expired", number, device_name,
+  expires_at}`; `number` (10-99) is set only while `scanned`, `expires_at` is the code's expiry
+  and after the scan the confirmation deadline. Another person's pairing is `404`.
+- `GET /api/v1/app/pairing` → `200 {status: "pending"|"active", numbers: [n, n, n], expires_at,
+  id, client, surface, account}`; `numbers` holds the console's number and two others in random
+  order while pending and is empty once active; `expires_at` is the confirmation deadline (null
+  once active). Sessions signed in through the authorize page (ADR-0078) have no pairing and are
+  `active` (`id` and `surface` null).
+- `POST /api/v1/app/pairing/confirm {number}` **always answers 200**, the outcome is in the body:
+  `{status: "active"}` for the right number (also when repeated on an active pairing),
+  `{status: "rejected"}` for a wrong number, `{status: "expired"}` after the deadline. Rejected
+  and expired pairings end the session; later calls answer `401`. The 200 is deliberate: the app
+  shows the outcome rather than handling an error. `404 {"error": "no_pairing"}` for a session
+  without a pairing, `400` for a malformed body.
+- `DELETE /api/v1/app/pairing` (Cancel in the app) → `204` for a pending session: the session
+  ends and the console shows `rejected`. An active session gets `409 {"error":
+  "pairing_active"}` (sign out with `DELETE /api/v1/app/session`); `404 no_pairing` as above.
+- A scanned pairing must be confirmed within **ten minutes**; past that it is `expired` and its
+  session ends when the app or the console next asks (no background job needed: a pending session
+  can do nothing meanwhile).
+- **Devices:** `GET /api/v1/me/app-devices?page=&per_page=` (browser sessions; 1-100 per page,
+  default 20) → `{devices: [{id, name, client, status: "pending"|"active", paired_at,
+  last_used_at, push}], page, per_page, total}`, the person's app sessions of both surfaces,
+  newest first; `DELETE /api/v1/me/app-devices/{id}` → `204` ends the session with its push
+  registration. Platform administrators read a person's devices at
+  `GET /api/v1/platform/users/{user}/app-devices` (`{user}`: id or e-mail address).
+- Audit: `app.pairing` (code made), `app.pairing.scanned`, `app.pairing.confirm`,
+  `app.pairing.reject`, `app.pairing.cancel`, `app.pairing.expire`, `app.device.remove`.

@@ -442,6 +442,52 @@ async fn post_plain(app: &Router, path: &str, body: Value) -> (StatusCode, Value
     )
 }
 
+/// Connects `client` with a pairing code and confirms it with the console's number: an active
+/// app session.
+pub(super) async fn paired(h: &Harness, session: &str, client: &str) -> String {
+    let (status, pairing) = call(
+        &h.tenant_app,
+        "POST",
+        "/api/v1/me/app-pairings",
+        Some(session),
+        Some(json!({ "client": client })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{pairing}");
+    let (status, body) = post_plain(
+        &h.tenant_app,
+        "/api/v1/app/connect",
+        json!({ "code": pairing["code"], "device_name": "Phone", "client": client }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let token = body["token"].as_str().unwrap().to_owned();
+    let (_, view) = call(
+        &h.tenant_app,
+        "GET",
+        &format!(
+            "/api/v1/me/app-pairings/{}",
+            pairing["id"].as_str().unwrap()
+        ),
+        Some(session),
+        None,
+    )
+    .await;
+    let (status, answer) = bearer(
+        &h.tenant_app,
+        "POST",
+        "/api/v1/app/pairing/confirm",
+        &token,
+        Some(json!({ "number": view["number"] })),
+    )
+    .await;
+    assert_eq!(
+        (status, answer["status"].as_str()),
+        (StatusCode::OK, Some("active"))
+    );
+    token
+}
+
 #[tokio::test]
 async fn the_discovery_document_names_the_installation_parts() {
     let h = harness(true).await;
@@ -506,9 +552,75 @@ async fn a_pairing_code_connects_its_app_once() {
         "single use"
     );
 
-    // Authenticator reaches only /app/* and reading /me.
+    // Pending until confirmed with the console's number: only /me and the pairing.
     let (status, me) = bearer(&h.tenant_app, "GET", "/api/v1/me", &token, None).await;
     assert_eq!(status, StatusCode::OK, "{me}");
+    let (status, body) = bearer(
+        &h.tenant_app,
+        "GET",
+        "/api/v1/app/push/config",
+        &token,
+        None,
+    )
+    .await;
+    assert_eq!(
+        (status, body["error"].as_str()),
+        (StatusCode::FORBIDDEN, Some("pairing_pending"))
+    );
+    let (status, state) = bearer(&h.tenant_app, "GET", "/api/v1/app/pairing", &token, None).await;
+    assert_eq!(status, StatusCode::OK, "{state}");
+    assert_eq!(state["status"], "pending");
+    assert_eq!(state["client"], "authenticator");
+    assert_eq!(state["surface"], "console");
+    let numbers: Vec<i64> = serde_json::from_value(state["numbers"].clone()).unwrap();
+    assert_eq!(numbers.len(), 3);
+    let follow = format!(
+        "/api/v1/me/app-pairings/{}",
+        pairing["id"].as_str().unwrap()
+    );
+    let (status, view) = call(&h.tenant_app, "GET", &follow, Some(&session), None).await;
+    assert_eq!(status, StatusCode::OK, "{view}");
+    assert_eq!(view["status"], "scanned");
+    assert_eq!(view["device_name"], "Anna's iPhone");
+    let number = view["number"].as_i64().unwrap();
+    assert!(numbers.contains(&number));
+    let (status, answer) = bearer(
+        &h.tenant_app,
+        "POST",
+        "/api/v1/app/pairing/confirm",
+        &token,
+        Some(json!({ "number": number })),
+    )
+    .await;
+    assert_eq!(
+        (status, answer["status"].as_str()),
+        (StatusCode::OK, Some("active"))
+    );
+    let (_, view) = call(&h.tenant_app, "GET", &follow, Some(&session), None).await;
+    assert_eq!(
+        (view["status"].as_str(), view["number"].as_i64()),
+        (Some("active"), None)
+    );
+    // Confirming again keeps it active.
+    let (_, answer) = bearer(
+        &h.tenant_app,
+        "POST",
+        "/api/v1/app/pairing/confirm",
+        &token,
+        Some(json!({ "number": number + 1 })),
+    )
+    .await;
+    assert_eq!(answer["status"], "active");
+    let (_, state) = bearer(&h.tenant_app, "GET", "/api/v1/app/pairing", &token, None).await;
+    assert_eq!(
+        (
+            state["status"].as_str(),
+            state["numbers"].as_array().map(Vec::len)
+        ),
+        (Some("active"), Some(0))
+    );
+
+    // Authenticator reaches only /app/* and reading /me.
     let path = format!("/api/v1/tenants/{}/applications", h.tenant);
     let (status, _) = bearer(&h.tenant_app, "GET", &path, &token, None).await;
     assert_eq!(status, StatusCode::FORBIDDEN);
@@ -557,14 +669,26 @@ async fn a_pairing_code_connects_its_app_once() {
     assert_eq!(status, StatusCode::BAD_REQUEST);
     let (status, answer) = post_plain(&h.tenant_app, "/api/v1/app/connect", body(&codes[1])).await;
     assert_eq!(status, StatusCode::OK, "{answer}");
-    let (status, _) = bearer(
-        &h.tenant_app,
+    let app = answer["token"].as_str().unwrap().to_owned();
+    let (_, state) = bearer(&h.tenant_app, "GET", "/api/v1/app/pairing", &app, None).await;
+    assert_eq!(state["surface"], "platform");
+    let (_, view) = call(
+        &h.app,
         "GET",
-        &path,
-        answer["token"].as_str().unwrap(),
+        &format!("/api/v1/me/app-pairings/{}", state["id"].as_str().unwrap()),
+        Some(&h.admin),
         None,
     )
     .await;
+    bearer(
+        &h.tenant_app,
+        "POST",
+        "/api/v1/app/pairing/confirm",
+        &app,
+        Some(json!({ "number": view["number"] })),
+    )
+    .await;
+    let (status, _) = bearer(&h.tenant_app, "GET", &path, &app, None).await;
     assert_eq!(status, StatusCode::OK, "the opngw app keeps its reach");
 }
 
@@ -899,21 +1023,7 @@ async fn the_push_config_names_the_bundle_of_the_calling_app() {
     let session = tenant_session(&h.store, admin(&h).await).await;
     let mut tokens = Vec::new();
     for client in ["app", "authenticator"] {
-        let (_, pairing) = call(
-            &h.tenant_app,
-            "POST",
-            "/api/v1/me/app-pairings",
-            Some(&session),
-            Some(json!({ "client": client })),
-        )
-        .await;
-        let (_, body) = post_plain(
-            &h.tenant_app,
-            "/api/v1/app/connect",
-            json!({ "code": pairing["code"], "device_name": "Phone", "client": client }),
-        )
-        .await;
-        tokens.push(body["token"].as_str().unwrap().to_owned());
+        tokens.push(paired(&h, &session, client).await);
     }
     // The harness switches push off.
     let (status, config) = bearer(
@@ -992,21 +1102,7 @@ async fn each_app_registers_with_its_own_bundle_id() {
             ("app", "com.opngw.app"),
             ("authenticator", "com.opngw.authenticator"),
         ] {
-            let (_, pairing) = call(
-                &h.tenant_app,
-                "POST",
-                "/api/v1/me/app-pairings",
-                Some(&session),
-                Some(json!({ "client": client })),
-            )
-            .await;
-            let (_, body) = post_plain(
-                &h.tenant_app,
-                "/api/v1/app/connect",
-                json!({ "code": pairing["code"], "device_name": "Phone", "client": client }),
-            )
-            .await;
-            let token = body["token"].as_str().unwrap().to_owned();
+            let token = paired(&h, &session, client).await;
             let (status, config) = bearer(
                 &h.tenant_app,
                 "GET",
@@ -1062,5 +1158,179 @@ async fn each_app_registers_with_its_own_bundle_id() {
         .await;
         assert_eq!(discovery["push"]["provider"], provider.as_str());
         assert_eq!(discovery["push"]["relay_url"], relay_url);
+    }
+}
+
+/// Scans a new pairing code: the pending token and the pairing's id.
+async fn scanned(h: &Harness, session: &str, client: &str) -> (String, String) {
+    let (_, pairing) = call(
+        &h.tenant_app,
+        "POST",
+        "/api/v1/me/app-pairings",
+        Some(session),
+        Some(json!({ "client": client })),
+    )
+    .await;
+    let (status, body) = post_plain(
+        &h.tenant_app,
+        "/api/v1/app/connect",
+        json!({ "code": pairing["code"], "device_name": "Tablet", "client": client }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    (
+        body["token"].as_str().unwrap().to_owned(),
+        pairing["id"].as_str().unwrap().to_owned(),
+    )
+}
+
+#[tokio::test]
+async fn a_wrong_number_or_cancel_ends_the_pairing_and_devices_are_listed() {
+    let h = harness(true).await;
+    let user = admin(&h).await;
+    let session = tenant_session(&h.store, user).await;
+    let follow = |id: &str| format!("/api/v1/me/app-pairings/{id}");
+
+    // A wrong number rejects the pairing and ends the session.
+    let (token, id) = scanned(&h, &session, "app").await;
+    let (_, view) = call(&h.tenant_app, "GET", &follow(&id), Some(&session), None).await;
+    let wrong = if view["number"] == 99 {
+        10
+    } else {
+        view["number"].as_i64().unwrap() + 1
+    };
+    let (status, answer) = bearer(
+        &h.tenant_app,
+        "POST",
+        "/api/v1/app/pairing/confirm",
+        &token,
+        Some(json!({ "number": wrong })),
+    )
+    .await;
+    assert_eq!(
+        (status, answer["status"].as_str()),
+        (StatusCode::OK, Some("rejected"))
+    );
+    let (status, _) = bearer(&h.tenant_app, "GET", "/api/v1/app/pairing", &token, None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (_, view) = call(&h.tenant_app, "GET", &follow(&id), Some(&session), None).await;
+    assert_eq!(
+        (view["status"].as_str(), view["number"].as_i64()),
+        (Some("rejected"), None)
+    );
+
+    // Cancel in the app: rejected as well; an active session cannot cancel.
+    let (token, id) = scanned(&h, &session, "authenticator").await;
+    let (status, _) = bearer(&h.tenant_app, "DELETE", "/api/v1/app/pairing", &token, None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, _) = bearer(&h.tenant_app, "GET", "/api/v1/me", &token, None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (_, view) = call(&h.tenant_app, "GET", &follow(&id), Some(&session), None).await;
+    assert_eq!(view["status"], "rejected");
+    let active = paired(&h, &session, "app").await;
+    let (status, body) = bearer(
+        &h.tenant_app,
+        "DELETE",
+        "/api/v1/app/pairing",
+        &active,
+        None,
+    )
+    .await;
+    assert_eq!(
+        (status, body["error"].as_str()),
+        (StatusCode::CONFLICT, Some("pairing_active"))
+    );
+
+    // Someone else's pairing is not found.
+    let (status, _) = call(
+        &h.tenant_app,
+        "GET",
+        &follow(&Uuid::now_v7().to_string()),
+        Some(&session),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // Devices: the active one and a pending one, newest first, paged.
+    let (pending, _) = scanned(&h, &session, "authenticator").await;
+    let (status, page) = call(
+        &h.tenant_app,
+        "GET",
+        "/api/v1/me/app-devices?per_page=1",
+        Some(&session),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    assert_eq!(
+        (page["total"].as_i64(), page["per_page"].as_i64()),
+        (Some(2), Some(1))
+    );
+    let newest = &page["devices"][0];
+    assert_eq!(newest["status"], "pending");
+    assert_eq!(newest["client"], "authenticator");
+    assert_eq!(newest["name"], "Tablet");
+    assert_eq!(newest["push"], false);
+    let (_, page) = call(
+        &h.tenant_app,
+        "GET",
+        "/api/v1/me/app-devices?page=2&per_page=1",
+        Some(&session),
+        None,
+    )
+    .await;
+    let device = page["devices"][0]["id"].as_str().unwrap().to_owned();
+    assert_eq!(page["devices"][0]["status"], "active");
+    // App sessions do not see or remove devices.
+    let (status, _) = bearer(
+        &h.tenant_app,
+        "GET",
+        "/api/v1/me/app-devices",
+        &active,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    // Platform administrators read a person's devices.
+    let (status, page) = call(
+        &h.app,
+        "GET",
+        "/api/v1/platform/users/admin@example.com/app-devices",
+        Some(&h.admin),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    assert_eq!(page["total"], 2);
+    // Removing a device ends its session.
+    let (status, _) = call(
+        &h.tenant_app,
+        "DELETE",
+        &format!("/api/v1/me/app-devices/{device}"),
+        Some(&session),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, _) = bearer(&h.tenant_app, "GET", "/api/v1/me", &active, None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let _ = pending;
+    let actions: Vec<String> = h
+        .store
+        .audit_export(None)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|r| r.action)
+        .collect();
+    for action in [
+        "app.pairing.scanned",
+        "app.pairing.confirm",
+        "app.pairing.reject",
+        "app.pairing.cancel",
+        "app.device.remove",
+    ] {
+        assert!(actions.iter().any(|a| a == action), "{action}");
     }
 }

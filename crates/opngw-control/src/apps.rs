@@ -626,3 +626,57 @@ mod tests {
         );
     }
 }
+
+fn random_below(rng: &ring::rand::SystemRandom, n: u32) -> u32 {
+    use ring::rand::SecureRandom;
+    // Rejection sampling: no bias for the small ranges used here.
+    let limit = u32::MAX - u32::MAX % n;
+    loop {
+        let mut bytes = [0u8; 4];
+        if rng.fill(&mut bytes).is_err() {
+            continue;
+        }
+        let value = u32::from_le_bytes(bytes);
+        if value < limit {
+            return value % n;
+        }
+    }
+}
+
+/// Number matching (ADR-0163): the number a screen shows (10-99) and the three numbers the app
+/// offers, it and two other distinct ones in random order.
+#[must_use]
+pub fn number_choice() -> (i64, Vec<i64>) {
+    let rng = ring::rand::SystemRandom::new();
+    let pick = |rng: &ring::rand::SystemRandom| i64::from(10 + random_below(rng, 90));
+    let number = pick(&rng);
+    let mut numbers = vec![number];
+    while numbers.len() < 3 {
+        let other = pick(&rng);
+        if !numbers.contains(&other) {
+            numbers.push(other);
+        }
+    }
+    for i in (1..numbers.len()).rev() {
+        let j = random_below(&rng, u32::try_from(i + 1).unwrap_or(1)) as usize;
+        numbers.swap(i, j);
+    }
+    (number, numbers)
+}
+
+#[cfg(test)]
+mod number_tests {
+    #[test]
+    fn three_distinct_two_digit_numbers_with_the_shown_one() {
+        for _ in 0..200 {
+            let (number, numbers) = super::number_choice();
+            assert!((10..=99).contains(&number));
+            assert_eq!(numbers.len(), 3);
+            assert!(numbers.contains(&number));
+            assert!(numbers.iter().all(|n| (10..=99).contains(n)));
+            assert!(
+                numbers[0] != numbers[1] && numbers[1] != numbers[2] && numbers[0] != numbers[2]
+            );
+        }
+    }
+}

@@ -6,7 +6,7 @@
 
 use axum::Json;
 use axum::Router;
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::{Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post, put};
@@ -21,7 +21,9 @@ use crate::audit::AuditEntry;
 use crate::auth::{Token, hash_token};
 use crate::clock;
 use crate::domain::{Actor, Surface};
-use crate::store::{AppClient, AppLogin, PairingTake, PushRegistration};
+use crate::store::{
+    AppClient, AppLogin, AppPairing, PairingOutcome, PairingScan, PushRegistration,
+};
 
 /// Prefix of app session tokens (lets secret scanners recognize them).
 pub(crate) const PREFIX: &str = "opngw_app_";
@@ -29,6 +31,8 @@ pub(crate) const PREFIX: &str = "opngw_app_";
 const IDLE: Duration = Duration::days(90);
 /// How long a pairing code behind the console's QR code may be redeemed (ADR-0163 §2).
 const PAIRING_TTL: Duration = Duration::minutes(5);
+/// How long after the scan the app may confirm a pairing (ADR-0163 addendum "confirmed pairing").
+const CONFIRM_TTL: Duration = Duration::minutes(10);
 
 /// An approved sign-in for the app.
 #[derive(Debug, Deserialize, ToSchema)]
@@ -70,6 +74,99 @@ pub struct AppTokenAnswer {
     pub expires_at: String,
 }
 
+/// A pairing as the console follows it.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct AppPairingView {
+    /// Id.
+    pub id: Uuid,
+    /// `app` or `authenticator`.
+    pub client: String,
+    /// `waiting`, `scanned`, `active`, `rejected` or `expired`.
+    pub status: String,
+    /// The number to pick in the app (only while `scanned`).
+    pub number: Option<i64>,
+    /// Device name the app sent (after the scan).
+    pub device_name: Option<String>,
+    /// The code's expiry, or after the scan the confirmation deadline (RFC 3339).
+    pub expires_at: String,
+}
+
+/// The pairing of the calling app session.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct AppPairingState {
+    /// `pending` or `active`.
+    pub status: String,
+    /// Three numbers, one of them shown in the console (empty once active).
+    pub numbers: Vec<i64>,
+    /// Confirm before (RFC 3339); `null` once active.
+    pub expires_at: Option<String>,
+    /// The pairing's id (`null` for sessions signed in through the console's authorize page).
+    pub id: Option<Uuid>,
+    /// `app` or `authenticator`.
+    pub client: String,
+    /// Where the code was made: `console`, `platform` or `cli`.
+    pub surface: Option<String>,
+    /// The account's e-mail address.
+    pub account: String,
+}
+
+/// The number picked in the app.
+#[derive(Debug, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AppPairingConfirm {
+    /// One of the three numbers.
+    pub number: i64,
+}
+
+/// The outcome, always with 200: `active`, `rejected` or `expired` (the latter two end the
+/// session; later calls answer 401).
+#[derive(Debug, Serialize, ToSchema)]
+pub struct AppPairingConfirmed {
+    /// `active`, `rejected` or `expired`.
+    pub status: String,
+}
+
+/// A device (app session) in the account's list.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct AppDeviceView {
+    /// Id.
+    pub id: Uuid,
+    /// Device name.
+    pub name: String,
+    /// `app` or `authenticator`.
+    pub client: String,
+    /// `pending` (waiting for the confirmation in the app) or `active`.
+    pub status: String,
+    /// When it was connected (RFC 3339).
+    pub paired_at: String,
+    /// Last request (RFC 3339).
+    pub last_used_at: Option<String>,
+    /// Whether it registered for push notifications.
+    pub push: bool,
+}
+
+/// One page of devices.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct AppDevices {
+    /// Devices, newest first.
+    pub devices: Vec<AppDeviceView>,
+    /// Page (from 1).
+    pub page: i64,
+    /// Devices per page.
+    pub per_page: i64,
+    /// All devices.
+    pub total: i64,
+}
+
+/// Paging of device lists.
+#[derive(Debug, Deserialize, utoipa::IntoParams)]
+pub struct DevicesQuery {
+    /// Page (from 1).
+    pub page: Option<i64>,
+    /// Devices per page (1-100, default 20).
+    pub per_page: Option<i64>,
+}
+
 /// An app session in the account's list.
 #[derive(Debug, Serialize, ToSchema)]
 pub struct AppLoginView {
@@ -102,6 +199,8 @@ pub struct AppPairingInput {
 /// A one-time pairing code and the link the QR code shows.
 #[derive(Debug, Serialize, ToSchema)]
 pub struct AppPairingAnswer {
+    /// Id: follow the pairing at `GET /api/v1/me/app-pairings/{id}`.
+    pub id: Uuid,
     /// The code (redeemed by the app at `POST /api/v1/app/connect`).
     pub code: String,
     /// `https://<console>/app/connect?code=…` or `…/authenticator/connect?code=…`.
@@ -228,6 +327,11 @@ pub(super) fn routes() -> Router<AppStateRef> {
     Router::new()
         .route("/me/app-logins/authorize", post(authorize))
         .route("/me/app-pairings", post(create_pairing))
+        .route("/me/app-pairings/{id}", get(pairing_status))
+        .route("/me/app-devices", get(devices))
+        .route("/me/app-devices/{id}", delete(remove_device))
+        .route("/app/pairing", get(pairing_state).delete(cancel_pairing))
+        .route("/app/pairing/confirm", post(confirm_pairing))
         .route("/me/app-logins", get(list))
         .route("/me/app-logins/{id}", delete(revoke))
         .route("/app/session", delete(sign_out))
@@ -250,8 +354,9 @@ pub(super) fn discovery_routes() -> Router<AppStateRef> {
 }
 
 /// Paths that stay with browser sessions (with everything below them).
-const SESSION_ONLY: [&str; 12] = [
+const SESSION_ONLY: [&str; 13] = [
     "/me/tokens",
+    "/me/app-devices",
     "/me/app-pairings",
     "/me/passkeys",
     "/me/recovery-codes",
@@ -342,6 +447,22 @@ pub(super) async fn authenticate(
     // Valid only on the surface whose console approved it, like a browser session.
     if login.expires_at <= now || login.surface != state.surface {
         return Err(ApiError::unauthorized());
+    }
+    if login.pending {
+        // Unconfirmed past its time: the session ends (ADR-0163 addendum "confirmed pairing").
+        if let Some(pairing) = state.apps.store.pairing_of_login(login.id).await?
+            && pairing.status_at(now) == "expired"
+        {
+            expire(state, &pairing).await?;
+            return Err(ApiError::unauthorized());
+        }
+        if !pending_reachable(method, path) {
+            return Err(ApiError::new(
+                StatusCode::FORBIDDEN,
+                "pairing_pending",
+                "confirm the pairing in the app first",
+            ));
+        }
     }
     if login.client == AppClient::Authenticator && !authenticator_reachable(method, path) {
         return Err(ApiError::new(
@@ -476,6 +597,8 @@ pub async fn token(
         push: None,
         push_events: Vec::new(),
         client: AppClient::App,
+        pending: false,
+        paired_at: None,
     };
     let entry = AuditEntry::new(
         Some(approved.user),
@@ -504,21 +627,44 @@ pub async fn create_pairing(
 ) -> ApiResult<Json<AppPairingAnswer>> {
     // The person's complete session or own CLI login; never tokens or app sessions.
     let surface = match authed.via {
-        super::Via::Session if authed.actor.grant.is_none() => "console",
+        super::Via::Session if authed.actor.grant.is_none() => match state.surface {
+            Surface::Tenant => "console",
+            Surface::Platform => "platform",
+        },
         super::Via::Cli if authed.actor.grant.is_none() => "cli",
         _ => return Err(ApiError::forbidden()),
     };
     let client = AppClient::parse(input.client.trim())
         .ok_or_else(|| ApiError::bad_request("client must be app or authenticator"))?;
     let code = Token::generate();
-    let expires_at = clock::now() + PAIRING_TTL;
+    let now = clock::now();
+    let expires_at = now + PAIRING_TTL;
     let user = authed.actor.user.id;
-    let entry = AuditEntry::new(Some(user), "app.pairing", format!("user:{user}"))
-        .after(serde_json::json!({ "client": client.as_str(), "surface": surface }));
+    let pairing = AppPairing {
+        id: Uuid::now_v7(),
+        user_id: user,
+        client,
+        surface: surface.to_owned(),
+        status: "waiting".to_owned(),
+        created_at: now,
+        expires_at,
+        app_login: None,
+        device_name: None,
+        number: None,
+        numbers: Vec::new(),
+        scanned_at: None,
+        confirm_by: None,
+    };
+    let entry = AuditEntry::new(
+        Some(user),
+        "app.pairing",
+        format!("app-pairing:{}", pairing.id),
+    )
+    .after(serde_json::json!({ "client": client.as_str(), "surface": surface }));
     state
         .apps
         .store
-        .create_pairing(&code.hash, user, client, expires_at, entry)
+        .create_pairing(&pairing, &code.hash, entry)
         .await?;
     // Phones reach the console's origin; the platform API stays private (ADR-0163 §2).
     let path = match client {
@@ -531,6 +677,7 @@ pub async fn create_pairing(
         code.secret
     );
     Ok(Json(AppPairingAnswer {
+        id: pairing.id,
         code: code.secret,
         url,
         expires_at: clock::format(expires_at),
@@ -551,22 +698,6 @@ pub async fn connect(
     if state.surface != Surface::Tenant {
         return Err(unknown());
     }
-    let user = match state
-        .apps
-        .store
-        .take_pairing(&hash_token(input.code.trim()), client)
-        .await?
-    {
-        PairingTake::Unknown => return Err(unknown()),
-        PairingTake::OtherClient => {
-            return Err(ApiError::new(
-                StatusCode::CONFLICT,
-                "client_mismatch",
-                "this code is for the other app",
-            ));
-        }
-        PairingTake::User(user) => user,
-    };
     let name: String = input.device_name.trim().chars().take(100).collect();
     let name = if name.is_empty() {
         match client {
@@ -581,7 +712,7 @@ pub async fn connect(
     let login = AppLogin {
         id: Uuid::now_v7(),
         token_hash: hash_token(&secret),
-        user_id: user,
+        user_id: Uuid::nil(),
         surface: Surface::Tenant,
         label: name,
         created_at: now,
@@ -590,11 +721,40 @@ pub async fn connect(
         push: None,
         push_events: Vec::new(),
         client,
+        pending: true,
+        paired_at: None,
     };
-    let entry = AuditEntry::new(Some(user), "app.login", format!("app-login:{}", login.id)).after(
-        serde_json::json!({ "label": login.label, "client": client.as_str(), "paired": true }),
-    );
-    state.apps.store.create_app_login(&login, entry).await?;
+    let (number, numbers) = crate::apps::number_choice();
+    let entry = AuditEntry::new(
+        None,
+        "app.pairing.scanned",
+        format!("app-login:{}", login.id),
+    )
+    .after(serde_json::json!({ "label": login.label, "client": client.as_str() }));
+    match state
+        .apps
+        .store
+        .scan_pairing(
+            &hash_token(input.code.trim()),
+            client,
+            &login,
+            number,
+            &numbers,
+            now + CONFIRM_TTL,
+            entry,
+        )
+        .await?
+    {
+        PairingScan::Unknown => return Err(unknown()),
+        PairingScan::OtherClient => {
+            return Err(ApiError::new(
+                StatusCode::CONFLICT,
+                "client_mismatch",
+                "this code is for the other app",
+            ));
+        }
+        PairingScan::Scanned(_) => {}
+    }
     Ok(Json(AppTokenAnswer {
         token: secret,
         id: login.id,
@@ -1022,4 +1182,285 @@ mod tests {
             );
         }
     }
+}
+
+/// What a pending app session reaches: the account and its pairing.
+fn pending_reachable(method: &Method, path: &str) -> bool {
+    let path = path
+        .strip_prefix("/api/v1")
+        .or_else(|| path.strip_prefix("/api"))
+        .unwrap_or(path);
+    (method == Method::GET && (path == "/me" || path == "/app/pairing"))
+        || (method == Method::DELETE && path == "/app/pairing")
+        || (method == Method::POST && path == "/app/pairing/confirm")
+}
+
+/// Ends a pairing that was not confirmed in time, with its session.
+async fn expire(state: &AppStateRef, pairing: &AppPairing) -> ApiResult<String> {
+    let user = pairing.user_id;
+    let entry = AuditEntry::new(
+        Some(user),
+        "app.pairing.expire",
+        format!("app-pairing:{}", pairing.id),
+    )
+    .after(serde_json::json!({ "app_login": pairing.app_login }));
+    Ok(state
+        .apps
+        .store
+        .finish_pairing(pairing.id, PairingOutcome::Expired, entry)
+        .await?)
+}
+
+fn pairing_view(pairing: &AppPairing, status: &str) -> AppPairingView {
+    let scanned = status == "scanned";
+    AppPairingView {
+        id: pairing.id,
+        client: pairing.client.as_str().to_owned(),
+        status: status.to_owned(),
+        number: if scanned { pairing.number } else { None },
+        device_name: pairing.device_name.clone(),
+        expires_at: clock::format(pairing.confirm_by.unwrap_or(pairing.expires_at)),
+    }
+}
+
+/// Follows a pairing of the console's QR code: `scanned` with the number to pick in the app, then
+/// `active`, `rejected` or `expired`.
+#[utoipa::path(get, path = "/api/v1/me/app-pairings/{id}", tag = "account",
+    params(("id" = Uuid, Path)),
+    responses((status = 200, body = AppPairingView), (status = 404, body = super::ErrorBody)))]
+pub async fn pairing_status(
+    State(state): State<AppStateRef>,
+    authed: Authed,
+    Path(id): Path<Uuid>,
+) -> ApiResult<Json<AppPairingView>> {
+    if authed.app_login.is_some() || authed.actor.grant.is_some() {
+        return Err(ApiError::forbidden());
+    }
+    let pairing = state
+        .apps
+        .store
+        .app_pairing(id)
+        .await?
+        .filter(|p| p.user_id == authed.actor.user.id)
+        .ok_or_else(ApiError::not_found)?;
+    let now = clock::now();
+    let mut status = pairing.status_at(now).to_owned();
+    if status == "expired" && pairing.status == "scanned" {
+        status = expire(&state, &pairing).await?;
+    }
+    Ok(Json(pairing_view(&pairing, &status)))
+}
+
+/// The pairing of the calling app session: the three numbers to pick from while it is pending.
+#[utoipa::path(get, path = "/api/v1/app/pairing", tag = "account",
+    responses((status = 200, body = AppPairingState), (status = 401, body = super::ErrorBody)))]
+pub async fn pairing_state(
+    State(state): State<AppStateRef>,
+    authed: Authed,
+) -> ApiResult<Json<AppPairingState>> {
+    let id = app_login(&authed)?;
+    let login = state
+        .apps
+        .store
+        .app_logins(authed.actor.user.id)
+        .await?
+        .into_iter()
+        .find(|l| l.id == id)
+        .ok_or_else(ApiError::unauthorized)?;
+    let pairing = state.apps.store.pairing_of_login(id).await?;
+    let pending = login.pending;
+    Ok(Json(AppPairingState {
+        status: if pending { "pending" } else { "active" }.to_owned(),
+        numbers: if pending {
+            pairing
+                .as_ref()
+                .map(|p| p.numbers.clone())
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        },
+        expires_at: if pending {
+            pairing
+                .as_ref()
+                .and_then(|p| p.confirm_by)
+                .map(clock::format)
+        } else {
+            None
+        },
+        id: pairing.as_ref().map(|p| p.id),
+        client: login.client.as_str().to_owned(),
+        surface: pairing.map(|p| p.surface),
+        account: authed.actor.user.email.clone(),
+    }))
+}
+
+/// Confirms the pairing with the number the console shows: `active` with the right one; a wrong
+/// number (`rejected`) or a late answer (`expired`) ends the session. Always 200: the status is
+/// in the body.
+#[utoipa::path(post, path = "/api/v1/app/pairing/confirm", tag = "account",
+    request_body = AppPairingConfirm,
+    responses((status = 200, body = AppPairingConfirmed), (status = 404, body = super::ErrorBody)))]
+pub async fn confirm_pairing(
+    State(state): State<AppStateRef>,
+    authed: Authed,
+    Json(input): Json<AppPairingConfirm>,
+) -> ApiResult<Json<AppPairingConfirmed>> {
+    let id = app_login(&authed)?;
+    let Some(pairing) = state.apps.store.pairing_of_login(id).await? else {
+        return Err(ApiError::new(
+            StatusCode::NOT_FOUND,
+            "no_pairing",
+            "this session was not made by a pairing code",
+        ));
+    };
+    let user = authed.actor.user.id;
+    let status = match pairing.status_at(clock::now()) {
+        "scanned" => {
+            let (outcome, action) = if Some(input.number) == pairing.number {
+                (PairingOutcome::Active, "app.pairing.confirm")
+            } else {
+                (PairingOutcome::Rejected, "app.pairing.reject")
+            };
+            let entry = AuditEntry::new(Some(user), action, format!("app-pairing:{}", pairing.id))
+                .after(serde_json::json!({
+                    "app_login": id,
+                    "client": pairing.client.as_str(),
+                    "label": pairing.device_name,
+                }));
+            state
+                .apps
+                .store
+                .finish_pairing(pairing.id, outcome, entry)
+                .await?
+        }
+        "expired" if pairing.status == "scanned" => expire(&state, &pairing).await?,
+        other => other.to_owned(),
+    };
+    Ok(Json(AppPairingConfirmed { status }))
+}
+
+fn device_view(login: AppLogin) -> AppDeviceView {
+    AppDeviceView {
+        id: login.id,
+        name: login.label,
+        client: login.client.as_str().to_owned(),
+        status: if login.pending { "pending" } else { "active" }.to_owned(),
+        paired_at: clock::format(login.paired_at.unwrap_or(login.created_at)),
+        last_used_at: login.last_used_at.map(clock::format),
+        push: login.push.is_some() && !login.push_events.is_empty(),
+    }
+}
+
+/// One page of a person's devices (both surfaces).
+pub(super) async fn device_page(
+    state: &AppStateRef,
+    user: Uuid,
+    query: &DevicesQuery,
+) -> ApiResult<AppDevices> {
+    let per_page = query.per_page.unwrap_or(20).clamp(1, 100);
+    let page = query.page.unwrap_or(1).max(1);
+    let (devices, total) = state
+        .apps
+        .store
+        .app_devices(user, per_page, (page - 1) * per_page)
+        .await?;
+    Ok(AppDevices {
+        devices: devices.into_iter().map(device_view).collect(),
+        page,
+        per_page,
+        total,
+    })
+}
+
+/// The own devices (sessions of the opngw app and Authenticator, both surfaces), newest first.
+#[utoipa::path(get, path = "/api/v1/me/app-devices", tag = "account", params(DevicesQuery),
+    responses((status = 200, body = AppDevices)))]
+pub async fn devices(
+    State(state): State<AppStateRef>,
+    authed: Authed,
+    Query(query): Query<DevicesQuery>,
+) -> ApiResult<Json<AppDevices>> {
+    Ok(Json(
+        device_page(&state, authed.actor.user.id, &query).await?,
+    ))
+}
+
+/// Removes one of the own devices: its session and push registration end.
+#[utoipa::path(delete, path = "/api/v1/me/app-devices/{id}", tag = "account",
+    params(("id" = Uuid, Path)), responses((status = 204), (status = 404, body = super::ErrorBody)))]
+pub async fn remove_device(
+    State(state): State<AppStateRef>,
+    authed: Authed,
+    Path(id): Path<Uuid>,
+) -> ApiResult<StatusCode> {
+    let user = authed.actor.user.id;
+    let entry = AuditEntry::new(Some(user), "app.device.remove", format!("app-login:{id}"));
+    state.apps.store.delete_app_login(user, id, entry).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// A person's devices for platform administrators (read-only): `{user}` is the account's id or
+/// e-mail address.
+#[utoipa::path(get, path = "/api/v1/platform/users/{user}/app-devices", tag = "platform",
+    params(("user" = String, Path), DevicesQuery),
+    responses((status = 200, body = AppDevices), (status = 404, body = super::ErrorBody)))]
+pub async fn user_devices(
+    State(state): State<AppStateRef>,
+    authed: Authed,
+    Path(user): Path<String>,
+    Query(query): Query<DevicesQuery>,
+) -> ApiResult<Json<AppDevices>> {
+    use crate::domain::{Permission, Scope};
+    authed.require(Permission::PlatformManage, Scope::Platform)?;
+    let id = match Uuid::parse_str(user.trim()) {
+        Ok(id) => id,
+        Err(_) => {
+            state
+                .store
+                .user_by_email(&user.trim().to_ascii_lowercase())
+                .await?
+                .ok_or_else(ApiError::not_found)?
+                .id
+        }
+    };
+    Ok(Json(device_page(&state, id, &query).await?))
+}
+
+/// Cancels a pending pairing in the app: its session ends and the console shows `rejected`. An
+/// active session signs out with `DELETE /api/v1/app/session` instead (409 here).
+#[utoipa::path(delete, path = "/api/v1/app/pairing", tag = "account",
+    responses((status = 204), (status = 404, body = super::ErrorBody),
+              (status = 409, body = super::ErrorBody)))]
+pub async fn cancel_pairing(
+    State(state): State<AppStateRef>,
+    authed: Authed,
+) -> ApiResult<StatusCode> {
+    let id = app_login(&authed)?;
+    let Some(pairing) = state.apps.store.pairing_of_login(id).await? else {
+        return Err(ApiError::new(
+            StatusCode::NOT_FOUND,
+            "no_pairing",
+            "this session was not made by a pairing code",
+        ));
+    };
+    if pairing.status != "scanned" {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "pairing_active",
+            "the pairing is confirmed; sign out with DELETE /api/v1/app/session",
+        ));
+    }
+    let user = authed.actor.user.id;
+    let entry = AuditEntry::new(
+        Some(user),
+        "app.pairing.cancel",
+        format!("app-pairing:{}", pairing.id),
+    )
+    .after(serde_json::json!({ "app_login": id, "client": pairing.client.as_str() }));
+    state
+        .apps
+        .store
+        .finish_pairing(pairing.id, PairingOutcome::Rejected, entry)
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
 }
