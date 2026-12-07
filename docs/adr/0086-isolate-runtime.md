@@ -395,3 +395,28 @@ Found on TST (2026-12-06), where a slow disk stretched a single image pull to 15
 - From compatibility date 2026-08-04, workerd enables `nodejs_compat` by default and warns at
   every start when the flag is also set. The runner drops the flag for those dates; Workers
   behave the same.
+
+## Addendum 2026-12-07: generations are created in the background
+
+A deployment on TST (one tenant host, four sites) made a new generation whose archive took 41 s
+to write and copy into its container on a stalling disk. The runner's pass waited for it: no
+probes, no reports for 41 s. The previous generation kept serving (the handover above), but
+nothing watched it meanwhile.
+
+- The runner prepares a generation in its pass (plan, archive contents, Durable Object restores)
+  and creates, fills and starts the container in the background. The pass goes on at the fast
+  pace, probes every generation and reports; the outcome is taken in a later pass. A failed
+  creation is reported for the new versions and tried again after 30 s; a changed plan gives up
+  the creation in flight.
+- A generation is ready when its health socket answers **and** every isolate's socket accepts
+  connections; only then does it take over the isolates, all at once. The previous generation
+  drains for 30 s after that (stopped with a 20 s grace period), at most 2 minutes after the new
+  one first answered.
+- When the new generation fails, the previous one keeps running and serving the previous
+  versions: the runner reports the failure for the new version (replica 0, no address) and the
+  previous version as a second, healthy entry (replica 1) with the previous generation's
+  address, so the application stays routed while its deployment fails.
+- Regression test (opngw-agent, `a_slow_host_creation_blocks_neither_probes_nor_reports`): a fake
+  Docker Engine whose archive copy takes 40 s; during it every pass returns within 2 s, the
+  unchanged isolate answers at its address without one error, the changed one keeps its
+  previous version, and the new generation then takes over both.
