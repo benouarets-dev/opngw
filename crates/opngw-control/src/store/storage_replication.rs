@@ -8,7 +8,7 @@ use uuid::Uuid;
 
 use super::db::{DbConn, Flag};
 use super::sqlite::{opt_ts, ts, uuid};
-use super::{SqliteStore, StoreResult};
+use super::{SqliteStore, StoreError, StoreResult};
 use crate::clock;
 use crate::storage_placement::{
     BucketRegion, PlacementParams, PlannedPlacement, PlannedReplica, StorageNodeInfo, plan,
@@ -21,6 +21,8 @@ pub struct StoragePeerRow {
     pub s3_url: String,
     pub replication_url: String,
     pub reported_at: OffsetDateTime,
+    /// What the node's storage engine supports (ADR-0161): `chunks`.
+    pub capabilities: Vec<String>,
 }
 
 /// A replica of a bucket as stored.
@@ -31,6 +33,10 @@ pub struct StoredReplica {
     /// From the latest report: the primary serves, a follower is in sync.
     pub in_sync: bool,
     pub reported_at: Option<OffsetDateTime>,
+    /// From the replica's own latest report (ADR-0161): bytes stored and scrub findings.
+    pub stored_bytes: i64,
+    pub scrub_repaired: i64,
+    pub scrub_failed: i64,
 }
 
 /// A bucket's replica set as stored; the first replica is the primary.
@@ -49,6 +55,10 @@ pub struct BucketReportRow {
     pub active: bool,
     /// Primary only: followers and whether each is in sync.
     pub replicas: Vec<(Uuid, bool)>,
+    /// The reporting replica's bytes on disk and scrub findings (ADR-0161).
+    pub stored_bytes: i64,
+    pub scrub_repaired: i64,
+    pub scrub_failed: i64,
 }
 
 /// A storage node's report.
@@ -57,6 +67,8 @@ pub struct StorageReport {
     pub s3_url: String,
     pub replication_url: String,
     pub buckets: Vec<BucketReportRow>,
+    /// What the node's storage engine supports (ADR-0161).
+    pub capabilities: Vec<String>,
 }
 
 /// A bucket's replication for the API.
@@ -68,7 +80,17 @@ pub struct BucketReplication {
     pub placement: Option<StoredPlacement>,
 }
 
-type ReplicaRow = (String, String, i64, Flag, Flag, Option<String>);
+type ReplicaRow = (
+    String,
+    String,
+    i64,
+    Flag,
+    Flag,
+    Option<String>,
+    i64,
+    i64,
+    i64,
+);
 
 fn group_replicas(
     epochs: Vec<(String, i64)>,
@@ -88,7 +110,7 @@ fn group_replicas(
         );
     }
     // Rows come ordered by bucket and position; the primary was lost when no row has position 0.
-    for (bucket, node, position, ready, in_sync, reported) in rows {
+    for (bucket, node, position, ready, in_sync, reported, stored, repaired, failed) in rows {
         let Some((placement, lost)) = placements.get_mut(&uuid(&bucket)?) else {
             continue;
         };
@@ -100,6 +122,9 @@ fn group_replicas(
             ready: ready.0,
             in_sync: in_sync.0,
             reported_at: opt_ts(reported.as_deref())?,
+            stored_bytes: stored,
+            scrub_repaired: repaired,
+            scrub_failed: failed,
         });
     }
     Ok(placements)
@@ -113,12 +138,47 @@ async fn load_placements(
             .fetch_all(&mut *conn)
             .await?;
     let rows: Vec<ReplicaRow> = sqlx::query_as(
-        "SELECT bucket_id, node_id, position, ready, in_sync, reported_at FROM storage_replicas \
-         ORDER BY bucket_id, position",
+        "SELECT bucket_id, node_id, position, ready, in_sync, reported_at, stored_bytes, \
+         scrub_repaired, scrub_failed FROM storage_replicas ORDER BY bucket_id, position",
     )
     .fetch_all(&mut *conn)
     .await?;
     group_replicas(epochs, rows)
+}
+
+/// Stores a node's addresses and capabilities; returns whether they changed. New capabilities
+/// change which buckets write chunks (ADR-0161), so they publish again like new addresses.
+async fn record_addresses(
+    conn: &mut DbConn,
+    node: Uuid,
+    report: &StorageReport,
+    now: OffsetDateTime,
+) -> StoreResult<bool> {
+    let capabilities = serde_json::Value::from(report.capabilities.clone()).to_string();
+    let stored: Option<(String, String, String)> = sqlx::query_as(
+        "SELECT s3_url, replication_url, capabilities FROM storage_node_addresses \
+             WHERE node_id = ?",
+    )
+    .bind(node.to_string())
+    .fetch_optional(&mut *conn)
+    .await?;
+    let changed = stored.as_ref().is_none_or(|(s3, replication, caps)| {
+        *s3 != report.s3_url || *replication != report.replication_url || *caps != capabilities
+    });
+    sqlx::query(
+        "INSERT INTO storage_node_addresses (node_id, s3_url, replication_url, reported_at, \
+             capabilities) VALUES (?, ?, ?, ?, ?) ON CONFLICT (node_id) DO UPDATE SET \
+             s3_url = excluded.s3_url, replication_url = excluded.replication_url, \
+             reported_at = excluded.reported_at, capabilities = excluded.capabilities",
+    )
+    .bind(node.to_string())
+    .bind(&report.s3_url)
+    .bind(&report.replication_url)
+    .bind(clock::format(now))
+    .bind(&capabilities)
+    .execute(&mut *conn)
+    .await?;
+    Ok(changed)
 }
 
 async fn bump_version(conn: &mut DbConn) -> StoreResult<()> {
@@ -131,20 +191,22 @@ async fn bump_version(conn: &mut DbConn) -> StoreResult<()> {
 impl SqliteStore {
     /// Every storage node's private addresses.
     pub(super) async fn read_storage_peers(conn: &mut DbConn) -> StoreResult<Vec<StoragePeerRow>> {
-        let rows: Vec<(String, String, String, String)> = sqlx::query_as(
-            "SELECT a.node_id, a.s3_url, a.replication_url, a.reported_at \
+        let rows: Vec<(String, String, String, String, String)> = sqlx::query_as(
+            "SELECT a.node_id, a.s3_url, a.replication_url, a.reported_at, a.capabilities \
              FROM storage_node_addresses a JOIN nodes n ON n.id = a.node_id \
              WHERE n.role = 'storage' AND n.approved = 1 ORDER BY a.node_id",
         )
         .fetch_all(&mut *conn)
         .await?;
         rows.into_iter()
-            .map(|(node, s3, replication, reported)| {
+            .map(|(node, s3, replication, reported, capabilities)| {
                 Ok(StoragePeerRow {
                     node_id: uuid(&node)?,
                     s3_url: s3,
                     replication_url: replication,
                     reported_at: ts(&reported)?,
+                    capabilities: serde_json::from_str(&capabilities)
+                        .map_err(|_| StoreError::Corrupt("storage node capabilities".to_owned()))?,
                 })
             })
             .collect()
@@ -171,26 +233,7 @@ impl SqliteStore {
         now: OffsetDateTime,
     ) -> StoreResult<bool> {
         let mut tx = self.pool.begin_write().await?;
-        let stored: Option<(String, String)> = sqlx::query_as(
-            "SELECT s3_url, replication_url FROM storage_node_addresses WHERE node_id = ?",
-        )
-        .bind(node.to_string())
-        .fetch_optional(&mut *tx)
-        .await?;
-        let mut changed = stored.as_ref().is_none_or(|(s3, replication)| {
-            *s3 != report.s3_url || *replication != report.replication_url
-        });
-        sqlx::query(
-            "INSERT INTO storage_node_addresses (node_id, s3_url, replication_url, reported_at) \
-             VALUES (?, ?, ?, ?) ON CONFLICT (node_id) DO UPDATE SET s3_url = excluded.s3_url, \
-             replication_url = excluded.replication_url, reported_at = excluded.reported_at",
-        )
-        .bind(node.to_string())
-        .bind(&report.s3_url)
-        .bind(&report.replication_url)
-        .bind(clock::format(now))
-        .execute(&mut *tx)
-        .await?;
+        let mut changed = record_addresses(&mut tx, node, report, now).await?;
         let names: Vec<(String, String)> = sqlx::query_as("SELECT name, id FROM storage_buckets")
             .fetch_all(&mut *tx)
             .await?;
@@ -212,6 +255,18 @@ impl SqliteStore {
             if bucket.primary != is_primary {
                 continue;
             }
+            // Every replica reports its own bytes and scrub findings (ADR-0161).
+            sqlx::query(
+                "UPDATE storage_replicas SET stored_bytes = ?, scrub_repaired = ?, \
+                 scrub_failed = ? WHERE bucket_id = ? AND node_id = ?",
+            )
+            .bind(bucket.stored_bytes)
+            .bind(bucket.scrub_repaired)
+            .bind(bucket.scrub_failed)
+            .bind(id)
+            .bind(node.to_string())
+            .execute(&mut *tx)
+            .await?;
             if !bucket.primary {
                 // The primary's view of a follower counts; a follower only refreshes its time.
                 sqlx::query(
@@ -493,6 +548,7 @@ mod tests {
             s3_url: format!("http://10.0.0.{n}:9000"),
             replication_url: format!("http://10.0.0.{n}:9001"),
             buckets,
+            capabilities: Vec::new(),
         };
         for (n, id) in ids.iter().enumerate() {
             assert!(
@@ -502,10 +558,26 @@ mod tests {
                     .unwrap()
             );
         }
-        // The same addresses again change nothing.
+        // The same addresses again change nothing; a new capability does (ADR-0161).
         assert!(
             !store
                 .storage_report(ids[0], &report(0, Vec::new()), &platform, now)
+                .await
+                .unwrap()
+        );
+        let chunks = StorageReport {
+            capabilities: vec!["chunks".to_owned()],
+            ..report(0, Vec::new())
+        };
+        assert!(
+            store
+                .storage_report(ids[0], &chunks, &platform, now)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !store
+                .storage_report(ids[0], &chunks, &platform, now)
                 .await
                 .unwrap()
         );
@@ -537,6 +609,9 @@ mod tests {
             primary: true,
             active: true,
             replicas: followers.iter().map(|f| (*f, true)).collect(),
+            stored_bytes: 1234,
+            scrub_repaired: 2,
+            scrub_failed: 1,
         };
         store
             .storage_report(
@@ -558,6 +633,11 @@ mod tests {
                 .replicas
                 .iter()
                 .all(|r| r.in_sync && r.reported_at.is_some())
+        );
+        let own = &shown.replicas[0];
+        assert_eq!(
+            (own.stored_bytes, own.scrub_repaired, own.scrub_failed),
+            (1234, 2, 1)
         );
 
         // The primary falls silent: a follower takes over under a new epoch.

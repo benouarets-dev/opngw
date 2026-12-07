@@ -23,7 +23,9 @@ use crate::auth::hash_token;
 use crate::gateway::Node;
 use crate::node_status::Heartbeat;
 use crate::storage_placement::PlacementParams;
-use crate::store::{BucketReportRow, ConfigStore, StorageReport, StorageStore};
+use crate::store::{
+    BucketReportRow, ConfigStore, StoragePeerRow, StorageReport, StorageStore, StoredPlacement,
+};
 
 /// Without a change notification the version is still read this often, so a change made by
 /// another control-plane instance (or a removed tenant) arrives as well.
@@ -352,6 +354,28 @@ fn signing_secret_from(seed: &ring::hmac::Key, bucket: Uuid, generation: u32) ->
 }
 
 /// The installation's secrets derive from one sealed random seed, created on first use.
+/// A bucket's chunk id key (ADR-0161 §2): derived from the installation's sealed storage seed
+/// and the bucket id, never from the bucket's data key, so it stays the same if that key is ever
+/// rotated.
+fn chunk_key(seed: &ring::hmac::Key, bucket: Uuid) -> Vec<u8> {
+    ring::hmac::sign(seed, format!("chunk-key:{bucket}").as_bytes())
+        .as_ref()
+        .to_vec()
+}
+
+/// Whether a bucket writes content-addressed chunks (ADR-0161 §4): every node of its replica set
+/// reports the capability. Unplaced buckets keep blobs, since their nodes are unknown.
+fn writes_chunks(placement: Option<&StoredPlacement>, peers: &[StoragePeerRow]) -> bool {
+    placement.is_some_and(|p| {
+        !p.replicas.is_empty()
+            && p.replicas.iter().all(|r| {
+                peers.iter().any(|peer| {
+                    peer.node_id == r.node_id && peer.capabilities.iter().any(|c| c == "chunks")
+                })
+            })
+    })
+}
+
 async fn seed_key(store: &dyn StorageStore, vault: &Vault) -> Result<ring::hmac::Key, String> {
     const CONTEXT: &str = "storage-backup";
     let stored = store.backup_seed().await.map_err(|e| e.to_string())?;
@@ -536,6 +560,11 @@ pub async fn opened(
                 .collect(),
         })
     };
+    let seed = seed_key(store, vault).await.map_err(|error| {
+        tracing::error!(error, "cannot open the storage seed");
+        Status::internal("internal error")
+    })?;
+    let chunks = |id: Uuid| writes_chunks(state.placements.get(&id), &state.peers);
     let buckets = state
         .buckets
         .into_iter()
@@ -545,6 +574,8 @@ pub async fn opened(
                     .open(&bucket_context(b.id), &b.sealed_key)
                     .map_err(sealed)?,
                 placement: placement(b.id),
+                chunk_key: chunk_key(&seed, b.id),
+                chunks: chunks(b.id),
                 id: b.id.to_string(),
                 name: b.name,
                 tenant: b.tenant_id.to_string(),
@@ -605,6 +636,8 @@ pub async fn opened(
             tenant: Uuid::nil().to_string(),
             data_key: backup.data_key,
             placement: placement(kind.id()),
+            chunk_key: chunk_key(&seed, kind.id()),
+            chunks: chunks(kind.id()),
         });
         keys.push(AccessKey {
             id: key.to_owned(),
@@ -830,7 +863,16 @@ impl Storage for StorageService {
                         .into_iter()
                         .filter_map(|r| Some((Uuid::parse_str(&r.node_id).ok()?, r.in_sync)))
                         .collect(),
+                    stored_bytes: i64::try_from(b.stored_bytes).unwrap_or(i64::MAX),
+                    scrub_repaired: i64::try_from(b.scrub_repaired).unwrap_or(i64::MAX),
+                    scrub_failed: i64::try_from(b.scrub_failed).unwrap_or(i64::MAX),
                 })
+                .collect(),
+            capabilities: report
+                .capabilities
+                .into_iter()
+                .filter(|c| c.len() <= 32)
+                .take(16)
                 .collect(),
         };
         let changed = self

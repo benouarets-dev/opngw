@@ -125,6 +125,14 @@ pub struct ReplicaView {
     pub in_sync: bool,
     /// When the primary (or the follower itself) last reported it.
     pub reported_at: Option<String>,
+    /// Bytes the bucket's chunks and blobs take on this node; copies within the bucket share
+    /// chunks, so this can be less than the objects' total size (ADR-0161).
+    pub stored_bytes: i64,
+    /// Chunks this node's scrub found damaged or missing and fetched again from a replica, since
+    /// the node started (ADR-0161 §3).
+    pub scrub_repaired: i64,
+    /// Chunks no replica could supply: objects that need them answer errors.
+    pub scrub_failed: i64,
 }
 
 /// Where a bucket is kept and how its replicas are doing (ADR-0139).
@@ -177,6 +185,9 @@ fn replication_view(b: BucketReplication, factor: usize) -> BucketReplicationVie
                     ready: r.ready,
                     in_sync: r.in_sync,
                     reported_at: r.reported_at.map(crate::clock::format),
+                    stored_bytes: r.stored_bytes,
+                    scrub_repaired: r.scrub_repaired,
+                    scrub_failed: r.scrub_failed,
                 })
                 .collect();
             (status, Some(placement.epoch), replicas)

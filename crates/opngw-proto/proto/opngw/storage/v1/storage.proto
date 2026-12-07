@@ -60,6 +60,8 @@ message ReplicaReport {
   string replication_url = 2;
   repeated BucketReport buckets = 3;
   string software_version = 4;
+  // What the node's storage engine supports (ADR-0161): `chunks`.
+  repeated string capabilities = 5;
 }
 
 message BucketReport {
@@ -71,6 +73,12 @@ message BucketReport {
   bool active = 4;
   // Primary only: the followers as it sees them.
   repeated ReplicaHealth replicas = 5;
+  // Scrub (ADR-0161 §3) since the node started: chunks fetched again from a replica, and chunks
+  // no replica could supply.
+  uint64 scrub_repaired = 6;
+  uint64 scrub_failed = 7;
+  // Bytes the bucket's chunks and blobs take on this node.
+  uint64 stored_bytes = 8;
 }
 
 message ReplicaHealth {
@@ -90,6 +98,10 @@ message Bucket {
   bytes data_key = 4;
   // Unset: no replication for this bucket (no storage node reported addresses yet).
   Placement placement = 5;
+  // 32 bytes; the key of the bucket's chunk ids (ADR-0161 §2), never derived from `data_key`.
+  bytes chunk_key = 6;
+  // Write new objects as content-addressed chunks: every replica reports `chunks`.
+  bool chunks = 7;
 }
 
 message AccessKey {
