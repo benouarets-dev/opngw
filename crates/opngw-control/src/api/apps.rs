@@ -341,6 +341,11 @@ pub(super) fn routes() -> Router<AppStateRef> {
         .route("/app/notifications/ack", post(ack_notifications))
 }
 
+/// Platform administrators' routes (merged into the platform API).
+pub(super) fn platform_routes() -> Router<AppStateRef> {
+    Router::new().route("/platform/users/{user}/app-devices", get(user_devices))
+}
+
 /// The token endpoint: no credential and no `Origin` (the app is not a browser).
 pub(super) fn public_routes() -> Router<AppStateRef> {
     Router::new()
@@ -1274,8 +1279,7 @@ pub async fn pairing_state(
         numbers: if pending {
             pairing
                 .as_ref()
-                .map(|p| p.numbers.clone())
-                .unwrap_or_default()
+                .map_or_else(Vec::new, |p| p.numbers.clone())
         } else {
             Vec::new()
         },

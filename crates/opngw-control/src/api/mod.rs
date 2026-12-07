@@ -909,10 +909,6 @@ fn platform_routes() -> Router<AppStateRef> {
         .route("/platform/users/export", get(privacy::export_user))
         .route("/platform/users/erase", post(privacy::erase_user))
         .route(
-            "/platform/users/{user}/app-devices",
-            get(apps::user_devices),
-        )
-        .route(
             "/platform/idp",
             get(sso::platform_idp)
                 .put(sso::save_platform_idp)
@@ -1506,6 +1502,7 @@ pub fn router(state: AppStateRef) -> Router {
     if platform {
         api = api
             .merge(platform_routes())
+            .merge(apps::platform_routes())
             .merge(billing::platform_routes())
             .merge(github::platform_routes())
             .merge(email_mta::platform_routes())
