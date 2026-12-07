@@ -409,9 +409,16 @@ nothing watched it meanwhile.
   creation is reported for the new versions and tried again after 30 s; a changed plan gives up
   the creation in flight.
 - A generation is ready when its health socket answers **and** every isolate's socket accepts
-  connections; only then does it take over the isolates, all at once. The previous generation
-  drains for 30 s after that (stopped with a 20 s grace period), at most 2 minutes after the new
-  one first answered.
+  connections; only then does it take over the isolates, all at once.
+- The previous generation drains only once the gateways route away from it. The control plane
+  answers every runner report (`RunnerReportResponse.routed`, `routes_known`) with the reported
+  addresses that are pool targets of the configuration version every gateway seen in the last two
+  minutes activated (unknown while one of them rejected its version). Once none of the previous
+  generation's addresses is routed, it drains for 30 s and is stopped (20 s grace period). While
+  a generation waits for that, the runner reports every pass. Without a confirmation it stays,
+  at most 10 minutes after the new one first answered; then it goes with a warning event
+  (`isolate_host_drain_unconfirmed`). A control plane without the answer leaves every handover
+  on that safety net.
 - When the new generation fails, the previous one keeps running and serving the previous
   versions: the runner reports the failure for the new version (replica 0, no address) and the
   previous version as a second, healthy entry (replica 1) with the previous generation's
@@ -419,4 +426,6 @@ nothing watched it meanwhile.
 - Regression test (opngw-agent, `a_slow_host_creation_blocks_neither_probes_nor_reports`): a fake
   Docker Engine whose archive copy takes 40 s; during it every pass returns within 2 s, the
   unchanged isolate answers at its address without one error, the changed one keeps its
-  previous version, and the new generation then takes over both.
+  previous version, and the new generation then takes over both. Then the routes stay
+  unconfirmed for 40 s: the previous generation stays and answers without an error, and goes
+  only after the confirmation and its drain.

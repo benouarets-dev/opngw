@@ -1817,6 +1817,77 @@ impl Store for SqliteStore {
 mod tests {
     use super::*;
 
+    /// ADR-0086 addendum 2026-12-07: what the gateways route to comes from the version every
+    /// live gateway activated; a gateway that rejected its version makes it unknown.
+    #[tokio::test]
+    async fn routed_addresses_follow_the_version_every_gateway_activated() {
+        use crate::store::ConfigStore;
+        use uuid::Uuid;
+        let store = crate::store::SqlStore::open_for_tests().await.unwrap();
+        let since = crate::clock::now() - time::Duration::minutes(2);
+        assert_eq!(
+            store.gateways_activated(since).await.unwrap(),
+            Some(0),
+            "no gateway"
+        );
+        let now = crate::clock::format(crate::clock::now());
+        for (version, snapshot) in [
+            (
+                7,
+                r#"{"pools":[{"name":"p","targets":["10.0.0.5:32768"]}]}"#,
+            ),
+            (
+                8,
+                r#"{"tenants":[{"pools":[{"targets":["10.0.0.5:32800"]}]}]}"#,
+            ),
+        ] {
+            sqlx::query(
+                "INSERT INTO config_versions (version, snapshot, sha256, signature, created_at) \
+                 VALUES (?, ?, ?, ?, ?)",
+            )
+            .bind(version)
+            .bind(snapshot.as_bytes())
+            .bind(vec![0u8; 32])
+            .bind(vec![0u8; 64])
+            .bind(&now)
+            .execute(&store.pool)
+            .await
+            .unwrap();
+        }
+        for (name, version, ok) in [("g1", 8, 1), ("g2", 7, 1)] {
+            sqlx::query(
+                "INSERT INTO nodes (id, name, role, token_hash, created_at, last_seen_at, \
+                 reported_version, report_ok) VALUES (?, ?, 'gateway', ?, ?, ?, ?, ?)",
+            )
+            .bind(Uuid::now_v7().to_string())
+            .bind(name)
+            .bind(name.as_bytes().to_vec())
+            .bind(&now)
+            .bind(&now)
+            .bind(version)
+            .bind(ok)
+            .execute(&store.pool)
+            .await
+            .unwrap();
+        }
+        assert_eq!(store.gateways_activated(since).await.unwrap(), Some(7));
+        let snapshot = store.config_snapshot(7).await.unwrap().unwrap();
+        assert!(
+            String::from_utf8(snapshot)
+                .unwrap()
+                .contains("10.0.0.5:32768")
+        );
+        sqlx::query("UPDATE nodes SET report_ok = 0 WHERE name = 'g2'")
+            .execute(&store.pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            store.gateways_activated(since).await.unwrap(),
+            None,
+            "rejected"
+        );
+    }
+
     async fn store() -> SqliteStore {
         SqliteStore::open_for_tests().await.unwrap()
     }

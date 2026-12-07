@@ -636,7 +636,15 @@ message Container {
   string message = 7;
 }
 
-message RunnerReportResponse {}
+message RunnerReportResponse {
+  // The addresses of this runner that every live gateway routes to: the pool targets of the
+  // configuration version all of them activated (ADR-0086 addendum 2026-12-07). A runner drains
+  // a previous isolate host only once none of its addresses is in here.
+  repeated string routed = 1;
+  // Whether `routed` is known: false while a gateway rejected its last version or the version
+  // is gone, true (with every address counting as unrouted) when there is no live gateway.
+  bool routes_known = 2;
+}
 
 // Part of a running build's output (ADR-0102 addendum).
 message BuildOutputChunk {

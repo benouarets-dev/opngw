@@ -485,6 +485,12 @@ pub trait ConfigStore: super::AppRequestStore + Send + Sync + std::fmt::Debug {
         ok: bool,
         error: Option<&str>,
     ) -> StoreResult<()>;
+    /// The configuration version every gateway seen since `since` activated (ADR-0086 addendum
+    /// 2026-12-07): `Ok(None)` while one of them rejected its last version, `Some(0)` when no
+    /// gateway was seen.
+    async fn gateways_activated(&self, since: OffsetDateTime) -> StoreResult<Option<i64>>;
+    /// The JSON bytes of a stored configuration version.
+    async fn config_snapshot(&self, version: i64) -> StoreResult<Option<Vec<u8>>>;
     /// Stores the identity keys a node reported; returns `true` if they changed.
     async fn set_node_identity_keys(&self, id: Uuid, keys: &[IdentityKey]) -> StoreResult<bool>;
     /// Stores the edge listener address a gateway reported; returns `true` if it changed.
@@ -2657,6 +2663,30 @@ impl ConfigStore for SqliteStore {
         .execute(&self.pool)
         .await?;
         Ok(())
+    }
+
+    async fn gateways_activated(&self, since: OffsetDateTime) -> StoreResult<Option<i64>> {
+        let (count, version, ok): (i64, Option<i64>, Option<i64>) = sqlx::query_as(
+            "SELECT COUNT(*), MIN(reported_version), MIN(COALESCE(report_ok, 0)) FROM nodes \
+             WHERE role = 'gateway' AND last_seen_at >= ?",
+        )
+        .bind(clock::format(since))
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(match (count, version, ok) {
+            (0, _, _) => Some(0),
+            (_, Some(version), Some(1)) => Some(version),
+            _ => None,
+        })
+    }
+
+    async fn config_snapshot(&self, version: i64) -> StoreResult<Option<Vec<u8>>> {
+        Ok(
+            sqlx::query_scalar("SELECT snapshot FROM config_versions WHERE version = ?")
+                .bind(version)
+                .fetch_optional(&self.pool)
+                .await?,
+        )
     }
 
     async fn set_node_identity_keys(&self, id: Uuid, keys: &[IdentityKey]) -> StoreResult<bool> {

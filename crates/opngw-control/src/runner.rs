@@ -493,6 +493,8 @@ pub struct RunnerService {
         Arc<dyn crate::store::PkiStore>,
         Arc<opngw_pki::vault::Vault>,
     )>,
+    /// The pool targets of the configuration version the gateways activated, by version.
+    routed_targets: Arc<std::sync::Mutex<Option<(i64, Targets)>>>,
 }
 
 /// What the internal DNS zone of a runner is built from besides the store (ADR-0118).
@@ -790,6 +792,7 @@ impl RunnerService {
             bindings: None,
             internal_dns: None,
             identities: None,
+            routed_targets: Arc::default(),
         }
     }
 
@@ -2314,7 +2317,15 @@ impl Runner for RunnerService {
         }
         // Ready containers reach the gateways without waiting for the next pass (ADR-0085).
         self.hub.kick();
-        Ok(Response::new(RunnerReportResponse {}))
+        let reported: Vec<&str> = containers
+            .iter()
+            .filter_map(|c| c.address.as_deref())
+            .collect();
+        let (routed, routes_known) = self.routed(&reported).await;
+        Ok(Response::new(RunnerReportResponse {
+            routed,
+            routes_known,
+        }))
     }
 
     async fn secrets(
@@ -2507,9 +2518,100 @@ impl RunnerService {
     }
 }
 
+/// The pool targets of one configuration version.
+type Targets = Arc<std::collections::BTreeSet<String>>;
+
+impl RunnerService {
+    /// Which of `addresses` every live gateway routes to (ADR-0086 addendum 2026-12-07): the
+    /// pool targets of the configuration version all gateways seen in the last two minutes
+    /// activated, and whether that is known. The targets of a version are kept once read.
+    async fn routed(&self, addresses: &[&str]) -> (Vec<String>, bool) {
+        let since = crate::clock::now() - time::Duration::minutes(2);
+        let version = match self.nodes.gateways_activated(since).await {
+            Ok(Some(0)) => return (Vec::new(), true),
+            Ok(Some(version)) => version,
+            Ok(None) => return (Vec::new(), false),
+            Err(error) => {
+                tracing::debug!(%error, "gateway versions unavailable");
+                return (Vec::new(), false);
+            }
+        };
+        let cached = self.routed_targets.lock().ok().and_then(|cache| {
+            cache
+                .as_ref()
+                .filter(|(v, _)| *v == version)
+                .map(|(_, targets)| Arc::clone(targets))
+        });
+        let targets = if let Some(targets) = cached {
+            targets
+        } else {
+            let Ok(Some(bytes)) = self.nodes.config_snapshot(version).await else {
+                return (Vec::new(), false);
+            };
+            let Ok(snapshot) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+                return (Vec::new(), false);
+            };
+            let mut targets = std::collections::BTreeSet::new();
+            pool_targets(&snapshot, &mut targets);
+            let targets = Arc::new(targets);
+            if let Ok(mut cache) = self.routed_targets.lock() {
+                *cache = Some((version, Arc::clone(&targets)));
+            }
+            targets
+        };
+        let routed = addresses
+            .iter()
+            .filter(|a| targets.contains(**a))
+            .map(|a| (*a).to_owned())
+            .collect();
+        (routed, true)
+    }
+}
+
+/// Every pool target in a configuration snapshot (`"targets": ["host:port", …]` at any depth).
+fn pool_targets(value: &serde_json::Value, out: &mut std::collections::BTreeSet<String>) {
+    match value {
+        serde_json::Value::Object(map) => {
+            for (key, v) in map {
+                if key == "targets"
+                    && let Some(list) = v.as_array()
+                {
+                    out.extend(list.iter().filter_map(|t| t.as_str().map(str::to_owned)));
+                } else {
+                    pool_targets(v, out);
+                }
+            }
+        }
+        serde_json::Value::Array(list) => {
+            for v in list {
+                pool_targets(v, out);
+            }
+        }
+        _ => {}
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Pool targets are found at any depth of a configuration snapshot.
+    #[test]
+    fn pool_targets_are_found_at_any_depth() {
+        let snapshot = serde_json::json!({
+            "pools": [{ "name": "p", "targets": ["10.0.0.5:32768"] }],
+            "tenants": [{ "pools": [{ "targets": ["10.0.0.5:32800"] }] }],
+        });
+        let mut targets = std::collections::BTreeSet::new();
+        pool_targets(&snapshot, &mut targets);
+        assert_eq!(
+            targets,
+            std::collections::BTreeSet::from([
+                "10.0.0.5:32768".to_owned(),
+                "10.0.0.5:32800".to_owned()
+            ])
+        );
+    }
 
     #[tokio::test]
     async fn statements_reach_the_runner_and_only_its_answer_counts() {
