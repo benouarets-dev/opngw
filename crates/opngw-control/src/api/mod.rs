@@ -7,6 +7,7 @@ mod app_apis;
 mod app_requests;
 mod applications;
 mod apps;
+pub use apps::live_activity_token_is_valid;
 mod billing;
 mod environments;
 mod github;

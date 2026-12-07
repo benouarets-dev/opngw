@@ -264,6 +264,10 @@ pub struct AppPushInput {
     pub bundle_id: Option<String>,
     /// `deployment_failed`, `certificate_expiring`, `security_event`, `mfa_challenge`.
     pub events: Vec<String>,
+    /// The push-to-start token of the sign-in request Live Activity (APNs: hex; relay: the
+    /// relay's token of kind `liveactivity_start`). Stored; left out, it is cleared.
+    #[serde(default)]
+    pub live_activity_token: Option<String>,
 }
 
 /// What the app registers (ADR-0163 §3).
@@ -900,12 +904,49 @@ pub async fn set_push(
             events.push(event);
         }
     }
+    let live = live_activity_token(&registration.provider, input.live_activity_token.as_deref())?;
     state
         .apps
         .store
         .set_app_push(id, Some(&registration), &events)
         .await?;
+    state
+        .apps
+        .store
+        .set_live_activity_token(id, live.as_deref())
+        .await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// Whether `token` is a Live Activity token of `provider`: hex (at most 512) for APNs, a relay
+/// token for the relay.
+#[must_use]
+pub fn live_activity_token_is_valid(provider: &str, token: &str) -> bool {
+    match provider {
+        "apns" => {
+            !token.is_empty() && token.len() <= 512 && token.bytes().all(|b| b.is_ascii_hexdigit())
+        }
+        "relay" => {
+            !token.is_empty() && token.len() <= 4096 && token.bytes().all(|b| b.is_ascii_graphic())
+        }
+        _ => false,
+    }
+}
+
+/// A Live Activity push-to-start token: hex (at most 512) for APNs, a relay token for the relay.
+fn live_activity_token(provider: &str, token: Option<&str>) -> ApiResult<Option<String>> {
+    let Some(token) = token.map(str::trim).filter(|t| !t.is_empty()) else {
+        return Ok(None);
+    };
+    if live_activity_token_is_valid(provider, token) {
+        Ok(Some(token.to_owned()))
+    } else {
+        Err(ApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid_live_activity_token",
+            "live_activity_token must be an APNs token (hex, at most 512) or a relay token",
+        ))
+    }
 }
 
 /// Checks a push registration (ADR-0163 §3).

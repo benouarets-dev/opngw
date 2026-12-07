@@ -225,6 +225,8 @@ pub trait AppLoginStore: Send + Sync + std::fmt::Debug {
     ) -> StoreResult<()>;
     /// Forgets a push token the push service no longer knows.
     async fn clear_push_token(&self, token: &str) -> StoreResult<()>;
+    /// Sets (or with `None` clears) the Live Activity push-to-start token of a sign-in.
+    async fn set_live_activity_token(&self, id: Uuid, token: Option<&str>) -> StoreResult<()>;
     /// Unexpired tenant-surface sign-ins that asked for any event, of people who see the tenant:
     /// its members and the owners and admins of its organization.
     async fn push_targets(&self, tenant: Uuid) -> StoreResult<Vec<PushTarget>>;
@@ -540,6 +542,15 @@ impl AppLoginStore for SqliteStore {
         .bind(id.to_string())
         .execute(&self.pool)
         .await?;
+        Ok(())
+    }
+
+    async fn set_live_activity_token(&self, id: Uuid, token: Option<&str>) -> StoreResult<()> {
+        sqlx::query("UPDATE app_logins SET live_activity_token = ? WHERE id = ?")
+            .bind(token)
+            .bind(id.to_string())
+            .execute(&self.pool)
+            .await?;
         Ok(())
     }
 

@@ -1457,3 +1457,65 @@ async fn an_unconfirmed_pairing_past_its_time_counts_nowhere() {
     );
 }
 mod mfa;
+
+#[tokio::test]
+async fn the_push_registration_takes_a_live_activity_token() {
+    let h = harness(true).await;
+    let session = tenant_session(&h.store, admin(&h).await).await;
+    let app = paired(&h, &session, "app").await;
+    let push = |extra: Value| {
+        let mut body = json!({ "provider": "relay", "token": "sealed.relay-token_1",
+                               "environment": "production", "bundle_id": "com.opngw.app",
+                               "events": ["mfa_challenge"] });
+        for (key, value) in extra.as_object().unwrap() {
+            body[key] = value.clone();
+        }
+        body
+    };
+    for (extra, expected) in [
+        (json!({}), StatusCode::NO_CONTENT),
+        (
+            json!({ "live_activity_token": "sealed.live-start_1" }),
+            StatusCode::NO_CONTENT,
+        ),
+        (
+            json!({ "live_activity_token": "not a token" }),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        (
+            json!({ "live_activity_token": "x".repeat(5000) }),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        // Unknown fields are still refused.
+        (
+            json!({ "live_activity": "abc" }),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+    ] {
+        let (status, body) = bearer(
+            &h.tenant_app,
+            "PUT",
+            "/api/v1/app/push",
+            &app,
+            Some(push(extra.clone())),
+        )
+        .await;
+        assert_eq!(status, expected, "{extra} {body}");
+        if status == StatusCode::UNPROCESSABLE_ENTITY && extra.get("live_activity_token").is_some()
+        {
+            assert_eq!(body["error"], "invalid_live_activity_token");
+        }
+    }
+    // An APNs token is hex, at most 512 characters (checked without an APNs key: the rule only).
+    assert!(opngw_control::api::live_activity_token_is_valid(
+        "apns",
+        &"ab".repeat(256)
+    ));
+    assert!(!opngw_control::api::live_activity_token_is_valid(
+        "apns",
+        &"ab".repeat(257)
+    ));
+    assert!(!opngw_control::api::live_activity_token_is_valid(
+        "apns", "xyz"
+    ));
+}

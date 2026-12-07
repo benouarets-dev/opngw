@@ -212,6 +212,10 @@ challenges of its own person:
   carries `Retry-After` (seconds until the oldest request leaves the 10-minute window), and
   `GET /api/v1/auth/mfa` names the same as `retry_after` while the account is at the limit, so the
   page shows only a countdown and keeps its button disabled.
+- **Live Activity token** (2026-12-07): `PUT /api/v1/app/push` takes an optional
+  `live_activity_token` (APNs: hex, at most 512; relay: a relay token), stored per app session
+  (`app_logins.live_activity_token`); an invalid one answers `422 invalid_live_activity_token`.
+  Nothing is sent with it until the Live Activity addendum.
 
 ## Consequences
 
