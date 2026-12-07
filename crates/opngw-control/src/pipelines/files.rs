@@ -7,7 +7,7 @@ use arrow_array::RecordBatch;
 use parquet::arrow::ArrowWriter;
 use parquet::basic::{Compression, GzipLevel};
 use parquet::file::properties::WriterProperties;
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 
 use super::schema::{self, Field, Ids};
 
@@ -50,6 +50,48 @@ impl Format {
                     .filter(|b| *b > 0),
             }
         }
+    }
+
+    /// The format a sink's files are actually written in, as its API reports it, with a warning
+    /// for each configured setting that is written differently (ADR-0159 §4): Parquet's `zstd`
+    /// has no pure-Rust encoder here and is written as snappy, and an `r2_data_catalog` sink
+    /// always writes snappy Parquet (Iceberg data files).
+    #[must_use]
+    pub fn written(kind: &str, format: Option<&Value>) -> (Value, Vec<String>) {
+        let configured = format
+            .filter(|f| !f.is_null())
+            .and_then(|f| f.get("compression"))
+            .and_then(Value::as_str);
+        let mut warnings = Vec::new();
+        if matches!(kind, "r2_data_catalog" | "basin_catalog") {
+            let json = format.and_then(|f| f.get("type")).and_then(Value::as_str) == Some("json");
+            if json {
+                warnings
+                    .push("json not supported for catalog sinks, written as parquet".to_owned());
+            }
+            if let Some(c) = configured.filter(|c| *c != "snappy") {
+                warnings.push(format!("{c} not supported, written as snappy"));
+            }
+            return (
+                json!({ "type": "parquet", "compression": "snappy" }),
+                warnings,
+            );
+        }
+        let Some(mut view) = format.filter(|f| f.is_object()).cloned() else {
+            return (
+                json!({ "type": "parquet", "compression": "snappy" }),
+                warnings,
+            );
+        };
+        if view.get("type").and_then(Value::as_str) == Some("parquet")
+            && matches!(configured, None | Some("zstd"))
+        {
+            if configured == Some("zstd") {
+                warnings.push("zstd not supported, written as snappy".to_owned());
+            }
+            view["compression"] = json!("snappy");
+        }
+        (view, warnings)
     }
 
     /// Checks a sink's `format` object.
@@ -225,6 +267,48 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn sinks_report_the_codec_they_write() {
+        let (format, warnings) = Format::written(
+            "r2",
+            Some(&json!({ "type": "parquet", "compression": "zstd" })),
+        );
+        assert_eq!(
+            format,
+            json!({ "type": "parquet", "compression": "snappy" })
+        );
+        assert_eq!(
+            warnings,
+            vec!["zstd not supported, written as snappy".to_owned()]
+        );
+        let (format, warnings) = Format::written(
+            "r2",
+            Some(&json!({ "type": "parquet", "compression": "gzip" })),
+        );
+        assert_eq!(format, json!({ "type": "parquet", "compression": "gzip" }));
+        assert!(warnings.is_empty());
+        let (format, warnings) = Format::written("r2", None);
+        assert_eq!(
+            format,
+            json!({ "type": "parquet", "compression": "snappy" })
+        );
+        assert!(warnings.is_empty());
+        let (format, warnings) = Format::written(
+            "r2_data_catalog",
+            Some(&json!({ "type": "parquet", "compression": "zstd" })),
+        );
+        assert_eq!(
+            format,
+            json!({ "type": "parquet", "compression": "snappy" })
+        );
+        assert_eq!(
+            warnings,
+            vec!["zstd not supported, written as snappy".to_owned()]
+        );
+        let (_, warnings) = Format::written("r2_data_catalog", None);
+        assert!(warnings.is_empty());
+    }
 
     fn fields() -> Vec<Field> {
         serde_json::from_value(json!([

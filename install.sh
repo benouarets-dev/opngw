@@ -854,6 +854,15 @@ fi
 if [[ "$PLATFORM_LETSENCRYPT" == "true" ]]; then
   PLATFORM_ROUTES+=$'\n[[platform_route]]\n'"host = \"${PLATFORM_DOMAIN}\""$'\nupstream = ["control:3001"]\n'
 fi
+# The public S3 endpoint (--public-storage): Iceberg clients of a bucket's catalog get it with
+# their table's storage settings, applications declaring buckets theirs. Without it the catalog
+# vends no endpoint (the internal one is not reachable from outside).
+STORAGE_ENDPOINT_LINE=""
+if [[ "$PUBLIC_STORAGE" == "true" ]]; then
+  STORAGE_ENDPOINT_LINE="# Published object storage (--public-storage).
+storage_endpoint = \"https://${STORAGE_DOMAIN}\"
+"
+fi
 # Object storage, only with --public-storage: uploads up to 5 GiB per request plus the framing of
 # signed chunks (ADR-0062). Applications reach it through their bindings (ADR-0083).
 if [[ "$PUBLIC_STORAGE" == "true" ]]; then
@@ -1287,7 +1296,7 @@ build_registry = "registry:5000"
 pull_registry = "localhost:5000"
 # Database nodes ship every commit to the local object storage (ADR-0067).
 backup_endpoint = "http://storage:9000"
-# Bytes each tenant may keep in buckets (objects and unfinished uploads), e.g. 100 GiB:
+${STORAGE_ENDPOINT_LINE}# Bytes each tenant may keep in buckets (objects and unfinished uploads), e.g. 100 GiB:
 # storage_quota_bytes = 107374182400
 postgres_images = { ${POSTGRES_IMAGES} }
 

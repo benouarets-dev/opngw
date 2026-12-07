@@ -149,6 +149,15 @@ async fn streams_sinks_and_pipelines_roll_records_into_files() {
     .await;
     assert_eq!(status, StatusCode::OK, "{sink}");
     assert!(sink["result"]["config"].get("credentials").is_none());
+    // The sink reports the codec its files are written with, and why it differs.
+    assert_eq!(
+        sink["result"]["format"],
+        json!({ "type": "parquet", "compression": "snappy" })
+    );
+    assert_eq!(
+        sink["result"]["warnings"],
+        json!(["zstd not supported, written as snappy"])
+    );
     let (status, _) = call(
         &h.app,
         "POST",

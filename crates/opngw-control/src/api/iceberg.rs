@@ -228,17 +228,32 @@ fn valid_table(name: &str) -> Result<()> {
     Ok(())
 }
 
-/// The S3 settings Iceberg clients read and write the table's files with.
-fn storage_config(state: &AppStateRef, catalog: &Catalog) -> Value {
-    let endpoint = state
+/// The public S3 endpoint Iceberg clients reach the table's files through
+/// (`[hosting] storage_endpoint`, `install.sh --public-storage`). The internal endpoint of the
+/// installation's own services (`backup_endpoint`, e.g. `http://storage:9000`) is never handed
+/// out: clients outside cannot resolve it. Without a public endpoint the requests that hand out
+/// S3 settings (create, register, load) answer `422` before they change anything.
+fn public_endpoint(state: &AppStateRef) -> Result<String> {
+    state
         .hosting_config
         .as_ref()
-        .and_then(|h| {
-            h.storage_endpoint
-                .clone()
-                .or_else(|| h.backup_endpoint.clone())
+        .and_then(|h| h.storage_endpoint.clone())
+        .filter(|e| !e.is_empty())
+        .ok_or_else(|| {
+            IcebergError(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "UnprocessableEntityException",
+                "this installation publishes no S3 endpoint for the table files, so Iceberg \
+                 clients cannot read them; the operator enables it with `install.sh \
+                 --public-storage` ([hosting] storage_endpoint). R2 SQL and pipelines work \
+                 without it"
+                    .into(),
+            )
         })
-        .unwrap_or_default();
+}
+
+/// The S3 settings Iceberg clients read and write the table's files with.
+fn storage_config(state: &AppStateRef, catalog: &Catalog, endpoint: &str) -> Value {
     let mut config = json!({
         "s3.endpoint": endpoint, "s3.region": "auto", "s3.path-style-access": "true",
         "client.region": "auto",
@@ -253,10 +268,15 @@ fn storage_config(state: &AppStateRef, catalog: &Catalog) -> Value {
     config
 }
 
-fn load_result(state: &AppStateRef, ctx: &Ctx, (location, metadata): (String, Value)) -> Response {
+fn load_result(
+    state: &AppStateRef,
+    ctx: &Ctx,
+    endpoint: &str,
+    (location, metadata): (String, Value),
+) -> Response {
     Json(json!({
         "metadata-location": location, "metadata": metadata,
-        "config": storage_config(state, &ctx.catalog),
+        "config": storage_config(state, &ctx.catalog, endpoint),
     }))
     .into_response()
 }
@@ -490,6 +510,7 @@ pub async fn create_table(
     bytes: Bytes,
 ) -> Result<Response> {
     let ctx = open(&state, &authed, tenant, &bucket, true).await?;
+    let endpoint = public_endpoint(&state)?;
     let ns = path_namespace(&ns)?;
     let request = Value::Object(body(&bytes)?);
     let name = request
@@ -499,7 +520,7 @@ pub async fn create_table(
         .to_owned();
     valid_table(&name)?;
     let created = ctx.create(&ns, &name, &request).await?;
-    Ok(load_result(&state, &ctx, created))
+    Ok(load_result(&state, &ctx, &endpoint, created))
 }
 
 /// Registers an existing metadata file as a table.
@@ -513,6 +534,7 @@ pub async fn register_table(
     bytes: Bytes,
 ) -> Result<Response> {
     let ctx = open(&state, &authed, tenant, &bucket, true).await?;
+    let endpoint = public_endpoint(&state)?;
     let ns = path_namespace(&ns)?;
     let body = body(&bytes)?;
     let name = body
@@ -526,7 +548,7 @@ pub async fn register_table(
         .and_then(Value::as_str)
         .unwrap_or_default();
     let registered = ctx.register(&ns, &name, location).await?;
-    Ok(load_result(&state, &ctx, registered))
+    Ok(load_result(&state, &ctx, &endpoint, registered))
 }
 
 /// Loads a table with the S3 settings for its files.
@@ -539,8 +561,9 @@ pub async fn load_table(
     Path((tenant, bucket, ns, table)): Path<(Uuid, String, String, String)>,
 ) -> Result<Response> {
     let ctx = open(&state, &authed, tenant, &bucket, false).await?;
+    let endpoint = public_endpoint(&state)?;
     let loaded = ctx.load(&path_namespace(&ns)?, &table).await?;
-    Ok(load_result(&state, &ctx, loaded))
+    Ok(load_result(&state, &ctx, &endpoint, loaded))
 }
 
 /// Whether a table exists.

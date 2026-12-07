@@ -12,12 +12,90 @@ fn now_plus_minutes(m: i64) -> i64 {
     .unwrap()
 }
 
+/// Without a published S3 endpoint (no `--public-storage`) the catalog never hands out the
+/// internal one (`http://storage:9000` on a single host, which clients outside cannot resolve):
+/// the requests that answer with S3 settings fail with a 422 naming `--public-storage` before
+/// they change anything; the catalog itself (namespaces, listings) keeps working.
+#[tokio::test]
+async fn catalogs_without_a_public_storage_endpoint_vend_no_internal_one() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let h = harness_full(true, None, Some(endpoint)).await;
+    storage_node(h.store.clone(), listener).await;
+    let t = h.tenant;
+    let (status, _) = call(
+        &h.app,
+        "POST",
+        &format!("/api/v1/tenants/{t}/storage/buckets"),
+        Some(&h.admin),
+        Some(json!({ "name": "lake" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let (status, enabled) = call(
+        &h.app,
+        "POST",
+        &format!("/api/v1/tenants/{t}/r2-catalog/lake/enable"),
+        Some(&h.admin),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{enabled}");
+    let rest = format!("/api/v1/tenants/{t}/iceberg/lake/v1");
+    let (status, _) = call(
+        &h.app,
+        "POST",
+        &format!("{rest}/namespaces"),
+        Some(&h.admin),
+        Some(json!({ "namespace": ["web"] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let schema = json!({ "type": "struct", "schema-id": 0, "fields": [
+        { "id": 1, "name": "id", "required": true, "type": "long" }
+    ] });
+    let (status, refused) = call(
+        &h.app,
+        "POST",
+        &format!("{rest}/namespaces/web/tables"),
+        Some(&h.admin),
+        Some(json!({ "name": "clicks", "schema": schema })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{refused}");
+    let message = refused["error"]["message"].as_str().unwrap();
+    assert!(message.contains("--public-storage"), "{message}");
+    assert!(!refused.to_string().contains("s3.endpoint"), "{refused}");
+    // Nothing was created.
+    let (status, tables) = call(
+        &h.app,
+        "GET",
+        &format!("{rest}/namespaces/web/tables"),
+        Some(&h.admin),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(tables["identifiers"], json!([]), "{tables}");
+    let (status, _) = call(
+        &h.app,
+        "GET",
+        &format!("{rest}/namespaces/web/tables/clicks"),
+        Some(&h.admin),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+}
+
 #[tokio::test]
 #[allow(clippy::too_many_lines)] // one scenario
 async fn catalogs_keep_tables_and_sinks_append_to_them() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!("http://{}", listener.local_addr().unwrap());
-    let h = harness_full(true, None, Some(endpoint)).await;
+    // The object storage is published (`--public-storage`): its endpoint is the one Iceberg
+    // clients get.
+    let h = harness_storage(endpoint.clone()).await;
     storage_node(h.store.clone(), listener).await;
     for bucket in ["lake", "plain"] {
         let (status, _) = call(
@@ -148,6 +226,7 @@ async fn catalogs_keep_tables_and_sinks_append_to_them() {
         "{location}"
     );
     assert!(created["config"]["s3.access-key-id"].as_str().is_some());
+    assert_eq!(created["config"]["s3.endpoint"], json!(endpoint));
     assert_eq!(created["config"]["s3.region"], json!("auto"));
     let uuid = created["metadata"]["table-uuid"].clone();
     // A commit whose requirement no longer holds is refused; a fitting one swaps the metadata.
