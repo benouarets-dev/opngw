@@ -126,6 +126,113 @@ fn os(agent: &str) -> Option<&'static str> {
     .map(|(_, name)| name)
 }
 
+/// Starts the sign-in request's Live Activity on the person's devices that registered a
+/// push-to-start token: once per challenge (ADR-0163 addendum "Live Activity").
+pub async fn start_live_activities(
+    mfa: &dyn crate::store::MfaStore,
+    push: &crate::apps::Push,
+    user: uuid::Uuid,
+    challenge: uuid::Uuid,
+    surface: &str,
+    host: &str,
+    expires_at: time::OffsetDateTime,
+) {
+    let targets = match mfa.live_start_targets(user).await {
+        Ok(targets) if !targets.is_empty() => targets,
+        Ok(_) => return,
+        Err(err) => {
+            tracing::warn!(error = %err, "cannot read live activity targets");
+            return;
+        }
+    };
+    match mfa.mark_activity_started(challenge).await {
+        Ok(true) => {}
+        Ok(false) => return,
+        Err(err) => {
+            tracing::warn!(error = %err, "cannot mark the live activity started");
+            return;
+        }
+    }
+    let event = crate::push::live::LiveEvent::Start {
+        surface,
+        host,
+        expires_at,
+    };
+    for target in targets {
+        if let Err(error) = push.live(&target, &event).await {
+            tracing::warn!(login = %target.login, error, "live activity not started");
+        }
+    }
+}
+
+/// Ends the person's Live Activities once no request of theirs is open any more: all of them,
+/// since the app links an activity to the newest open request. While another request waits, the
+/// activities keep running.
+pub async fn end_live_activities(
+    mfa: &dyn crate::store::MfaStore,
+    push: &crate::apps::Push,
+    user: uuid::Uuid,
+    status: crate::push::live::Outcome,
+) {
+    let now = crate::clock::now();
+    match mfa.open_mfa_challenges(user, now).await {
+        Ok(0) => {}
+        Ok(_) => return,
+        Err(err) => {
+            tracing::warn!(error = %err, "cannot count open sign-in requests");
+            return;
+        }
+    }
+    let activities = match mfa.take_live_activities(user, now).await {
+        Ok(activities) => activities,
+        Err(err) => {
+            tracing::warn!(error = %err, "cannot read live activities");
+            return;
+        }
+    };
+    for activity in activities {
+        let event = crate::push::live::LiveEvent::End {
+            status,
+            expires_at: activity.expires_at,
+        };
+        if let Err(error) = push.live(&activity.target, &event).await {
+            tracing::warn!(login = %activity.target.login, error, "live activity not ended");
+        }
+    }
+}
+
+/// Ends the Live Activities of requests that expired (or were answered while another one
+/// waited and that one has since expired).
+pub async fn sweep_live_activities(mfa: &dyn crate::store::MfaStore, push: &crate::apps::Push) {
+    let users = match mfa.users_with_stale_activities(crate::clock::now()).await {
+        Ok(users) => users,
+        Err(err) => {
+            tracing::warn!(error = %err, "cannot read stale live activities");
+            return;
+        }
+    };
+    for user in users {
+        end_live_activities(mfa, push, user, crate::push::live::Outcome::Expired).await;
+    }
+}
+
+/// How often expired requests' Live Activities are ended.
+const LIVE_SWEEP: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// Runs [`sweep_live_activities`] until `stop` changes.
+pub async fn run_live_activities(
+    state: std::sync::Arc<crate::api::AppState>,
+    mut stop: tokio::sync::watch::Receiver<bool>,
+) {
+    loop {
+        sweep_live_activities(state.apps.mfa.as_ref(), &state.apps.push).await;
+        tokio::select! {
+            () = tokio::time::sleep(LIVE_SWEEP) => {}
+            _ = stop.changed() => return,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

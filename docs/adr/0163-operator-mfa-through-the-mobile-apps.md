@@ -300,3 +300,36 @@ In order:
 `[mfa] required_for_admins = false` lifts the requirement for accounts without an app; it does
 not skip the approval of accounts that have one. `install.sh --mfa-required-for-admins` writes it
 and keeps it on `--update`.
+
+## Addendum 2026-12-07: Live Activity of a sign-in request
+
+The app shows a pending sign-in request as a Live Activity (ActivityKit, attributes type
+`SignInActivity`). It names the console's surface and host, the deadline and the status, and
+never the account, the numbers or the browser's address.
+
+- **Tokens.** `PUT /api/v1/app/push` takes `live_activity_token`, the push-to-start token
+  (`liveactivity_start`), used for `start` only. `PUT /api/v1/app/mfa/challenges/{id}/activity`
+  `{"token"}` registers the activity token of that request (`liveactivity_update`), used for
+  update and end only. APNs tokens are hex (at most 512 characters). Relay tokens come from the
+  relay's `POST /v1/devices` with the matching `kind`, bound to the installation as before.
+- **Start.** One start per request (`mfa_challenges.activity_started_at`), to every app session
+  of the person with a push-to-start token that asked for `mfa_challenge`.
+- **End.** The app links an activity to the person's newest open request, so the server ends
+  activities only when no request of the person is open any more. It then ends all of them with
+  the final status, `approved`, `denied` or `expired`, a fixed set. An approve or deny triggers
+  this at once; a sweep every 15 seconds handles requests that expire. The app also ends its
+  activity itself, and `stale-date` is the fallback.
+- **Direct APNs.** Headers `apns-push-type: liveactivity`, topic
+  `<bundle>.push-type.liveactivity`, `apns-priority: 10`.
+  - Start: `{"aps": {"timestamp", "event": "start", "attributes-type": "SignInActivity",
+    "attributes": {"surface", "host"}, "content-state": {"expires_at", "status": "pending"},
+    "stale-date": expires_at, "alert": {"title": "opngw", "body": "New activity"}}}`.
+  - End: `{"aps": {"timestamp", "event": "end", "content-state": {"expires_at", "status"},
+    "dismissal-date": now + 30 s}}`.
+- **Relay.** The relay learns no origin. `POST /v1/push` with
+  `{"relay_token", "kind": "liveactivity_start" | "liveactivity_update", "event": "start" | "end",
+  "expires_at", "status"?}`, signed with the nonce as every push. The relay builds a fixed
+  payload without a host and answers `400 kind_mismatch` for the wrong kind.
+- **Limits.** At most 5 starts per push-to-start token in 10 minutes, the same as the request
+  limit per account. At most 10 updates or ends per activity token in a minute. Pushes over a
+  limit are skipped and logged.

@@ -2,6 +2,7 @@
 //! or the opngw relay. Every push is the same content-free alert; the apps fetch the content.
 
 pub mod apns;
+pub mod live;
 pub mod relay;
 
 /// The only payload any device receives, whatever happened.

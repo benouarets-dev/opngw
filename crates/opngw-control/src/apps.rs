@@ -188,6 +188,7 @@ pub struct Push {
     http: HyperClient<HttpsConnector<HttpConnector>, Full<Bytes>>,
     apns: Option<crate::push::apns::Apns>,
     relay: crate::push::relay::Relay,
+    live: crate::push::live::Limiter,
 }
 
 /// Messages per request (the Expo push service accepts 100).
@@ -224,6 +225,7 @@ impl Push {
             http: HyperClient::builder(TokioExecutor::new()).build(connector),
             apns: config.apns.clone().map(crate::push::apns::Apns::new),
             relay: crate::push::relay::Relay::new(&config.relay_url(), key_file),
+            live: crate::push::live::Limiter::default(),
         })
     }
 
@@ -248,6 +250,56 @@ impl Push {
     #[must_use]
     pub fn relay_url(&self) -> String {
         self.config.relay_url()
+    }
+
+    /// Sends a Live Activity event to one device (ADR-0163 addendum "Live Activity"): APNs with
+    /// `apns-push-type: liveactivity`, or the relay with the token's kind. Skipped (`Ok`) when
+    /// push is off or the token is over its rate limit.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the device cannot be reached.
+    pub async fn live(
+        &self,
+        target: &crate::store::LiveTarget,
+        event: &crate::push::live::LiveEvent<'_>,
+    ) -> Result<(), String> {
+        if !self.enabled {
+            return Ok(());
+        }
+        if !self
+            .live
+            .allow(&target.token, event, std::time::Instant::now())
+        {
+            tracing::warn!(login = %target.login, "live activity push over its rate limit");
+            return Ok(());
+        }
+        match target.provider.as_str() {
+            "apns" => {
+                let Some(apns) = &self.apns else {
+                    return Err("no [push.apns] for a Live Activity".into());
+                };
+                let Some(bundle) = &target.bundle_id else {
+                    return Err("an APNs registration without a bundle id".into());
+                };
+                let payload = crate::push::live::apns_payload(event, clock::now());
+                apns.send_payload(
+                    &target.token,
+                    target.environment.as_deref(),
+                    &format!("{bundle}.push-type.liveactivity"),
+                    "liveactivity",
+                    Bytes::from(payload.to_string()),
+                )
+                .await
+                .map(|_| ())
+            }
+            "relay" => self
+                .relay
+                .push(&crate::push::live::relay_body(&target.token, event))
+                .await
+                .map(|_| ()),
+            other => Err(format!("no Live Activities through {other}")),
+        }
     }
 
     /// The APNs sender, with `[push.apns]`.

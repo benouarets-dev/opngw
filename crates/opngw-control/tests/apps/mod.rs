@@ -861,6 +861,8 @@ struct RelayStub {
     keys: Mutex<Vec<(String, Vec<u8>)>>,
     pushes: Mutex<Vec<String>>,
     nonces: Mutex<std::collections::HashSet<String>>,
+    /// Live Activity bodies (they carry a `kind`).
+    live: Mutex<Vec<Value>>,
 }
 
 async fn relay_stub(stub: Arc<RelayStub>) -> String {
@@ -927,6 +929,10 @@ async fn relay_stub(stub: Arc<RelayStub>) -> String {
                             )
                             .unwrap();
                         let body: Value = serde_json::from_slice(&body).unwrap();
+                        if body.get("kind").is_some() {
+                            stub.live.lock().unwrap().push(body);
+                            return (StatusCode::ACCEPTED, axum::Json(json!({})));
+                        }
                         assert_eq!(body.as_object().unwrap().len(), 1, "the relay token only");
                         let token = body["relay_token"].as_str().unwrap().to_owned();
                         stub.pushes.lock().unwrap().push(token.clone());

@@ -659,6 +659,10 @@ fn spawn_jobs(
         )),
         tokio::spawn(crate::hosting::run(Arc::clone(state), stop_rx.clone())),
         tokio::spawn(crate::apps::run(Arc::clone(state), stop_rx.clone())),
+        tokio::spawn(crate::mfa::run_live_activities(
+            Arc::clone(state),
+            stop_rx.clone(),
+        )),
         tokio::spawn(crate::billing::run(Arc::clone(state), stop_rx.clone())),
         tokio::spawn(crate::provisioning::run(Arc::clone(state), stop_rx.clone())),
         // Domains below `[domains] trusted_suffixes` (ADR-0115 §5).

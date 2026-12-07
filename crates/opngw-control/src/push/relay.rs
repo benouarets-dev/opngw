@@ -252,6 +252,17 @@ impl Relay {
     ///
     /// Fails if the key cannot be used or the relay refuses for another reason than a gone device.
     pub async fn send(&self, relay_token: &str) -> Result<Delivery, String> {
+        self.push(&serde_json::json!({ "relay_token": relay_token }))
+            .await
+    }
+
+    /// Sends a signed `POST /v1/push` with `body` (a relay token and, for Live Activities, its
+    /// kind and event; never an origin, an account or a number).
+    ///
+    /// # Errors
+    ///
+    /// Fails if the key cannot be used or the relay refuses for another reason than a gone device.
+    pub async fn push(&self, body: &serde_json::Value) -> Result<Delivery, String> {
         let mut guard = self.identity.lock().await;
         if guard.is_none() {
             *guard = Some(self.load()?);
@@ -259,9 +270,7 @@ impl Relay {
         let Some(identity) = guard.as_mut() else {
             return Err("no relay identity".into());
         };
-        let body = serde_json::json!({ "relay_token": relay_token })
-            .to_string()
-            .into_bytes();
+        let body = body.to_string().into_bytes();
         // One new registration if the relay forgot the installation.
         for attempt in 0..2 {
             let installation = match identity.installation.clone() {

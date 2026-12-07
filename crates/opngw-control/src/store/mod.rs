@@ -124,7 +124,7 @@ pub use github_oidc::{
 };
 pub use internal_dns::{InternalDnsStore, ZoneNode};
 pub use management_grants::{GrantFilter, GrantRequest, ManagementGrant, ManagementGrantStore};
-pub use mfa::{MfaAnswer, MfaChallenge, MfaStore, SessionMfa};
+pub use mfa::{LiveActivity, LiveTarget, MfaAnswer, MfaChallenge, MfaStore, SessionMfa};
 pub use object_backups::{
     ObjectBackup, ObjectBackupDue, ObjectBackupOutcome, ObjectBackupStore, ObjectRestore,
     ObjectRestoreState, ObjectStorage, ObjectTransfer,

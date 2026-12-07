@@ -132,6 +132,30 @@ impl Apns {
         environment: Option<&str>,
         topic: &str,
     ) -> Result<Delivery, String> {
+        self.send_payload(
+            device,
+            environment,
+            topic,
+            "alert",
+            Bytes::from_static(PAYLOAD.as_bytes()),
+        )
+        .await
+    }
+
+    /// Sends `payload` with `push_type` (`alert`, or `liveactivity` to the topic
+    /// `<bundle>.push-type.liveactivity`).
+    ///
+    /// # Errors
+    ///
+    /// Fails if the key cannot be used or APNs refuses for another reason than a gone device.
+    pub async fn send_payload(
+        &self,
+        device: &str,
+        environment: Option<&str>,
+        topic: &str,
+        push_type: &str,
+        payload: Bytes,
+    ) -> Result<Delivery, String> {
         if device.is_empty() || !device.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Ok(Delivery::Gone);
         }
@@ -146,10 +170,10 @@ impl Apns {
                 format!("bearer {}", self.provider_token()?),
             )
             .header("apns-topic", topic)
-            .header("apns-push-type", "alert")
+            .header("apns-push-type", push_type)
             .header("apns-priority", "10")
             .header(header::CONTENT_TYPE, "application/json")
-            .body(Full::new(Bytes::from_static(PAYLOAD.as_bytes())))
+            .body(Full::new(payload))
             .map_err(|e| e.to_string())?;
         let (status, bytes) = tokio::time::timeout(TIMEOUT, async {
             let response = self

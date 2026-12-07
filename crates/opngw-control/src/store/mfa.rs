@@ -147,10 +147,76 @@ pub trait MfaStore: Send + Sync + std::fmt::Debug {
         user: Uuid,
         since: OffsetDateTime,
     ) -> StoreResult<(i64, Option<OffsetDateTime>)>;
+    /// The person's active app sessions with a push-to-start token, registered for sign-in
+    /// requests through APNs or the relay.
+    async fn live_start_targets(&self, user: Uuid) -> StoreResult<Vec<LiveTarget>>;
+    /// Marks a challenge's Live Activity as started; `false` if it already was (one start per
+    /// challenge).
+    async fn mark_activity_started(&self, challenge: Uuid) -> StoreResult<bool>;
+    /// Stores the activity token the app session `login` of `user` registered for a challenge;
+    /// `false` if the challenge is not the person's or its activity already ended.
+    async fn set_challenge_activity(
+        &self,
+        challenge: Uuid,
+        user: Uuid,
+        login: Uuid,
+        token: &str,
+    ) -> StoreResult<bool>;
+    /// The person's challenges still waiting for an answer at `now`.
+    async fn open_mfa_challenges(&self, user: Uuid, now: OffsetDateTime) -> StoreResult<i64>;
+    /// Takes every running Live Activity of the person (marks them ended at `now`).
+    async fn take_live_activities(
+        &self,
+        user: Uuid,
+        now: OffsetDateTime,
+    ) -> StoreResult<Vec<LiveActivity>>;
+    /// People with a running Live Activity whose challenge is answered or expired at `now`.
+    async fn users_with_stale_activities(&self, now: OffsetDateTime) -> StoreResult<Vec<Uuid>>;
     /// Break-glass (`opngw-control mfa reset`): ends every app session and pairing of the person,
     /// their open sign-in requests and their browser sessions still waiting for an approval.
     /// Returns the number of app sessions ended.
     async fn reset_mfa(&self, user: Uuid, audit: AuditEntry) -> StoreResult<u64>;
+}
+
+/// A device that receives Live Activity pushes (ADR-0163 addendum "Live Activity").
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LiveTarget {
+    /// The app session.
+    pub login: Uuid,
+    /// `apns` or `relay`.
+    pub provider: String,
+    /// The push-to-start token (start) or the activity token (update, end): hex for APNs, a relay
+    /// token for the relay.
+    pub token: String,
+    /// `sandbox` or `production` (APNs).
+    pub environment: Option<String>,
+    /// The app's bundle id (APNs topic `<bundle>.push-type.liveactivity`).
+    pub bundle_id: Option<String>,
+}
+
+/// A running Live Activity of a challenge, taken to be ended.
+#[derive(Debug, Clone)]
+pub struct LiveActivity {
+    /// The challenge the app registered it for.
+    pub challenge: Uuid,
+    /// Where it lives.
+    pub target: LiveTarget,
+    /// The challenge's deadline (content-state `expires_at`).
+    pub expires_at: OffsetDateTime,
+}
+
+type LiveRow = (String, String, String, Option<String>, Option<String>);
+
+fn live_target(
+    (login, provider, token, environment, bundle_id): LiveRow,
+) -> StoreResult<LiveTarget> {
+    Ok(LiveTarget {
+        login: uuid(&login)?,
+        provider,
+        token,
+        environment,
+        bundle_id,
+    })
 }
 
 #[derive(FromRow)]
@@ -389,6 +455,122 @@ impl MfaStore for SqliteStore {
         .fetch_one(&self.pool)
         .await?;
         Ok((count, opt_ts(oldest.as_deref())?))
+    }
+
+    async fn live_start_targets(&self, user: Uuid) -> StoreResult<Vec<LiveTarget>> {
+        let rows: Vec<LiveRow> = sqlx::query_as(
+            "SELECT id, push_provider, live_activity_token, push_environment, push_bundle_id \
+             FROM app_logins WHERE user_id = ? AND status = 'active' AND expires_at > ? \
+             AND live_activity_token IS NOT NULL AND push_provider IN ('apns', 'relay') \
+             AND push_events LIKE '%\"mfa_challenge\"%'",
+        )
+        .bind(user.to_string())
+        .bind(clock::format(clock::now()))
+        .fetch_all(&self.pool)
+        .await?;
+        rows.into_iter().map(live_target).collect()
+    }
+
+    async fn mark_activity_started(&self, challenge: Uuid) -> StoreResult<bool> {
+        let n = sqlx::query(
+            "UPDATE mfa_challenges SET activity_started_at = ? \
+             WHERE id = ? AND activity_started_at IS NULL",
+        )
+        .bind(clock::format(clock::now()))
+        .bind(challenge.to_string())
+        .execute(&self.pool)
+        .await?
+        .rows_affected();
+        Ok(n == 1)
+    }
+
+    async fn set_challenge_activity(
+        &self,
+        challenge: Uuid,
+        user: Uuid,
+        login: Uuid,
+        token: &str,
+    ) -> StoreResult<bool> {
+        let n = sqlx::query(
+            "UPDATE mfa_challenges SET activity_token = ?, activity_login_id = ? \
+             WHERE id = ? AND user_id = ? AND activity_ended_at IS NULL",
+        )
+        .bind(token)
+        .bind(login.to_string())
+        .bind(challenge.to_string())
+        .bind(user.to_string())
+        .execute(&self.pool)
+        .await?
+        .rows_affected();
+        Ok(n == 1)
+    }
+
+    async fn open_mfa_challenges(&self, user: Uuid, now: OffsetDateTime) -> StoreResult<i64> {
+        Ok(sqlx::query_scalar(
+            "SELECT COUNT(*) FROM mfa_challenges WHERE user_id = ? AND status = 'pending' \
+             AND expires_at > ?",
+        )
+        .bind(user.to_string())
+        .bind(clock::format(now))
+        .fetch_one(&self.pool)
+        .await?)
+    }
+
+    async fn take_live_activities(
+        &self,
+        user: Uuid,
+        now: OffsetDateTime,
+    ) -> StoreResult<Vec<LiveActivity>> {
+        let mut tx = self.pool.begin_write().await?;
+        let rows: Vec<(
+            String,
+            String,
+            String,
+            String,
+            Option<String>,
+            Option<String>,
+            String,
+        )> = sqlx::query_as(
+            "SELECT c.id, l.id, l.push_provider, c.activity_token, l.push_environment, \
+                 l.push_bundle_id, c.expires_at FROM mfa_challenges c \
+                 JOIN app_logins l ON l.id = c.activity_login_id \
+                 WHERE c.user_id = ? AND c.activity_token IS NOT NULL \
+                 AND c.activity_ended_at IS NULL AND l.push_provider IN ('apns', 'relay')",
+        )
+        .bind(user.to_string())
+        .fetch_all(&mut *tx)
+        .await?;
+        sqlx::query(
+            "UPDATE mfa_challenges SET activity_ended_at = ? WHERE user_id = ? \
+             AND activity_token IS NOT NULL AND activity_ended_at IS NULL",
+        )
+        .bind(clock::format(now))
+        .bind(user.to_string())
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        rows.into_iter()
+            .map(
+                |(challenge, login, provider, token, environment, bundle_id, expires_at)| {
+                    Ok(LiveActivity {
+                        challenge: uuid(&challenge)?,
+                        target: live_target((login, provider, token, environment, bundle_id))?,
+                        expires_at: ts(&expires_at)?,
+                    })
+                },
+            )
+            .collect()
+    }
+
+    async fn users_with_stale_activities(&self, now: OffsetDateTime) -> StoreResult<Vec<Uuid>> {
+        let rows: Vec<String> = sqlx::query_scalar(
+            "SELECT DISTINCT user_id FROM mfa_challenges WHERE activity_token IS NOT NULL \
+             AND activity_ended_at IS NULL AND (status <> 'pending' OR expires_at <= ?)",
+        )
+        .bind(clock::format(now))
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter().map(|id| uuid(id)).collect()
     }
 
     async fn mfa_enrolled(&self, user: Uuid) -> StoreResult<bool> {

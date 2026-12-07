@@ -1,6 +1,6 @@
 //! Operator MFA through the mobile apps (ADR-0163 §4-5): the browser waits, the app answers.
 
-use opngw_control::store::SessionMfa;
+use opngw_control::store::{AppLoginStore, MfaStore, SessionMfa};
 
 use super::*;
 
@@ -534,4 +534,191 @@ async fn an_enrolled_admin_who_lost_the_phone_gets_back_in() {
     let reset = records.iter().find(|r| r.action == "mfa.reset").unwrap();
     assert_eq!(reset.actor_user_id, None);
     assert!(records.iter().any(|r| r.action == "mfa.bypass"));
+}
+
+/// The Live Activity bodies the relay got so far, once `n` arrived (the server sends them in the
+/// background).
+async fn live_bodies(stub: &RelayStub, n: usize) -> Vec<Value> {
+    for _ in 0..200 {
+        if stub.live.lock().unwrap().len() >= n {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    let bodies = stub.live.lock().unwrap().clone();
+    assert_eq!(bodies.len(), n, "{bodies:?}");
+    bodies
+}
+
+#[tokio::test]
+async fn live_activities_start_per_request_and_end_when_none_is_open() {
+    let stub = Arc::new(RelayStub::default());
+    let url = relay_stub(Arc::clone(&stub)).await;
+    let dir = temp_dir();
+    let config = opngw_control::config::PushConfig {
+        provider: Some(opngw_control::config::PushProvider::Relay),
+        relay: opngw_control::config::RelayConfig {
+            url: Url::parse(&url).unwrap(),
+            installation_key_file: Some(dir.join("push-relay.key")),
+        },
+        ..Default::default()
+    };
+    PUSH.with(|p| *p.borrow_mut() = Some(config.clone()));
+    let h = harness(true).await;
+    let user = admin(&h).await;
+    let session = tenant_session(&h.store, user).await;
+    let app = super::paired(&h, &session, "app").await;
+    let (status, body) = bearer(
+        &h.tenant_app,
+        "PUT",
+        "/api/v1/app/push",
+        &app,
+        Some(
+            json!({ "provider": "relay", "token": "sealed.alert", "events": ["mfa_challenge"],
+                     "live_activity_token": "sealed.start" }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+
+    // Two overlapping requests: each starts one activity with the push-to-start token.
+    let first = waiting_session(&h, user, Some(SessionMfa::Challenge)).await;
+    let second = waiting_session(&h, user, Some(SessionMfa::Challenge)).await;
+    let mut ids = Vec::new();
+    for browser in [&first, &second] {
+        let (status, body) = ask(&h, browser).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        ids.push((
+            body["challenge"]["id"].as_str().unwrap().to_owned(),
+            body["challenge"]["number"].as_i64().unwrap(),
+        ));
+    }
+    let starts = live_bodies(&stub, 2).await;
+    for start in &starts {
+        assert_eq!(start["relay_token"], "sealed.start");
+        assert_eq!(start["kind"], "liveactivity_start");
+        assert_eq!(start["event"], "start");
+        assert!(start["expires_at"].is_i64());
+        let mut keys: Vec<&str> = start
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            ["event", "expires_at", "kind", "relay_token"],
+            "no origin, no account"
+        );
+    }
+    // A request starts its activity once.
+    let push = opngw_control::apps::Push::new(&config, h.store.clone()).unwrap();
+    let first_id: Uuid = ids[0].0.parse().unwrap();
+    opngw_control::mfa::start_live_activities(
+        &*h.store,
+        &push,
+        user,
+        first_id,
+        "console",
+        "localhost",
+        clock::now(),
+    )
+    .await;
+    assert_eq!(stub.live.lock().unwrap().len(), 2);
+
+    // The app registers the activity tokens.
+    for ((id, _), token) in ids.iter().zip(["sealed.act-1", "sealed.act-2"]) {
+        let (status, body) = bearer(
+            &h.tenant_app,
+            "PUT",
+            &format!("/api/v1/app/mfa/challenges/{id}/activity"),
+            &app,
+            Some(json!({ "token": token })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    }
+    let (status, _) = bearer(
+        &h.tenant_app,
+        "PUT",
+        &format!("/api/v1/app/mfa/challenges/{}/activity", ids[0].0),
+        &app,
+        Some(json!({ "token": "has spaces" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+
+    // Approving the first while the second waits ends nothing.
+    let (_, answer) = bearer(
+        &h.tenant_app,
+        "POST",
+        &format!("/api/v1/app/mfa/challenges/{}/approve", ids[0].0),
+        &app,
+        Some(json!({ "number": ids[0].1 })),
+    )
+    .await;
+    assert_eq!(answer["status"], "approved");
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert_eq!(stub.live.lock().unwrap().len(), 2);
+    // Denying the second (the last open one) ends both, with the update kind.
+    let (status, _) = bearer(
+        &h.tenant_app,
+        "POST",
+        &format!("/api/v1/app/mfa/challenges/{}/deny", ids[1].0),
+        &app,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let bodies = live_bodies(&stub, 4).await;
+    let mut ended: Vec<&str> = bodies[2..]
+        .iter()
+        .map(|b| {
+            assert_eq!(b["kind"], "liveactivity_update");
+            assert_eq!(b["event"], "end");
+            assert_eq!(b["status"], "denied");
+            b["relay_token"].as_str().unwrap()
+        })
+        .collect();
+    ended.sort_unstable();
+    assert_eq!(ended, ["sealed.act-1", "sealed.act-2"]);
+
+    // An unanswered request ends as expired by the sweep (once).
+    let now = clock::now();
+    let expired = opngw_control::store::MfaChallenge {
+        id: Uuid::now_v7(),
+        user_id: user,
+        session_hash: vec![7; 32],
+        surface: Surface::Tenant,
+        number: 42,
+        numbers: vec![42, 17, 88],
+        status: "pending".into(),
+        browser: None,
+        os: None,
+        ip: None,
+        location: None,
+        created_at: now - time::Duration::minutes(3),
+        expires_at: now - time::Duration::minutes(1),
+    };
+    let entry = AuditEntry::new(Some(user), "mfa.challenge", "test");
+    assert!(
+        h.store
+            .create_mfa_challenge(&expired, 100, now - clock::hours(1), entry)
+            .await
+            .unwrap()
+    );
+    let login = h.store.app_logins(user).await.unwrap()[0].id;
+    assert!(
+        h.store
+            .set_challenge_activity(expired.id, user, login, "sealed.act-3")
+            .await
+            .unwrap()
+    );
+    opngw_control::mfa::sweep_live_activities(&*h.store, &push).await;
+    opngw_control::mfa::sweep_live_activities(&*h.store, &push).await;
+    let bodies = live_bodies(&stub, 5).await;
+    assert_eq!(bodies[4]["relay_token"], "sealed.act-3");
+    assert_eq!(bodies[4]["status"], "expired");
+    std::fs::remove_dir_all(dir).unwrap();
 }

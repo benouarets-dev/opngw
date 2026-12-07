@@ -2,13 +2,14 @@
 //! for the app (`/auth/mfa`) and the app's side answering it (`/app/mfa/challenges`).
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use axum::Json;
 use axum::Router;
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{get, post, put};
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 use uuid::Uuid;
@@ -123,6 +124,7 @@ pub(super) fn routes() -> Router<AppStateRef> {
         .route("/app/mfa/challenges/{id}", get(show))
         .route("/app/mfa/challenges/{id}/approve", post(approve))
         .route("/app/mfa/challenges/{id}/deny", post(deny))
+        .route("/app/mfa/challenges/{id}/activity", put(activity))
 }
 
 fn api_path(path: &str) -> &str {
@@ -150,6 +152,47 @@ pub(super) fn mfa_required() -> ApiError {
         "mfa_required",
         "approve the sign-in in the opngw app first",
     )
+}
+
+/// Starts the request's Live Activity in the background (ADR-0163 addendum "Live Activity").
+fn spawn_live_start(
+    state: &AppState,
+    user: Uuid,
+    challenge: Uuid,
+    expires_at: time::OffsetDateTime,
+) {
+    let mfa = Arc::clone(&state.apps.mfa);
+    let push = Arc::clone(&state.apps.push);
+    let surface = surface_name(state.surface);
+    let host = host_of(&state.origin);
+    tokio::spawn(async move {
+        crate::mfa::start_live_activities(
+            mfa.as_ref(),
+            &push,
+            user,
+            challenge,
+            surface,
+            &host,
+            expires_at,
+        )
+        .await;
+    });
+}
+
+/// Ends the person's Live Activities in the background once no request is open.
+fn spawn_live_end(state: &AppState, user: Uuid, status: &str) {
+    use crate::push::live::Outcome;
+    let outcome = match status {
+        "approved" => Outcome::Approved,
+        "denied" => Outcome::Denied,
+        "expired" => Outcome::Expired,
+        _ => return,
+    };
+    let mfa = Arc::clone(&state.apps.mfa);
+    let push = Arc::clone(&state.apps.push);
+    tokio::spawn(async move {
+        crate::mfa::end_live_activities(mfa.as_ref(), &push, user, outcome).await;
+    });
 }
 
 const fn surface_name(surface: Surface) -> &'static str {
@@ -215,6 +258,7 @@ async fn create_challenge(
             data: BTreeMap::from([("challenge", challenge.id.to_string())]),
         },
     );
+    spawn_live_start(state, user, challenge.id, challenge.expires_at);
     Ok(true)
 }
 
@@ -480,6 +524,49 @@ pub async fn show(
     Ok(Json(view(&challenge, &authed.actor.user.email)))
 }
 
+/// The activity token the app got for a request's Live Activity (update and end).
+#[derive(Debug, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ActivityInput {
+    /// APNs: hex; relay: the relay's token of kind `liveactivity_update`.
+    pub token: String,
+}
+
+/// Registers the request's Live Activity token; the server ends the activity when no request of
+/// the person is open any more.
+#[utoipa::path(put, path = "/api/v1/app/mfa/challenges/{id}/activity", tag = "account",
+    params(("id" = String, Path)), request_body = ActivityInput,
+    responses((status = 204), (status = 404, body = super::ErrorBody),
+              (status = 422, body = super::ErrorBody)))]
+pub async fn activity(
+    State(state): State<AppStateRef>,
+    authed: Authed,
+    Path(id): Path<String>,
+    Json(input): Json<ActivityInput>,
+) -> ApiResult<StatusCode> {
+    let login = app_only(&authed)?;
+    let challenge = own_challenge(&state, &authed, &id).await?;
+    let token = input.token.trim();
+    if !(super::live_activity_token_is_valid("apns", token)
+        || super::live_activity_token_is_valid("relay", token))
+    {
+        return Err(ApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid_activity_token",
+            "token must be an APNs token (hex) or a relay token",
+        ));
+    }
+    if !state
+        .apps
+        .mfa
+        .set_challenge_activity(challenge.id, authed.actor.user.id, login, token)
+        .await?
+    {
+        return Err(ApiError::not_found());
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
 /// Approves a sign-in request with the number the browser shows; another number denies it.
 #[utoipa::path(post, path = "/api/v1/app/mfa/challenges/{id}/approve", tag = "account",
     params(("id" = String, Path)), request_body = ApproveInput,
@@ -511,6 +598,7 @@ pub async fn approve(
         .mfa
         .answer_mfa_challenge(challenge.id, user, answer, login, entry)
         .await?;
+    spawn_live_end(&state, user, &status);
     Ok(Json(ApproveAnswer { status }))
 }
 
@@ -538,11 +626,12 @@ pub async fn deny(
             "browser": challenge.browser,
             "os": challenge.os,
         }));
-    state
+    let status = state
         .apps
         .mfa
         .answer_mfa_challenge(challenge.id, user, MfaAnswer::Deny, login, entry)
         .await?;
+    spawn_live_end(&state, user, &status);
     if report {
         tracing::warn!(%user, challenge = %challenge.id, ip = challenge.ip.as_deref().unwrap_or("-"),
             "sign-in request reported as not made by the account holder");
