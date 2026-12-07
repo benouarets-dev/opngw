@@ -33,6 +33,10 @@ own:
 }
 ```
 
+`console`, `platform`, `api` and `relay_url` are absolute `https://` URLs without a trailing
+slash (`http://` only on a local development installation). `registry` is different: a bare host
+name, optionally with a port, as `docker login` takes it (`registry.opngw.lab`,
+`registry.example.com:5443`), never a URL with a scheme; clients must not validate it as a URL.
 `api` is the base of `/api/v1` (the console origin, ADR-0078 "one origin"); `registry` is
 `[registry] public_host` or `null`; `push.provider` is `apns`, `relay` or `none` (the legacy Expo
 provider is reported as `none`: the native apps do not speak it), `relay_url` is set only for
