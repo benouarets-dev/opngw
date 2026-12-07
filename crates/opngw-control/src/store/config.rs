@@ -26,9 +26,10 @@ use time::OffsetDateTime;
 pub type SnapshotBuilder =
     dyn Fn(u64, &SnapshotInput) -> Result<SignedSnapshot, String> + Send + Sync;
 
-/// Gateway configuration, deployments, signed versions and nodes.
+/// Gateway configuration, deployments, signed versions and nodes; includes the request metrics
+/// of hosted applications ([`super::AppRequestStore`]).
 #[async_trait]
-pub trait ConfigStore: Send + Sync + std::fmt::Debug {
+pub trait ConfigStore: super::AppRequestStore + Send + Sync + std::fmt::Debug {
     /// Pools of a tenant.
     async fn pools(&self, tenant: Uuid) -> StoreResult<Vec<Pool>>;
     /// Creates (`create = true`) or replaces a pool of the tenant.

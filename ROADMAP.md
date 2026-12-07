@@ -26,7 +26,7 @@
 | [M15 – Infrastructure providers & internal DNS](#m15--infrastructure-providers--internal-dns) | 🟡 in progress (11/15) |
 | ~~[M16 – Kubernetes](#m16--kubernetes)~~ | struck (user decision 2026-12-05) |
 | [M17 – User directory](#m17--user-directory) | 🟢 done (20/20) |
-| [M18 – Application hosting](#m18--application-hosting) | 🟡 in progress (13/25) |
+| [M18 – Application hosting](#m18--application-hosting) | 🟡 in progress (14/25) |
 | [M19 – Data services](#m19--data-services) | 🟡 in progress (10/12) |
 | [M20 – Enterprise SSO for applications](#m20--enterprise-sso-for-applications) | 🟢 done (7/7) |
 | [M21 – Usage & billing](#m21--usage--billing) | 🟡 in progress (5/7) |
@@ -663,12 +663,15 @@ DNS).
     control plane retires them in the signed assignment (ADR-0120 addendum, agent 0.1.6)
 - [x] Rolling updates gated by health checks, rollback by image digest, deploy history in the audit log
   (release step, drain, `opngw app deploy --wait`, [guide](https://developers.opngw.com/developers/applications/deployments))
-- [ ] Build and runtime logs and metrics streamed to the console
+- [x] Build and runtime logs and metrics streamed to the console
   - [x] Live runtime logs (SSE), deployment progress with build results, health per component
     and cold starts in the console (ADR-0102)
-  - [ ] Build output while the build runs: control plane and console stream it (ADR-0102
-    addendum); the agent sends it from 0.1.6
-  - [ ] Request metrics per application
+  - [x] Build output while the build runs: control plane and console stream it (ADR-0102
+    addendum); the agent sends it from 0.1.6 (in opngw-agent main)
+  - [x] Request metrics per application: the gateways count requests, status classes and latency
+    buckets per component and minute and report them with their usage; minutes kept 2 days,
+    hours 30 days; `GET …/applications/{id}/metrics?environment=&from=&to=&step=`,
+    `opngw app metrics`, chart and per-component table on the console's overview (ADR-0158)
 - [ ] Console: "Applications" (connect repository, builds, environments, logs, secrets, rollback)
   - [x] Deployments with status and containers, deploy with image digests, rollback, secrets
   - [x] Repository connection (import, token), builds with status and log tail
@@ -686,7 +689,10 @@ DNS).
     console and the app (ADR-0082)
     - [x] `openapi:` validated at the gateway and served per environment, route options in the
       manifest, replica overrides without a commit in the API and the console (ADR-0082 addendum)
-    - [ ] API versions and developer-portal entries from `openapi:`; replicas in the mobile app
+    - [x] API versions and developer-portal entries from `openapi:`: versions per environment
+      from `info.version` with revisions, `GET …/apis`, `…/apis/versions`, `?version=` on the
+      document, the console's APIs tab with the rendered reference (ADR-0082 addendum 2026-12-06)
+    - [ ] Replicas in the mobile app
 - [x] Management access of an application (ADR-0138): `kind: management_access` with people
   scopes, limited to the user directory of a sign-in resource; the deployment waits for a
   one-time approval (console `/grants`, `opngw deploy` link and code, `opngw grants`) and resumes;

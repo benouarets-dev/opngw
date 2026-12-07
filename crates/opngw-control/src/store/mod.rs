@@ -5,6 +5,8 @@
 mod acme;
 mod acme_server;
 pub mod analytics_engine;
+mod api_versions;
+mod app_requests;
 mod applications;
 mod apps;
 mod billing;
@@ -68,6 +70,11 @@ mod triggers;
 mod workflows;
 
 pub use analytics_engine::{AnalyticsDataset, DatasetWriter};
+pub use api_versions::{ApiVersion, ApiVersionStore, UNVERSIONED, version_of as api_version_of};
+pub use app_requests::{
+    AppRequestBucket, AppRequestCount, AppRequestStore, HOUR_DAYS as APP_REQUEST_HOUR_DAYS,
+    MINUTE_DAYS as APP_REQUEST_MINUTE_DAYS,
+};
 pub use applications::{Application, ApplicationStore};
 pub use apps::{AppLogin, AppLoginStore, MAX_APP_LOGINS, PushTarget};
 pub use billing::{

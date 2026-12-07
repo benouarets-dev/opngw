@@ -1113,8 +1113,8 @@ async fn install_and_persist(
     }
 }
 
-/// Reports quota usage and requests per API version; the answer brings the quota totals of all
-/// gateways.
+/// Reports quota usage, requests per API version and per application component (ADR-0158); the
+/// answer brings the quota totals of all gateways.
 async fn send_usage(session: &mut Session, routing: &Routing) {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -1135,7 +1135,19 @@ async fn send_usage(session: &mut Session, routing: &Routing) {
         );
     }
     let turn = routing.turn().take();
-    if entries.is_empty() && versions.is_empty() && tenants.is_empty() && turn.is_empty() {
+    let (apps, apps_dropped) = routing.app_metrics().take();
+    if apps_dropped > 0 {
+        tracing::warn!(
+            dropped = apps_dropped,
+            "requests not counted in the application metrics (too many components)"
+        );
+    }
+    if entries.is_empty()
+        && versions.is_empty()
+        && tenants.is_empty()
+        && turn.is_empty()
+        && apps.is_empty()
+    {
         return;
     }
     let request = session.request(opngw_proto::sync::UsageReport {
@@ -1143,6 +1155,7 @@ async fn send_usage(session: &mut Session, routing: &Routing) {
         versions: versions.clone(),
         tenants: tenants.clone(),
         turn: turn.clone(),
+        apps: apps.clone(),
     });
     match session.client.usage(request).await {
         Ok(totals) => routing.quotas().settle(&totals.into_inner().entries),
@@ -1152,6 +1165,7 @@ async fn send_usage(session: &mut Session, routing: &Routing) {
             routing.usage().restore(versions);
             routing.tenant_usage().restore(tenants);
             routing.turn().restore(turn);
+            routing.app_metrics().restore(apps);
         }
     }
 }

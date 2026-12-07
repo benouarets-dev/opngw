@@ -138,6 +138,41 @@ const MAX_TRAFFIC: usize = 20_000;
 /// Upper bound of version usage entries in one report (the gateway's buffer).
 const MAX_VERSION_USAGE: usize = 10_000;
 
+/// The application request counts of a usage report that the store takes (ADR-0158): pools of
+/// application components only, minutes from the last [`crate::store::APP_REQUEST_MINUTE_DAYS`]
+/// days up to five minutes ahead (clock skew), latency buckets only in the known layout.
+fn app_requests(
+    apps: &[opngw_proto::sync::AppRequests],
+    now: i64,
+) -> Vec<crate::store::AppRequestCount> {
+    use opngw_core::app_metrics::{LATENCY_BUCKETS, MINUTE};
+    let oldest = now - crate::store::APP_REQUEST_MINUTE_DAYS * 86_400;
+    apps.iter()
+        .filter(|a| {
+            a.pool.starts_with("app-")
+                && a.pool.len() <= 63
+                && a.tenant.len() <= 64
+                && a.minute.rem_euclid(MINUTE) == 0
+                && (oldest..=now + 300).contains(&a.minute)
+        })
+        .map(|a| {
+            let mut latency = [0; LATENCY_BUCKETS];
+            if a.latency.len() == LATENCY_BUCKETS {
+                latency.copy_from_slice(&a.latency);
+            }
+            crate::store::AppRequestCount {
+                tenant: a.tenant.clone(),
+                pool: a.pool.clone(),
+                minute: a.minute,
+                requests: a.requests,
+                status: [a.status_2xx, a.status_3xx, a.status_4xx, a.status_5xx],
+                duration_us: a.duration_us,
+                latency,
+            }
+        })
+        .collect()
+}
+
 /// Whether `day` is a UTC day label (`2026-11-24`).
 fn is_day(day: &str) -> bool {
     day.len() == 10
@@ -1319,12 +1354,14 @@ impl Sync for SyncService {
         Ok(Response::new(TrafficResponse {}))
     }
 
+    #[allow(clippy::too_many_lines)] // one report: quotas, versions, tenants, TURN, applications
     async fn usage(&self, request: Request<UsageReport>) -> Result<Response<UsageTotals>, Status> {
         let (_, _) = self.authenticate_data_plane(&request).await?;
         let report = request.into_inner();
         if report.entries.len() > MAX_EVENTS
             || report.versions.len() > MAX_VERSION_USAGE
             || report.tenants.len() > MAX_VERSION_USAGE
+            || report.apps.len() > MAX_VERSION_USAGE
         {
             return Err(Status::invalid_argument(
                 "too many usage entries in one report",
@@ -1400,6 +1437,14 @@ impl Sync for SyncService {
         if !turn.is_empty() {
             self.store
                 .add_realtime_usage(&turn)
+                .await
+                .map_err(|_| Status::internal("internal error"))?;
+        }
+        // Requests per application component and minute (ADR-0158).
+        let apps = app_requests(&report.apps, crate::clock::now().unix_timestamp());
+        if !apps.is_empty() {
+            self.store
+                .add_app_requests(&apps)
                 .await
                 .map_err(|_| Status::internal("internal error"))?;
         }

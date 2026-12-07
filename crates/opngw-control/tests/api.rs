@@ -27,6 +27,7 @@ use url::Url;
 use uuid::Uuid;
 use webauthn_rs::WebauthnBuilder;
 
+mod app_apis;
 mod apps;
 mod cli;
 mod editor;

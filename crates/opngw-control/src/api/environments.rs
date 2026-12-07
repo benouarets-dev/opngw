@@ -58,7 +58,11 @@ pub(super) fn routes() -> Router<AppStateRef> {
         )
 }
 
-async fn application(state: &AppStateRef, tenant: Uuid, id: Uuid) -> ApiResult<Application> {
+pub(super) async fn application(
+    state: &AppStateRef,
+    tenant: Uuid,
+    id: Uuid,
+) -> ApiResult<Application> {
     state
         .applications
         .application(tenant, id)
@@ -66,7 +70,7 @@ async fn application(state: &AppStateRef, tenant: Uuid, id: Uuid) -> ApiResult<A
         .ok_or_else(ApiError::not_found)
 }
 
-fn parsed(app: &Application) -> ApiResult<Manifest> {
+pub(super) fn parsed(app: &Application) -> ApiResult<Manifest> {
     opngw_core::manifest::parse(&app.manifest).map_err(|_| {
         ApiError::new(
             StatusCode::CONFLICT,
@@ -204,20 +208,41 @@ pub(super) async fn openapi_documents(
     })
 }
 
-/// The OpenAPI document of an `api` component as its environment runs it (ADR-0082).
+/// Which document of a component.
+#[derive(Debug, Deserialize, utoipa::IntoParams)]
+#[into_params(parameter_in = Query)]
+pub struct OpenApiQuery {
+    /// A version (`info.version`) that went live in the environment (ADR-0082 addendum
+    /// 2026-12-06); default: the live document.
+    pub version: Option<String>,
+}
+
+/// The OpenAPI document of an `api` component as its environment runs it, or of one of its
+/// versions (ADR-0082).
 #[utoipa::path(get,
     path = "/api/v1/tenants/{tenant}/applications/{id}/environments/{environment}/openapi/{component}",
     tag = "applications",
     params(("tenant" = Uuid, Path), ("id" = Uuid, Path), ("environment" = String, Path),
-        ("component" = String, Path)),
+        ("component" = String, Path), OpenApiQuery),
     responses((status = 200, body = serde_json::Value)))]
 pub async fn openapi(
     State(state): State<AppStateRef>,
     authed: Authed,
     Path((tenant, id, environment, component)): Path<(Uuid, Uuid, String, String)>,
+    Query(query): Query<OpenApiQuery>,
 ) -> ApiResult<Json<serde_json::Value>> {
     tenant_scope(&state, &authed, tenant).await?;
     application(&state, tenant, id).await?;
+    if let Some(version) = &query.version {
+        let text = state
+            .hosting
+            .api_version_document(id, (&environment, &component, version))
+            .await?
+            .ok_or_else(ApiError::not_found)?;
+        let document =
+            serde_json::from_str(&text).map_err(|e| ApiError::internal(&e.to_string()))?;
+        return Ok(Json(document));
+    }
     let live = state
         .hosting
         .live_app_deployment(id, &environment)
@@ -1611,20 +1636,34 @@ pub struct MetricsView {
     pub deployment: Option<Uuid>,
     pub components: Vec<ComponentMetrics>,
     pub scale: Option<ScaleMetrics>,
+    /// Requests the gateways counted for the routed components (ADR-0158).
+    pub requests: super::app_requests::RequestMetrics,
 }
 
-/// Which environment.
+/// Which environment, and the range of the request metrics.
 #[derive(Debug, Deserialize, utoipa::IntoParams)]
 pub struct MetricsQuery {
     /// Default: the first environment of the manifest.
     pub environment: Option<String>,
+    /// RFC 3339 or Unix seconds; default: one hour before `to`.
+    pub from: Option<String>,
+    /// RFC 3339 or Unix seconds; default: now.
+    pub to: Option<String>,
+    /// Seconds per point (`300`, or `30s`, `5m`, `1h`, `1d`), rounded up to the stored resolution
+    /// (a minute within the last 2 days, else an hour); default: about 60 points. At most 1440
+    /// points per answer.
+    pub step: Option<String>,
+    /// Only this routed component's requests.
+    pub component: Option<String>,
 }
 
 /// Health of an environment's live version: containers per component as the runner reports them,
-/// and scale to zero with its cold starts.
+/// scale to zero with its cold starts, and the requests the gateways counted in a range (ADR-0158).
 #[utoipa::path(get, path = "/api/v1/tenants/{tenant}/applications/{id}/metrics",
     tag = "applications", params(("tenant" = Uuid, Path), ("id" = Uuid, Path), MetricsQuery),
-    responses((status = 200, body = MetricsView)))]
+    responses((status = 200, body = MetricsView),
+        (status = 400, description = "unreadable range or step, or too many points"),
+        (status = 404, description = "unknown application or component")))]
 pub async fn metrics(
     State(state): State<AppStateRef>,
     authed: Authed,
@@ -1633,13 +1672,29 @@ pub async fn metrics(
 ) -> ApiResult<Json<MetricsView>> {
     tenant_scope(&state, &authed, tenant).await?;
     let app = application(&state, tenant, id).await?;
+    let manifest = parsed(&app)?;
     let environment = match query.environment {
         Some(env) => env,
-        None => parsed(&app)?
+        None => manifest
             .environments
             .first()
             .map_or_else(String::new, |e| e.name.clone()),
     };
+    let range = super::app_requests::RangeQuery {
+        from: query.from.as_deref(),
+        to: query.to.as_deref(),
+        step: query.step.as_deref(),
+        component: query.component.as_deref(),
+    };
+    let requests = super::app_requests::request_metrics(
+        &state,
+        (tenant, id),
+        &manifest,
+        &environment,
+        &range,
+        crate::clock::now().unix_timestamp(),
+    )
+    .await?;
     let live = state.hosting.live_app_deployment(id, &environment).await?;
     let mut components = Vec::new();
     if let Some(live) = &live {
@@ -1685,6 +1740,7 @@ pub async fn metrics(
         deployment: live.map(|d| d.id),
         components,
         scale,
+        requests,
     }))
 }
 
