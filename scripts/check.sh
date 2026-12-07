@@ -128,6 +128,12 @@ cargo audit --deny warnings
 
 
 step "Fuzzing: short run per target (OPNGW_FUZZ_SECONDS, default 15)"
+# cargo-fuzz has no --locked and re-resolves fuzz/Cargo.lock whenever the workspace's crates
+# change; the gate must not leave the tree dirty (opngw-merge refuses a dirty tree), so the
+# lockfile is put back afterwards. Refresh it on purpose with `cargo update --manifest-path
+# fuzz/Cargo.toml` when you want the new resolution committed.
+cp fuzz/Cargo.lock "$TARGET/fuzz-Cargo.lock.keep"
+trap 'cp "$TARGET/fuzz-Cargo.lock.keep" "$ROOT/fuzz/Cargo.lock" 2>/dev/null || true' EXIT
 for target in $(cargo +nightly fuzz list --fuzz-dir fuzz); do
   cargo +nightly fuzz run --fuzz-dir fuzz --target-dir "$TARGET/fuzz" "$target" -- \
     -max_total_time="${OPNGW_FUZZ_SECONDS:-15}" -print_final_stats=0 2>&1 | tail -1
