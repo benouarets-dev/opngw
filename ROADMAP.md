@@ -1062,7 +1062,12 @@ through bindings, a common SDK and more load per node.
   `<pipeline>/dt=…/hr=…/` in a hidden bucket, at least once)
 - [ ] Pipelines as tables (v0.2.0): Parquet files and an Iceberg REST catalog on the same layout,
   SQL over them, Cloudflare's HTTP ingest endpoint and the stream/sink API (ADR-0136 §1
-  follow-up)
+  follow-up; ADR-0159)
+  - [ ] Streams, sinks and pipelines (`pipelines/v1` API), the HTTP ingest endpoint, SQL per
+    batch on SQLite, JSON and Parquet files rolled into the sink's bucket (ADR-0159 §1–§4)
+  - [ ] An Iceberg REST catalog per bucket (R2 Data Catalog) and `r2_data_catalog` sinks
+    (ADR-0159 §5)
+  - [ ] SQL over the catalog's tables (R2 SQL, ADR-0159 §6)
 - [x] Tail Workers (Wrangler `tail_consumers`; v0.2.0): a Worker's `tail()` handler fed with the
   trace events (logs, exceptions, outcome, the event in Cloudflare's shape) of the Workers that
   name it, through a service binding per consumer (ADR-0134 §1)
