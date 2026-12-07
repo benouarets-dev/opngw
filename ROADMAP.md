@@ -10,7 +10,7 @@
 |---|---|
 | [M0 – Foundation](#m0--foundation) | 🟢 done (12/12) |
 | [M1 – Gateway MVP](#m1--gateway-mvp) | 🟡 in progress (11/12) |
-| [M2 – Control plane & console basics](#m2--control-plane--console-basics) | 🟡 in progress (15/16) |
+| [M2 – Control plane & console basics](#m2--control-plane--console-basics) | 🟢 done (16/16) |
 | [M3 – Authentication & identity header](#m3--authentication--identity-header) | 🟢 done (9/9) |
 | [M4 – PKI, mTLS & ACME](#m4--pki-mtls--acme) | 🟢 done (12/12) |
 | [M5 – Protection features & WAF core](#m5--protection-features--waf-core) | 🟢 done (16/16) |
@@ -99,7 +99,7 @@ once those are available.
 - [x] Organizations, tenants, users, memberships
 - [x] RBAC (permissions, roles as bundles); console: organization roles, tenant access per member,
       members page per tenant (2026-11-24)
-- [ ] Deleting organizations: owners and platform admins, confirmed with the slug; blockers (409) or
+- [x] Deleting organizations: owners and platform admins, confirmed with the slug; blockers (409) or
       a cascade through the resources' own delete paths; audit entry kept (ADR-0164); tenant console
       danger zone, platform console, `opngw org delete`
 - [x] Local sign-in with passkeys (WebAuthn, user verification = MFA), sessions, invitations (ADR-0009)
