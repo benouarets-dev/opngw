@@ -141,6 +141,10 @@ pub trait MfaStore: Send + Sync + std::fmt::Debug {
     ) -> StoreResult<()>;
     /// Whether the person has an unexpired app session registered for `mfa_challenge`.
     async fn mfa_enrolled(&self, user: Uuid) -> StoreResult<bool>;
+    /// Break-glass (`opngw-control mfa reset`): ends every app session and pairing of the person,
+    /// their open sign-in requests and their browser sessions still waiting for an approval.
+    /// Returns the number of app sessions ended.
+    async fn reset_mfa(&self, user: Uuid, audit: AuditEntry) -> StoreResult<u64>;
 }
 
 #[derive(FromRow)]
@@ -379,5 +383,34 @@ impl MfaStore for SqliteStore {
             serde_json::from_str::<Vec<String>>(list)
                 .is_ok_and(|events| events.iter().any(|e| e == "mfa_challenge"))
         }))
+    }
+
+    async fn reset_mfa(&self, user: Uuid, audit: AuditEntry) -> StoreResult<u64> {
+        let user = user.to_string();
+        let mut tx = self.pool.begin_write().await?;
+        sqlx::query("DELETE FROM app_pairings WHERE user_id = ?")
+            .bind(&user)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("DELETE FROM mfa_challenges WHERE user_id = ?")
+            .bind(&user)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("DELETE FROM sessions WHERE user_id = ? AND mfa IS NOT NULL")
+            .bind(&user)
+            .execute(&mut *tx)
+            .await?;
+        let ended = sqlx::query("DELETE FROM app_logins WHERE user_id = ?")
+            .bind(&user)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+        append_audit(
+            &mut tx,
+            audit.after(serde_json::json!({ "app_sessions": ended })),
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(ended)
     }
 }

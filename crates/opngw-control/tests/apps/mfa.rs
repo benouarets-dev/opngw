@@ -364,3 +364,145 @@ async fn a_required_admin_without_an_app_enrolls_first() {
     let records = h.store.audit_export(None).await.unwrap();
     assert!(records.iter().any(|r| r.action == "mfa.bypass"));
 }
+
+/// The first device of a person (`GET /me/app-devices`).
+async fn first_device(h: &Harness, session: &str) -> String {
+    let (status, page) = call(
+        &h.tenant_app,
+        "GET",
+        "/api/v1/me/app-devices",
+        Some(session),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    page["devices"][0]["id"].as_str().unwrap().to_owned()
+}
+
+/// Signs in with a recovery code; the browser's session token.
+async fn recovery_sign_in(h: &Harness, code: &Value) -> (String, Value) {
+    let request = Request::post("/api/v1/auth/recovery")
+        .header(header::ORIGIN, ORIGIN)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            json!({ "email": "admin@example.com", "code": code }).to_string(),
+        ))
+        .unwrap();
+    let response = h.tenant_app.clone().oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let cookie = response.headers()[header::SET_COOKIE]
+        .to_str()
+        .unwrap()
+        .to_owned();
+    let token = cookie
+        .split(';')
+        .next()
+        .unwrap()
+        .split_once('=')
+        .unwrap()
+        .1
+        .to_owned();
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    (token, serde_json::from_slice(&bytes).unwrap())
+}
+
+#[tokio::test]
+async fn an_enrolled_admin_who_lost_the_phone_gets_back_in() {
+    let h = harness(true).await;
+    let user = admin(&h).await;
+    let session = tenant_session(&h.store, user).await;
+    let (status, set) = call(
+        &h.tenant_app,
+        "POST",
+        "/api/v1/me/recovery-codes",
+        Some(&session),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{set}");
+    let lost = enrolled_app(&h, &session).await;
+    let device = first_device(&h, &session).await;
+
+    // 1. A recovery code skips the approval: the session is complete, removes the lost phone and
+    //    connects a new one.
+    let (browser, me) = recovery_sign_in(&h, &set["codes"][0]).await;
+    assert!(me.get("mfa").is_none(), "{me}");
+    let (status, _) = call(
+        &h.tenant_app,
+        "DELETE",
+        &format!("/api/v1/me/app-devices/{device}"),
+        Some(&browser),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, _) = bearer(&h.tenant_app, "GET", "/api/v1/me", &lost, None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(mfa_state(&h, &browser).await["enrolled"], false);
+    let phone = enrolled_app(&h, &browser).await;
+    assert_eq!(mfa_state(&h, &browser).await["enrolled"], true);
+
+    // 2. Without recovery codes: platform administrators cannot drop their OWN approval…
+    let own = first_device(&h, &browser).await;
+    let (status, body) = call(
+        &h.app,
+        "DELETE",
+        &format!("/api/v1/platform/users/admin@example.com/app-devices/{own}"),
+        Some(&h.admin),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body["error"], "own_device");
+    // …but remove another person's device (audited).
+    let (ops, _) = member(&h, "ops@example.com").await;
+    let other = tenant_session(&h.store, ops).await;
+    let other_app = super::paired(&h, &other, "app").await;
+    let other_device = first_device(&h, &other).await;
+    let (status, body) = call(
+        &h.app,
+        "DELETE",
+        &format!("/api/v1/platform/users/ops@example.com/app-devices/{other_device}"),
+        Some(&h.admin),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    let (status, _) = bearer(&h.tenant_app, "GET", "/api/v1/me", &other_app, None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    // 3. The host's break-glass for a sole admin: every app session and waiting sign-in ends.
+    let waiting = waiting_session(&h, user, Some(SessionMfa::Challenge)).await;
+    let reset = opngw_control::mfa::reset(&*h.store, " Admin@Example.com ")
+        .await
+        .unwrap();
+    assert_eq!(reset, Some((user, 1)));
+    let (status, _) = bearer(&h.tenant_app, "GET", "/api/v1/me", &phone, None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (status, _) = call(
+        &h.tenant_app,
+        "GET",
+        "/api/v1/auth/mfa",
+        Some(&waiting),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(mfa_state(&h, &browser).await["enrolled"], false);
+    assert_eq!(
+        opngw_control::mfa::reset(&*h.store, "nobody@example.com")
+            .await
+            .unwrap(),
+        None
+    );
+
+    let records = h.store.audit_export(None).await.unwrap();
+    let removed = records
+        .iter()
+        .filter(|r| r.action == "app.device.remove")
+        .count();
+    assert_eq!(removed, 2, "own removal and the administrator's");
+    let reset = records.iter().find(|r| r.action == "mfa.reset").unwrap();
+    assert_eq!(reset.actor_user_id, None);
+    assert!(records.iter().any(|r| r.action == "mfa.bypass"));
+}

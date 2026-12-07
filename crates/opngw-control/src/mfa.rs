@@ -14,6 +14,33 @@ pub const RATE_WINDOW: time::Duration = time::Duration::minutes(10);
 /// The app lists challenges of this period.
 pub const LIST_WINDOW: time::Duration = time::Duration::hours(24);
 
+/// Break-glass on the host (`opngw-control mfa reset <email>`): ends every app session, pairing
+/// and open sign-in request of the account with that e-mail address, so it signs in with its
+/// passkey again and connects a new phone. Audited as `mfa.reset` by the host. `None` when no
+/// account has the address; otherwise the account and the number of app sessions ended.
+///
+/// # Errors
+///
+/// Fails if the store cannot be read or written.
+pub async fn reset<S>(
+    store: &S,
+    email: &str,
+) -> crate::store::StoreResult<Option<(uuid::Uuid, u64)>>
+where
+    S: crate::store::Store + crate::store::MfaStore + ?Sized,
+{
+    let Some(user) = store
+        .user_by_email(&email.trim().to_ascii_lowercase())
+        .await?
+    else {
+        return Ok(None);
+    };
+    let audit = crate::audit::AuditEntry::new(None, "mfa.reset", format!("user:{}", user.id))
+        .before(serde_json::json!({ "actor": "host" }));
+    let ended = store.reset_mfa(user.id, audit).await?;
+    Ok(Some((user.id, ended)))
+}
+
 /// Whether an account must have an app for sign-in approval: platform and super admins, and owners
 /// and admins of any organization.
 #[must_use]

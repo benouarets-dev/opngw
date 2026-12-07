@@ -55,6 +55,21 @@ enum Command {
     /// Exits 0 when the control plane on this host answers `GET /readyz` on its listener (the
     /// store is reachable); for container health checks, which have no shell or curl in the image.
     Ready,
+    /// Sign-in approval in the opngw app (ADR-0163 §5), for the host's operator.
+    #[command(subcommand)]
+    Mfa(MfaCommand),
+}
+
+/// `opngw-control mfa …`
+#[derive(Debug, Subcommand)]
+enum MfaCommand {
+    /// Break-glass for an account that lost its phone and has no recovery codes: ends every app
+    /// session, pairing and open sign-in request of the account (audited as `mfa.reset`). The
+    /// person signs in with their passkey again and connects a new phone.
+    Reset {
+        /// The account's e-mail address.
+        email: String,
+    },
 }
 
 fn main() -> ExitCode {
@@ -112,6 +127,9 @@ fn main() -> ExitCode {
         if let Some(Command::SetupToken { rotate }) = args.command {
             return setup_token(&config, rotate).await;
         }
+        if let Some(Command::Mfa(MfaCommand::Reset { email })) = &args.command {
+            return mfa_reset(&config, email).await;
+        }
         if let Some(dest) = args.backup {
             let result: Result<(), String> = async {
                 let store = opngw_control::store::SqliteStore::open(&config.database.url)
@@ -157,6 +175,34 @@ fn main() -> ExitCode {
             }
         }
     })
+}
+
+/// `opngw-control mfa reset <email>`: prints only the account id and how many app sessions ended.
+async fn mfa_reset(config: &ControlConfig, email: &str) -> ExitCode {
+    let store = match opngw_control::store::SqliteStore::open(&config.database.url).await {
+        Ok(store) => store,
+        Err(err) => {
+            tracing::error!(error = %err, "cannot open the database");
+            return ExitCode::FAILURE;
+        }
+    };
+    match opngw_control::mfa::reset(&store, email).await {
+        Ok(Some((user, ended))) => {
+            println!(
+                "account {user}: {ended} app session(s) ended; sign in with a passkey and connect \
+                 a phone again"
+            );
+            ExitCode::SUCCESS
+        }
+        Ok(None) => {
+            eprintln!("no account has this e-mail address");
+            ExitCode::FAILURE
+        }
+        Err(err) => {
+            tracing::error!(error = %err, "mfa reset failed");
+            ExitCode::FAILURE
+        }
+    }
 }
 
 /// `opngw-control setup-token [--rotate]`: the plaintext goes to stdout only, never to the log.

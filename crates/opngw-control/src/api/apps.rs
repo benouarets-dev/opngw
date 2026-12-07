@@ -343,7 +343,12 @@ pub(super) fn routes() -> Router<AppStateRef> {
 
 /// Platform administrators' routes (merged into the platform API).
 pub(super) fn platform_routes() -> Router<AppStateRef> {
-    Router::new().route("/platform/users/{user}/app-devices", get(user_devices))
+    Router::new()
+        .route("/platform/users/{user}/app-devices", get(user_devices))
+        .route(
+            "/platform/users/{user}/app-devices/{id}",
+            delete(remove_user_device),
+        )
 }
 
 /// The token endpoint: no credential and no `Origin` (the app is not a browser).
@@ -1416,18 +1421,51 @@ pub async fn user_devices(
 ) -> ApiResult<Json<AppDevices>> {
     use crate::domain::{Permission, Scope};
     authed.require(Permission::PlatformManage, Scope::Platform)?;
-    let id = match Uuid::parse_str(user.trim()) {
-        Ok(id) => id,
-        Err(_) => {
-            state
-                .store
-                .user_by_email(&user.trim().to_ascii_lowercase())
-                .await?
-                .ok_or_else(ApiError::not_found)?
-                .id
-        }
-    };
+    let id = user_id(&state, &user).await?;
     Ok(Json(device_page(&state, id, &query).await?))
+}
+
+/// An account by id or e-mail address.
+async fn user_id(state: &AppStateRef, user: &str) -> ApiResult<Uuid> {
+    match Uuid::parse_str(user.trim()) {
+        Ok(id) => Ok(id),
+        Err(_) => Ok(state
+            .store
+            .user_by_email(&user.trim().to_ascii_lowercase())
+            .await?
+            .ok_or_else(ApiError::not_found)?
+            .id),
+    }
+}
+
+/// Removes another person's device (a lost phone; break-glass for an enrolled account): its app
+/// session ends. Platform administrators cannot remove their own devices here, so a stolen admin
+/// session cannot drop the approval of its own sign-ins; they use their settings (or recovery
+/// codes) instead.
+#[utoipa::path(delete, path = "/api/v1/platform/users/{user}/app-devices/{id}", tag = "platform",
+    params(("user" = String, Path), ("id" = Uuid, Path)),
+    responses((status = 204), (status = 403, body = super::ErrorBody),
+              (status = 404, body = super::ErrorBody)))]
+pub async fn remove_user_device(
+    State(state): State<AppStateRef>,
+    authed: Authed,
+    Path((user, id)): Path<(String, Uuid)>,
+) -> ApiResult<StatusCode> {
+    use crate::domain::{Permission, Scope};
+    authed.require(Permission::PlatformManage, Scope::Platform)?;
+    let target = user_id(&state, &user).await?;
+    let admin = authed.actor.user.id;
+    if target == admin {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "own_device",
+            "remove your own devices in your settings, not as an administrator",
+        ));
+    }
+    let entry = AuditEntry::new(Some(admin), "app.device.remove", format!("app-login:{id}"))
+        .after(serde_json::json!({ "user": target }));
+    state.apps.store.delete_app_login(target, id, entry).await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 /// Cancels a pending pairing in the app: its session ends and the console shows `rejected`. An
