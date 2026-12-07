@@ -20,6 +20,7 @@ pub(crate) use config::republish;
 pub(crate) use hosting::redeploy_environment;
 pub(crate) use provisioning::new_provisioning_jobs;
 mod advisors;
+mod analytics_engine;
 mod browser;
 mod browser_live;
 mod bucket_domains;
@@ -39,7 +40,7 @@ mod dns;
 pub(crate) mod dns_records;
 pub(crate) mod domain_trust;
 mod domains;
-mod editor;
+pub(crate) mod editor;
 pub(crate) mod email;
 pub mod email_bindings;
 mod email_delivery;
@@ -129,6 +130,8 @@ use opngw_pki::vault::Vault;
 pub struct AppState {
     /// Realtime: TURN credentials (ADR-0154).
     pub realtime: Arc<crate::realtime::Realtime>,
+    /// Analytics Engine settings (ADR-0140).
+    pub analytics_engine: crate::analytics_engine::AnalyticsEngineConfig,
     /// Persistence of accounts, organizations and audit log.
     pub store: Arc<dyn Store>,
     /// Persistence of the gateway configuration.
@@ -754,6 +757,7 @@ async fn require_api_version(request: Request, next: Next) -> Response {
         stream::keys, stream::create_key, stream::delete_key, stream::webhook,
         stream::set_webhook, stream::delete_webhook, browser::egress, browser::set_egress, browser_live::sessions, browser_live::close, browser_live::live, browser_live::live_signed, browser_live::live_url,
         dev_bindings::relay,
+        analytics_engine::query, analytics_engine::datasets,
         exports::list, exports::create,
         exports::update, exports::delete, live::live, live::live_ws,
         registry::info, registry::repositories, registry::tags, registry::delete_manifest,
@@ -781,7 +785,8 @@ async fn require_api_version(request: Request, next: Next) -> Response {
          (name = "logs", description = "Traffic log, retention periods and log export"),
          (name = "browser", description = "Browser Run: limits of a tenant's browser sessions"),
          (name = "stream", description = "Stream: videos, uploads, signing keys and the webhook (Cloudflare's paths and envelope)"),
-         (name = "realtime", description = "Realtime: TURN keys and credentials, SFU apps and sessions, usage"))
+         (name = "realtime", description = "Realtime: TURN keys and credentials, SFU apps and sessions, usage"),
+         (name = "analytics_engine", description = "Analytics Engine: datasets and the SQL API (ADR-0140)"))
 )]
 pub struct ApiDoc;
 
@@ -1431,7 +1436,8 @@ pub fn router(state: AppStateRef) -> Router {
         .merge(dev_bindings::routes())
         .merge(realtime::routes())
         .merge(realtime_sfu::routes())
-        .merge(realtime_kit::routes());
+        .merge(realtime_kit::routes())
+        .merge(analytics_engine::routes());
     let platform = state.surface == Surface::Platform;
     if platform {
         api = api
@@ -1551,6 +1557,7 @@ fn stream_routes(router: Router<AppStateRef>, state: &AppStateRef) -> Router<App
         .nest(
             "/client/v4",
             stream::routes("/accounts/{tenant}/stream")
+                .merge(analytics_engine::cloudflare_routes())
                 .layer(middleware::from_fn_with_state(
                     Arc::clone(state),
                     billing::gate,

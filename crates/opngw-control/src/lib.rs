@@ -3,6 +3,7 @@
 pub mod acme;
 pub mod acme_server;
 pub mod advisors;
+pub mod analytics_engine;
 pub mod api;
 pub mod apps;
 pub mod audit;

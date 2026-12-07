@@ -1209,6 +1209,14 @@ Moved out of v0.2.0 to v0.2.2 (user decision 2026-12-06).
   - [ ] Lossy WebP output and AVIF/HEIC input (native codecs)
 - [ ] AI with bring your own key (user decision 2026-12-05; target: v0.2.3, user decision 2026-12-06): an `ai` binding and an AI gateway that forward to the tenant's own provider keys (Mistral, OpenAI, Anthropic, …) sealed in the vault, with usage, caching and rate limits; Cloudflare's `ai` binding maps onto it. Own GPU inference is not planned (vector search is pgvector, M31)
 - [ ] Analytics Engine-like event storage, Turnstile-like challenges, Pub/Sub
+  - [x] Analytics Engine (ADR-0140): `kind: analytics_engine` and Wrangler
+    `analytics_engine_datasets`, `writeDataPoint` with Cloudflare's limits and errors in every SDK
+    language and in isolates, one SQLite database per tenant on the database nodes
+    (migrations 0160/0161), the SQL API in Cloudflare's paths (its documented ClickHouse subset
+    translated into bound SQLite SQL; JSON, JSONEachRow, TabSeparated), retention of 92 days by
+    default (`[analytics_engine] retention_days`), console datasets and SQL pages
+  - [ ] Turnstile-like challenges
+  - [ ] Pub/Sub
 
 ## M31 – Database platform (Supabase-style)
 

@@ -4,6 +4,7 @@
 
 mod acme;
 mod acme_server;
+pub mod analytics_engine;
 mod applications;
 mod apps;
 mod billing;
@@ -66,6 +67,7 @@ pub mod stream;
 mod triggers;
 mod workflows;
 
+pub use analytics_engine::{AnalyticsDataset, DatasetWriter};
 pub use applications::{Application, ApplicationStore};
 pub use apps::{AppLogin, AppLoginStore, MAX_APP_LOGINS, PushTarget};
 pub use billing::{

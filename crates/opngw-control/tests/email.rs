@@ -184,6 +184,7 @@ async fn harness_with(
     let updates = Arc::new(opngw_control::updates::Updates::new(None, store.clone()));
     let state = |surface: Surface| {
         Arc::new(AppState {
+            analytics_engine: opngw_control::analytics_engine::AnalyticsEngineConfig::default(),
             realtime: Arc::default(),
             config: store.clone(),
             pki: store.clone(),

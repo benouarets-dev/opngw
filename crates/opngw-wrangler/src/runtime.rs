@@ -1,9 +1,8 @@
 //! Bindings the runner provides itself (ADR-0122 §9, addendum 2026-12-05): version metadata,
-//! rate limiting, Secrets Store secrets, Workers Analytics Engine datasets and mTLS
-//! certificates, and Worker Loaders (ADR-0135). They become variables of the component
-//! (`OPNGW_VERSION_METADATA`, `OPNGW_RATELIMITS`, `OPNGW_SECRETS_STORE`, `OPNGW_ANALYTICS`,
-//! `OPNGW_MTLS`, `OPNGW_WORKER_LOADERS`), application secrets and, for datasets, SQLite
-//! resources.
+//! rate limiting, Secrets Store secrets and mTLS certificates, and Worker Loaders (ADR-0135).
+//! They become variables of the component (`OPNGW_VERSION_METADATA`, `OPNGW_RATELIMITS`,
+//! `OPNGW_SECRETS_STORE`, `OPNGW_MTLS`, `OPNGW_WORKER_LOADERS`) and application secrets. Workers
+//! Analytics Engine datasets become `kind: analytics_engine` resources (ADR-0140 §2).
 
 use std::collections::BTreeMap;
 
@@ -87,11 +86,6 @@ impl RuntimeBindings {
         }
     }
 
-    /// The binding name hidden behind an Analytics Engine dataset: its SQLite database.
-    pub fn analytics_database(binding: &str) -> String {
-        format!("__analytics_{binding}")
-    }
-
     /// The component's variables and secret references.
     pub fn env(&self) -> (BTreeMap<String, String>, BTreeMap<String, String>) {
         let mut env = BTreeMap::new();
@@ -122,19 +116,6 @@ impl RuntimeBindings {
             for (binding, (secret, _)) in &self.secrets_store {
                 secrets.insert(binding.clone(), secret.clone());
             }
-        }
-        if !self.analytics.is_empty() {
-            let map: Map<String, Value> = self
-                .analytics
-                .iter()
-                .map(|(n, (dataset, _))| {
-                    (
-                        n.clone(),
-                        serde_json::json!({ "database": Self::analytics_database(n), "dataset": dataset }),
-                    )
-                })
-                .collect();
-            env.insert("OPNGW_ANALYTICS".to_owned(), Value::Object(map).to_string());
         }
         if !self.mtls.is_empty() {
             env.insert(
@@ -296,11 +277,11 @@ pub(crate) fn runtime_bindings(
         };
         // Cloudflare's default dataset is the binding's name.
         let dataset = text(&d, "dataset").unwrap_or_else(|| binding.clone());
-        if dataset.is_empty() || dataset.len() > 64 || dataset.contains('"') {
+        if !opngw_core::manifest::is_dataset_name(&dataset) {
             out.error(
                 format!("{path}.dataset"),
                 "invalid_config",
-                "a dataset name of at most 64 characters without \"",
+                "a dataset name is 1–64 letters, digits, _ and -",
             );
             continue;
         }
@@ -332,16 +313,16 @@ pub(crate) fn runtime_bindings(
     found
 }
 
-/// The resources of the Analytics Engine datasets: one SQLite database per dataset, bound under
-/// a name the entry module hides from `env`.
+/// The resources of the Analytics Engine datasets (ADR-0140 §2): a `kind: analytics_engine`
+/// resource per binding, named after its dataset.
 pub(crate) fn analytics_resources(runtime: &RuntimeBindings) -> Vec<(String, Value)> {
     runtime
         .analytics
         .iter()
         .map(|(binding, (dataset, _))| {
             (
-                label(&format!("analytics-{dataset}")),
-                serde_json::json!({ "kind": "sqlite", "binding": RuntimeBindings::analytics_database(binding) }),
+                label(dataset),
+                serde_json::json!({ "kind": "analytics_engine", "binding": binding, "dataset": dataset }),
             )
         })
         .collect()

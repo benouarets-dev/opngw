@@ -174,6 +174,27 @@ pub trait DatabaseStore:
     async fn database_nodes(&self) -> StoreResult<Vec<DatabaseNode>>;
     /// Records where a database node is reached (`None`: nowhere); whether it changed.
     async fn set_database_node_url(&self, node: Uuid, url: Option<&str>) -> StoreResult<bool>;
+    /// The tenant's analytics database (ADR-0140 §1), if it has one.
+    async fn analytics_database(&self, tenant: Uuid) -> StoreResult<Option<Uuid>>;
+    /// The tenant's analytics database: the existing one, or `new` created and recorded.
+    async fn ensure_analytics_database(&self, new: &HostedDatabase) -> StoreResult<Uuid>;
+    /// Registers Analytics Engine datasets of a tenant.
+    async fn register_analytics_datasets(&self, tenant: Uuid, names: &[String]) -> StoreResult<()>;
+    /// The tenant's dataset names, sorted.
+    async fn analytics_dataset_names(&self, tenant: Uuid) -> StoreResult<Vec<String>>;
+    /// A page of the tenant's datasets whose name contains `query` (only those `application`
+    /// writes, if given), with their writers, and how many match.
+    async fn analytics_datasets(
+        &self,
+        tenant: Uuid,
+        filter: (&str, Option<Uuid>),
+        offset: i64,
+        limit: i64,
+    ) -> StoreResult<(Vec<super::AnalyticsDataset>, i64)>;
+    /// Every tenant's analytics database `(tenant, database)`, least recently pruned first.
+    async fn analytics_databases(&self) -> StoreResult<Vec<(Uuid, Uuid)>>;
+    /// Records that retention ran for the tenant's analytics database.
+    async fn set_analytics_pruned(&self, tenant: Uuid, at: OffsetDateTime) -> StoreResult<()>;
 }
 
 type DatabaseRow = (
@@ -293,7 +314,7 @@ impl DatabaseStore for SqliteStore {
         let rows: Vec<DatabaseRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "SELECT {DATABASE_COLUMNS} FROM databases \
              WHERE tenant_id = ? AND instr(lower(name), lower(?)) > 0 \
-             ORDER BY name LIMIT ? OFFSET ?"
+             AND substr(name, 1, 1) <> '_' ORDER BY name LIMIT ? OFFSET ?"
         )))
         .bind(tenant.to_string())
         .bind(query)
@@ -302,7 +323,8 @@ impl DatabaseStore for SqliteStore {
         .fetch_all(&self.pool)
         .await?;
         let total: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM databases WHERE tenant_id = ? AND instr(lower(name), lower(?)) > 0",
+            "SELECT COUNT(*) FROM databases WHERE tenant_id = ? \
+             AND instr(lower(name), lower(?)) > 0 AND substr(name, 1, 1) <> '_'",
         )
         .bind(tenant.to_string())
         .bind(query)
@@ -318,7 +340,8 @@ impl DatabaseStore for SqliteStore {
 
     async fn database(&self, tenant: Uuid, id: Uuid) -> StoreResult<Option<HostedDatabase>> {
         let row: Option<DatabaseRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-            "SELECT {DATABASE_COLUMNS} FROM databases WHERE tenant_id = ? AND id = ?"
+            "SELECT {DATABASE_COLUMNS} FROM databases WHERE tenant_id = ? AND id = ? \
+             AND substr(name, 1, 1) <> '_'"
         )))
         .bind(tenant.to_string())
         .bind(id.to_string())
@@ -712,5 +735,39 @@ impl DatabaseStore for SqliteStore {
                 .rows_affected(),
         };
         Ok(changed > 0)
+    }
+
+    async fn analytics_database(&self, tenant: Uuid) -> StoreResult<Option<Uuid>> {
+        super::analytics_engine::database(&self.pool, tenant).await
+    }
+
+    async fn ensure_analytics_database(&self, new: &HostedDatabase) -> StoreResult<Uuid> {
+        super::analytics_engine::ensure_database(&self.pool, new).await
+    }
+
+    async fn register_analytics_datasets(&self, tenant: Uuid, names: &[String]) -> StoreResult<()> {
+        super::analytics_engine::register_datasets(&self.pool, tenant, names).await
+    }
+
+    async fn analytics_dataset_names(&self, tenant: Uuid) -> StoreResult<Vec<String>> {
+        super::analytics_engine::dataset_names(&self.pool, tenant).await
+    }
+
+    async fn analytics_datasets(
+        &self,
+        tenant: Uuid,
+        filter: (&str, Option<Uuid>),
+        offset: i64,
+        limit: i64,
+    ) -> StoreResult<(Vec<super::AnalyticsDataset>, i64)> {
+        super::analytics_engine::datasets(&self.pool, tenant, filter, offset, limit).await
+    }
+
+    async fn analytics_databases(&self) -> StoreResult<Vec<(Uuid, Uuid)>> {
+        super::analytics_engine::databases(&self.pool).await
+    }
+
+    async fn set_analytics_pruned(&self, tenant: Uuid, at: OffsetDateTime) -> StoreResult<()> {
+        super::analytics_engine::set_pruned(&self.pool, tenant, at).await
     }
 }
