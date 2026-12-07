@@ -16,7 +16,8 @@ use serde_json::Value;
 use uuid::Uuid;
 
 use super::{
-    Client, ExternalRecord, ManagedMutationError, PreviewAction, preview_action_in, rdata, split_mx,
+    Client, ExternalRecord, ManagedMutationError, PreviewAction, RecordProvider, preview_action_in,
+    rdata, split_mx,
 };
 
 /// TTL of the records opngw creates (the Cloudflare adapter uses the same).
@@ -203,31 +204,6 @@ impl<'a> Api<'a> {
         }
     }
 
-    /// The longest zone the token may see that contains `name` (Primary or Forwarder zones,
-    /// which hold records; secondary and stub zones are read-only copies).
-    pub(super) async fn zone_for_name(&self, name: &str) -> Result<String, String> {
-        let name = name.trim_end_matches('.').to_ascii_lowercase();
-        let response = self.call("zones/list", &[]).await?;
-        let zones: Vec<String> = response["zones"]
-            .as_array()
-            .ok_or("Technitium returned an invalid zone list")?
-            .iter()
-            .filter(|zone| {
-                matches!(zone["type"].as_str(), Some("Primary" | "Forwarder"))
-                    && zone["disabled"] != true
-            })
-            .filter_map(|zone| zone["name"].as_str().map(str::to_ascii_lowercase))
-            .collect();
-        let labels: Vec<&str> = name.split('.').collect();
-        for start in 0..labels.len() {
-            let candidate = labels[start..].join(".");
-            if zones.contains(&candidate) && valid_zone(&candidate) {
-                return Ok(candidate);
-            }
-        }
-        Err(format!("no Technitium zone found for {name}"))
-    }
-
     async fn raw_records(&self, zone: &str, name: &str) -> Result<Vec<Raw>, String> {
         let response = self
             .call(
@@ -315,8 +291,36 @@ impl<'a> Api<'a> {
         }
         Ok(records)
     }
+}
 
-    pub(super) async fn records_at(&self, name: &str) -> Result<Vec<ExternalRecord>, String> {
+#[async_trait::async_trait]
+impl RecordProvider for Api<'_> {
+    /// The longest zone the token may see that contains `name` (Primary or Forwarder zones,
+    /// which hold records; secondary and stub zones are read-only copies).
+    async fn zone_for_name(&self, name: &str) -> Result<String, String> {
+        let name = name.trim_end_matches('.').to_ascii_lowercase();
+        let response = self.call("zones/list", &[]).await?;
+        let zones: Vec<String> = response["zones"]
+            .as_array()
+            .ok_or("Technitium returned an invalid zone list")?
+            .iter()
+            .filter(|zone| {
+                matches!(zone["type"].as_str(), Some("Primary" | "Forwarder"))
+                    && zone["disabled"] != true
+            })
+            .filter_map(|zone| zone["name"].as_str().map(str::to_ascii_lowercase))
+            .collect();
+        let labels: Vec<&str> = name.split('.').collect();
+        for start in 0..labels.len() {
+            let candidate = labels[start..].join(".");
+            if zones.contains(&candidate) && valid_zone(&candidate) {
+                return Ok(candidate);
+            }
+        }
+        Err(format!("no Technitium zone found for {name}"))
+    }
+
+    async fn records_at(&self, name: &str) -> Result<Vec<ExternalRecord>, String> {
         let zone = self.zone_for_name(name).await?;
         Ok(self
             .raw_records(&zone, name)
@@ -328,7 +332,7 @@ impl<'a> Api<'a> {
 
     /// Creates a previously absent record marked with `operation_id`; a retry finds the marked
     /// record instead of creating a second one.
-    pub(super) async fn ensure_managed_record(
+    async fn ensure_managed_record(
         &self,
         name: &str,
         kind: &str,
@@ -382,7 +386,7 @@ impl<'a> Api<'a> {
     /// Updates (`desired`) or deletes (`None`) one record opngw created, after re-checking its
     /// zone, marker, type and old value.
     #[allow(clippy::too_many_arguments)]
-    pub(super) async fn mutate_managed_record(
+    async fn mutate_managed_record(
         &self,
         name: &str,
         kind: &str,
@@ -479,7 +483,7 @@ impl<'a> Api<'a> {
 
     /// Adds the DNS-01 TXT record `fqdn` = `value`, marked like a managed record; returns
     /// `<zone>/<record id>` for [`Api::cleanup`].
-    pub(super) async fn present(&self, fqdn: &str, value: &str) -> Result<String, String> {
+    async fn present(&self, fqdn: &str, value: &str) -> Result<String, String> {
         let name = fqdn.trim_end_matches('.');
         let zone = self.zone_for_name(name).await?;
         // A retry after a lost answer finds its own record with the same value.
@@ -509,12 +513,7 @@ impl<'a> Api<'a> {
 
     /// Removes the TXT record [`Api::present`] created – only if it still carries its marker
     /// and value.
-    pub(super) async fn cleanup(
-        &self,
-        fqdn: &str,
-        value: &str,
-        reference: &str,
-    ) -> Result<(), String> {
+    async fn cleanup(&self, fqdn: &str, value: &str, reference: &str) -> Result<(), String> {
         let name = fqdn.trim_end_matches('.');
         let (zone, id) = reference
             .split_once('/')

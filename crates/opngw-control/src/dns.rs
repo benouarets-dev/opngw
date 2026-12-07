@@ -15,12 +15,23 @@
 //!   the zones; usually inside the LAN, so its base URL must start with one of the prefixes the
 //!   operator allows in `[dns.technitium] allowed_urls`, like webhooks.
 //!
-//! Cloudflare and Technitium manage records (`records_at`, `ensure_managed_record`,
-//! `mutate_managed_record`); webhooks only present and clean up DNS-01 challenges.
+//! Every kind is an adapter of the provider-neutral [`RecordProvider`] trait in its own module:
+//! `dns/cloudflare.rs`, `dns/technitium.rs` and `dns/webhook.rs`. Cloudflare and Technitium manage
+//! records (`zone_for_name`, `records_at`, `ensure_managed_record`, `mutate_managed_record`);
+//! webhooks only present and clean up DNS-01 challenges and refuse the record methods.
+//! [`Provider`] is the stored form callers use; [`Provider::records`] picks the adapter and its
+//! methods delegate to it. The shared rules – markers, ownership, record values and the preview
+//! logic – stay in this module and its `ownership` and `rdata` children.
+//!
+//! A new provider implements [`RecordProvider`] in a new module, adds a [`Provider`] variant and
+//! its arm in [`Provider::records`] and [`Provider::new`], and joins [`KINDS`], [`validate`] and,
+//! if it manages records, [`manages_records`].
 
+mod cloudflare;
 pub mod ownership;
 pub mod rdata;
 mod technitium;
+mod webhook;
 
 use std::time::Duration;
 
@@ -32,7 +43,7 @@ use hyper_util::client::legacy::Client as HyperClient;
 use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::rt::TokioExecutor;
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::Value;
 
 /// Minimal external DNS record data used for deployment planning and managed-record recovery.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -619,22 +630,77 @@ pub enum Provider {
     },
 }
 
+/// The record contract of a DNS provider adapter (ADR-0065, ADR-0115, ADR-0116): one public name
+/// resolves to a zone, the records at a name are read in opngw's comparable form, a managed
+/// record is created once per operation ID and later updated or deleted only by its stable ID
+/// after re-checking its marker, plus the DNS-01 challenge of ADR-0018.
+///
+/// Every adapter lives in its own module under `dns/` and borrows the shared [`Client`];
+/// [`Provider::records`] picks the adapter for a stored provider. A new provider implements this
+/// trait; kinds that only answer DNS-01 refuse the record methods like the webhook adapter.
+#[async_trait::async_trait]
+pub trait RecordProvider: Send + Sync {
+    /// Resolves the provider zone currently responsible for one public name.
+    async fn zone_for_name(&self, name: &str) -> Result<String, String>;
+
+    /// Reads records at exactly one DNS name.
+    async fn records_at(&self, name: &str) -> Result<Vec<ExternalRecord>, String>;
+
+    /// Creates a previously absent record marked with `opngw-managed:<operation_id>`, or recovers
+    /// the marked record a crashed attempt created; returns `(zone id, record id)`. With `sets`,
+    /// the value may join other values of its type at the name. `priority` is the MX preference
+    /// when `content` is the exchange alone.
+    async fn ensure_managed_record(
+        &self,
+        name: &str,
+        kind: &str,
+        content: &str,
+        priority: Option<u16>,
+        operation_id: uuid::Uuid,
+        sets: bool,
+    ) -> Result<(String, String), String>;
+
+    /// Updates (`desired`) or deletes (`None`) the record `record_id` in `zone_id` after
+    /// re-checking its zone, marker, type and old value.
+    #[allow(clippy::too_many_arguments)]
+    async fn mutate_managed_record(
+        &self,
+        name: &str,
+        kind: &str,
+        old_content: &str,
+        desired: Option<&str>,
+        operation_id: uuid::Uuid,
+        zone_id: &str,
+        record_id: &str,
+        sets: bool,
+    ) -> Result<(), ManagedMutationError>;
+
+    /// Creates the DNS-01 TXT record `fqdn` (absolute, with trailing dot) = `value`; returns a
+    /// reference for [`RecordProvider::cleanup`].
+    async fn present(&self, fqdn: &str, value: &str) -> Result<String, String>;
+
+    /// Removes a record created by [`RecordProvider::present`].
+    async fn cleanup(&self, fqdn: &str, value: &str, record: &str) -> Result<(), String>;
+}
+
 impl Provider {
+    /// The adapter implementing the record contract for this provider.
+    #[must_use]
+    pub fn records<'a>(&'a self, client: &'a Client) -> Box<dyn RecordProvider + 'a> {
+        match self {
+            Self::Cloudflare { api, token } => Box::new(cloudflare::Api::new(client, api, token)),
+            Self::Webhook { url, token } => Box::new(webhook::Api::new(client, url, token)),
+            Self::Technitium { url, token } => Box::new(technitium::Api::new(client, url, token)),
+        }
+    }
+
     /// Resolves the provider zone currently responsible for one public name.
     ///
     /// # Errors
     ///
     /// Returns a message if the provider cannot resolve zones or the request fails.
     pub async fn zone_for_name(&self, client: &Client, name: &str) -> Result<String, String> {
-        match self {
-            Self::Cloudflare { api, token } => cloudflare_zone(client, api, token, name).await,
-            Self::Technitium { url, token } => {
-                technitium::Api::new(client, url, token)
-                    .zone_for_name(name)
-                    .await
-            }
-            Self::Webhook { .. } => Err("this DNS provider cannot resolve zones".into()),
-        }
+        self.records(client).zone_for_name(name).await
     }
 
     /// Reads records at exactly one DNS name. Webhooks remain ACME-only until they implement
@@ -648,51 +714,7 @@ impl Provider {
         client: &Client,
         name: &str,
     ) -> Result<Vec<ExternalRecord>, String> {
-        let (api, token) = match self {
-            Self::Cloudflare { api, token } => (api, token),
-            Self::Technitium { url, token } => {
-                return technitium::Api::new(client, url, token)
-                    .records_at(name)
-                    .await;
-            }
-            Self::Webhook { .. } => return Err("this DNS provider cannot list records".into()),
-        };
-        let zone = cloudflare_zone(client, api, token, name).await?;
-        let mut records = Vec::new();
-        for page in 1..=10 {
-            let url = format!(
-                "{api}/zones/{zone}/dns_records?name.exact={name}&per_page=100&page={page}"
-            );
-            let response = client.call(Method::GET, &url, token, None).await?;
-            let items = response["result"]
-                .as_array()
-                .ok_or("Cloudflare returned an invalid DNS record list")?;
-            for item in items {
-                // API filtering is not an authorization or equality check; compare the name again.
-                if item["name"].as_str() != Some(name) {
-                    return Err("Cloudflare returned a record for a different name".into());
-                }
-                let kind = item["type"]
-                    .as_str()
-                    .ok_or("Cloudflare record has no type")?;
-                let content = item["content"]
-                    .as_str()
-                    .ok_or("Cloudflare record has no content")?;
-                records.push(ExternalRecord {
-                    id: item["id"].as_str().map(str::to_owned),
-                    kind: kind.to_owned(),
-                    content: cloudflare_content(kind, content, &item["data"]),
-                    comment: item["comment"].as_str().map(str::to_owned),
-                    priority: item["priority"]
-                        .as_u64()
-                        .and_then(|p| u16::try_from(p).ok()),
-                });
-            }
-            if items.len() < 100 {
-                return Ok(records);
-            }
-        }
-        Err("DNS record list exceeded the safe pagination limit".into())
+        self.records(client).records_at(name).await
     }
 
     /// Creates only a previously absent record, marked with a durable opngw operation ID. A
@@ -775,66 +797,9 @@ impl Provider {
         operation_id: uuid::Uuid,
         sets: bool,
     ) -> Result<(String, String), String> {
-        let (api, token) = match self {
-            Self::Cloudflare { api, token } => (api, token),
-            Self::Technitium { url, token } => {
-                return technitium::Api::new(client, url, token)
-                    .ensure_managed_record(name, kind, content, priority, operation_id, sets)
-                    .await;
-            }
-            Self::Webhook { .. } => {
-                return Err("this DNS provider cannot create managed records".into());
-            }
-        };
-        let records = self.records_at(client, name).await?;
-        let marker = format!("opngw-managed:{operation_id}");
-        if let Some(record) = records
-            .iter()
-            .find(|record| record.comment.as_deref() == Some(&marker))
-        {
-            if record.kind != kind
-                || preview_action_in(kind, content, &records, sets) != PreviewAction::Exists
-            {
-                return Err("the marked DNS record differs from the requested value".into());
-            }
-            let id = record
-                .id
-                .as_deref()
-                .filter(|id| valid_provider_id(id))
-                .ok_or("the marked DNS record has an invalid ID")?;
-            let zone = cloudflare_zone(client, api, token, name).await?;
-            if !valid_provider_id(&zone) {
-                return Err("the DNS zone has an invalid ID".into());
-            }
-            return Ok((zone, id.to_owned()));
-        }
-        if preview_action_in(kind, content, &records, sets) != PreviewAction::Create {
-            return Err("a DNS record already exists at this name or type".into());
-        }
-        let zone = cloudflare_zone(client, api, token, name).await?;
-        if !valid_provider_id(&zone) {
-            return Err("the DNS zone has an invalid ID".into());
-        }
-        let mut body = cloudflare_body(kind, content, priority)?;
-        body["name"] = json!(name);
-        body["ttl"] = json!(60);
-        body["comment"] = json!(marker);
-        let response = client
-            .call(
-                Method::POST,
-                &format!("{api}/zones/{zone}/dns_records"),
-                token,
-                Some(&body),
-            )
-            .await?;
-        if response["success"] == false {
-            return Err("DNS provider rejected the create".into());
-        }
-        let record_id = response["result"]["id"]
-            .as_str()
-            .filter(|id| valid_provider_id(id))
-            .ok_or("DNS provider returned no valid record ID")?;
-        Ok((zone, record_id.to_owned()))
+        self.records(client)
+            .ensure_managed_record(name, kind, content, priority, operation_id, sets)
+            .await
     }
 
     /// Updates or deletes one recorded provider ID only after checking its marker and old value.
@@ -872,7 +837,7 @@ impl Provider {
         .await
     }
 
-    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    #[allow(clippy::too_many_arguments)]
     async fn mutate_inner(
         &self,
         client: &Client,
@@ -884,105 +849,18 @@ impl Provider {
         (zone_id, record_id): (&str, &str),
         sets: bool,
     ) -> Result<(), ManagedMutationError> {
-        let (api, token) = match self {
-            Self::Cloudflare { api, token } => (api, token),
-            Self::Technitium { url, token } => {
-                return technitium::Api::new(client, url, token)
-                    .mutate_managed_record(
-                        name,
-                        kind,
-                        old_content,
-                        desired,
-                        operation_id,
-                        zone_id,
-                        record_id,
-                        sets,
-                    )
-                    .await;
-            }
-            Self::Webhook { .. } => return Err(ManagedMutationError::Unavailable),
-        };
-        if !valid_provider_id(zone_id) || !valid_provider_id(record_id) {
-            return Err(ManagedMutationError::Conflict);
-        }
-        let actual_zone = cloudflare_zone(client, api, token, name)
+        self.records(client)
+            .mutate_managed_record(
+                name,
+                kind,
+                old_content,
+                desired,
+                operation_id,
+                zone_id,
+                record_id,
+                sets,
+            )
             .await
-            .map_err(|_| ManagedMutationError::Unavailable)?;
-        if actual_zone != zone_id {
-            return Err(ManagedMutationError::Conflict);
-        }
-        let records = self
-            .records_at(client, name)
-            .await
-            .map_err(|_| ManagedMutationError::Unavailable)?;
-        let owned = records
-            .iter()
-            .find(|record| record.id.as_deref() == Some(record_id));
-        let Some(owned) = owned else {
-            // The DELETE may have succeeded before the last response was lost.
-            return if desired.is_none() {
-                Ok(())
-            } else {
-                Err(ManagedMutationError::Conflict)
-            };
-        };
-        if owned.comment.as_deref() != Some(&format!("opngw-managed:{operation_id}"))
-            || owned.kind != kind
-        {
-            return Err(ManagedMutationError::Conflict);
-        }
-        let matches = |candidate: &str| content_matches(kind, candidate, owned);
-        if let Some(desired) = desired {
-            if matches(desired) {
-                return Ok(());
-            }
-            if !matches(old_content) {
-                return Err(ManagedMutationError::Conflict);
-            }
-            let others: Vec<_> = records
-                .iter()
-                .filter(|record| record.id.as_deref() != Some(record_id))
-                .cloned()
-                .collect();
-            if preview_action_in(kind, desired, &others, sets) != PreviewAction::Create {
-                return Err(ManagedMutationError::Conflict);
-            }
-            let mut body =
-                cloudflare_body(kind, desired, None).map_err(|_| ManagedMutationError::Conflict)?;
-            body["name"] = json!(name);
-            body["comment"] = json!(format!("opngw-managed:{operation_id}"));
-            let response = client
-                .call(
-                    Method::PATCH,
-                    &format!("{api}/zones/{zone_id}/dns_records/{record_id}"),
-                    token,
-                    Some(&body),
-                )
-                .await
-                .map_err(|_| ManagedMutationError::Unavailable)?;
-            if response["success"] == false || response["result"]["id"].as_str() != Some(record_id)
-            {
-                return Err(ManagedMutationError::Unavailable);
-            }
-        } else {
-            if !matches(old_content) {
-                return Err(ManagedMutationError::Conflict);
-            }
-            let response = client
-                .call(
-                    Method::DELETE,
-                    &format!("{api}/zones/{zone_id}/dns_records/{record_id}"),
-                    token,
-                    None,
-                )
-                .await
-                .map_err(|_| ManagedMutationError::Unavailable)?;
-            if response["success"] == false || response["result"]["id"].as_str() != Some(record_id)
-            {
-                return Err(ManagedMutationError::Unavailable);
-            }
-        }
-        Ok(())
     }
 
     /// Builds a provider from its stored kind, settings and opened secret. A Technitium URL is
@@ -1041,37 +919,7 @@ impl Provider {
         fqdn: &str,
         value: &str,
     ) -> Result<String, String> {
-        match self {
-            Self::Cloudflare { api, token } => {
-                let name = fqdn.trim_end_matches('.');
-                let zone = cloudflare_zone(client, api, token, name).await?;
-                let body = json!({ "type": "TXT", "name": name, "content": value, "ttl": 60 });
-                let response = client
-                    .call(
-                        Method::POST,
-                        &format!("{api}/zones/{zone}/dns_records"),
-                        token,
-                        Some(&body),
-                    )
-                    .await?;
-                let id = response["result"]["id"]
-                    .as_str()
-                    .ok_or("Cloudflare returned no record id")?;
-                Ok(format!("{zone}/{id}"))
-            }
-            Self::Webhook { url, token } => {
-                let body = json!({ "fqdn": fqdn, "value": value });
-                client
-                    .call(Method::POST, &format!("{url}/present"), token, Some(&body))
-                    .await?;
-                Ok(String::new())
-            }
-            Self::Technitium { url, token } => {
-                technitium::Api::new(client, url, token)
-                    .present(fqdn, value)
-                    .await
-            }
-        }
+        self.records(client).present(fqdn, value).await
     }
 
     /// Removes a record created by [`Provider::present`].
@@ -1086,122 +934,8 @@ impl Provider {
         value: &str,
         record: &str,
     ) -> Result<(), String> {
-        match self {
-            Self::Cloudflare { api, token } => {
-                let (zone, id) = record.split_once('/').ok_or("invalid record reference")?;
-                client
-                    .call(
-                        Method::DELETE,
-                        &format!("{api}/zones/{zone}/dns_records/{id}"),
-                        token,
-                        None,
-                    )
-                    .await?;
-                Ok(())
-            }
-            Self::Webhook { url, token } => {
-                let body = json!({ "fqdn": fqdn, "value": value });
-                client
-                    .call(Method::POST, &format!("{url}/cleanup"), token, Some(&body))
-                    .await?;
-                Ok(())
-            }
-            Self::Technitium { url, token } => {
-                technitium::Api::new(client, url, token)
-                    .cleanup(fqdn, value, record)
-                    .await
-            }
-        }
+        self.records(client).cleanup(fqdn, value, record).await
     }
-}
-
-/// Zone id for a name: the longest suffix (at least two labels) Cloudflare knows.
-/// A Cloudflare record's content in opngw's comparable form: TXT joined, SRV and CAA canonical
-/// from the structured `data` (Cloudflare's `content` leaves the SRV priority out).
-fn cloudflare_content(kind: &str, content: &str, data: &Value) -> String {
-    match kind {
-        "TXT" => txt_content(content),
-        "SRV" if data.is_object() => format!(
-            "{} {} {} {}",
-            data["priority"].as_u64().unwrap_or_default(),
-            data["weight"].as_u64().unwrap_or_default(),
-            data["port"].as_u64().unwrap_or_default(),
-            data["target"]
-                .as_str()
-                .unwrap_or_default()
-                .trim_end_matches('.')
-        ),
-        "CAA" if data.is_object() => format!(
-            "{} {} \"{}\"",
-            data["flags"].as_u64().unwrap_or_default(),
-            data["tag"].as_str().unwrap_or_default(),
-            data["value"].as_str().unwrap_or_default()
-        ),
-        _ => content.to_owned(),
-    }
-}
-
-/// The type and value fields of a Cloudflare create or update. `content` is the canonical form
-/// (ADR-0115), or for MX also the exchange alone with `priority` (the email code).
-fn cloudflare_body(kind: &str, content: &str, priority: Option<u16>) -> Result<Value, String> {
-    let mut body = json!({ "type": kind });
-    match kind {
-        "MX" => {
-            let (preference, exchange) = split_mx(content);
-            let preference = match preference {
-                Some(p) => p.parse::<u16>().map_err(|_| "invalid MX preference")?,
-                None => priority.unwrap_or(10),
-            };
-            body["content"] = json!(exchange);
-            body["priority"] = json!(preference);
-        }
-        "SRV" | "CAA" => {
-            body["data"] = match rdata::parse(kind, content)? {
-                rdata::Value::Srv {
-                    priority,
-                    weight,
-                    port,
-                    target,
-                } => {
-                    json!({ "priority": priority, "weight": weight, "port": port, "target": target })
-                }
-                rdata::Value::Caa { flags, tag, value } => {
-                    json!({ "flags": flags, "tag": tag, "value": value })
-                }
-                _ => return Err("unexpected record value".into()),
-            };
-        }
-        "A" | "AAAA" | "CNAME" => {
-            body["content"] = json!(content);
-            body["proxied"] = json!(false);
-        }
-        _ => body["content"] = json!(content),
-    }
-    Ok(body)
-}
-
-async fn cloudflare_zone(
-    client: &Client,
-    api: &str,
-    token: &str,
-    name: &str,
-) -> Result<String, String> {
-    let labels: Vec<&str> = name.split('.').collect();
-    for start in 0..labels.len().saturating_sub(1) {
-        let candidate = labels[start..].join(".");
-        let response = client
-            .call(
-                Method::GET,
-                &format!("{api}/zones?name={candidate}"),
-                token,
-                None,
-            )
-            .await?;
-        if let Some(id) = response["result"][0]["id"].as_str() {
-            return Ok(id.to_owned());
-        }
-    }
-    Err(format!("no Cloudflare zone found for {name}"))
 }
 
 /// HTTP(S) client for the providers' APIs.
@@ -1287,6 +1021,7 @@ impl Client {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
     fn deployment_preview_preserves_unowned_and_mail_records() {
