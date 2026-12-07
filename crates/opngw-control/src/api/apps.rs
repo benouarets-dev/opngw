@@ -277,6 +277,10 @@ pub struct AppPushConfig {
     pub bundle_id: Option<String>,
     /// Events the app can ask for.
     pub events: Vec<String>,
+    /// The control plane's installation id at the relay (`relay` only): the app sends it with
+    /// `POST /v1/devices`, and the relay binds the relay token to it. `null` otherwise or while
+    /// the relay cannot be reached.
+    pub installation: Option<String>,
 }
 
 /// A stored notification of the calling app session.
@@ -1054,11 +1058,17 @@ pub async fn push_config(
         ),
         PushProvider::Expo | PushProvider::None => ("none", None, None),
     };
+    let installation = if provider == "relay" {
+        state.apps.push.relay_installation().await
+    } else {
+        None
+    };
     Ok(Json(AppPushConfig {
         provider: provider.to_owned(),
         relay_url,
         bundle_id,
         events: EVENTS.iter().map(|e| (*e).to_owned()).collect(),
+        installation,
     }))
 }
 

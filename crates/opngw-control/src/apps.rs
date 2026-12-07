@@ -233,6 +233,17 @@ impl Push {
         self.config.effective_provider()
     }
 
+    /// The installation id at the relay (`relay` provider); `None` if the relay cannot be reached.
+    pub async fn relay_installation(&self) -> Option<String> {
+        match self.relay.installation().await {
+            Ok(id) => Some(id),
+            Err(e) => {
+                tracing::warn!(error = %e, "push relay installation unavailable");
+                None
+            }
+        }
+    }
+
     /// The relay URL without a trailing slash.
     #[must_use]
     pub fn relay_url(&self) -> String {

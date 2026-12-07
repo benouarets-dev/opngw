@@ -133,13 +133,19 @@ installation_key_file = "/var/lib/opngw/push-relay.key"  # default: next to sign
     (PKCS#8, mode 0600, at `installation_key_file`) and keeps the id next to it
     (`<file>.installation`). Nothing else identifies the installation.
   - `POST {url}/v1/push` with the body `{"relay_token": "…"}` and the headers
-    `Date` (IMF-fixdate), `Content-Digest: sha-256=:<base64 of SHA-256(body)>:` (RFC 9530) and
+    `Date` (IMF-fixdate), `Content-Digest: sha-256=:<base64 of SHA-256(body)>:` (RFC 9530),
+    `X-Opngw-Nonce` (16 random bytes, base64url without padding, fresh per request) and
     `Authorization: Signature installation="<id>", signature="<base64url>"`, where the signature is
-    Ed25519 over `POST\n/v1/push\n<Date>\n<Content-Digest>`. The relay accepts ±5 minutes of skew.
+    Ed25519 over exactly `POST\n/v1/push\n<Date>\n<Content-Digest>\n<nonce>` (other signed paths:
+    the same shape with their method and path). Replay guard: the relay accepts a `Date` at most
+    ±60 s off and rejects a nonce repeated within 120 s; the control plane always sends the nonce
+    (the relay makes it mandatory with `OPNGW_APN_REQUIRE_NONCE=1`).
     `2xx` delivered; `410` forgets the device; `401` with `{"error": "unknown_installation"}` makes
     the control plane register again once; `429` is logged.
   - Several control plane instances may each register their own key; installations are
     pseudonymous anyway.
+  - `GET /api/v1/app/push/config` names the installation id (`installation`, `relay` only): the
+    app sends it with `POST {url}/v1/devices`, and the relay binds the relay token to it.
 - Key material (the `.p8` key, the installation key) never appears in logs, API answers or the
   repository; only paths are configured.
 

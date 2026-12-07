@@ -860,6 +860,7 @@ async fn apns_wakes_devices_with_the_content_free_payload() {
 struct RelayStub {
     keys: Mutex<Vec<(String, Vec<u8>)>>,
     pushes: Mutex<Vec<String>>,
+    nonces: Mutex<std::collections::HashSet<String>>,
 }
 
 async fn relay_stub(stub: Arc<RelayStub>) -> String {
@@ -909,11 +910,15 @@ async fn relay_stub(stub: Arc<RelayStub>) -> String {
                                 axum::Json(json!({ "error": "unknown_installation" })),
                             );
                         };
+                        let nonce = header("x-opngw-nonce");
+                        assert_eq!(URL_SAFE_NO_PAD.decode(&nonce).unwrap().len(), 16);
+                        assert!(stub.nonces.lock().unwrap().insert(nonce.clone()), "fresh");
                         let signed = opngw_control::push::relay::signing_string(
                             "POST",
                             "/v1/push",
                             &header("date"),
                             &digest,
+                            &nonce,
                         );
                         ring::signature::UnparsedPublicKey::new(&ring::signature::ED25519, &key)
                             .verify(
@@ -1014,6 +1019,23 @@ async fn the_relay_gets_signed_pushes_of_relay_tokens_only() {
         3,
         "the gone device was forgotten"
     );
+
+    // The apps learn the installation id from the push config, to bind their relay tokens to it.
+    PUSH.with(|p| *p.borrow_mut() = Some(config.clone()));
+    let h = harness(true).await;
+    let session = tenant_session(&h.store, admin(&h).await).await;
+    let token = paired(&h, &session, "app").await;
+    let (status, answer) = bearer(
+        &h.tenant_app,
+        "GET",
+        "/api/v1/app/push/config",
+        &token,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!(answer["provider"], "relay");
+    assert_eq!(answer["installation"], "inst-1");
     std::fs::remove_dir_all(dir).unwrap();
 }
 

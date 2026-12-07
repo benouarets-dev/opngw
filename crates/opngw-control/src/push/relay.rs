@@ -86,10 +86,31 @@ fn http_date(at: time::OffsetDateTime) -> String {
     )
 }
 
-/// The string the installation signs for a request (ADR-0163 §3).
+/// The string the installation signs for a request (ADR-0163 §3): method, path, `Date`,
+/// `Content-Digest` and the `X-Opngw-Nonce`, one per line.
 #[must_use]
-pub fn signing_string(method: &str, path: &str, date: &str, content_digest: &str) -> String {
-    format!("{method}\n{path}\n{date}\n{content_digest}")
+pub fn signing_string(
+    method: &str,
+    path: &str,
+    date: &str,
+    content_digest: &str,
+    nonce: &str,
+) -> String {
+    format!("{method}\n{path}\n{date}\n{content_digest}\n{nonce}")
+}
+
+/// A fresh replay guard: 16 random bytes, base64url without padding (`X-Opngw-Nonce`).
+///
+/// # Errors
+///
+/// Fails if the system has no randomness.
+pub fn nonce() -> Result<String, String> {
+    use ring::rand::{SecureRandom, SystemRandom};
+    let mut bytes = [0u8; 16];
+    SystemRandom::new()
+        .fill(&mut bytes)
+        .map_err(|_| "no randomness for the relay nonce".to_owned())?;
+    Ok(URL_SAFE_NO_PAD.encode(bytes))
 }
 
 /// `sha-256=:<base64>:` (RFC 9530).
@@ -207,6 +228,26 @@ impl Relay {
 
     /// Sends the content-free alert for a relay token.
     ///
+    /// The installation id at the relay, registering the installation first if needed: the apps
+    /// send it with their device registration so the relay binds the relay token to it.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the key cannot be used or the relay cannot be reached.
+    pub async fn installation(&self) -> Result<String, String> {
+        let mut guard = self.identity.lock().await;
+        if guard.is_none() {
+            *guard = Some(self.load()?);
+        }
+        let Some(identity) = guard.as_mut() else {
+            return Err("no relay identity".into());
+        };
+        match identity.installation.clone() {
+            Some(id) => Ok(id),
+            None => self.register(identity).await,
+        }
+    }
+
     /// # Errors
     ///
     /// Fails if the key cannot be used or the relay refuses for another reason than a gone device.
@@ -229,9 +270,10 @@ impl Relay {
             };
             let date = http_date(crate::clock::now());
             let digest = content_digest(&body);
+            let nonce = nonce()?;
             let signature = identity
                 .key
-                .sign(signing_string("POST", "/v1/push", &date, &digest).as_bytes());
+                .sign(signing_string("POST", "/v1/push", &date, &digest, &nonce).as_bytes());
             let authorization = format!(
                 "Signature installation=\"{installation}\", signature=\"{}\"",
                 URL_SAFE_NO_PAD.encode(signature.as_ref())
@@ -243,6 +285,7 @@ impl Relay {
                     &[
                         ("date", date),
                         ("content-digest", digest),
+                        ("x-opngw-nonce", nonce),
                         ("authorization", authorization),
                     ],
                 )
@@ -280,5 +323,23 @@ mod tests {
             content_digest(b"{\"hello\": \"world\"}\n"),
             "sha-256=:RK/0qy18MlBSVnWgjwz6lZEWjP/lF5HF9bvEF8FabDg=:"
         );
+    }
+
+    #[test]
+    fn the_signed_string_ends_with_the_nonce() {
+        assert_eq!(
+            signing_string(
+                "POST",
+                "/v1/push",
+                "Sun, 06 Nov 1994 08:49:37 GMT",
+                "sha-256=:RK/0qy18MlBSVnWgjwz6lZEWjP/lF5HF9bvEF8FabDg=:",
+                "AAECAwQFBgcICQoLDA0ODw",
+            ),
+            "POST\n/v1/push\nSun, 06 Nov 1994 08:49:37 GMT\n\
+             sha-256=:RK/0qy18MlBSVnWgjwz6lZEWjP/lF5HF9bvEF8FabDg=:\nAAECAwQFBgcICQoLDA0ODw"
+        );
+        let nonce = nonce().unwrap();
+        assert_eq!(nonce.len(), 22);
+        assert_ne!(nonce, super::nonce().unwrap());
     }
 }
