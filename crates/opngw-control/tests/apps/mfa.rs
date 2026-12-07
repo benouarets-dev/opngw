@@ -722,3 +722,255 @@ async fn live_activities_start_per_request_and_end_when_none_is_open() {
     assert_eq!(bodies[4]["status"], "expired");
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+/// A request from the address `ip` (the console proxy appends the peer to `X-Forwarded-For`),
+/// with a browser session cookie or an app bearer token.
+async fn from_ip(
+    h: &Harness,
+    path: &str,
+    auth: (&str, &str),
+    ip: Option<&str>,
+    body: Option<Value>,
+) -> (StatusCode, Value) {
+    let mut request = Request::post(path);
+    request = match auth {
+        ("cookie", session) => request
+            .header(header::COOKIE, format!("{SESSION_COOKIE}={session}"))
+            .header(header::ORIGIN, ORIGIN),
+        (_, token) => request.header(header::AUTHORIZATION, format!("Bearer {token}")),
+    };
+    if let Some(ip) = ip {
+        request = request.header("x-forwarded-for", format!("10.9.9.9, {ip}"));
+    }
+    let request = match body {
+        Some(b) => request
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(b.to_string())),
+        None => request.body(Body::empty()),
+    }
+    .unwrap();
+    let response = h.tenant_app.clone().oneshot(request).await.unwrap();
+    let status = response.status();
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    (
+        status,
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+    )
+}
+
+const BROWSER_IP: &str = "203.0.113.7";
+
+/// A waiting browser on `BROWSER_IP` with a pending challenge: (session, challenge id).
+async fn waiting_challenge(h: &Harness, user: Uuid) -> (String, String) {
+    let browser = waiting_session(h, user, Some(SessionMfa::Challenge)).await;
+    let (status, body) = from_ip(
+        h,
+        "/api/v1/auth/mfa/challenge",
+        ("cookie", &browser),
+        Some(BROWSER_IP),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let id = body["challenge"]["id"].as_str().unwrap().to_owned();
+    (browser, id)
+}
+
+#[tokio::test]
+async fn the_app_on_the_same_device_approves_through_a_handoff_link() {
+    let h = harness(true).await;
+    let user = admin(&h).await;
+    let complete = tenant_session(&h.store, user).await;
+    let app = enrolled_app(&h, &complete).await;
+    let (browser, id) = waiting_challenge(&h, user).await;
+    let handoff_path = format!("/api/v1/auth/mfa/challenges/{id}/handoff");
+
+    // Only the waiting browser session gets a link; other sessions and the app do not.
+    let other = waiting_session(&h, user, Some(SessionMfa::Challenge)).await;
+    for session in [&other, &complete] {
+        let (status, _) = from_ip(&h, &handoff_path, ("cookie", session), None, None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+    let (status, _) = from_ip(&h, &handoff_path, ("bearer", &app), None, None).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    let (status, link) = from_ip(&h, &handoff_path, ("cookie", &browser), None, None).await;
+    assert_eq!(status, StatusCode::OK, "{link}");
+    let url = Url::parse(link["url"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        (url.scheme(), url.host_str()),
+        ("opngw-auth", Some("approve"))
+    );
+    let query: std::collections::BTreeMap<String, String> =
+        url.query_pairs().into_owned().collect();
+    assert_eq!(query["challenge"], id);
+    assert!(query["origin"].starts_with("http"), "{query:?}");
+    let code = query["handoff"].clone();
+    assert!(
+        link["app_url"]
+            .as_str()
+            .unwrap()
+            .starts_with("opngw://approve?")
+    );
+
+    // The code is never part of what the app reads about a challenge.
+    let challenge_path = format!("/api/v1/app/mfa/challenges/{id}");
+    for path in ["/api/v1/app/mfa/challenges", challenge_path.as_str()] {
+        let (status, body) = bearer(&h.tenant_app, "GET", path, &app, None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(!body.to_string().contains(&code), "{path}");
+    }
+    assert!(!mfa_state(&h, &browser).await.to_string().contains(&code));
+
+    // From another network (or without an address) the app falls back to the number.
+    let approve = format!("{challenge_path}/approve");
+    for ip in [Some("198.51.100.9"), None] {
+        let (status, body) = from_ip(
+            &h,
+            &approve,
+            ("bearer", &app),
+            ip,
+            Some(json!({ "handoff": code })),
+        )
+        .await;
+        assert_eq!(
+            (status, body["error"].as_str()),
+            (StatusCode::CONFLICT, Some("handoff_not_same_device"))
+        );
+    }
+    assert_eq!(
+        mfa_state(&h, &browser).await["challenge"]["status"],
+        "pending"
+    );
+    let (status, _) = from_ip(
+        &h,
+        &approve,
+        ("bearer", &app),
+        Some(BROWSER_IP),
+        Some(json!({ "handoff": code, "number": 10 })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+
+    let (status, answer) = from_ip(
+        &h,
+        &approve,
+        ("bearer", &app),
+        Some(BROWSER_IP),
+        Some(json!({ "handoff": code })),
+    )
+    .await;
+    assert_eq!(
+        (status, answer["status"].as_str()),
+        (StatusCode::OK, Some("approved"))
+    );
+    assert_eq!(mfa_state(&h, &browser).await["state"], "none");
+    let methods: Vec<String> = h
+        .store
+        .audit_export(None)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|r| r.action == "mfa.approve")
+        .filter_map(|r| r.after)
+        .collect();
+    assert!(
+        methods.iter().any(|a| a.contains(r#""method":"handoff""#)),
+        "{methods:?}"
+    );
+    // A used code is gone; the answered challenge gets no new one.
+    let id = Uuid::parse_str(&id).unwrap();
+    let hash = opngw_control::auth::hash_token(&code);
+    assert!(
+        !h.store
+            .take_mfa_handoff(id, &hash, clock::now())
+            .await
+            .unwrap()
+    );
+    let (status, _) = from_ip(&h, &handoff_path, ("cookie", &browser), None, None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn a_reused_replaced_or_expired_handoff_denies_the_sign_in() {
+    let h = harness(true).await;
+    let user = admin(&h).await;
+    let complete = tenant_session(&h.store, user).await;
+    let app = enrolled_app(&h, &complete).await;
+
+    // A new link replaces the previous code: the old one denies.
+    let (browser, id) = waiting_challenge(&h, user).await;
+    let handoff_path = format!("/api/v1/auth/mfa/challenges/{id}/handoff");
+    let code = |link: &Value| {
+        let url = Url::parse(link["url"].as_str().unwrap()).unwrap();
+        url.query_pairs()
+            .find(|(k, _)| k == "handoff")
+            .unwrap()
+            .1
+            .into_owned()
+    };
+    let (_, first) = from_ip(&h, &handoff_path, ("cookie", &browser), None, None).await;
+    let (_, second) = from_ip(&h, &handoff_path, ("cookie", &browser), None, None).await;
+    assert_ne!(code(&first), code(&second));
+    let approve = format!("/api/v1/app/mfa/challenges/{id}/approve");
+    let (_, answer) = from_ip(
+        &h,
+        &approve,
+        ("bearer", &app),
+        Some(BROWSER_IP),
+        Some(json!({ "handoff": code(&first) })),
+    )
+    .await;
+    assert_eq!(answer["status"], "denied");
+    assert_eq!(mfa_state(&h, &browser).await["state"], "denied");
+
+    // An expired code denies.
+    let (browser, id) = waiting_challenge(&h, user).await;
+    let challenge = Uuid::parse_str(&id).unwrap();
+    let expired = Token::generate();
+    let session = opngw_control::auth::hash_token(&browser);
+    assert!(
+        h.store
+            .set_mfa_handoff(
+                challenge,
+                &session,
+                &expired.hash,
+                clock::now() - time::Duration::seconds(1)
+            )
+            .await
+            .unwrap()
+    );
+    let (_, answer) = from_ip(
+        &h,
+        &format!("/api/v1/app/mfa/challenges/{id}/approve"),
+        ("bearer", &app),
+        Some(BROWSER_IP),
+        Some(json!({ "handoff": expired.secret })),
+    )
+    .await;
+    assert_eq!(answer["status"], "denied");
+
+    // A link belongs to the waiting session of its challenge only.
+    let (_, id) = waiting_challenge(&h, user).await;
+    let challenge = Uuid::parse_str(&id).unwrap();
+    let fresh = Token::generate();
+    let other = waiting_session(&h, user, Some(SessionMfa::Challenge)).await;
+    assert!(
+        !h.store
+            .set_mfa_handoff(
+                challenge,
+                &opngw_control::auth::hash_token(&other),
+                &fresh.hash,
+                clock::now() + time::Duration::minutes(2)
+            )
+            .await
+            .unwrap()
+    );
+    let records = h.store.audit_export(None).await.unwrap();
+    assert!(records.iter().any(|r| {
+        r.action == "mfa.deny"
+            && r.after
+                .as_deref()
+                .is_some_and(|a| a.contains("wrong_handoff"))
+    }));
+}

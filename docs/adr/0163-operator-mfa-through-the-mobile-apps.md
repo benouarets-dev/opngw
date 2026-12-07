@@ -333,3 +333,31 @@ never the account, the numbers or the browser's address.
 - **Limits.** At most 5 starts per push-to-start token in 10 minutes, the same as the request
   limit per account. At most 10 updates or ends per activity token in a minute. Pushes over a
   limit are skipped and logged.
+
+## Addendum 2026-12-07: same-device approval
+
+Signing in on the phone that holds the app meant reading a number in the browser, switching to
+the app and picking it. A link hands the waiting sign-in over to the app instead:
+
+- `POST /api/v1/auth/mfa/challenges/{id}/handoff` answers only to the waiting browser session of
+  that pending challenge (else 404) with `opngw-auth://approve?origin=…&challenge=…&handoff=…` for
+  the Authenticator and the same query under `opngw://approve` for the opngw app. The handoff code
+  has 256 bits, is stored as its SHA-256 only, is valid two minutes and used once; a new link
+  replaces the previous code. It appears only in this answer, never in
+  `GET /api/v1/app/mfa/challenges` or `GET /api/v1/app/mfa/challenges/{id}`, nor in the browser's
+  `GET /api/v1/auth/mfa`.
+- The app approves with `{"handoff": "…"}` instead of `{"number": …}` (exactly one of them, else
+  422 `invalid_answer`). A wrong, replaced, used or expired code counts as a denial, like a wrong
+  number.
+- Same device: the app's request must come from the client address the waiting browser signed in
+  from (the last `X-Forwarded-For` entry, as recorded on the challenge). Otherwise the answer is
+  409 `handoff_not_same_device`, not a denial, the code stays usable and the app falls back to the
+  number screen.
+- The link never approves by itself: the app shows the full context (account, surface, browser,
+  system, address, time) and requires Face ID (or the device passcode) before it sends the
+  approval. A link opened by a third party therefore still needs the owner's face on the owner's
+  phone.
+- Console and platform show "Approve in the opngw app" only on mobile user agents and open the
+  link by themselves at most once per challenge.
+- The audit entry `mfa.approve` (and `mfa.deny` for a wrong code, reason `wrong_handoff`) names
+  `method`: `handoff` or `number`.

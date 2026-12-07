@@ -7,6 +7,8 @@ use crate::domain::{OrgMembership, OrgRole, User};
 
 /// How long the app may answer a challenge.
 pub const CHALLENGE_TTL: time::Duration = time::Duration::minutes(2);
+/// How long a same-device handoff code is valid.
+pub const HANDOFF_TTL: time::Duration = time::Duration::minutes(2);
 /// Challenges per account in [`RATE_WINDOW`] at most.
 pub const RATE_LIMIT: i64 = 5;
 /// The window of [`RATE_LIMIT`].

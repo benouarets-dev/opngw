@@ -172,6 +172,24 @@ pub trait MfaStore: Send + Sync + std::fmt::Debug {
     ) -> StoreResult<Vec<LiveActivity>>;
     /// People with a running Live Activity whose challenge is answered or expired at `now`.
     async fn users_with_stale_activities(&self, now: OffsetDateTime) -> StoreResult<Vec<Uuid>>;
+    /// Stores a new handoff code (its hash) of a pending challenge of the browser session
+    /// `session_hash`, replacing an unused one; `false` if the challenge is not that session's
+    /// pending one.
+    async fn set_mfa_handoff(
+        &self,
+        challenge: Uuid,
+        session_hash: &[u8],
+        handoff_hash: &[u8],
+        expires_at: OffsetDateTime,
+    ) -> StoreResult<bool>;
+    /// Uses a challenge's handoff code once: `true` if `handoff_hash` is its unused, unexpired
+    /// code at `now` (then it is used up); any attempt uses it up.
+    async fn take_mfa_handoff(
+        &self,
+        challenge: Uuid,
+        handoff_hash: &[u8],
+        now: OffsetDateTime,
+    ) -> StoreResult<bool>;
     /// Break-glass (`opngw-control mfa reset`): ends every app session and pairing of the person,
     /// their open sign-in requests and their browser sessions still waiting for an approval.
     /// Returns the number of app sessions ended.
@@ -469,6 +487,57 @@ impl MfaStore for SqliteStore {
         .fetch_all(&self.pool)
         .await?;
         rows.into_iter().map(live_target).collect()
+    }
+
+    async fn set_mfa_handoff(
+        &self,
+        challenge: Uuid,
+        session_hash: &[u8],
+        handoff_hash: &[u8],
+        expires_at: OffsetDateTime,
+    ) -> StoreResult<bool> {
+        let n = sqlx::query(
+            "UPDATE mfa_challenges SET handoff_hash = ?, handoff_expires_at = ?, \
+             handoff_used_at = NULL WHERE id = ? AND session_hash = ? AND status = 'pending' \
+             AND expires_at > ?",
+        )
+        .bind(handoff_hash)
+        .bind(clock::format(expires_at))
+        .bind(challenge.to_string())
+        .bind(session_hash)
+        .bind(clock::format(clock::now()))
+        .execute(&self.pool)
+        .await?
+        .rows_affected();
+        Ok(n == 1)
+    }
+
+    async fn take_mfa_handoff(
+        &self,
+        challenge: Uuid,
+        handoff_hash: &[u8],
+        now: OffsetDateTime,
+    ) -> StoreResult<bool> {
+        let mut tx = self.pool.begin_write().await?;
+        let row: Option<(Option<Vec<u8>>, Option<String>, Option<String>)> = sqlx::query_as(
+            "SELECT handoff_hash, handoff_expires_at, handoff_used_at FROM mfa_challenges \
+             WHERE id = ?",
+        )
+        .bind(challenge.to_string())
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some((Some(stored), Some(expires_at), None)) = row else {
+            return Ok(false);
+        };
+        sqlx::query("UPDATE mfa_challenges SET handoff_used_at = ? WHERE id = ?")
+            .bind(clock::format(now))
+            .bind(challenge.to_string())
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        // Hashes of random codes: comparing them reveals nothing about a code.
+        let same = stored == handoff_hash;
+        Ok(same && ts(&expires_at)? > now)
     }
 
     async fn mark_activity_started(&self, challenge: Uuid) -> StoreResult<bool> {

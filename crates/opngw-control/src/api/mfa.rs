@@ -16,9 +16,10 @@ use uuid::Uuid;
 
 use super::{ApiError, ApiResult, AppState, AppStateRef, Authed, Via};
 use crate::audit::AuditEntry;
+use crate::auth::{Token, hash_token};
 use crate::clock;
 use crate::domain::Surface;
-use crate::mfa::{CHALLENGE_TTL, ClientInfo, LIST_WINDOW, RATE_LIMIT, RATE_WINDOW};
+use crate::mfa::{CHALLENGE_TTL, ClientInfo, HANDOFF_TTL, LIST_WINDOW, RATE_LIMIT, RATE_WINDOW};
 use crate::store::{MfaAnswer, MfaChallenge, SessionMfa};
 
 /// The sign-in's client as the app shows it.
@@ -62,12 +63,28 @@ pub struct ChallengeList {
     pub challenges: Vec<ChallengeView>,
 }
 
-/// Approval with the number the browser shows.
+/// Approval with the number the browser shows, or with the handoff code of a same-device link.
 #[derive(Debug, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ApproveInput {
     /// The number picked in the app.
-    pub number: i64,
+    #[serde(default)]
+    pub number: Option<i64>,
+    /// The handoff code of the `opngw-auth://approve` link (same-device approval); instead of
+    /// `number`.
+    #[serde(default)]
+    pub handoff: Option<String>,
+}
+
+/// The link that hands a waiting sign-in over to the opngw app on the same device.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct HandoffAnswer {
+    /// `opngw-auth://approve?origin=…&challenge=…&handoff=…` (the opngw Authenticator).
+    pub url: String,
+    /// The same link for the opngw app: `opngw://approve?…`.
+    pub app_url: String,
+    /// Expiry of the handoff code (RFC 3339), two minutes.
+    pub expires_at: String,
 }
 
 /// The final status of an answered challenge.
@@ -120,6 +137,7 @@ pub(super) fn routes() -> Router<AppStateRef> {
     Router::new()
         .route("/auth/mfa", get(state_of))
         .route("/auth/mfa/challenge", post(challenge_again))
+        .route("/auth/mfa/challenges/{id}/handoff", post(handoff))
         .route("/app/mfa/challenges", get(list))
         .route("/app/mfa/challenges/{id}", get(show))
         .route("/app/mfa/challenges/{id}/approve", post(approve))
@@ -137,6 +155,16 @@ fn api_path(path: &str) -> &str {
 pub(super) fn pending_reachable(mfa: SessionMfa, method: &Method, path: &str) -> bool {
     let path = api_path(path);
     if path == "/auth/mfa" || path == "/auth/mfa/challenge" || path == "/auth/logout" {
+        return true;
+    }
+    // Same-device approval of the session's own challenge (the handler checks the session).
+    if mfa == SessionMfa::Challenge
+        && method == Method::POST
+        && path
+            .strip_prefix("/auth/mfa/challenges/")
+            .and_then(|rest| rest.strip_suffix("/handoff"))
+            .is_some_and(|id| !id.is_empty() && !id.contains('/'))
+    {
         return true;
     }
     mfa == SessionMfa::Enroll
@@ -573,6 +601,7 @@ pub async fn activity(
     responses((status = 200, body = ApproveAnswer), (status = 404, body = super::ErrorBody)))]
 pub async fn approve(
     State(state): State<AppStateRef>,
+    headers: HeaderMap,
     authed: Authed,
     Path(id): Path<String>,
     Json(input): Json<ApproveInput>,
@@ -580,7 +609,34 @@ pub async fn approve(
     let login = app_only(&authed)?;
     let challenge = own_challenge(&state, &authed, &id).await?;
     let user = authed.actor.user.id;
-    let matched = input.number == challenge.number;
+    let (matched, method, reason) = match (input.number, input.handoff) {
+        (Some(number), None) => (number == challenge.number, "number", "wrong_number"),
+        (None, Some(code)) => {
+            // Only from the address the waiting browser signed in from; elsewhere the app falls
+            // back to the number (not an answer, the code stays usable).
+            let ip = ClientInfo::from_headers(&headers).ip;
+            if ip.is_none() || ip != challenge.ip {
+                return Err(ApiError::new(
+                    StatusCode::CONFLICT,
+                    "handoff_not_same_device",
+                    "this phone is not on the network of the waiting sign-in; pick the number",
+                ));
+            }
+            let taken = state
+                .apps
+                .mfa
+                .take_mfa_handoff(challenge.id, &hash_token(&code), clock::now())
+                .await?;
+            (taken, "handoff", "wrong_handoff")
+        }
+        _ => {
+            return Err(ApiError::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "invalid_answer",
+                "send either number or handoff",
+            ));
+        }
+    };
     let (answer, action) = if matched {
         (MfaAnswer::Approve, "mfa.approve")
     } else {
@@ -591,7 +647,8 @@ pub async fn approve(
             "challenge": challenge.id,
             "app_login": login,
             "surface": surface_name(challenge.surface),
-            "reason": if matched { "approved" } else { "wrong_number" },
+            "method": method,
+            "reason": if matched { "approved" } else { reason },
         }));
     let status = state
         .apps
@@ -600,6 +657,46 @@ pub async fn approve(
         .await?;
     spawn_live_end(&state, user, &status);
     Ok(Json(ApproveAnswer { status }))
+}
+
+/// Same-device approval: a one-time handoff link for the pending challenge of the calling browser
+/// session, valid two minutes (ADR-0163 addendum "Same-device approval"). Each call replaces the
+/// previous code; the code appears only in this answer.
+#[utoipa::path(post, path = "/api/v1/auth/mfa/challenges/{id}/handoff", tag = "account",
+    params(("id" = String, Path)),
+    responses((status = 200, body = HandoffAnswer), (status = 404, body = super::ErrorBody)))]
+pub async fn handoff(
+    State(state): State<AppStateRef>,
+    authed: Authed,
+    Path(id): Path<String>,
+) -> ApiResult<Json<HandoffAnswer>> {
+    browser_only(&authed)?;
+    let id = challenge_id(&id)?;
+    let code = Token::generate();
+    let expires_at = clock::now() + HANDOFF_TTL;
+    let stored = state
+        .apps
+        .mfa
+        .set_mfa_handoff(id, &authed.token_hash, &code.hash, expires_at)
+        .await?;
+    if !stored {
+        return Err(ApiError::not_found());
+    }
+    let origin = if state.surface == Surface::Platform {
+        &state.origin
+    } else {
+        &state.tenant_origin
+    };
+    let query = url::form_urlencoded::Serializer::new(String::new())
+        .append_pair("origin", origin.trim_end_matches('/'))
+        .append_pair("challenge", &id.to_string())
+        .append_pair("handoff", &code.secret)
+        .finish();
+    Ok(Json(HandoffAnswer {
+        url: format!("opngw-auth://approve?{query}"),
+        app_url: format!("opngw://approve?{query}"),
+        expires_at: clock::format(expires_at),
+    }))
 }
 
 /// Denies a sign-in request; `report` also records an account security event.

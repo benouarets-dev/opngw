@@ -816,7 +816,7 @@ async fn require_api_version(request: Request, next: Next) -> Response {
         apps::ack_notifications, apps::pairing_status, apps::pairing_state,
         apps::confirm_pairing, apps::cancel_pairing, apps::devices, apps::remove_device, apps::user_devices, apps::remove_user_device,
         mfa::state_of, mfa::challenge_again, mfa::list, mfa::show,
-        mfa::approve, mfa::deny, mfa::activity, updates::status, updates::set_channel, updates::request,
+        mfa::approve, mfa::handoff, mfa::deny, mfa::activity, updates::status, updates::set_channel, updates::request,
         updates::check, updates::set_auto,
     ),
     components(schemas(ErrorBody)),
