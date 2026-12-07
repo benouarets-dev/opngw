@@ -10,7 +10,7 @@
 |---|---|
 | [M0 – Foundation](#m0--foundation) | 🟢 done (12/12) |
 | [M1 – Gateway MVP](#m1--gateway-mvp) | 🟡 in progress (11/12) |
-| [M2 – Control plane & console basics](#m2--control-plane--console-basics) | 🟢 done (16/16) |
+| [M2 – Control plane & console basics](#m2--control-plane--console-basics) | 🟡 in progress (16/17) |
 | [M3 – Authentication & identity header](#m3--authentication--identity-header) | 🟢 done (9/9) |
 | [M4 – PKI, mTLS & ACME](#m4--pki-mtls--acme) | 🟢 done (12/12) |
 | [M5 – Protection features & WAF core](#m5--protection-features--waf-core) | 🟢 done (16/16) |
@@ -103,6 +103,13 @@ once those are available.
 - [x] Deleting organizations: owners and platform admins, confirmed with the slug; blockers (409) or
       a cascade through the resources' own delete paths; audit entry kept (ADR-0164); tenant console
       danger zone, platform console, `opngw org delete`
+- [ ] Deleting tenants and organizations from the platform console, immediately or on a date
+      (requested 2026-12-07): a platform admin deletes a single tenant (not only a whole
+      organization), either now or scheduled for a deletion date; until that date the tenant or
+      organization is marked "scheduled for deletion" in both consoles, optionally suspended at
+      once (deployments stopped, sign-ins refused, data kept), its owners are notified by e-mail,
+      and an admin can cancel; on the date the ADR-0164 cascade runs; audit entries for schedule,
+      cancel and delete; API and CLI alongside the platform console
 - [x] Local sign-in with passkeys (WebAuthn, user verification = MFA), sessions, invitations (ADR-0009)
 - [x] Recovery codes for lost passkeys (instead of TOTP, see ADR-0009)
 - [x] Console: sidebar, tenant switcher, light/dark mode (server-first: Server Components + Server Actions)
