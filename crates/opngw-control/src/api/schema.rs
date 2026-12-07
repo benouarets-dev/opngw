@@ -381,10 +381,29 @@ pub async fn pg_schema(
 ) -> EditorResult<Json<DatabaseSchema>> {
     let target = pg_target(&state, &authed, tenant, &id).await?;
     let schema_name = query.schema.unwrap_or_else(|| "public".to_owned());
+    let (tables, truncated) =
+        pg_tables(&state, &target, &schema_name, query.table.as_deref()).await?;
+    let (owner, app) = target.instance.roles();
+    Ok(Json(DatabaseSchema {
+        engine: "postgres".into(),
+        schema: schema_name,
+        tables,
+        truncated,
+        roles: Some(SchemaRoles { owner, app }),
+    }))
+}
+
+/// The tables of a schema (or one table) from the catalog, as the owner role, read-only.
+async fn pg_tables(
+    state: &AppStateRef,
+    target: &PgTarget,
+    schema_name: &str,
+    table: Option<&str>,
+) -> EditorResult<(Vec<schema::SchemaTable>, bool)> {
     let result = pg_run(
-        &state,
-        &target,
-        &schema::postgres_query(&schema_name, query.table.as_deref()),
+        state,
+        target,
+        &schema::postgres_query(schema_name, table),
         false,
         true,
     )
@@ -399,16 +418,8 @@ pub async fn pg_schema(
         .next()
         .and_then(|r| r.into_iter().next().flatten())
         .unwrap_or_else(|| "[]".to_owned());
-    let (tables, truncated) = schema::postgres_tables(&json)
-        .map_err(|e| EditorError::Api(ApiError::new(StatusCode::BAD_GATEWAY, "unavailable", e)))?;
-    let (owner, app) = target.instance.roles();
-    Ok(Json(DatabaseSchema {
-        engine: "postgres".into(),
-        schema: schema_name,
-        tables,
-        truncated,
-        roles: Some(SchemaRoles { owner, app }),
-    }))
+    schema::postgres_tables(&json)
+        .map_err(|e| EditorError::Api(ApiError::new(StatusCode::BAD_GATEWAY, "unavailable", e)))
 }
 
 /// Runs the statements of a change on a PostgreSQL instance as the owner role (one statement,
@@ -678,14 +689,19 @@ pub async fn pg_create_policy(
     .await
 }
 
-/// Changes a policy: its roles, `using`, `with_check` and name.
+/// Changes a policy: its roles, `using`, `with_check` and name. `using` and `with_check` are
+/// absent (unchanged), `null` (removed) or an expression (set); a removal reads the policy from
+/// the catalog and answers `DROP POLICY` and `CREATE POLICY` (one transaction), since
+/// `ALTER POLICY` cannot remove an expression.
 #[utoipa::path(patch,
     path = "/api/v1/tenants/{tenant}/postgres/{instance}/editor/policies/{schema}/{table}/{name}",
     tag = "databases", request_body = PolicyChange,
     params(("tenant" = Uuid, Path), ("instance" = String, Path), ("schema" = String, Path), ("table" = String, Path), ("name" = String, Path)),
     responses((status = 200, body = SchemaChange),
         (status = 400, description = "invalid or sql_error (with sqlstate)"),
-        (status = 403, description = "applying needs config:deploy")))]
+        (status = 403, description = "applying needs config:deploy"),
+        (status = 404, description = "unknown instance, or a removal of an unknown policy"),
+        (status = 409, description = "not_running (a removal reads the policy, dry runs too)")))]
 pub async fn pg_alter_policy(
     State(state): State<AppStateRef>,
     authed: Authed,
@@ -693,7 +709,22 @@ pub async fn pg_alter_policy(
     Json(input): Json<PolicyChange>,
 ) -> EditorResult<Json<SchemaChange>> {
     let target = pg_target(&state, &authed, tenant, &id).await?;
-    let statements = made(schema::alter_policy((&schema_name, &table, &name), &input))?;
+    let current = if input.removes() {
+        let (tables, _) = pg_tables(&state, &target, &schema_name, Some(&table)).await?;
+        let policy = tables
+            .into_iter()
+            .find(|t| t.name == table)
+            .and_then(|t| t.policies.into_iter().find(|p| p.name == name))
+            .ok_or_else(|| EditorError::Api(ApiError::not_found()))?;
+        Some(policy)
+    } else {
+        None
+    };
+    let statements = made(schema::alter_policy(
+        (&schema_name, &table, &name),
+        &input,
+        current.as_ref(),
+    ))?;
     pg_change(
         &state,
         &authed,

@@ -97,6 +97,12 @@ pub trait BranchStore: Send + Sync + std::fmt::Debug {
         &self,
         database: Uuid,
     ) -> StoreResult<Option<(Uuid, String, String)>>;
+    /// [`Self::database_resource`] of several databases in one query (a page of them); databases
+    /// without a link are left out.
+    async fn database_resources(
+        &self,
+        databases: &[Uuid],
+    ) -> StoreResult<std::collections::BTreeMap<Uuid, (Uuid, String, String)>>;
     /// Removes the remaining branch records of an environment (PostgreSQL, once its backups
     /// are gone).
     async fn delete_branches(&self, application: Uuid, environment: &str) -> StoreResult<()>;
@@ -366,6 +372,33 @@ impl BranchStore for SqliteStore {
             Ok((uuid(&application)?, environment, resource))
         })
         .transpose()
+    }
+
+    async fn database_resources(
+        &self,
+        databases: &[Uuid],
+    ) -> StoreResult<std::collections::BTreeMap<Uuid, (Uuid, String, String)>> {
+        let mut out = std::collections::BTreeMap::new();
+        if databases.is_empty() {
+            return Ok(out);
+        }
+        let marks = vec!["?"; databases.len()].join(", ");
+        let mut query =
+            sqlx::query_as::<_, (String, String, String, String)>(sqlx::AssertSqlSafe(format!(
+                "SELECT database_id, application_id, environment, resource \
+                 FROM application_databases WHERE database_id IN ({marks}) \
+                 ORDER BY database_id, environment, resource"
+            )));
+        for id in databases {
+            query = query.bind(id.to_string());
+        }
+        for (database, application, environment, resource) in query.fetch_all(&self.pool).await? {
+            // The first link by environment and resource, as `database_resource` picks it.
+            if let std::collections::btree_map::Entry::Vacant(slot) = out.entry(uuid(&database)?) {
+                slot.insert((uuid(&application)?, environment, resource));
+            }
+        }
+        Ok(out)
     }
 
     async fn delete_branches(&self, application: Uuid, environment: &str) -> StoreResult<()> {

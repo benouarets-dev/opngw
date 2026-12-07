@@ -281,20 +281,45 @@ pub struct PolicyInput {
 }
 
 /// Changes of a policy (PostgreSQL's `ALTER POLICY`: name, roles and expressions; the command
-/// and `permissive` need a new policy).
-#[derive(Debug, Clone, Deserialize, ToSchema)]
+/// and `permissive` need a new policy). `using` and `with_check` are absent (unchanged), `null`
+/// (removed) or an expression (set). `ALTER POLICY` only replaces expressions, so a removal drops
+/// the policy and creates it again with the rest of its definition, in the same transaction.
+#[derive(Debug, Clone, Default, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PolicyChange {
     #[serde(default)]
     pub name: Option<String>,
     #[serde(default)]
     pub roles: Option<Vec<String>>,
-    #[serde(default)]
-    pub using: Option<String>,
-    #[serde(default)]
-    pub with_check: Option<String>,
+    /// Absent: unchanged; `null`: removed; an expression: the new `USING`.
+    #[allow(clippy::option_option)] // absent, null and a value are three cases
+    #[serde(default, deserialize_with = "present")]
+    #[schema(value_type = Option<String>)]
+    pub using: Option<Option<String>>,
+    /// Absent: unchanged; `null`: removed; an expression: the new `WITH CHECK`.
+    #[allow(clippy::option_option)]
+    #[serde(default, deserialize_with = "present")]
+    #[schema(value_type = Option<String>)]
+    pub with_check: Option<Option<String>>,
     #[serde(default)]
     pub dry_run: bool,
+}
+
+impl PolicyChange {
+    /// Whether the change removes `USING` or `WITH CHECK`: it needs the policy as it is.
+    #[must_use]
+    pub fn removes(&self) -> bool {
+        matches!(self.using, Some(None)) || matches!(self.with_check, Some(None))
+    }
+}
+
+/// A field that is present, `null` included, as `Some` (absent stays `None` by `default`).
+fn present<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    T::deserialize(deserializer).map(Some)
 }
 
 // ---- Statements ----
@@ -638,15 +663,33 @@ pub fn create_policy(input: &PolicyInput) -> Result<Vec<String>, String> {
     Ok(vec![sql])
 }
 
-/// `ALTER POLICY` (PostgreSQL): roles and expressions, then the new name.
+/// `ALTER POLICY` (PostgreSQL): roles and expressions, then the new name. A change that removes
+/// `USING` or `WITH CHECK` (`null`) needs the policy as the catalog has it (`current`): PostgreSQL
+/// cannot remove an expression with `ALTER POLICY`, so the policy is dropped and created again
+/// with its command, `permissive`, the (new) roles and name and the expressions that stay.
+/// Removing an expression the policy does not have changes nothing.
 ///
 /// # Errors
 ///
-/// An invalid name, role or expression, or nothing to change.
+/// An invalid name, role or expression, nothing to change, a removal without `current`, or a
+/// policy left with an expression its command does not take or with none at all.
 pub fn alter_policy(
     (schema, table, name): (&str, &str, &str),
     change: &PolicyChange,
+    current: Option<&Policy>,
 ) -> Result<Vec<String>, String> {
+    if change.removes() {
+        let Some(policy) = current else {
+            return Err("removing using or with_check needs the policy as it is".into());
+        };
+        let removed = |field: &Option<Option<String>>, now: &Option<String>| {
+            matches!(field, Some(None)) && now.is_some()
+        };
+        if removed(&change.using, &policy.using) || removed(&change.with_check, &policy.with_check)
+        {
+            return recreate_policy((schema, table, name), change, policy);
+        }
+    }
     let target = format!(
         "{} ON {}",
         ident(name)?,
@@ -657,10 +700,10 @@ pub fn alter_policy(
     if let Some(names) = &change.roles {
         let _ = write!(clauses, " TO {}", roles(names)?);
     }
-    if let Some(using) = &change.using {
+    if let Some(Some(using)) = &change.using {
         let _ = write!(clauses, " USING {}", expression(using)?);
     }
-    if let Some(check) = &change.with_check {
+    if let Some(Some(check)) = &change.with_check {
         let _ = write!(clauses, " WITH CHECK {}", expression(check)?);
     }
     if !clauses.is_empty() {
@@ -672,6 +715,46 @@ pub fn alter_policy(
     if out.is_empty() {
         return Err("nothing to change: give name, roles, using or with_check".into());
     }
+    Ok(out)
+}
+
+/// `DROP POLICY` and `CREATE POLICY` of a policy that loses `USING` or `WITH CHECK`: the
+/// command and `permissive` as they are, roles, name and expressions as changed.
+fn recreate_policy(
+    (schema, table, name): (&str, &str, &str),
+    change: &PolicyChange,
+    policy: &Policy,
+) -> Result<Vec<String>, String> {
+    let after = |field: &Option<Option<String>>, now: &Option<String>| match field {
+        None => now.clone(),
+        Some(value) => value.clone(),
+    };
+    let input = PolicyInput {
+        schema: Some(schema.to_owned()),
+        table: table.to_owned(),
+        name: change.name.clone().unwrap_or_else(|| name.to_owned()),
+        command: Some(policy.command.clone()),
+        permissive: Some(policy.permissive),
+        roles: change.roles.clone().unwrap_or_else(|| policy.roles.clone()),
+        using: after(&change.using, &policy.using),
+        with_check: after(&change.with_check, &policy.with_check),
+        dry_run: change.dry_run,
+    };
+    if input.using.is_none() && input.with_check.is_none() {
+        // A policy without expressions is refused, as `create_policy` refuses it.
+        return Err(match policy.command.as_str() {
+            "select" | "delete" => format!(
+                "a {} policy needs using; drop the policy instead",
+                policy.command
+            ),
+            "insert" => "an insert policy needs with_check; drop the policy instead".into(),
+            other => format!(
+                "a {other} policy keeps using or with_check; drop the policy to remove both"
+            ),
+        });
+    }
+    let mut out = drop_policy(schema, table, name)?;
+    out.extend(create_policy(&input)?);
     Ok(out)
 }
 
