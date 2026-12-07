@@ -24,10 +24,11 @@ per part. Three things follow:
 
 ### 1. A metadata shard per bucket
 
-- Each bucket gets its own SQLite database, `buckets/<bucket id>/meta.db`. It holds the tables
-  that today carry a `bucket` column: objects, versions, uploads, parts, revisions and bucket
-  settings, plus the chunk table (§2). The node database `meta.db` keeps the bucket list, the
-  replica state of each bucket (ADR-0139) and each bucket's usage total (below).
+- Each bucket gets its own SQLite database, `buckets/<bucket id>/meta.db`, with the same schema as
+  the node database. It holds the bucket's rows: objects, versions, uploads, parts, revisions,
+  bucket settings and the bucket's replica state (ADR-0139), plus the chunk table (§2). The node
+  database `meta.db` keeps the bucket list with a `sharded` mark per bucket. Usage totals are
+  cached in memory (below).
 - Shards open lazily and stay open in an LRU of 256 connections. Removing a bucket closes its
   shard and deletes its directory.
 - **Split from the node database lazily, per bucket.** The first time a bucket is opened, its rows
