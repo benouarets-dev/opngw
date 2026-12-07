@@ -5022,6 +5022,7 @@ async fn applications_get_their_buckets() {
     let dir = temp_dir("app-buckets");
     let control = control(&dir).await;
     let (app, session) = (&control.app, control.session.as_str());
+    data_node(app, session, "storage").await;
     let (_stop, stop_rx) = watch::channel(false);
     tokio::spawn(opngw_control::hosting::run(
         Arc::clone(&control.state),
@@ -5130,6 +5131,7 @@ async fn applications_get_their_databases() {
     let dir = temp_dir("app-databases");
     let control = control(&dir).await;
     let (app, session) = (&control.app, control.session.as_str());
+    data_node(app, session, "database").await;
     let (_stop, stop_rx) = watch::channel(false);
     tokio::spawn(opngw_control::hosting::run(
         Arc::clone(&control.state),
@@ -14663,6 +14665,9 @@ async fn previews_branch_their_sqlite_databases() {
     )
     .await;
     let (app, session) = (&control.app, control.session.as_str());
+    // The node that serves the copies runs an agent that makes them (agent 0.1.6 on).
+    let node = data_node(app, session, "database").await;
+    control.state.config.node_seen(node, "0.1.6").await.unwrap();
     let (_stop, stop_rx) = watch::channel(false);
     tokio::spawn(opngw_control::hosting::run(
         Arc::clone(&control.state),
@@ -15756,4 +15761,18 @@ async fn dev_remote_binding_calls_reach_the_environments_runner() {
         "{audit}"
     );
     assert!(!audit.contains("hello"), "{audit}");
+}
+
+/// An approved storage or database node, which the deployment preflight asks for (ADR-0166 §4).
+async fn data_node(app: &axum::Router, session: &str, role: &str) -> Uuid {
+    let (status, node) = call(
+        app,
+        session,
+        "POST",
+        "/api/v1/nodes",
+        Some(json!({ "name": format!("{role}-1"), "role": role })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{node}");
+    Uuid::parse_str(node["node"]["id"].as_str().unwrap()).unwrap()
 }
