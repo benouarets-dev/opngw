@@ -14,7 +14,7 @@ use uuid::Uuid;
 
 use crate::auth::hash_token;
 use crate::gateway::Node;
-use crate::node_status::Heartbeat;
+use crate::node_status::{Heartbeat, ReadRetry};
 use crate::store::{ConfigStore, DatabaseNode, DatabaseStore};
 
 /// Without a change notification the version is still read this often, so a change made by
@@ -427,6 +427,7 @@ impl Database for DatabaseService {
         tokio::spawn(async move {
             // A node that knows nothing gets the state even at version 0.
             let mut sent = (request.known_version > 0).then_some(request.known_version);
+            let mut retry = ReadRetry::default();
             if let Some(known) = sent {
                 // What the node already holds counts as delivered.
                 let _ = nodes.node_synced(node.id, known).await;
@@ -444,8 +445,8 @@ impl Database for DatabaseService {
                     }
                     Err(err) => tracing::warn!(error = %err, "node lookup failed"),
                 }
-                match store.database_version().await {
-                    Ok(version) if sent.is_none_or(|sent| version > sent) => {
+                match retry.read(store.database_version().await, "database version") {
+                    Some(version) if sent.is_none_or(|sent| version > sent) => {
                         match state(
                             store.as_ref(),
                             backup.as_ref(),
@@ -471,12 +472,11 @@ impl Database for DatabaseService {
                             }
                         }
                     }
-                    Ok(_) => {}
-                    Err(err) => tracing::warn!(error = %err, "cannot read the database version"),
+                    _ => {}
                 }
                 tokio::select! {
                     result = changed.changed() => if result.is_err() { return },
-                    () = tokio::time::sleep(POLL) => {}
+                    () = tokio::time::sleep(retry.wait(POLL)) => {}
                     () = tx.closed() => return,
                 }
             }

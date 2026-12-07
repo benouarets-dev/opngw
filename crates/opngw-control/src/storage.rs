@@ -21,7 +21,7 @@ use uuid::Uuid;
 
 use crate::auth::hash_token;
 use crate::gateway::Node;
-use crate::node_status::Heartbeat;
+use crate::node_status::{Heartbeat, ReadRetry};
 use crate::storage_placement::PlacementParams;
 use crate::store::{
     BucketReportRow, ConfigStore, StoragePeerRow, StorageReport, StorageStore, StoredPlacement,
@@ -30,30 +30,6 @@ use crate::store::{
 /// Without a change notification the version is still read this often, so a change made by
 /// another control-plane instance (or a removed tenant) arrives as well.
 const POLL: Duration = Duration::from_secs(30);
-/// First wait after the state could not be read; it doubles with every failure in a row.
-const RETRY_FIRST: Duration = Duration::from_millis(100);
-/// Longest wait between reads of a state that keeps failing.
-const RETRY_MAX: Duration = Duration::from_secs(2);
-/// Failures in a row before they are logged as warnings: one is usually a busy database.
-const RETRY_WARN_AFTER: u32 = 3;
-
-/// Wait before the next read after `failures` failed reads in a row (at least one): doubling
-/// from [`RETRY_FIRST`] up to [`RETRY_MAX`], less up to a quarter as jitter so the streams of
-/// many nodes do not retry in step.
-fn retry_delay(failures: u32) -> Duration {
-    let base = RETRY_FIRST
-        .saturating_mul(1 << failures.saturating_sub(1).min(16))
-        .min(RETRY_MAX);
-    let mut byte = [0u8; 1];
-    let jitter =
-        if ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut byte).is_ok() {
-            base / 4 * u32::from(byte[0]) / 255
-        } else {
-            Duration::ZERO
-        };
-    base - jitter
-}
-
 /// Characters of generated access key ids (no look-alikes).
 const KEY_ALPHABET: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
 
@@ -793,10 +769,7 @@ impl Storage for StorageService {
             // Every new stream starts with the state: settings that are not versioned (quotas)
             // may have changed while the node was away.
             let mut sent: Option<u64> = None;
-            // Failed reads of the storage version in a row: a transient error (a busy
-            // database) is retried soon instead of leaving the node without its state until
-            // the next change or poll.
-            let mut failures: u32 = 0;
+            let mut retry = ReadRetry::default();
             let mut heartbeat = Heartbeat::new(node.id);
             loop {
                 heartbeat.beat(nodes.as_ref()).await;
@@ -809,12 +782,8 @@ impl Storage for StorageService {
                     }
                     Err(err) => tracing::warn!(error = %err, "node lookup failed"),
                 }
-                let version = store.storage_version().await;
-                if version.is_ok() {
-                    failures = 0;
-                }
-                match version {
-                    Ok(version) if sent.is_none_or(|sent| version > sent) => {
+                match retry.read(store.storage_version().await, "storage version") {
+                    Some(version) if sent.is_none_or(|sent| version > sent) => {
                         let state = match opened(store.as_ref(), &vault, quota).await {
                             Ok(mut state) => match replication_secret(store.as_ref(), &vault).await
                             {
@@ -847,24 +816,11 @@ impl Storage for StorageService {
                             }
                         }
                     }
-                    Ok(_) => {}
-                    Err(err) => {
-                        failures = failures.saturating_add(1);
-                        if failures >= RETRY_WARN_AFTER {
-                            tracing::warn!(error = %err, failures, "cannot read the storage version");
-                        } else {
-                            tracing::debug!(error = %err, failures, "cannot read the storage version; retrying");
-                        }
-                    }
+                    _ => {}
                 }
-                let wait = if failures > 0 {
-                    retry_delay(failures)
-                } else {
-                    POLL
-                };
                 tokio::select! {
                     result = changed.changed() => if result.is_err() { return },
-                    () = tokio::time::sleep(wait) => {}
+                    () = tokio::time::sleep(retry.wait(POLL)) => {}
                     () = tx.closed() => return,
                 }
             }
@@ -962,23 +918,6 @@ pub async fn run_placement(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn failed_reads_retry_soon_and_back_off() {
-        // Jitter takes off at most a quarter.
-        let within = |failures, full: Duration| {
-            let delay = retry_delay(failures);
-            assert!(
-                delay <= full && delay >= full * 3 / 4,
-                "{failures}: {delay:?}"
-            );
-        };
-        within(1, Duration::from_millis(100));
-        within(2, Duration::from_millis(200));
-        within(5, Duration::from_millis(1600));
-        within(6, RETRY_MAX);
-        within(u32::MAX, RETRY_MAX);
-    }
 
     #[test]
     fn access_keys_and_data_keys() {

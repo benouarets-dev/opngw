@@ -183,9 +183,101 @@ impl Heartbeat {
     }
 }
 
+/// First wait after a node stream could not read its state; it doubles with every failure in
+/// a row.
+const RETRY_FIRST: Duration = Duration::from_millis(100);
+/// Longest wait between reads of a state that keeps failing.
+const RETRY_MAX: Duration = Duration::from_secs(2);
+/// Failures in a row before they are logged as warnings: one is usually a busy database.
+const RETRY_WARN_AFTER: u32 = 3;
+
+/// Retries of a node stream's state reads (storage, databases). A failed read of the version
+/// is retried within seconds, so a transient error (a busy database) does not leave the node
+/// without its state until the next change or poll.
+#[derive(Debug, Default)]
+pub struct ReadRetry {
+    failures: u32,
+}
+
+impl ReadRetry {
+    /// The value of a good read, `None` for a failed one; counts failures in a row and logs
+    /// `what` on failure, at warn level from the [`RETRY_WARN_AFTER`]th on.
+    pub fn read<T, E: std::fmt::Display>(&mut self, read: Result<T, E>, what: &str) -> Option<T> {
+        match read {
+            Ok(value) => {
+                self.failures = 0;
+                Some(value)
+            }
+            Err(err) => {
+                self.failures = self.failures.saturating_add(1);
+                let failures = self.failures;
+                if failures >= RETRY_WARN_AFTER {
+                    tracing::warn!(error = %err, failures, "cannot read the {what}");
+                } else {
+                    tracing::debug!(error = %err, failures, "cannot read the {what}; retrying");
+                }
+                None
+            }
+        }
+    }
+
+    /// How long to wait for a change before reading again: `poll` after a good read, else
+    /// [`retry_delay`].
+    #[must_use]
+    pub fn wait(&self, poll: Duration) -> Duration {
+        if self.failures == 0 {
+            poll
+        } else {
+            retry_delay(self.failures).min(poll)
+        }
+    }
+}
+
+/// Wait after `failures` failed reads in a row (at least one): doubling from [`RETRY_FIRST`]
+/// up to [`RETRY_MAX`], less up to a quarter as jitter so the streams of many nodes do not
+/// retry in step.
+fn retry_delay(failures: u32) -> Duration {
+    let base = RETRY_FIRST
+        .saturating_mul(1 << failures.saturating_sub(1).min(16))
+        .min(RETRY_MAX);
+    let mut byte = [0u8; 1];
+    let jitter =
+        if ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut byte).is_ok() {
+            base / 4 * u32::from(byte[0]) / 255
+        } else {
+            Duration::ZERO
+        };
+    base.saturating_sub(jitter)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_reads_retry_soon_and_back_off() {
+        // Jitter takes off at most a quarter.
+        let within = |failures, full: Duration| {
+            let delay = retry_delay(failures);
+            assert!(
+                delay <= full && delay >= full * 3 / 4,
+                "{failures}: {delay:?}"
+            );
+        };
+        within(1, Duration::from_millis(100));
+        within(2, Duration::from_millis(200));
+        within(5, Duration::from_millis(1600));
+        within(6, RETRY_MAX);
+        within(u32::MAX, RETRY_MAX);
+
+        let poll = Duration::from_secs(30);
+        let mut retry = ReadRetry::default();
+        assert_eq!(retry.wait(poll), poll);
+        assert!(retry.read(Err::<u64, _>("busy"), "version").is_none());
+        assert!(retry.wait(poll) <= RETRY_FIRST);
+        assert_eq!(retry.read(Ok::<_, &str>(7), "version"), Some(7));
+        assert_eq!(retry.wait(poll), poll);
+    }
 
     fn node(role: NodeRole) -> Node {
         let now = OffsetDateTime::now_utc();
