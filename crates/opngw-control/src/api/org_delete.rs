@@ -188,86 +188,11 @@ pub async fn delete(
 /// then what lives outside the installation. A failure stops it; running it again continues.
 async fn cascade(state: &AppState, actor: Option<Uuid>, org: Uuid) -> ApiResult<()> {
     let tenants = state.store.tenants(org).await?;
-    let entry = |tenant: Uuid, action: &'static str, subject: String| {
-        AuditEntry::new(actor, action, subject)
-            .org(org)
-            .tenant(tenant)
-    };
     for tenant in tenants.iter().map(|t| t.id) {
-        loop {
-            let (apps, _) = state
-                .applications
-                .applications(tenant, "", 0, BATCH)
-                .await?;
-            if apps.is_empty() {
-                break;
-            }
-            for app in apps {
-                let subject = format!("application:{}", app.id);
-                state
-                    .applications
-                    .delete_application(
-                        tenant,
-                        app.id,
-                        entry(tenant, "application.delete", subject),
-                    )
-                    .await?;
-            }
-        }
-        for instance in state.databases.postgres_instances(tenant).await? {
-            let subject = format!("postgres:{}", instance.id);
-            let audit = entry(tenant, "postgres.delete", subject)
-                .before(serde_json::json!({ "name": instance.name }));
-            state
-                .databases
-                .delete_postgres_instance(tenant, instance.id, audit)
-                .await?;
-        }
-        state.runner_hub.notify();
+        stop_workloads(state, actor, org, tenant).await?;
     }
     for tenant in tenants.iter().map(|t| t.id) {
-        loop {
-            let (databases, _) = state.databases.databases(tenant, "", 0, BATCH).await?;
-            if databases.is_empty() {
-                break;
-            }
-            for database in databases {
-                let subject = format!("database:{}", database.id);
-                state
-                    .databases
-                    .delete_database(
-                        tenant,
-                        database.id,
-                        entry(tenant, "database.delete", subject),
-                    )
-                    .await?;
-            }
-        }
-        loop {
-            let (buckets, _) = state.storage.storage_buckets(tenant, "", 0, BATCH).await?;
-            if buckets.is_empty() {
-                break;
-            }
-            for bucket in buckets {
-                let subject = format!("bucket:{}", bucket.name);
-                state
-                    .storage
-                    .delete_storage_bucket(
-                        tenant,
-                        &bucket.name,
-                        entry(tenant, "storage.bucket.delete", subject),
-                    )
-                    .await?;
-            }
-        }
-        state.database_hub.notify();
-        state.storage_hub.notify();
-        for record in state.acme.managed_dns_records(tenant).await? {
-            if record.state == "active" {
-                super::acme::remove_managed_dns_record(state, actor, org, tenant, record.id)
-                    .await?;
-            }
-        }
+        delete_data(state, actor, org, tenant).await?;
     }
     if let Some(registry) = state.registry.as_ref() {
         for path in registry_repositories(state, org).await? {
@@ -317,6 +242,109 @@ async fn cascade(state: &AppState, actor: Option<Uuid>, org: Uuid) -> ApiResult<
             .store
             .delete_org_domain(org, &domain.domain, audit)
             .await?;
+    }
+    Ok(())
+}
+
+fn entry(
+    actor: Option<Uuid>,
+    org: Uuid,
+    tenant: Uuid,
+    action: &'static str,
+    subject: String,
+) -> AuditEntry {
+    AuditEntry::new(actor, action, subject)
+        .org(org)
+        .tenant(tenant)
+}
+
+/// Applications (their workloads with them) and standalone PostgreSQL databases of a tenant.
+async fn stop_workloads(
+    state: &AppState,
+    actor: Option<Uuid>,
+    org: Uuid,
+    tenant: Uuid,
+) -> ApiResult<()> {
+    loop {
+        let (apps, _) = state
+            .applications
+            .applications(tenant, "", 0, BATCH)
+            .await?;
+        if apps.is_empty() {
+            break;
+        }
+        for app in apps {
+            let subject = format!("application:{}", app.id);
+            state
+                .applications
+                .delete_application(
+                    tenant,
+                    app.id,
+                    entry(actor, org, tenant, "application.delete", subject),
+                )
+                .await?;
+        }
+    }
+    for instance in state.databases.postgres_instances(tenant).await? {
+        let subject = format!("postgres:{}", instance.id);
+        let audit = entry(actor, org, tenant, "postgres.delete", subject)
+            .before(serde_json::json!({ "name": instance.name }));
+        state
+            .databases
+            .delete_postgres_instance(tenant, instance.id, audit)
+            .await?;
+    }
+    state.runner_hub.notify();
+    Ok(())
+}
+
+/// Databases, buckets and provider-managed DNS records of a tenant.
+async fn delete_data(
+    state: &AppState,
+    actor: Option<Uuid>,
+    org: Uuid,
+    tenant: Uuid,
+) -> ApiResult<()> {
+    loop {
+        let (databases, _) = state.databases.databases(tenant, "", 0, BATCH).await?;
+        if databases.is_empty() {
+            break;
+        }
+        for database in databases {
+            let subject = format!("database:{}", database.id);
+            state
+                .databases
+                .delete_database(
+                    tenant,
+                    database.id,
+                    entry(actor, org, tenant, "database.delete", subject),
+                )
+                .await?;
+        }
+    }
+    loop {
+        let (buckets, _) = state.storage.storage_buckets(tenant, "", 0, BATCH).await?;
+        if buckets.is_empty() {
+            break;
+        }
+        for bucket in buckets {
+            let subject = format!("bucket:{}", bucket.name);
+            state
+                .storage
+                .delete_storage_bucket(
+                    tenant,
+                    &bucket.name,
+                    entry(actor, org, tenant, "storage.bucket.delete", subject),
+                )
+                .await?;
+        }
+    }
+    state.database_hub.notify();
+    state.storage_hub.notify();
+    for record in state.acme.managed_dns_records(tenant).await? {
+        if record.state == "active" {
+            super::acme::remove_managed_dns_record(state, actor, org, tenant, record.id).await?;
+        }
     }
     Ok(())
 }
