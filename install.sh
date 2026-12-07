@@ -185,7 +185,8 @@ SETTINGS=(BASE_DOMAIN CONSOLE_DOMAIN PLATFORM_DOMAIN STORAGE_DOMAIN DATABASE_DOM
   AUTO_UPDATES AUTO_UPDATE_INTERVAL PUBLIC_BUCKET_DOMAIN TRUSTED_DOMAINS TECHNITIUM_URLS
   DNS_UPSTREAMS INTERNAL_DNS
   MAIL_HOSTNAME EMAIL_RELAY EMAIL_RELAY_TLS EMAIL_SPF SMTP_BIND
-  CONTROL_DATABASE_URL CONTROL_POSTGRES CONTROL_REPLICAS STREAM_HOST APPLE_APP_IDS)
+  CONTROL_DATABASE_URL CONTROL_POSTGRES CONTROL_REPLICAS STREAM_HOST APPLE_APP_IDS
+  PUSH_PROVIDER APNS_KEY_FILE APNS_KEY_ID APNS_TEAM_ID APNS_TOPICS PUSH_RELAY_URL)
 if [[ -f "$ENV_FILE" ]]; then
   while IFS='=' read -r key value; do
     for setting in "${SETTINGS[@]}"; do
@@ -219,6 +220,14 @@ STREAM_HOST="${STREAM_HOST:-}"
 # <team id>.<bundle id> of the opngw iOS app, comma separated: the tenant console serves them as
 # /.well-known/apple-app-site-association (Universal Links); empty: no association.
 APPLE_APP_IDS="${APPLE_APP_IDS:-}"
+# Push to the mobile apps (ADR-0163 §3): relay (apn.opngw.com, the published apps), apns (own .p8
+# key: a path inside the control data volume, never read or copied by this script) or none.
+PUSH_PROVIDER="${PUSH_PROVIDER:-relay}"
+APNS_KEY_FILE="${APNS_KEY_FILE:-}"
+APNS_KEY_ID="${APNS_KEY_ID:-}"
+APNS_TEAM_ID="${APNS_TEAM_ID:-}"
+APNS_TOPICS="${APNS_TOPICS:-com.opngw.app,com.opngw.authenticator}"
+PUSH_RELAY_URL="${PUSH_RELAY_URL:-https://apn.opngw.com}"
 SYNC_HOST="${SYNC_HOST:-}"
 ACME_EMAIL="${ACME_EMAIL:-}"
 REGION="${REGION:-eu}"
@@ -322,6 +331,17 @@ Options:
                                   separated, e.g. 4RBG3Z66U3.com.opngw.app): the tenant console
                                   serves them as /.well-known/apple-app-site-association so the
                                   app opens its device, grant and GitHub return links (kept)
+  --push-provider <p>             Push to the mobile apps (ADR-0163): relay (default; through
+                                  apn.opngw.com for the published apps), apns (own APNs key, see
+                                  below) or none (kept)
+  --apns-key-file <path>          The APNs .p8 key as a path inside the control data volume, e.g.
+                                  /var/lib/opngw/apns/AuthKey.p8 (mode 600, owner 65532); the
+                                  script never reads or copies it (kept)
+  --apns-key-id <id>              Its key id (10 characters, kept)
+  --apns-team-id <id>             The Apple team id (10 characters, kept)
+  --apns-topics <list>            Bundle ids devices may register with, comma separated (default:
+                                  com.opngw.app,com.opngw.authenticator; kept)
+  --push-relay-url <url>          The push relay (default https://apn.opngw.com, kept)
   --registry-domain <fqdn>        Image registry of the organizations (default: registry.<domain>)
   --database-url <url>            Control plane database on an external PostgreSQL 14+
                                   (postgres://user:password@host:5432/db; default: SQLite)
@@ -427,6 +447,12 @@ while [[ $# -gt 0 ]]; do
     --registry-domain) REGISTRY_DOMAIN="$2"; shift 2 ;;
     --stream-host) STREAM_HOST="$2"; shift 2 ;;
     --apple-app-ids) APPLE_APP_IDS="$2"; shift 2 ;;
+    --push-provider) PUSH_PROVIDER="$2"; shift 2 ;;
+    --apns-key-file) APNS_KEY_FILE="$2"; shift 2 ;;
+    --apns-key-id) APNS_KEY_ID="$2"; shift 2 ;;
+    --apns-team-id) APNS_TEAM_ID="$2"; shift 2 ;;
+    --apns-topics) APNS_TOPICS="$2"; shift 2 ;;
+    --push-relay-url) PUSH_RELAY_URL="$2"; shift 2 ;;
     --sync-host) SYNC_HOST="$2"; shift 2 ;;
     --acme-email) ACME_EMAIL="$2"; shift 2 ;;
     --region) REGION="$2"; shift 2 ;;
@@ -500,6 +526,32 @@ if [[ -n "$STREAM_HOST" && ! "$STREAM_HOST" =~ ^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.
 fi
 if [[ -n "$APPLE_APP_IDS" && ! "$APPLE_APP_IDS" =~ ^[A-Z0-9]{10}\.[A-Za-z0-9.-]+(,[A-Z0-9]{10}\.[A-Za-z0-9.-]+)*$ ]]; then
   echo "Error: --apple-app-ids needs <team id>.<bundle id>, comma separated (e.g. 4RBG3Z66U3.com.opngw.app)." >&2
+  exit 1
+fi
+case "$PUSH_PROVIDER" in
+  relay|none) ;;
+  apns)
+    # Only the path is checked; the key itself stays unread (it lives in the control volume).
+    if [[ ! "$APNS_KEY_FILE" =~ ^/[A-Za-z0-9._/-]+$ ]]; then
+      echo "Error: --push-provider apns needs --apns-key-file <absolute path inside the control volume>." >&2
+      exit 1
+    fi
+    if [[ ! "$APNS_KEY_ID" =~ ^[A-Z0-9]{10}$ || ! "$APNS_TEAM_ID" =~ ^[A-Z0-9]{10}$ ]]; then
+      echo "Error: --push-provider apns needs --apns-key-id and --apns-team-id (10 characters each)." >&2
+      exit 1
+    fi
+    if [[ ! "$APNS_TOPICS" =~ ^[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+(,[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+)*$ ]]; then
+      echo "Error: --apns-topics needs bundle ids, comma separated (e.g. com.opngw.app,com.opngw.authenticator)." >&2
+      exit 1
+    fi
+    ;;
+  *)
+    echo "Error: --push-provider must be relay, apns or none." >&2
+    exit 1
+    ;;
+esac
+if [[ ! "$PUSH_RELAY_URL" =~ ^https?://[A-Za-z0-9.:-]+(/[A-Za-z0-9._/-]*)?$ ]]; then
+  echo "Error: --push-relay-url must be an http(s) URL." >&2
   exit 1
 fi
 if [[ "$RELEASE_CHANNEL" != "final" && "$RELEASE_CHANNEL" != "beta" && "$RELEASE_CHANNEL" != "dev" ]]; then
@@ -1044,6 +1096,12 @@ CONSOLE_ORIGIN=${CONSOLE_ORIGIN}
 PLATFORM_ORIGIN=${PLATFORM_ORIGIN}
 STREAM_HOST=${STREAM_HOST}
 APPLE_APP_IDS=${APPLE_APP_IDS}
+PUSH_PROVIDER=${PUSH_PROVIDER}
+APNS_KEY_FILE=${APNS_KEY_FILE}
+APNS_KEY_ID=${APNS_KEY_ID}
+APNS_TEAM_ID=${APNS_TEAM_ID}
+APNS_TOPICS=${APNS_TOPICS}
+PUSH_RELAY_URL=${PUSH_RELAY_URL}
 CONSOLE_LETSENCRYPT=${CONSOLE_LETSENCRYPT}
 PLATFORM_LETSENCRYPT=${PLATFORM_LETSENCRYPT}
 
@@ -1145,6 +1203,24 @@ if [[ -n "$STREAM_HOST" ]]; then
   STREAM_SECTION+="transcoder_image = \"${OPNGW_REGISTRY}/opngw-transcoder:${OPNGW_TAG}\""$'\n'
   [[ -z "$ACME_CA_BUNDLE_PATH" ]] || STREAM_SECTION+="job_ca = \"${ACME_CA_BUNDLE_PATH}\""$'\n'
 fi
+# Push to the mobile apps (ADR-0163 §3): content-free alerts; the key file is only named here.
+PUSH_SECTION="[push]
+provider = \"${PUSH_PROVIDER}\""
+if [[ "$PUSH_PROVIDER" == "apns" ]]; then
+  APNS_TOPICS_TOML="$(printf '"%s", ' ${APNS_TOPICS//,/ })"
+  PUSH_SECTION+="
+
+[push.apns]
+key_file = \"${APNS_KEY_FILE}\"
+key_id = \"${APNS_KEY_ID}\"
+team_id = \"${APNS_TEAM_ID}\"
+topics = [${APNS_TOPICS_TOML%, }]"
+fi
+PUSH_SECTION+="
+
+[push.relay]
+url = \"${PUSH_RELAY_URL}\""
+
 cat >"${CONFIG_DIR}/control.toml" <<EOF
 # Generated by install.sh
 public_origin = "${CONSOLE_ORIGIN}"
@@ -1230,6 +1306,8 @@ public_host = "${REGISTRY_DOMAIN}"
 upstream = "https://registry:5000"
 upstream_ca = "/etc/opngw/registry-ca.crt"
 upstream_password_env = "OPNGW_REGISTRY_PASSWORD"
+
+${PUSH_SECTION}
 
 # The public realtime API (ADR-0155 addendum): https://${CONSOLE_DOMAIN}/realtime/v1 (TURN
 # credentials, the SFU API, meeting joins over WebSocket) goes from the gateway to this listener,
