@@ -245,6 +245,20 @@ pub const TABLES: &[TableSpec] = &[
         ],
         ..t("turnstile_widgets", TENANT)
     },
+    // Iceberg catalogs of buckets (ADR-0159 §5): the catalog's key secret, its namespaces and
+    // tables; the metadata files live in the bucket.
+    TableSpec {
+        sealed: &[("sealed_secret", "storage-key:{key_id}")],
+        ..t("pipeline_catalogs", TENANT)
+    },
+    t(
+        "pipeline_catalog_namespaces",
+        "catalog_id IN (SELECT id FROM pipeline_catalogs WHERE tenant_id = ?1)",
+    ),
+    t(
+        "pipeline_catalog_tables",
+        "catalog_id IN (SELECT id FROM pipeline_catalogs WHERE tenant_id = ?1)",
+    ),
     TableSpec {
         sealed: &[("sealed_key", "email-dkim:{id}")],
         ..t("email_domains", TENANT)

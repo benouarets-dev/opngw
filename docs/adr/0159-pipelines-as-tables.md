@@ -122,7 +122,8 @@ reads and writes (ADR-0105), background jobs, a store.
   `basin-catalog`, and the same under `/api/v1/tenants/{tenant}`), `GET …/r2-catalog/{bucket}`,
   `POST …/disable`, `GET …/r2-catalog` (list). The catalog is a row of `pipeline_catalogs`
   (bucket, warehouse id). Its warehouse name is `<tenant id without dashes>_<bucket>` (Wrangler
-  splits it at the first `_`), its URI `<tenant origin>/api/v1/iceberg/<tenant>/<bucket>`.
+  splits it at the first `_`), its URI `<tenant origin>/api/v1/tenants/<tenant>/iceberg/<bucket>` (below `/tenants/<tenant>`,
+  where management tokens of the tenant reach).
   Disabling keeps the files and forgets the tables.
 - **The REST catalog** implements the Iceberg REST catalog specification's core:
   `GET /v1/config`, namespaces (list, create, load, exists, drop when empty, properties),
@@ -141,11 +142,14 @@ reads and writes (ADR-0105), background jobs, a store.
   created on enabling (write access) and kept sealed in the vault; a reading token gets the same
   key: object storage keys have no per-prefix rights, and the bucket is the tenant's own.
 - **`r2_data_catalog` sinks** name `namespace` (default `default`) and `table_name`; creating
-  the pipeline creates the table from the output schema when it does not exist (unpartitioned,
-  field ids from 1). Each roll writes one Parquet data file with the fields' ids and commits an
-  append snapshot: a manifest and a manifest list in Avro (a small Avro container writer of the
-  control plane with Iceberg's manifest schemas and their field ids, null codec) and the next
-  metadata file. The snapshot's summary carries `opngw.pipeline-batch=<first staged name>`; a
+  the first roll creates the namespace and the table from the output schema when they do not
+  exist (unpartitioned, field ids depth first from 1, unsigned integers as `long`, timestamps as
+  `timestamptz` in microseconds). A table that exists must be unpartitioned and have a column of
+  a written type for each output column it receives (by name). Each roll writes one Parquet data
+  file (snappy) with the table's field ids and commits an append snapshot: a manifest and a
+  manifest list in Avro (`apache-avro`, Apache-2.0, pure Rust, default features off: null and
+  deflate codecs; manifests written by others with snappy are refused) carrying Iceberg's
+  manifest schemas with their field ids, and the next metadata file. The snapshot's summary carries `opngw.pipeline-batch=<first staged name>`; a
   repeated roll whose batch is already the current snapshot's skips the commit.
 
 ### 6. SQL over the tables (R2 SQL)
@@ -177,7 +181,8 @@ reads and writes (ADR-0105), background jobs, a store.
   Iceberg clients (PyIceberg, Spark, DuckDB, Trino) work against opngw with another base URL.
 - Ingest costs one object write per pipeline and request; files roll at the sink's interval.
 - New dependencies in opngw-control: `parquet`, `arrow-array`, `arrow-schema`, `arrow-json`
-  (Apache-2.0) and `rusqlite` (MIT, same libsqlite3-sys as sqlx); no C beyond SQLite.
+  and `apache-avro` (Apache-2.0) and `rusqlite` (MIT, same libsqlite3-sys as sqlx); no C beyond
+  SQLite.
 - The existing per-project pipelines of ADR-0136 are unchanged (JSON files of the Worker).
 - Lands in three steps, each a ROADMAP sub-item: streams/sinks/pipelines with ingest and
   JSON/Parquet files (§1–§4); the catalog and `r2_data_catalog` sinks (§5); SQL (§6).

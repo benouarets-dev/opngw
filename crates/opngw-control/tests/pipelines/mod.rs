@@ -2,6 +2,8 @@
 //! `pipelines/v1` shape, the HTTP ingest endpoint and the roller's Parquet and JSON files, against
 //! a storage node.
 
+mod catalog;
+
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 
 use super::*;

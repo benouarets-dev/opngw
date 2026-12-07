@@ -12,7 +12,7 @@ use tokio::sync::watch;
 use uuid::Uuid;
 
 use super::schema::{self, Field};
-use super::{Unavailable, batch, files};
+use super::{Unavailable, batch, catalog, files, iceberg};
 use crate::api::AppState;
 use crate::bucket_objects::{BucketClient, BucketObjectEntry};
 use crate::store::pipelines::{Kind, Object, Pipeline};
@@ -201,7 +201,16 @@ async fn roll(
         .unwrap_or_default()
         .trim_end_matches(".ndjson")
         .to_owned();
-    write_batch(client, &plan, &pipeline.sql, records, &first_name, oldest).await?;
+    write_batch(
+        state,
+        client,
+        &plan,
+        &pipeline.sql,
+        records,
+        &first_name,
+        oldest,
+    )
+    .await?;
     for object in &take {
         client.delete(&plan.bucket, &object.key).await?;
     }
@@ -209,6 +218,7 @@ async fn roll(
 }
 
 async fn write_batch(
+    state: &AppState,
     client: &BucketClient,
     plan: &Plan,
     sql: &str,
@@ -238,6 +248,9 @@ async fn write_batch(
             "pipelines: rows the sink's schema refused"
         );
     }
+    if is_catalog_sink(&plan.sink.definition) {
+        return append_to_table(state, plan, &output, first_name).await;
+    }
     let format = files::Format::of(plan.sink.definition.get("format"));
     let key = file_key(
         plan.sink.definition.get("config"),
@@ -247,7 +260,7 @@ async fn write_batch(
     );
     let content_type = format.content_type();
     let body = tokio::task::spawn_blocking(move || {
-        files::write(&format, &output.fields, &output.rows, false)
+        files::write(&format, &output.fields, &output.rows, None)
     })
     .await
     .map_err(|e| Unavailable::Failed(e.to_string()))?
@@ -256,6 +269,73 @@ async fn write_batch(
         .put(&plan.bucket, &key, Some(content_type), Bytes::from(body))
         .await?;
     Ok(())
+}
+
+/// Whether a sink appends to a table of the bucket's catalog (ADR-0159 §5).
+#[must_use]
+pub fn is_catalog_sink(definition: &Value) -> bool {
+    matches!(
+        definition.get("type").and_then(Value::as_str),
+        Some("r2_data_catalog" | "basin_catalog")
+    )
+}
+
+/// The namespace (levels joined with U+001F) and table of a catalog sink.
+#[must_use]
+pub fn catalog_table(definition: &Value) -> (String, String) {
+    let get = |p: &str| definition.pointer(p).and_then(Value::as_str);
+    let namespace = get("/config/namespace").unwrap_or("default");
+    (
+        namespace.replace('.', &catalog::SEPARATOR.to_string()),
+        get("/config/table_name").unwrap_or_default().to_owned(),
+    )
+}
+
+/// Appends a batch's output to the sink's table, creating the namespace and the table from the
+/// output columns first when they do not exist.
+async fn append_to_table(
+    state: &AppState,
+    plan: &Plan,
+    output: &batch::Output,
+    first_name: &str,
+) -> Result<(), Unavailable> {
+    let failed = |e: catalog::CatalogError| Unavailable::Failed(format!("the catalog: {e}"));
+    let ctx = catalog::Ctx::open(state, plan.sink.tenant, &plan.bucket)
+        .await
+        .map_err(failed)?;
+    let (namespace, table) = catalog_table(&plan.sink.definition);
+    if ctx.namespace(&namespace).await.map_err(failed)?.is_none() {
+        match ctx
+            .db
+            .create_namespace(&ctx.catalog.id, &namespace, &serde_json::json!({}))
+            .await
+        {
+            Err(crate::store::StoreError::Conflict) | Ok(()) => {}
+            Err(e) => return Err(Unavailable::Failed(e.to_string())),
+        }
+    }
+    if ctx
+        .db
+        .table(&ctx.catalog.id, &namespace, &table)
+        .await
+        .map_err(|e| Unavailable::Failed(e.to_string()))?
+        .is_none()
+    {
+        let schema = iceberg::schema_of(&iceberg::stored_fields(&output.fields));
+        let request = serde_json::json!({ "name": table, "schema": schema });
+        match ctx.create(&namespace, &table, &request).await {
+            Ok(_) | Err(catalog::CatalogError::Conflict(..)) => {}
+            Err(e) => return Err(failed(e)),
+        }
+    }
+    ctx.append(
+        &namespace,
+        &table,
+        first_name,
+        (&output.fields, &output.rows),
+    )
+    .await
+    .map_err(failed)
 }
 
 /// `<path>/<partition>/<prefix><name><suffix>.<ext>` of an `r2` sink.

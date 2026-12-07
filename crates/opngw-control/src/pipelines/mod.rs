@@ -3,7 +3,9 @@
 //! and writes the result as a JSON or Parquet file into the sink.
 
 pub mod batch;
+pub mod catalog;
 pub mod files;
+pub mod iceberg;
 pub mod roller;
 pub mod schema;
 

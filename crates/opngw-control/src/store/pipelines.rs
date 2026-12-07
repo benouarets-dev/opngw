@@ -451,3 +451,398 @@ impl PipelinesDb {
         Ok(())
     }
 }
+
+/// A bucket's Iceberg catalog (ADR-0159 §5).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Catalog {
+    /// The warehouse id (a UUID), also the first path segment below `__r2_data_catalog/`.
+    pub id: String,
+    pub tenant: Uuid,
+    pub bucket: String,
+    /// The storage access key vended to Iceberg clients and its sealed secret.
+    pub key_id: String,
+    pub sealed_secret: Vec<u8>,
+    pub created_at: String,
+}
+
+/// A table of a catalog.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CatalogTable {
+    pub namespace: String,
+    pub name: String,
+    pub uuid: String,
+    pub metadata_location: String,
+}
+
+type CatalogRow = (String, String, String, String, Vec<u8>, String);
+
+fn catalog(row: CatalogRow) -> StoreResult<Catalog> {
+    let (id, tenant, bucket, key_id, sealed_secret, created_at) = row;
+    Ok(Catalog {
+        id,
+        tenant: Uuid::parse_str(&tenant).map_err(|e| StoreError::Corrupt(e.to_string()))?,
+        bucket,
+        key_id,
+        sealed_secret,
+        created_at,
+    })
+}
+
+#[allow(clippy::missing_errors_doc)] // every method fails only when the database does
+impl PipelinesDb {
+    /// Stores a bucket's catalog; `Conflict` when it has one.
+    pub async fn create_catalog(&self, c: &Catalog, audit: AuditEntry) -> StoreResult<()> {
+        let mut tx = self.pool.begin_write().await?;
+        let taken: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM pipeline_catalogs WHERE tenant_id = ? AND bucket = ?",
+        )
+        .bind(c.tenant.to_string())
+        .bind(&c.bucket)
+        .fetch_one(&mut *tx)
+        .await?;
+        if taken > 0 {
+            return Err(StoreError::Conflict);
+        }
+        sqlx::query(
+            "INSERT INTO pipeline_catalogs (id, tenant_id, bucket, key_id, sealed_secret, \
+             created_at) VALUES (?, ?, ?, ?, ?, ?)",
+        )
+        .bind(&c.id)
+        .bind(c.tenant.to_string())
+        .bind(&c.bucket)
+        .bind(&c.key_id)
+        .bind(&c.sealed_secret)
+        .bind(&c.created_at)
+        .execute(&mut *tx)
+        .await?;
+        append_audit(&mut tx, audit).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// A bucket's catalog.
+    pub async fn catalog(&self, tenant: Uuid, bucket: &str) -> StoreResult<Option<Catalog>> {
+        let row: Option<CatalogRow> = sqlx::query_as(
+            "SELECT id, tenant_id, bucket, key_id, sealed_secret, created_at FROM \
+             pipeline_catalogs WHERE tenant_id = ? AND bucket = ?",
+        )
+        .bind(tenant.to_string())
+        .bind(bucket)
+        .fetch_optional(&self.pool)
+        .await?;
+        row.map(catalog).transpose()
+    }
+
+    /// The tenant's catalogs.
+    pub async fn catalogs(&self, tenant: Uuid) -> StoreResult<Vec<Catalog>> {
+        let rows: Vec<CatalogRow> = sqlx::query_as(
+            "SELECT id, tenant_id, bucket, key_id, sealed_secret, created_at FROM \
+             pipeline_catalogs WHERE tenant_id = ? ORDER BY bucket",
+        )
+        .bind(tenant.to_string())
+        .fetch_all(&self.pool)
+        .await?;
+        rows.into_iter().map(catalog).collect()
+    }
+
+    /// Forgets a catalog with its namespaces and tables (the files stay).
+    pub async fn delete_catalog(&self, id: &str, audit: AuditEntry) -> StoreResult<()> {
+        let mut tx = self.pool.begin_write().await?;
+        sqlx::query("DELETE FROM pipeline_catalog_tables WHERE catalog_id = ?")
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("DELETE FROM pipeline_catalog_namespaces WHERE catalog_id = ?")
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+        let removed = sqlx::query("DELETE FROM pipeline_catalogs WHERE id = ?")
+            .bind(id)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+        if removed == 0 {
+            return Err(StoreError::NotFound);
+        }
+        append_audit(&mut tx, audit).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// Namespaces of a catalog (levels joined with U+001F), optionally below a parent.
+    pub async fn namespaces(&self, catalog: &str) -> StoreResult<Vec<(String, Value)>> {
+        let rows: Vec<(String, String)> = sqlx::query_as(
+            "SELECT name, properties FROM pipeline_catalog_namespaces WHERE catalog_id = ? \
+             ORDER BY name",
+        )
+        .bind(catalog)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.into_iter()
+            .map(|(n, p)| {
+                Ok((
+                    n,
+                    serde_json::from_str(&p).map_err(|e| StoreError::Corrupt(e.to_string()))?,
+                ))
+            })
+            .collect()
+    }
+
+    /// Creates a namespace; `Conflict` when it exists.
+    pub async fn create_namespace(
+        &self,
+        catalog: &str,
+        name: &str,
+        properties: &Value,
+    ) -> StoreResult<()> {
+        let mut tx = self.pool.begin_write().await?;
+        let taken: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM pipeline_catalog_namespaces WHERE catalog_id = ? AND name = ?",
+        )
+        .bind(catalog)
+        .bind(name)
+        .fetch_one(&mut *tx)
+        .await?;
+        if taken > 0 {
+            return Err(StoreError::Conflict);
+        }
+        sqlx::query(
+            "INSERT INTO pipeline_catalog_namespaces (catalog_id, name, properties) VALUES (?, ?, ?)",
+        )
+        .bind(catalog)
+        .bind(name)
+        .bind(properties.to_string())
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// Replaces a namespace's properties.
+    pub async fn set_namespace_properties(
+        &self,
+        catalog: &str,
+        name: &str,
+        properties: &Value,
+    ) -> StoreResult<()> {
+        let mut tx = self.pool.begin_write().await?;
+        let changed = sqlx::query(
+            "UPDATE pipeline_catalog_namespaces SET properties = ? WHERE catalog_id = ? AND name = ?",
+        )
+        .bind(properties.to_string())
+        .bind(catalog)
+        .bind(name)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        if changed == 0 {
+            return Err(StoreError::NotFound);
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// Removes an empty namespace; `Conflict` while it has tables.
+    pub async fn delete_namespace(&self, catalog: &str, name: &str) -> StoreResult<()> {
+        let mut tx = self.pool.begin_write().await?;
+        let tables: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM pipeline_catalog_tables WHERE catalog_id = ? AND namespace = ?",
+        )
+        .bind(catalog)
+        .bind(name)
+        .fetch_one(&mut *tx)
+        .await?;
+        if tables > 0 {
+            return Err(StoreError::Conflict);
+        }
+        let removed = sqlx::query(
+            "DELETE FROM pipeline_catalog_namespaces WHERE catalog_id = ? AND name = ?",
+        )
+        .bind(catalog)
+        .bind(name)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        if removed == 0 {
+            return Err(StoreError::NotFound);
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// Tables of a namespace.
+    pub async fn tables(&self, catalog: &str, namespace: &str) -> StoreResult<Vec<CatalogTable>> {
+        let rows: Vec<(String, String, String, String)> = sqlx::query_as(
+            "SELECT namespace, name, table_uuid, metadata_location FROM pipeline_catalog_tables \
+             WHERE catalog_id = ? AND namespace = ? ORDER BY name",
+        )
+        .bind(catalog)
+        .bind(namespace)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .map(|(namespace, name, uuid, metadata_location)| CatalogTable {
+                namespace,
+                name,
+                uuid,
+                metadata_location,
+            })
+            .collect())
+    }
+
+    /// A table.
+    pub async fn table(
+        &self,
+        catalog: &str,
+        namespace: &str,
+        name: &str,
+    ) -> StoreResult<Option<CatalogTable>> {
+        Ok(self
+            .tables(catalog, namespace)
+            .await?
+            .into_iter()
+            .find(|t| t.name == name))
+    }
+
+    /// Creates a table (`Conflict` when it exists, `NotFound` without its namespace), or, with
+    /// `previous`, moves it to a new metadata file if it is still at `previous` (`Conflict`
+    /// otherwise).
+    pub async fn put_table(
+        &self,
+        catalog: &str,
+        table: &CatalogTable,
+        previous: Option<&str>,
+        updated_at: &str,
+    ) -> StoreResult<()> {
+        let mut tx = self.pool.begin_write().await?;
+        if let Some(previous) = previous {
+            let changed = sqlx::query(
+                "UPDATE pipeline_catalog_tables SET metadata_location = ?, updated_at = ? \
+                 WHERE catalog_id = ? AND namespace = ? AND name = ? AND metadata_location = ?",
+            )
+            .bind(&table.metadata_location)
+            .bind(updated_at)
+            .bind(catalog)
+            .bind(&table.namespace)
+            .bind(&table.name)
+            .bind(previous)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+            if changed == 0 {
+                return Err(StoreError::Conflict);
+            }
+        } else {
+            let namespace: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM pipeline_catalog_namespaces WHERE catalog_id = ? AND name = ?",
+            )
+            .bind(catalog)
+            .bind(&table.namespace)
+            .fetch_one(&mut *tx)
+            .await?;
+            if namespace == 0 {
+                return Err(StoreError::NotFound);
+            }
+            let taken: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM pipeline_catalog_tables WHERE catalog_id = ? AND \
+                 namespace = ? AND name = ?",
+            )
+            .bind(catalog)
+            .bind(&table.namespace)
+            .bind(&table.name)
+            .fetch_one(&mut *tx)
+            .await?;
+            if taken > 0 {
+                return Err(StoreError::Conflict);
+            }
+            sqlx::query(
+                "INSERT INTO pipeline_catalog_tables (catalog_id, namespace, name, table_uuid, \
+                 metadata_location, updated_at) VALUES (?, ?, ?, ?, ?, ?)",
+            )
+            .bind(catalog)
+            .bind(&table.namespace)
+            .bind(&table.name)
+            .bind(&table.uuid)
+            .bind(&table.metadata_location)
+            .bind(updated_at)
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// Renames or moves a table (`NotFound`, `Conflict` when the target exists).
+    pub async fn rename_table(
+        &self,
+        catalog: &str,
+        from: (&str, &str),
+        to: (&str, &str),
+    ) -> StoreResult<()> {
+        let mut tx = self.pool.begin_write().await?;
+        let target: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM pipeline_catalog_tables WHERE catalog_id = ? AND namespace = ? \
+             AND name = ?",
+        )
+        .bind(catalog)
+        .bind(to.0)
+        .bind(to.1)
+        .fetch_one(&mut *tx)
+        .await?;
+        if target > 0 {
+            return Err(StoreError::Conflict);
+        }
+        let namespace: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM pipeline_catalog_namespaces WHERE catalog_id = ? AND name = ?",
+        )
+        .bind(catalog)
+        .bind(to.0)
+        .fetch_one(&mut *tx)
+        .await?;
+        if namespace == 0 {
+            return Err(StoreError::NotFound);
+        }
+        let changed = sqlx::query(
+            "UPDATE pipeline_catalog_tables SET namespace = ?, name = ? WHERE catalog_id = ? AND \
+             namespace = ? AND name = ?",
+        )
+        .bind(to.0)
+        .bind(to.1)
+        .bind(catalog)
+        .bind(from.0)
+        .bind(from.1)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        if changed == 0 {
+            return Err(StoreError::NotFound);
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// Forgets a table.
+    pub async fn delete_table(
+        &self,
+        catalog: &str,
+        namespace: &str,
+        name: &str,
+    ) -> StoreResult<()> {
+        let mut tx = self.pool.begin_write().await?;
+        let removed = sqlx::query(
+            "DELETE FROM pipeline_catalog_tables WHERE catalog_id = ? AND namespace = ? AND name = ?",
+        )
+        .bind(catalog)
+        .bind(namespace)
+        .bind(name)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        if removed == 0 {
+            return Err(StoreError::NotFound);
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+}

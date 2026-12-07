@@ -9,7 +9,7 @@ use parquet::basic::{Compression, GzipLevel};
 use parquet::file::properties::WriterProperties;
 use serde_json::{Map, Value};
 
-use super::schema::{self, Field};
+use super::schema::{self, Field, Ids};
 
 /// Rows per Arrow batch while encoding.
 const BATCH: usize = 8192;
@@ -95,7 +95,8 @@ impl Format {
     }
 }
 
-/// Writes rows as one file; `ids`: Parquet columns carry Iceberg field ids.
+/// Writes rows as one file; `ids`: Parquet columns carry these Iceberg field ids (by path, see
+/// [`schema::arrow`]).
 ///
 /// # Errors
 ///
@@ -104,7 +105,7 @@ pub fn write(
     format: &Format,
     fields: &[Field],
     rows: &[Map<String, Value>],
-    ids: bool,
+    ids: Option<&Ids>,
 ) -> Result<Vec<u8>, String> {
     match format {
         Format::Json {
@@ -160,7 +161,7 @@ fn codec(compression: &str) -> Compression {
 pub fn batches(
     fields: &[Field],
     rows: &[Map<String, Value>],
-    ids: bool,
+    ids: Option<&Ids>,
 ) -> Result<(Arc<arrow_schema::Schema>, Vec<RecordBatch>), String> {
     let schema = Arc::new(schema::arrow(fields, ids));
     let mut decoder = arrow_json::ReaderBuilder::new(Arc::clone(&schema))
@@ -198,7 +199,7 @@ fn parquet(
     rows: &[Map<String, Value>],
     compression: &str,
     row_group_bytes: Option<u64>,
-    ids: bool,
+    ids: Option<&Ids>,
 ) -> Result<Vec<u8>, String> {
     let (schema, batches) = batches(fields, rows, ids)?;
     let mut props = WriterProperties::builder()
@@ -257,7 +258,8 @@ mod tests {
                 compression: compression.into(),
                 row_group_bytes: None,
             };
-            let bytes = write(&format, &fields(), &rows(), true).unwrap();
+            let ids = schema::Ids::from([("id".to_owned(), 1)]);
+            let bytes = write(&format, &fields(), &rows(), Some(&ids)).unwrap();
             assert_eq!(&bytes[..4], b"PAR1");
             let reader = ParquetRecordBatchReaderBuilder::try_new(Bytes::from(bytes))
                 .unwrap()
@@ -272,14 +274,14 @@ mod tests {
     #[test]
     fn json_files_follow_the_format() {
         let format = Format::of(Some(&json!({ "type": "json" })));
-        let text = String::from_utf8(write(&format, &fields(), &rows(), false).unwrap()).unwrap();
+        let text = String::from_utf8(write(&format, &fields(), &rows(), None).unwrap()).unwrap();
         let first: Value = serde_json::from_str(text.lines().next().unwrap()).unwrap();
         assert_eq!(first["at"], json!("2026-12-07T10:00:00Z"));
         assert_eq!(first["price"], json!(12.5));
         assert_eq!(first["extra"], json!({ "k": [1] }));
         let gz = Format::of(Some(&json!({ "type": "json", "compression": "gzip" })));
         assert_eq!(gz.extension(), "json.gz");
-        let bytes = write(&gz, &fields(), &rows(), false).unwrap();
+        let bytes = write(&gz, &fields(), &rows(), None).unwrap();
         assert_eq!(&bytes[..2], &[0x1f, 0x8b]);
         assert!(Format::check(&json!({ "type": "csv" })).is_err());
         assert!(Format::check(&json!({ "type": "parquet", "compression": "zstd" })).is_ok());

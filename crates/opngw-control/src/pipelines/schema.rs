@@ -373,22 +373,21 @@ pub fn index_of(decltype: &str) -> Option<usize> {
     decltype.rsplit_once(" f")?.1.parse().ok()
 }
 
-/// The Arrow schema of fields, with Iceberg field ids when `ids` is given (depth-first, from 1).
+/// Iceberg field ids by column path (`a`, `a.b`, `a.element`).
+pub type Ids = std::collections::HashMap<String, i32>;
+
+/// The Arrow schema of fields, with Iceberg field ids when `ids` is given.
 #[must_use]
-pub fn arrow(fields: &[Field], ids: bool) -> ArrowSchema {
-    let mut next = 0;
+pub fn arrow(fields: &[Field], ids: Option<&Ids>) -> ArrowSchema {
     let fields: Vec<ArrowField> = fields
         .iter()
-        .map(|f| arrow_field(f, f.name(), ids.then_some(&mut next)))
+        .map(|f| arrow_field(f, f.name(), f.name(), ids))
         .collect();
     ArrowSchema::new(fields)
 }
 
-fn arrow_field(field: &Field, name: &str, mut ids: Option<&mut i32>) -> ArrowField {
-    let id = ids.as_deref_mut().map(|n| {
-        *n += 1;
-        *n
-    });
+fn arrow_field(field: &Field, name: &str, path: &str, ids: Option<&Ids>) -> ArrowField {
+    let id = ids.and_then(|ids| ids.get(path).copied());
     let data_type = match field.kind() {
         "bool" => DataType::Boolean,
         "int32" => DataType::Int32,
@@ -416,7 +415,12 @@ fn arrow_field(field: &Field, name: &str, mut ids: Option<&mut i32>) -> ArrowFie
                 .as_deref()
                 .cloned()
                 .unwrap_or_else(|| Field::new("", "json"));
-            DataType::List(Arc::new(arrow_field(&items, "element", ids.as_deref_mut())))
+            DataType::List(Arc::new(arrow_field(
+                &items,
+                "element",
+                &format!("{path}.element"),
+                ids,
+            )))
         }
         "struct" => DataType::Struct(Fields::from(
             field
@@ -424,7 +428,7 @@ fn arrow_field(field: &Field, name: &str, mut ids: Option<&mut i32>) -> ArrowFie
                 .as_deref()
                 .unwrap_or_default()
                 .iter()
-                .map(|f| arrow_field(f, f.name(), ids.as_deref_mut()))
+                .map(|f| arrow_field(f, f.name(), &format!("{path}.{}", f.name()), ids))
                 .collect::<Vec<_>>(),
         )),
         _ => DataType::Utf8,
@@ -604,7 +608,9 @@ mod tests {
         );
         assert_eq!(for_json(&f[3], &json!("12.50"), false, false), json!(12.50));
         assert_eq!(index_of(&decltype(&f[3], 3)), Some(3));
-        let schema = arrow(&f, true);
-        assert_eq!(schema.field(0).metadata()["PARQUET:field_id"], "1");
+        let ids = Ids::from([(f[0].name().to_owned(), 7)]);
+        let schema = arrow(&f, Some(&ids));
+        assert_eq!(schema.field(0).metadata()["PARQUET:field_id"], "7");
+        assert!(schema.field(1).metadata().is_empty());
     }
 }

@@ -53,6 +53,7 @@ mod email_routing;
 mod email_sending;
 mod exports;
 mod firewall;
+mod iceberg;
 pub mod image_bindings;
 mod import;
 mod infrastructure;
@@ -770,6 +771,12 @@ async fn require_api_version(request: Request, next: Next) -> Response {
         pipelines::delete_pipeline, pipelines::validate_sql, pipelines::ingest,
         turnstile::list, turnstile::create, turnstile::show, turnstile::update,
         turnstile::delete, turnstile::rotate,
+        iceberg::config, iceberg::list_namespaces, iceberg::create_namespace,
+        iceberg::load_namespace, iceberg::namespace_exists, iceberg::drop_namespace,
+        iceberg::namespace_properties, iceberg::list_tables, iceberg::create_table,
+        iceberg::register_table, iceberg::load_table, iceberg::table_exists,
+        iceberg::commit_table, iceberg::drop_table, iceberg::metrics, iceberg::rename_table,
+        iceberg::list_catalogs, iceberg::get_catalog, iceberg::enable, iceberg::disable,
         exports::list, exports::create,
         exports::update, exports::delete, live::live, live::live_ws,
         registry::info, registry::repositories, registry::tags, registry::delete_manifest,
@@ -798,6 +805,7 @@ async fn require_api_version(request: Request, next: Next) -> Response {
          (name = "browser", description = "Browser Run: limits of a tenant's browser sessions"),
          (name = "stream", description = "Stream: videos, uploads, signing keys and the webhook (Cloudflare's paths and envelope)"),
          (name = "pipelines", description = "Pipelines: streams, sinks, pipelines and the ingest endpoint (Cloudflare's paths and envelope)"),
+         (name = "iceberg", description = "Iceberg REST catalogs of buckets (R2 Data Catalog): enabling, namespaces, tables, commits"),
          (name = "realtime", description = "Realtime: TURN keys and credentials, SFU apps and sessions, usage"),
          (name = "analytics_engine", description = "Analytics Engine: datasets and the SQL API (ADR-0140)"),
          (name = "turnstile", description = "Turnstile widgets: site keys and secrets (Cloudflare's paths and envelope, ADR-0160)"))
@@ -1413,6 +1421,8 @@ fn product_routes() -> Router<AppStateRef> {
         .merge(analytics_engine::routes())
         .merge(turnstile::routes("/tenants/{tenant}/challenges/widgets"))
         .merge(pipelines::routes("/tenants/{tenant}/pipelines/v1"))
+        .merge(iceberg::routes())
+        .merge(iceberg::management_routes("/tenants/{tenant}"))
 }
 
 /// Builds the router with all routes, the origin guard and a 64 KiB body limit.
@@ -1596,6 +1606,7 @@ fn stream_routes(router: Router<AppStateRef>, state: &AppStateRef) -> Router<App
                 .merge(analytics_engine::cloudflare_routes())
                 .merge(pipelines::routes("/accounts/{tenant}/pipelines/v1"))
                 .merge(turnstile::routes("/accounts/{tenant}/challenges/widgets"))
+                .merge(iceberg::management_routes("/accounts/{tenant}"))
                 .layer(middleware::from_fn_with_state(
                     Arc::clone(state),
                     billing::gate,

@@ -1,0 +1,380 @@
+//! The Iceberg REST catalog of a bucket and `r2_data_catalog` sinks (ADR-0159 §5).
+
+use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+
+use super::*;
+
+fn now_plus_minutes(m: i64) -> i64 {
+    i64::try_from(
+        (time::OffsetDateTime::now_utc() + time::Duration::minutes(m)).unix_timestamp_nanos()
+            / 1_000_000,
+    )
+    .unwrap()
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)] // one scenario
+async fn catalogs_keep_tables_and_sinks_append_to_them() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let h = harness_full(true, None, Some(endpoint)).await;
+    storage_node(h.store.clone(), listener).await;
+    for bucket in ["lake", "plain"] {
+        let (status, _) = call(
+            &h.app,
+            "POST",
+            &format!("/api/v1/tenants/{}/storage/buckets", h.tenant),
+            Some(&h.admin),
+            Some(json!({ "name": bucket })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+    }
+    // The storage node picks up the tenant's console key with its first bucket.
+    let client = opngw_control::pipelines::bucket_client(&h.state, h.tenant)
+        .await
+        .unwrap();
+    for _ in 0..100 {
+        if client.list("lake", "", None, 1, true).await.is_ok() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    let t = h.tenant;
+    let manage = format!("/api/v1/tenants/{t}/r2-catalog");
+
+    // Enabling: Cloudflare's paths, idempotent, a warehouse named <account>_<bucket>.
+    let (status, _) = call(
+        &h.app,
+        "GET",
+        &format!("{manage}/lake"),
+        Some(&h.admin),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _) = call(
+        &h.app,
+        "POST",
+        &format!("{manage}/missing/enable"),
+        Some(&h.admin),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, enabled) = call(
+        &h.app,
+        "POST",
+        &format!("{manage}/lake/enable"),
+        Some(&h.admin),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{enabled}");
+    let warehouse = format!("{}_lake", t.simple());
+    assert_eq!(enabled["result"]["name"], json!(warehouse));
+    assert!(
+        enabled["result"]["catalog_uri"]
+            .as_str()
+            .unwrap()
+            .ends_with(&format!("/api/v1/tenants/{t}/iceberg/lake"))
+    );
+    let (_, again) = call(
+        &h.app,
+        "POST",
+        &format!("{manage}/lake/enable"),
+        Some(&h.admin),
+        None,
+    )
+    .await;
+    assert_eq!(again["result"]["id"], enabled["result"]["id"]);
+    let (status, listed) = call(
+        &h.app,
+        "GET",
+        &format!("/api/v1/tenants/{t}/basin-catalog"),
+        Some(&h.admin),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(listed["result"]["warehouses"].as_array().unwrap().len(), 1);
+
+    // The REST catalog: config, namespaces, tables, commits.
+    let rest = format!("/api/v1/tenants/{t}/iceberg/lake/v1");
+    let (status, config) = call(
+        &h.app,
+        "GET",
+        &format!("{rest}/config"),
+        Some(&h.admin),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{config}");
+    assert_eq!(config["overrides"]["warehouse"], json!(warehouse));
+    let (status, _) = call(
+        &h.app,
+        "POST",
+        &format!("{rest}/namespaces"),
+        Some(&h.admin),
+        Some(json!({ "namespace": ["manual"], "properties": { "owner": "ops" } })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = call(
+        &h.app,
+        "POST",
+        &format!("{rest}/namespaces"),
+        Some(&h.admin),
+        Some(json!({ "namespace": ["manual"] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let schema = json!({ "type": "struct", "schema-id": 0, "fields": [
+        { "id": 1, "name": "id", "required": true, "type": "long" },
+        { "id": 2, "name": "note", "required": false, "type": "string" }
+    ] });
+    let (status, created) = call(
+        &h.app,
+        "POST",
+        &format!("{rest}/namespaces/manual/tables"),
+        Some(&h.admin),
+        Some(json!({ "name": "notes", "schema": schema })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{created}");
+    let location = created["metadata-location"].as_str().unwrap().to_owned();
+    assert!(
+        location.starts_with("s3://lake/__r2_data_catalog/"),
+        "{location}"
+    );
+    assert!(created["config"]["s3.access-key-id"].as_str().is_some());
+    assert_eq!(created["config"]["s3.region"], json!("auto"));
+    let uuid = created["metadata"]["table-uuid"].clone();
+    // A commit whose requirement no longer holds is refused; a fitting one swaps the metadata.
+    let (status, failed) = call(
+        &h.app,
+        "POST",
+        &format!("{rest}/namespaces/manual/tables/notes"),
+        Some(&h.admin),
+        Some(json!({ "requirements": [{ "type": "assert-table-uuid", "uuid": "00000000-0000-0000-0000-000000000000" }],
+                     "updates": [] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(failed["error"]["type"], json!("CommitFailedException"));
+    let (status, committed) = call(
+        &h.app,
+        "POST",
+        &format!("{rest}/namespaces/manual/tables/notes"),
+        Some(&h.admin),
+        Some(
+            json!({ "requirements": [{ "type": "assert-table-uuid", "uuid": uuid }],
+                     "updates": [{ "action": "set-properties", "updates": { "k": "v" } }] }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{committed}");
+    assert_eq!(committed["metadata"]["properties"]["k"], json!("v"));
+    assert_eq!(
+        committed["metadata"]["metadata-log"][0]["metadata-file"],
+        json!(location)
+    );
+    let (status, _) = call(
+        &h.app,
+        "POST",
+        &format!("{rest}/tables/rename"),
+        Some(&h.admin),
+        Some(
+            json!({ "source": { "namespace": ["manual"], "name": "notes" },
+                     "destination": { "namespace": ["manual"], "name": "memos" } }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (_, tables) = call(
+        &h.app,
+        "GET",
+        &format!("{rest}/namespaces/manual/tables"),
+        Some(&h.admin),
+        None,
+    )
+    .await;
+    assert_eq!(
+        tables["identifiers"],
+        json!([{ "namespace": ["manual"], "name": "memos" }])
+    );
+    let (status, _) = call(
+        &h.app,
+        "DELETE",
+        &format!("{rest}/namespaces/manual"),
+        Some(&h.admin),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let (status, _) = call(
+        &h.app,
+        "DELETE",
+        &format!("{rest}/namespaces/manual/tables/memos?purgeRequested=true"),
+        Some(&h.admin),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, missing) = call(
+        &h.app,
+        "GET",
+        &format!("{rest}/namespaces/manual/tables/memos"),
+        Some(&h.admin),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(missing["error"]["type"], json!("NoSuchTableException"));
+
+    // An r2_data_catalog sink needs an enabled catalog and a table name.
+    let base = format!("/api/v1/tenants/{t}/pipelines/v1");
+    let (status, _) = call(
+        &h.app,
+        "POST",
+        &format!("{base}/streams"),
+        Some(&h.admin),
+        Some(json!({ "name": "clicks", "schema": { "fields": [
+            { "name": "id", "type": "int64", "required": true },
+            { "name": "at", "type": "timestamp", "unit": "millisecond" },
+            { "name": "n", "type": "uint32" }
+        ] }, "http": { "enabled": true, "authentication": false } })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = call(
+        &h.app,
+        "POST",
+        &format!("{base}/sinks"),
+        Some(&h.admin),
+        Some(json!({ "name": "plain_table", "type": "r2_data_catalog",
+                     "config": { "bucket": "plain", "table_name": "clicks" } })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, sink) = call(
+        &h.app,
+        "POST",
+        &format!("{base}/sinks"),
+        Some(&h.admin),
+        Some(json!({ "name": "clicks_table", "type": "r2_data_catalog",
+                     "config": { "bucket": "lake", "namespace": "web.raw", "table_name": "clicks",
+                                 "rolling_policy": { "interval_seconds": 1 } } })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{sink}");
+    let (status, pipeline) = call(
+        &h.app,
+        "POST",
+        &format!("{base}/pipelines"),
+        Some(&h.admin),
+        Some(json!({ "name": "clicks_to_table", "sql": "INSERT INTO clicks_table SELECT * FROM clicks" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{pipeline}");
+    let stream_id = call(
+        &h.app,
+        "GET",
+        &format!("{base}/streams/clicks"),
+        Some(&h.admin),
+        None,
+    )
+    .await
+    .1["result"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Two rolls: the first creates namespace and table, each appends a snapshot.
+    for (round, records) in [
+        json!([{ "id": 1, "at": 1_796_637_600_000_i64, "n": 7 }, { "id": 2 }]),
+        json!([{ "id": 3 }]),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (status, _, _) = ingest(&h, &stream_id, None, None, &records).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            opngw_control::pipelines::roller::run_once(
+                &h.state,
+                now_plus_minutes(10 * (i64::try_from(round).unwrap() + 1))
+            )
+            .await,
+            1
+        );
+    }
+    let ns = "web\u{1f}raw";
+    let (status, loaded) = call(
+        &h.app,
+        "GET",
+        &format!("{rest}/namespaces/web%1Fraw/tables/clicks"),
+        Some(&h.admin),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{loaded}");
+    let metadata = &loaded["metadata"];
+    assert_eq!(metadata["snapshots"].as_array().unwrap().len(), 2);
+    let current = opngw_control::pipelines::iceberg::snapshot(metadata).unwrap();
+    assert_eq!(current["summary"]["total-records"], json!("3"));
+    assert_eq!(
+        opngw_control::pipelines::iceberg::current_schema(metadata).unwrap()["fields"][1]["type"],
+        json!("timestamptz")
+    );
+    let ctx = opngw_control::pipelines::catalog::Ctx::open(&h.state, t, "lake")
+        .await
+        .unwrap();
+    let files = ctx.data_files(metadata).await.unwrap();
+    assert_eq!(files.len(), 2);
+    assert_eq!(files.iter().map(|f| f.records).sum::<i64>(), 3);
+    let first = files.iter().find(|f| f.records == 2).unwrap();
+    let bytes = ctx.read(&first.path).await.unwrap();
+    let reader = ParquetRecordBatchReaderBuilder::try_new(bytes).unwrap();
+    let schema = reader.schema().clone();
+    assert_eq!(schema.field(0).metadata()["PARQUET:field_id"], "1");
+    assert_eq!(
+        schema.field(1).data_type(),
+        &arrow_schema::DataType::Timestamp(
+            arrow_schema::TimeUnit::Microsecond,
+            Some("+00:00".into())
+        )
+    );
+    let batch = reader.build().unwrap().next().unwrap().unwrap();
+    let at = batch
+        .column(1)
+        .as_any()
+        .downcast_ref::<arrow_array::TimestampMicrosecondArray>()
+        .unwrap();
+    assert_eq!(at.value(0), 1_796_637_600_000_000);
+    assert!(ctx.namespace(ns).await.unwrap().is_some());
+
+    // Disabling forgets the catalog; the files stay.
+    let (status, _) = call(
+        &h.app,
+        "POST",
+        &format!("{manage}/lake/disable"),
+        Some(&h.admin),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = call(
+        &h.app,
+        "GET",
+        &format!("{rest}/config"),
+        Some(&h.admin),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_ne!(
+        objects(&h, "lake", "__r2_data_catalog/").await,
+        Vec::<String>::new()
+    );
+}

@@ -510,6 +510,9 @@ async fn sink_config(
             out.insert((*key).to_owned(), v.clone());
         }
     }
+    if kind != "r2" {
+        catalog_sink_config(state, tenant, bucket, &mut out).await?;
+    }
     if let Some(policy) = out.get("rolling_policy") {
         for key in ["interval_seconds", "file_size_bytes", "inactivity_seconds"] {
             if policy
@@ -572,6 +575,42 @@ fn pointer<'a>(object: &'a Map<String, Value>, pointer: &str) -> Option<&'a Valu
     }
 }
 
+/// Checks the table of an `r2_data_catalog` sink: the bucket's catalog is enabled, the table has
+/// a name and the namespace (default `default`) levels separated by dots.
+async fn catalog_sink_config(
+    state: &AppStateRef,
+    tenant: Uuid,
+    bucket: &str,
+    out: &mut Map<String, Value>,
+) -> Result<()> {
+    if db(state)?.catalog(tenant, bucket).await?.is_none() {
+        return Err(StreamError::bad_request(format!(
+            "config.bucket: enable the catalog of {bucket:?} first (r2-catalog/{bucket}/enable)"
+        )));
+    }
+    let table = out
+        .get("table_name")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    if table.is_empty() || table.len() > 128 || table.contains(['/', '.']) {
+        return Err(StreamError::bad_request(
+            "config.table_name is required (no / or .)",
+        ));
+    }
+    let namespace = out
+        .get("namespace")
+        .and_then(Value::as_str)
+        .unwrap_or("default");
+    if namespace
+        .split('.')
+        .any(|l| l.is_empty() || l.len() > 128 || l.contains(['/', '\u{1f}']))
+    {
+        return Err(StreamError::bad_request("config.namespace: invalid"));
+    }
+    out.insert("namespace".into(), Value::from(namespace));
+    Ok(())
+}
+
 /// Creates a sink: a bucket of the tenant and the files' format.
 #[utoipa::path(post, path = "/api/v1/tenants/{tenant}/pipelines/v1/sinks", tag = "pipelines",
     params(("tenant" = Uuid, Path)),
@@ -587,12 +626,7 @@ pub async fn create_sink(
     let name = name_of(&body)?;
     let kind = body.get("type").and_then(Value::as_str).unwrap_or_default();
     match kind {
-        "r2" => {}
-        "r2_data_catalog" | "basin_catalog" => {
-            return Err(StreamError::bad_request(
-                "r2_data_catalog sinks come with the catalog (ADR-0159 §5)",
-            ));
-        }
+        "r2" | "r2_data_catalog" | "basin_catalog" => {}
         _ => {
             return Err(StreamError::bad_request(
                 "type must be r2 or r2_data_catalog",

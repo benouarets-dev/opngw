@@ -84,6 +84,18 @@ pub fn new_access_key(vault: &Vault) -> Result<(String, String, Vec<u8>), String
     Ok((id, secret, sealed))
 }
 
+/// The secret of an access key from its sealed form.
+///
+/// # Errors
+///
+/// The vault cannot open it.
+pub fn open_access_key(vault: &Vault, id: &str, sealed: &[u8]) -> Result<String, String> {
+    let secret = vault
+        .open(&key_context(id), sealed)
+        .map_err(|e| e.to_string())?;
+    String::from_utf8(secret).map_err(|e| e.to_string())
+}
+
 /// Whether `name` is a valid bucket name (the DNS-safe subset of S3's rules).
 #[must_use]
 pub fn valid_bucket_name(name: &str) -> bool {

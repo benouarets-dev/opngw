@@ -1072,7 +1072,7 @@ through bindings, a common SDK and more load per node.
   follow-up; ADR-0159)
   - [x] Streams, sinks and pipelines (`pipelines/v1` API), the HTTP ingest endpoint, SQL per
     batch on SQLite, JSON and Parquet files rolled into the sink's bucket (ADR-0159 §1–§4)
-  - [ ] An Iceberg REST catalog per bucket (R2 Data Catalog) and `r2_data_catalog` sinks
+  - [x] An Iceberg REST catalog per bucket (R2 Data Catalog) and `r2_data_catalog` sinks
     (ADR-0159 §5)
   - [ ] SQL over the catalog's tables (R2 SQL, ADR-0159 §6)
 - [x] Tail Workers (Wrangler `tail_consumers`; v0.2.0): a Worker's `tail()` handler fed with the
