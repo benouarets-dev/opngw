@@ -527,6 +527,58 @@ pub fn images(
     }
 }
 
+/// The variable that describes the other components of the environment (ADR-0162 §1).
+pub const COMPONENTS_VARIABLE: &str = "OPNGW_COMPONENTS";
+
+/// Version of the `OPNGW_COMPONENTS` description; a change that breaks readers raises it.
+pub const COMPONENTS_VERSION: u32 = 1;
+
+/// `OPNGW_COMPONENTS` of each component (ADR-0162 §1): the other components it reaches by name in
+/// the environment's network, `{"version": 1, "components": {"<name>": {"host", "port",
+/// "protocol", "url"?}}}`. Listed are components with a port that run as containers: not
+/// workflows (they run per invocation), isolates, workers that are only built, or the databases
+/// of `kind: postgres` resources (reached through their bindings, ADR-0083). `url` is
+/// `http://<host>:<port>` for HTTP, HTTP/2 and gRPC (cleartext inside the network); TCP has none.
+/// Components without any such sibling get no variable.
+fn components_description(manifest: &Manifest) -> BTreeMap<String, String> {
+    let reachable: Vec<(&str, u16, Protocol)> = manifest
+        .components
+        .iter()
+        .filter(|c| {
+            c.kind != ComponentKind::Workflow
+                && c.isolate.is_none()
+                && !c.postgres
+                && !(c.kind == ComponentKind::Worker && c.replicas == 0)
+        })
+        .filter_map(|c| c.port.map(|port| (c.name.as_str(), port, c.protocol)))
+        .collect();
+    let mut out = BTreeMap::new();
+    for component in &manifest.components {
+        let mut map = serde_json::Map::new();
+        for (name, port, protocol) in &reachable {
+            if *name == component.name {
+                continue;
+            }
+            let mut entry = serde_json::json!({
+                "host": name,
+                "port": port,
+                "protocol": protocol,
+            });
+            if *protocol != Protocol::Tcp {
+                entry["url"] = format!("http://{name}:{port}").into();
+            }
+            map.insert((*name).to_owned(), entry);
+        }
+        if !map.is_empty() {
+            out.insert(
+                component.name.clone(),
+                serde_json::json!({ "version": COMPONENTS_VERSION, "components": map }).to_string(),
+            );
+        }
+    }
+    out
+}
+
 /// Memory and CPU budget of an isolate without `resources` (ADR-0086).
 const ISOLATE_MEMORY: u64 = 128 << 20;
 const ISOLATE_CPU_MILLIS: u32 = 100;
@@ -697,6 +749,7 @@ pub fn workloads(
     let mut problems = Vec::new();
     let mut releases = Vec::new();
     let mut services = Vec::new();
+    let siblings = components_description(manifest);
     for component in &manifest.components {
         if component.kind == ComponentKind::Workflow
             && component.port.is_none()
@@ -778,6 +831,13 @@ pub fn workloads(
                         .or_insert_with(|| format!("{name}-password"));
                 }
             }
+        }
+        // The other components a container reaches by name (ADR-0162 §1).
+        if component.isolate.is_none()
+            && !component.postgres
+            && let Some(description) = siblings.get(&component.name)
+        {
+            vars.insert(COMPONENTS_VARIABLE.to_owned(), description.clone());
         }
         // Object hosts answer the object protocol with the invocation token (ADR-0121 §4).
         let invoked = component_invoked(component) || defines_classes(manifest, &component.name);
@@ -2818,6 +2878,66 @@ environments:
         assert_eq!(
             services[0].env["C"],
             format!("{{\"A\":{{\"image\":\"{built}\"}}}}")
+        );
+    }
+
+    #[test]
+    fn components_learn_their_siblings() {
+        let d = digest('a');
+        let manifest = opngw_core::manifest::parse(&format!(
+            "version: 1\nname: s\nresources:\n  db: {{ kind: postgres }}\ncomponents:\n  api:\n    kind: api\n    image: x{d}\n    port: 8080\n  rpc:\n    kind: worker\n    image: x{d}\n    port: 9000\n    protocol: grpc\n  cache:\n    kind: worker\n    image: x{d}\n    port: 6379\n    protocol: tcp\n  jobs:\n    kind: worker\n    image: x{d}\n  box:\n    kind: worker\n    replicas: 0\n    image: x{d}\n    port: 80\n  flow:\n    kind: workflow\n    image: x{d}\n    port: 8000\n    workflow: {{ api: true }}\n"
+        ))
+        .unwrap();
+        let images = images(
+            &manifest,
+            &BTreeMap::from([("db".to_owned(), format!("postgres{d}"))]),
+        )
+        .unwrap();
+        let now = crate::clock::now();
+        let secrets: BTreeMap<String, OffsetDateTime> = [
+            "db-password",
+            "db-owner-password",
+            "db-superuser-password",
+            "opngw-invocation-token",
+        ]
+        .into_iter()
+        .map(|s| (s.to_owned(), now))
+        .collect();
+        let (_, services) = workloads(
+            Uuid::now_v7(),
+            Uuid::now_v7(),
+            &manifest,
+            "production",
+            &images,
+            &secrets,
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        let described = |name: &str| -> Option<serde_json::Value> {
+            let w = services.iter().find(|w| w.component == name).unwrap();
+            w.env
+                .get(COMPONENTS_VARIABLE)
+                .map(|v| serde_json::from_str(v).unwrap())
+        };
+        let jobs = described("jobs").unwrap();
+        assert_eq!(
+            jobs,
+            serde_json::json!({ "version": 1, "components": {
+                "api": { "host": "api", "port": 8080, "protocol": "http", "url": "http://api:8080" },
+                "rpc": { "host": "rpc", "port": 9000, "protocol": "grpc", "url": "http://rpc:9000" },
+                "cache": { "host": "cache", "port": 6379, "protocol": "tcp" },
+            }})
+        );
+        let api = described("api").unwrap();
+        assert!(api["components"].get("api").is_none(), "{api}");
+        assert!(
+            described("flow").unwrap()["components"]
+                .get("rpc")
+                .is_some()
+        );
+        assert!(
+            described("db").is_none(),
+            "the database gets no description"
         );
     }
 

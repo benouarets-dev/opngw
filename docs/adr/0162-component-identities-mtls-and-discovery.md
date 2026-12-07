@@ -1,0 +1,131 @@
+# ADR-0162: Component identities, internal mTLS and component discovery
+
+- **Status:** accepted (§1 implemented; §2–§4 decided, implemented step by step)
+- **Date:** 2026-12-07
+- **Context:** v0.2.0, ROADMAP M18 ("Private network per application and environment …":
+  "Scoped service identities per component, optional mTLS from the internal ACME server, stable
+  service discovery/configuration for SDKs"); ADR-0011 (identity header), ADR-0012 (PKI),
+  ADR-0014 (internal ACME server), ADR-0053 (runner nodes), ADR-0072 (tenant network isolation),
+  ADR-0083 (bindings, environment identity), ADR-0087 (service bindings), ADR-0118 (internal DNS),
+  ADR-0137 (containers trust the installation root)
+
+## Context
+
+Each application environment has its own bridge network on the runner. Components reach each
+other by component name and by `<component>[.<environment>].<application>.internal` (ADR-0053,
+ADR-0118), and the host firewall keeps other environments, applications and tenants out
+(ADR-0072). Data services are reached only through bindings, and the bindings proxy holds the
+environment's SPIFFE certificate `spiffe://opngw/environment/<app>/<env>` for mTLS to the gateways
+(ADR-0083).
+
+Three things are missing:
+
+- **Identity.** Inside an environment every call is anonymous HTTP. There is no identity per
+  component, and the `x-opngw-caller` header of service bindings (ADR-0087 §5) is unsigned and
+  names only the calling environment.
+- **Certificates for internal names.** The internal ACME server issues only for pool targets,
+  server profile only, and needs a hand-made EAB key (ADR-0014). Nothing issues certificates for
+  `.internal` names.
+- **Discovery.** `OPNGW_BINDINGS` describes resources, not the sibling components. Their ports
+  and protocols are known only to whoever wrote the manifest.
+
+## Decision
+
+### 1. Discovery: `OPNGW_COMPONENTS` (implemented)
+
+Every container component (not isolates, not the databases of `kind: postgres` resources) gets
+`OPNGW_COMPONENTS`, a versioned JSON description of the other components it reaches by name:
+
+```json
+{"version": 1, "components": {
+  "api":   {"host": "api",   "port": 8080, "protocol": "http", "url": "http://api:8080"},
+  "rpc":   {"host": "rpc",   "port": 9000, "protocol": "grpc", "url": "http://rpc:9000"},
+  "cache": {"host": "cache", "port": 6379, "protocol": "tcp"}
+}}
+```
+
+- **Which components are listed.** Components with a `port` that run as containers.
+  Left out: workflows (they run per invocation), isolates, workers that are only built
+  (`replicas: 0`, ADR-0136 addendum 2026-12-07), and the databases (reached through bindings,
+  ADR-0083).
+- **Entries.** `url` is cleartext `http://<host>:<port>` for `http`, `http2` and `grpc` inside
+  the network; `tcp` has none. The host is the bare component name, which always resolves; the
+  `.internal` names depend on internal DNS being on (ADR-0118).
+- **Stability.** `version` rises only for a change that breaks readers. Readers ignore unknown
+  fields and refuse a higher version.
+- **Runner.** Passes the variable to containers (it is in the runner's list of `OPNGW_`
+  variables containers get), from opngw-agent with this change; older runners drop it.
+- **SDKs.** Every SDK reads it: `components()`, `component(name)` with `host`, `port`,
+  `protocol`, `url` and `address` (`host:port`, the gRPC target).
+- **Browsers.** The names resolve only inside the environment's network, never in a browser:
+  browser code uses a public route or a same-origin proxy.
+
+### 2. Component identities
+
+- **Identity.** Each component has the SPIFFE ID `spiffe://opngw/component/<app>/<env>/<component>`.
+- **Keys and certificates.**
+  - The runner generates each component's key pair on the node and sends a CSR through the
+    bindings sync. The control plane signs it with a new **workload intermediate** under the
+    installation root (ADR-0012).
+  - The certificate carries the URI SAN above and the DNS SANs `<component>` and
+    `<component>.<environment>.<application>.internal`. It serves as both server and client, is
+    valid for 7 days and is renewed with a new key pair each time.
+  - The control plane never sees a component's private key.
+- **Delivery.** The runner writes `/etc/opngw-identity/{tls.crt,tls.key,ca.pem}` into the
+  component's containers (a tmpfs mount, so read-only root file systems work too) and refreshes
+  them on renewal.
+- **Tokens for HTTP.**
+  - The bindings proxy mints a token at
+    `GET http://opngw-bindings/v1/identity/token?aud=<component | app/env/component>`.
+  - The token is a JWT valid for 5 minutes and scoped to that audience. Its `sub` is the caller's
+    SPIFFE ID, and it is bound to the source address the proxy saw and the calling container's
+    identity.
+  - It is signed with the component's key and carries the certificate chain (`x5c`), so a
+    receiver verifies it against the workload intermediate.
+- **Callers.**
+  - `components.<c>.callers: [<component> | <app>/<env>/<component>]` lists who may call a
+    component.
+  - **It is enforced by the receiver's SDK** (`verifyCaller`), **not by the network.** Traffic
+    inside the environment stays open (Docker ICC), so `callers` is no firewall. Per-container
+    firewalling is out of scope.
+  - Service bindings across applications (ADR-0087) carry the caller's token in place of relying
+    on the unsigned `x-opngw-caller`.
+
+### 3. Optional mTLS, and the internal ACME server for `.internal` names
+
+- **mTLS.** `components.<c>.mtls: optional | required` makes the SDK's server helpers present §2's
+  certificate and ask for (`optional`) or require (`required`) a client certificate from the
+  workload intermediate. The SDK's HTTP and gRPC clients present the caller's certificate.
+- **ACME.**
+  - The internal ACME server (ADR-0014) also issues for the tenant's `.internal` component names,
+    for software that brings its own ACME client and keys (Caddy, Traefik, certbot).
+  - opngw creates an environment-bound EAB key itself and passes `OPNGW_ACME_DIRECTORY`,
+    `OPNGW_ACME_EAB_KID` and `OPNGW_ACME_EAB_HMAC` (as a secret).
+  - Orders are allowed only for names of that environment.
+
+### 4. HTTP/2 and gRPC over service bindings
+
+Caller to bindings proxy is h2c with prior knowledge, and proxy to gateway uses ALPN `h2`, so
+targets with `protocol: http2 | grpc` can be called across applications. Today that path is
+HTTP/1.1 only.
+
+## Alternatives considered
+
+- **The control plane generates component keys and pushes them, as it does for the environment
+  certificate.** Rejected: it would see every component's private key, and the CSR path costs one
+  more round of the bindings sync it already runs.
+- **The internal ACME server as the only path, with no pushed certificates.** Rejected as the only
+  path: every container would need an ACME client and its own renewal. It stays the second path
+  (§3) for software that wants its own keys.
+- **A network policy for `callers`** (per-container firewall rules on the bridge): out of scope
+  for v0.2.0. The runner's firewall works per bridge (ADR-0072), and per-container rules would
+  have to follow every restart and every address change.
+
+## Consequences
+
+- SDKs find their siblings without configuration; ports and protocols stay defined only in the
+  manifest.
+- Once §2 is in place, a component can prove who it is to another component and across
+  applications without shared secrets, and the control plane never holds those keys.
+- `callers` and `mtls` are application-level guarantees. The docs say plainly that the
+  environment's network itself stays open between its components.

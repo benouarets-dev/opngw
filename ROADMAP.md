@@ -670,7 +670,9 @@ DNS).
     component name (ADR-0053), data services only through bindings with an environment
     identity (ADR-0083)
   - [ ] Scoped service identities per component, optional mTLS from the internal ACME server,
-    stable service discovery/configuration for SDKs
+    stable service discovery/configuration for SDKs (ADR-0162: discovery through
+    `OPNGW_COMPONENTS` in every SDK done; identities by CSR from the runner, mTLS, ACME for
+    `.internal` names and h2/gRPC over service bindings follow)
 - [x] Secrets per application and environment (sealed in the control plane, injected at deploy time)
   - [x] Generated secrets, computed templates and asked inputs/variables in `opngw.yaml`
     (ADR-0055), built-in `${OPNGW_IDENTITY_AUDIENCE}`
