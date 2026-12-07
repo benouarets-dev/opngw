@@ -288,7 +288,7 @@ async fn the_due_run_deletes_once_and_resumes_after_a_crash() {
     // Nothing happens before; the reminder goes out once a day before.
     let now = clock::now();
     deletions::pass(&h.state, "a", now).await.unwrap();
-    assert!(mail_kinds(&h).await.is_empty());
+    assert_eq!(mail_kinds(&h).await, Vec::<&str>::new());
     let day_before = now + time::Duration::hours(25);
     deletions::pass(&h.state, "a", day_before).await.unwrap();
     deletions::pass(&h.state, "b", day_before).await.unwrap();
@@ -418,8 +418,12 @@ async fn deleting_now_needs_the_name_and_the_app() {
     // Not approved yet: asked again.
     let mut pending = now.clone();
     pending["mfa_challenge"] = json!(challenge);
-    let (status, _) = schedule(&h, pending.clone()).await;
+    let (status, again) = schedule(&h, pending.clone()).await;
     assert_eq!(status, StatusCode::PRECONDITION_REQUIRED);
+    assert_eq!(
+        again["diagnostics"]["step_up"]["challenge"],
+        json!(challenge)
+    );
     assert!(h.store.tenant(h.tenant).await.unwrap().is_some());
 
     let (status, answer) = bearer(

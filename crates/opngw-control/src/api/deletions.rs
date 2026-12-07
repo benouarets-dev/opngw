@@ -111,7 +111,7 @@ fn platform_admin(authed: &Authed) -> ApiResult<()> {
 /// Scheduled and running deletions, the soonest first.
 #[utoipa::path(get, path = "/api/v1/platform/deletions", tag = "platform",
     responses((status = 200, body = [DeletionView])))]
-pub async fn list(
+pub(crate) async fn list(
     State(state): State<AppStateRef>,
     authed: Authed,
 ) -> ApiResult<Json<Vec<DeletionView>>> {
@@ -232,7 +232,7 @@ async fn preview_of(state: &AppState, t: &Target) -> ApiResult<DeletionPreview> 
 /// What deleting a tenant or an organization means, and whether one is scheduled.
 #[utoipa::path(get, path = "/api/v1/platform/deletions/preview", tag = "platform",
     params(Target), responses((status = 200, body = DeletionPreview)))]
-pub async fn preview(
+pub(crate) async fn preview(
     State(state): State<AppStateRef>,
     authed: Authed,
     Query(t): Query<Target>,
@@ -276,7 +276,7 @@ pub struct DeletionCreated {
     responses((status = 201, body = DeletionCreated), (status = 200, body = DeletionCreated),
         (status = 400, body = super::ErrorBody), (status = 409, body = super::ErrorBody),
         (status = 428, body = super::ErrorBody)))]
-pub async fn create(
+pub(crate) async fn create(
     State(state): State<AppStateRef>,
     authed: Authed,
     headers: HeaderMap,
@@ -411,7 +411,7 @@ fn covered(e: StoreError) -> ApiError {
     params(("id" = Uuid, Path)),
     responses((status = 204), (status = 404, body = super::ErrorBody),
         (status = 409, body = super::ErrorBody)))]
-pub async fn cancel(
+pub(crate) async fn cancel(
     State(state): State<AppStateRef>,
     authed: Authed,
     Path(id): Path<Uuid>,
@@ -453,7 +453,7 @@ pub async fn cancel(
 #[utoipa::path(get, path = "/api/v1/tenants/{tenant}/deletion", tag = "tenants",
     params(("tenant" = Uuid, Path)),
     responses((status = 200, body = DeletionView), (status = 404, body = super::ErrorBody)))]
-pub async fn tenant_deletion(
+pub(crate) async fn tenant_deletion(
     State(state): State<AppStateRef>,
     authed: Authed,
     Path(tenant): Path<Uuid>,
@@ -472,7 +472,7 @@ pub async fn tenant_deletion(
 #[utoipa::path(get, path = "/api/v1/organizations/{org}/deletion-schedule", tag = "organizations",
     params(("org" = Uuid, Path)),
     responses((status = 200, body = DeletionView), (status = 404, body = super::ErrorBody)))]
-pub async fn organization_deletion(
+pub(crate) async fn organization_deletion(
     State(state): State<AppStateRef>,
     authed: Authed,
     Path(org): Path<Uuid>,

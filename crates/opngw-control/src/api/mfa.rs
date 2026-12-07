@@ -781,6 +781,15 @@ pub(super) async fn require_step_up(
     {
         return Ok(());
     }
+    // Sent again before the app answered: the same challenge, no second push.
+    if let Some(id) = challenge
+        && let Some(open) = state.apps.mfa.mfa_challenge(id).await?
+        && open.user_id == user
+        && open.session_hash == authed.token_hash
+        && open.status_at(clock::now()) == "pending"
+    {
+        return Err(confirmation_required(&open));
+    }
     if !state.apps.mfa.mfa_enrolled(user).await? {
         return Err(ApiError::new(
             StatusCode::FORBIDDEN,
@@ -829,7 +838,12 @@ pub(super) async fn require_step_up(
             data: BTreeMap::from([("challenge", step.id.to_string())]),
         },
     );
-    Err(ApiError::new(
+    Err(confirmation_required(&step))
+}
+
+/// 428 `mfa_confirmation_required` with the challenge to approve in `diagnostics.step_up`.
+fn confirmation_required(step: &MfaChallenge) -> ApiError {
+    ApiError::new(
         StatusCode::PRECONDITION_REQUIRED,
         "mfa_confirmation_required",
         "confirm in the opngw app with the number shown, then send the request again with the challenge",
@@ -837,8 +851,8 @@ pub(super) async fn require_step_up(
     .with_diagnostics(serde_json::json!({
         "step_up": StepUp {
             challenge: step.id.to_string(),
-            number,
+            number: step.number,
             expires_at: clock::format(step.expires_at),
         }
-    })))
+    }))
 }
