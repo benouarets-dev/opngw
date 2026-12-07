@@ -17,7 +17,10 @@
 2. **Confirmation.** The body is `{"confirm": "<slug>", "cascade": false}`. A `confirm` other than
    the organization's slug answers 400 `confirmation_mismatch`.
 3. **Blockers.** These keep an organization: applications (their environments, previews and
-   workloads are part of them), standalone PostgreSQL databases, SQLite databases, buckets, active
+   workloads are part of them), standalone PostgreSQL databases, SQLite databases, buckets,
+   pipelines with their sinks and streams, buckets' Iceberg catalogs and storage access keys
+   (ADR-0159; addendum 2026-12-07: they were missing, the cascade removed them only through the
+   tenant's rows, without their audit entries), active
    provider-managed DNS records, registry repositories that still hold a tag, GitHub installations
    of the organization and verified domains. Without `cascade` any of them answers 409
    `organization_not_empty` with `diagnostics.blockers = [{kind, count}]`.
@@ -25,8 +28,8 @@
    consoles and the command line tool (same rights as deleting).
 4. **Cascade.** With `cascade: true` every blocker is removed through its own delete path, so its
    side effects happen and each writes its usual audit entry:
-   applications (runners stop their workloads) → standalone PostgreSQL → SQLite databases →
-   buckets (storage and database nodes drop the data) → provider-managed DNS records (deleted at
+   applications (runners stop their workloads) → standalone PostgreSQL → pipelines → sinks →
+   streams → Iceberg catalogs → storage access keys → SQLite databases → buckets (storage and database nodes drop the data) → provider-managed DNS records (deleted at
    the provider) → registry: every tagged manifest of the organization's repositories (the
    registry's garbage collection frees the blobs) → GitHub installations (unbound, as with
    `force=true`) → verified domains. A failure stops the cascade with what is left still in place;

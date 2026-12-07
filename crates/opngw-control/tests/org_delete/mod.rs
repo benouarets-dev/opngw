@@ -251,3 +251,110 @@ async fn resources_block_until_a_platform_admin_cascades() {
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
 }
+
+/// Pipelines, their sinks and streams, a bucket's Iceberg catalog and access keys keep an
+/// organization like its other resources; a cascade removes each through its own path (with the
+/// audit entry its API writes) before the bucket.
+#[tokio::test]
+#[allow(clippy::too_many_lines)] // one scenario
+async fn pipelines_catalogs_and_keys_block_and_cascade() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let h = harness_full(true, None, Some(endpoint)).await;
+    storage_node(h.store.clone(), listener).await;
+    let t = h.tenant;
+    let post = |path: String, body: Value| {
+        let h = &h;
+        async move {
+            let (status, out) = call(&h.app, "POST", &path, Some(&h.admin), Some(body)).await;
+            assert!(status.is_success(), "{path}: {status} {out}");
+            out
+        }
+    };
+    post(
+        format!("/api/v1/tenants/{t}/storage/buckets"),
+        json!({ "name": "lake" }),
+    )
+    .await;
+    post(
+        format!("/api/v1/tenants/{t}/r2-catalog/lake/enable"),
+        json!({}),
+    )
+    .await;
+    post(
+        format!("/api/v1/tenants/{t}/storage/keys"),
+        json!({ "name": "reader", "write": false, "buckets": ["lake"] }),
+    )
+    .await;
+    let base = format!("/api/v1/tenants/{t}/pipelines/v1");
+    post(
+        format!("{base}/streams"),
+        json!({ "name": "events", "schema": { "fields": [
+            { "name": "id", "type": "int64", "required": true }
+        ] } }),
+    )
+    .await;
+    post(
+        format!("{base}/sinks"),
+        json!({ "name": "lake_sink", "type": "r2", "config": { "bucket": "lake", "path": "events" } }),
+    )
+    .await;
+    post(
+        format!("{base}/pipelines"),
+        json!({ "name": "to_lake", "sql": "INSERT INTO lake_sink SELECT id FROM events" }),
+    )
+    .await;
+
+    let path = format!("/api/v1/organizations/{}", h.org);
+    let (status, view) = call(
+        &h.app,
+        "GET",
+        &format!("{path}/deletion"),
+        Some(&h.admin),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{view}");
+    // The catalog's own key and the reader key.
+    assert_eq!(
+        view["blockers"],
+        json!([
+            { "kind": "buckets", "count": 1 },
+            { "kind": "pipelines", "count": 1 },
+            { "kind": "pipeline_sinks", "count": 1 },
+            { "kind": "pipeline_streams", "count": 1 },
+            { "kind": "iceberg_catalogs", "count": 1 },
+            { "kind": "storage_keys", "count": 2 },
+        ])
+    );
+    let (status, body) = call(
+        &h.app,
+        "DELETE",
+        &path,
+        Some(&h.admin),
+        Some(json!({ "confirm": "acme" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+
+    let (status, body) = call(
+        &h.app,
+        "DELETE",
+        &path,
+        Some(&h.admin),
+        Some(json!({ "confirm": "acme", "cascade": true })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    assert!(h.store.organization(h.org).await.unwrap().is_none());
+    for (action, count) in [
+        ("pipelines.pipeline.delete", 1),
+        ("pipelines.sink.delete", 1),
+        ("pipelines.stream.delete", 1),
+        ("pipelines.catalog.disable", 1),
+        ("storage.key.delete", 2),
+        ("storage.bucket.delete", 1),
+    ] {
+        assert_eq!(org_audit(&h, action).await.len(), count, "{action}");
+    }
+}

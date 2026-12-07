@@ -298,13 +298,86 @@ async fn stop_workloads(
     Ok(())
 }
 
-/// Databases, buckets and provider-managed DNS records of a tenant.
+/// Pipelines, then their sinks and streams, the buckets' Iceberg catalogs and access keys of a
+/// tenant, each through its own store path with the audit entry its API writes (ADR-0159).
+async fn delete_pipelines(
+    state: &AppState,
+    actor: Option<Uuid>,
+    org: Uuid,
+    tenant: Uuid,
+) -> ApiResult<()> {
+    use crate::store::pipelines::Kind;
+    if let Some(db) = state.storage.pipelines() {
+        loop {
+            let (pipelines, _) = db.pipelines(tenant, None, 0, BATCH).await?;
+            if pipelines.is_empty() {
+                break;
+            }
+            for p in pipelines {
+                let audit = entry(
+                    actor,
+                    org,
+                    tenant,
+                    "pipelines.pipeline.delete",
+                    p.id.clone(),
+                )
+                .before(serde_json::json!({ "name": p.name }));
+                db.delete_pipeline(tenant, &p.id, audit).await?;
+            }
+        }
+        for (kind, action) in [
+            (Kind::Sink, "pipelines.sink.delete"),
+            (Kind::Stream, "pipelines.stream.delete"),
+        ] {
+            loop {
+                let (objects, _) = db.list(kind, tenant, None, None, 0, BATCH).await?;
+                if objects.is_empty() {
+                    break;
+                }
+                for o in objects {
+                    let audit = entry(actor, org, tenant, action, o.id.clone())
+                        .before(serde_json::json!({ "name": o.name }));
+                    db.delete(kind, tenant, &o.id, audit).await?;
+                }
+            }
+        }
+        for c in db.catalogs(tenant).await? {
+            let subject = format!("bucket:{}", c.bucket);
+            db.delete_catalog(
+                &c.id,
+                entry(actor, org, tenant, "pipelines.catalog.disable", subject),
+            )
+            .await?;
+        }
+    }
+    loop {
+        let (keys, _) = state.storage.storage_keys(tenant, "", 0, BATCH).await?;
+        if keys.is_empty() {
+            break;
+        }
+        for key in keys {
+            let subject = format!("storage-key:{}", key.id);
+            state
+                .storage
+                .delete_storage_key(
+                    tenant,
+                    &key.id,
+                    entry(actor, org, tenant, "storage.key.delete", subject),
+                )
+                .await?;
+        }
+    }
+    Ok(())
+}
+
+/// Pipelines and their objects, databases, buckets and provider-managed DNS records of a tenant.
 async fn delete_data(
     state: &AppState,
     actor: Option<Uuid>,
     org: Uuid,
     tenant: Uuid,
 ) -> ApiResult<()> {
+    delete_pipelines(state, actor, org, tenant).await?;
     loop {
         let (databases, _) = state.databases.databases(tenant, "", 0, BATCH).await?;
         if databases.is_empty() {

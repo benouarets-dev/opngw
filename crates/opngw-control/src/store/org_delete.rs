@@ -41,6 +41,31 @@ const KINDS: &[(&str, &str)] = &[
          (SELECT id FROM tenants WHERE organization_id = ?1)",
     ),
     (
+        "pipelines",
+        "SELECT COUNT(*) FROM pipeline_pipelines WHERE tenant_id IN \
+         (SELECT id FROM tenants WHERE organization_id = ?1)",
+    ),
+    (
+        "pipeline_sinks",
+        "SELECT COUNT(*) FROM pipeline_sinks WHERE tenant_id IN \
+         (SELECT id FROM tenants WHERE organization_id = ?1)",
+    ),
+    (
+        "pipeline_streams",
+        "SELECT COUNT(*) FROM pipeline_streams WHERE tenant_id IN \
+         (SELECT id FROM tenants WHERE organization_id = ?1)",
+    ),
+    (
+        "iceberg_catalogs",
+        "SELECT COUNT(*) FROM pipeline_catalogs WHERE tenant_id IN \
+         (SELECT id FROM tenants WHERE organization_id = ?1)",
+    ),
+    (
+        "storage_keys",
+        "SELECT COUNT(*) FROM storage_keys WHERE tenant_id IN \
+         (SELECT id FROM tenants WHERE organization_id = ?1)",
+    ),
+    (
         "managed_dns_records",
         "SELECT COUNT(*) FROM managed_dns_records WHERE state = 'active' AND tenant_id IN \
          (SELECT id FROM tenants WHERE organization_id = ?1)",
