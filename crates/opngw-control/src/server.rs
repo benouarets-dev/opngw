@@ -451,6 +451,24 @@ fn login_settings(config: &ControlConfig) -> api::login::LoginSettings {
                 cache: true,
             });
     }
+    // The challenges host (ADR-0160): the widget script, its iframe and siteverify, not cached
+    // except the script (its own Cache-Control).
+    if let Some(challenges) = config.hosting.as_ref().and_then(|h| h.challenges.as_ref())
+        && let Some(host) = &challenges.host
+    {
+        settings
+            .upstream
+            .platform_routes
+            .push(crate::config::PlatformRoute {
+                host: host.clone(),
+                prefix: "/".into(),
+                upstream: challenges.upstream.clone(),
+                upstream_tls: false,
+                max_body_bytes: Some(64 * 1024),
+                timeout_ms: Some(30_000),
+                cache: true,
+            });
+    }
     // The public realtime API under the API host (ADR-0155 addendum 2026-12-06): HTTP and the
     // meeting join WebSocket to the realtime listener; the host's other paths stay as they are.
     settings
@@ -864,6 +882,7 @@ pub async fn serve(
         spawn_registry(config, &states.tenant, &stop_rx).await?,
         spawn_bindings_api(config, &states.tenant, &stop_rx).await?,
         spawn_stream_host(config, &states.tenant, &stop_rx).await?,
+        spawn_challenges_host(config, &states.tenant, &stop_rx).await?,
         spawn_realtime(config, &states.tenant, &stop_rx).await?,
         spawn_acme_directory(config, &states.tenant, &stop_rx).await?,
     ];
@@ -1010,6 +1029,33 @@ async fn spawn_realtime(
         listener,
         None,
         api::realtime_host_router(Arc::clone(state)),
+        stop_rx.clone(),
+    ))))
+}
+
+/// The challenges host for the gateways (`[hosting.challenges] listen`, ADR-0160), if it is
+/// configured.
+async fn spawn_challenges_host(
+    config: &ControlConfig,
+    state: &Arc<AppState>,
+    stop_rx: &watch::Receiver<bool>,
+) -> Result<Option<tokio::task::JoinHandle<()>>, StartError> {
+    let Some(address) = config
+        .hosting
+        .as_ref()
+        .and_then(|h| h.challenges.as_ref())
+        .and_then(|s| s.listen)
+    else {
+        return Ok(None);
+    };
+    let Some(router) = api::challenges_host_router(Arc::clone(state)) else {
+        return Ok(None);
+    };
+    let (listener, _) = listen(address, None, "challenges").await?;
+    Ok(Some(tokio::spawn(serve_http(
+        listener,
+        None,
+        router,
         stop_rx.clone(),
     ))))
 }

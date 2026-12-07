@@ -68,6 +68,7 @@ mod storage;
 mod storage_replication;
 pub mod stream;
 mod triggers;
+pub mod turnstile;
 mod workflows;
 
 pub use analytics_engine::{AnalyticsDataset, DatasetWriter};

@@ -97,6 +97,7 @@ mod stream_upload;
 pub(crate) mod tokens;
 mod traffic;
 mod transfer;
+mod turnstile;
 mod updates;
 mod versions;
 
@@ -767,6 +768,8 @@ async fn require_api_version(request: Request, next: Next) -> Response {
         pipelines::create_sink, pipelines::get_sink, pipelines::delete_sink,
         pipelines::list_pipelines, pipelines::create_pipeline, pipelines::get_pipeline,
         pipelines::delete_pipeline, pipelines::validate_sql, pipelines::ingest,
+        turnstile::list, turnstile::create, turnstile::show, turnstile::update,
+        turnstile::delete, turnstile::rotate,
         exports::list, exports::create,
         exports::update, exports::delete, live::live, live::live_ws,
         registry::info, registry::repositories, registry::tags, registry::delete_manifest,
@@ -796,7 +799,8 @@ async fn require_api_version(request: Request, next: Next) -> Response {
          (name = "stream", description = "Stream: videos, uploads, signing keys and the webhook (Cloudflare's paths and envelope)"),
          (name = "pipelines", description = "Pipelines: streams, sinks, pipelines and the ingest endpoint (Cloudflare's paths and envelope)"),
          (name = "realtime", description = "Realtime: TURN keys and credentials, SFU apps and sessions, usage"),
-         (name = "analytics_engine", description = "Analytics Engine: datasets and the SQL API (ADR-0140)"))
+         (name = "analytics_engine", description = "Analytics Engine: datasets and the SQL API (ADR-0140)"),
+         (name = "turnstile", description = "Turnstile widgets: site keys and secrets (Cloudflare's paths and envelope, ADR-0160)"))
 )]
 pub struct ApiDoc;
 
@@ -1399,6 +1403,18 @@ fn portal_and_metering_routes() -> Router<AppStateRef> {
         )
 }
 
+/// The tenant routes of Stream, Realtime, Analytics Engine and Turnstile (ADR-0131, ADR-0154–0156,
+/// ADR-0140, ADR-0160).
+fn product_routes() -> Router<AppStateRef> {
+    stream::routes("/tenants/{tenant}/stream")
+        .merge(realtime::routes())
+        .merge(realtime_sfu::routes())
+        .merge(realtime_kit::routes())
+        .merge(analytics_engine::routes())
+        .merge(turnstile::routes("/tenants/{tenant}/challenges/widgets"))
+        .merge(pipelines::routes("/tenants/{tenant}/pipelines/v1"))
+}
+
 /// Builds the router with all routes, the origin guard and a 64 KiB body limit.
 #[allow(clippy::too_many_lines)] // one list of every route group
 pub fn router(state: AppStateRef) -> Router {
@@ -1443,14 +1459,9 @@ pub fn router(state: AppStateRef) -> Router {
         .merge(transfer::routes())
         .merge(github::tenant_routes())
         .merge(github_oidc::routes())
-        .merge(stream::routes("/tenants/{tenant}/stream"))
         .merge(grants::routes())
         .merge(dev_bindings::routes())
-        .merge(realtime::routes())
-        .merge(realtime_sfu::routes())
-        .merge(realtime_kit::routes())
-        .merge(analytics_engine::routes())
-        .merge(pipelines::routes("/tenants/{tenant}/pipelines/v1"));
+        .merge(product_routes());
     let platform = state.surface == Surface::Platform;
     if platform {
         api = api
@@ -1526,7 +1537,16 @@ pub fn router(state: AppStateRef) -> Router {
     router = router.merge(Router::new().nest("/api/v1", apps::public_routes()));
     // Readiness for the updater's health gate (ADR-0079 addendum): no credential.
     router = router.route("/readyz", get(updates::ready));
-    stream_play::on_host(router.layer(DefaultBodyLimit::max(64 * 1024)), state)
+    let challenges = turnstile::host(&state);
+    let router = stream_play::on_host(router.layer(DefaultBodyLimit::max(64 * 1024)), state);
+    turnstile::on_host(router, challenges)
+}
+
+/// The challenges host's own listener (`[hosting.challenges] listen`, ADR-0160): the widget
+/// script, its iframe and siteverify, nothing else of the management API. `None` without
+/// `[hosting.challenges] host`.
+pub fn challenges_host_router(state: AppStateRef) -> Option<Router> {
+    turnstile::host_router(state)
 }
 
 /// The public realtime API's own listener (`[realtime] listen`, ADR-0155 addendum 2026-12-06): the
@@ -1565,8 +1585,9 @@ pub fn stream_host_router(state: AppStateRef) -> Option<Router> {
     Some(stream_play::by_host(router, host))
 }
 
-/// Stream in Cloudflare's paths (ADR-0131 §4), so its SDKs work with another base URL, and its
-/// upload URLs, playback and job API, whose secret or token in the path is the credential.
+/// Stream, Analytics Engine's SQL API and Turnstile's widgets in Cloudflare's paths (ADR-0131 §4,
+/// ADR-0140, ADR-0160), so its SDKs work with another base URL; Stream's upload URLs, playback and
+/// job API, whose secret or token in the path is the credential; and Turnstile's public paths.
 fn stream_routes(router: Router<AppStateRef>, state: &AppStateRef) -> Router<AppStateRef> {
     router
         .nest(
@@ -1574,6 +1595,7 @@ fn stream_routes(router: Router<AppStateRef>, state: &AppStateRef) -> Router<App
             stream::routes("/accounts/{tenant}/stream")
                 .merge(analytics_engine::cloudflare_routes())
                 .merge(pipelines::routes("/accounts/{tenant}/pipelines/v1"))
+                .merge(turnstile::routes("/accounts/{tenant}/challenges/widgets"))
                 .layer(middleware::from_fn_with_state(
                     Arc::clone(state),
                     billing::gate,
@@ -1585,7 +1607,9 @@ fn stream_routes(router: Router<AppStateRef>, state: &AppStateRef) -> Router<App
                 "/api/v1",
                 stream_upload::public_routes()
                     .merge(stream_play::public_routes())
-                    .merge(stream_jobs::public_routes()),
+                    .merge(stream_jobs::public_routes())
+                    // Turnstile's widget script, iframe and siteverify: no credential (ADR-0160).
+                    .merge(turnstile::public_routes()),
             ),
         )
 }

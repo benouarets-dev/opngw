@@ -70,5 +70,6 @@ pub mod tenant_archive;
 pub mod transfer;
 pub mod transfer_data;
 pub mod triggers;
+pub mod turnstile;
 pub mod updates;
 pub mod workflows;

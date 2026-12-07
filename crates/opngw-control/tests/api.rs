@@ -305,6 +305,7 @@ async fn harness_inner(
                     github_web: url.into(),
                     github_oidc: url.into(),
                     stream: None,
+                    challenges: None,
                     internal_dns: opngw_control::internal_dns::InternalDnsConfig::default(),
                 }
             }),
@@ -11201,4 +11202,406 @@ async fn realtime_kit_meetings_presets_and_participant_tokens() {
     )
     .await;
     assert_eq!(status, StatusCode::NO_CONTENT);
+}
+
+/// Finds the proof of work of a Turnstile challenge like the widget's iframe (ADR-0160 §3).
+fn turnstile_work(challenge: &str, bits: u32) -> String {
+    use base64::Engine as _;
+    let payload = challenge.split('.').next().unwrap();
+    let claims: Value = serde_json::from_slice(
+        &base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(payload)
+            .unwrap(),
+    )
+    .unwrap();
+    let seed = claims["i"].as_str().unwrap();
+    (0u64..1 << 32)
+        .find(|n| {
+            let hash = ring::digest::digest(&ring::digest::SHA256, format!("{seed}{n}").as_bytes());
+            let mut zeros = 0;
+            for byte in hash.as_ref() {
+                if *byte == 0 {
+                    zeros += 8;
+                } else {
+                    zeros += byte.leading_zeros();
+                    break;
+                }
+            }
+            zeros >= bits
+        })
+        .unwrap()
+        .to_string()
+}
+
+/// A form-encoded `siteverify`.
+async fn siteverify(app: &Router, form: &[(&str, &str)]) -> Value {
+    let body = url::form_urlencoded::Serializer::new(String::new())
+        .extend_pairs(form)
+        .finish();
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/turnstile/v0/siteverify")
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(Body::from(body))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    serde_json::from_slice(&bytes).unwrap()
+}
+
+/// A JSON request without a session (the widget's iframe).
+async fn turnstile_post(app: &Router, path: &str, body: Value) -> (StatusCode, Value) {
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/turnstile/v0/{path}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = response.status();
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    (
+        status,
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+    )
+}
+
+/// ADR-0160: a widget's challenge is solved by proof of work on an allowed host, its token
+/// verifies once (again with the same idempotency key), rotated secrets keep working for a while
+/// and Cloudflare's test keys behave as documented.
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn turnstile_widgets_challenges_and_siteverify_work_like_cloudflare() {
+    let h = harness(true).await;
+    let app = &h.app;
+    let base = format!("/api/v1/tenants/{}/challenges/widgets", h.tenant);
+
+    // Widgets: Cloudflare's fields and checks.
+    let (status, bad) = call(
+        app,
+        "POST",
+        &base,
+        Some(&h.admin),
+        Some(json!({ "name": "Shop", "mode": "loud", "domains": [] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}");
+    assert_eq!(bad["errors"][0]["code"], 10006);
+    let (status, bad) = call(
+        app,
+        "POST",
+        &base,
+        Some(&h.admin),
+        Some(json!({ "name": "Shop", "mode": "managed", "domains": ["https://x"] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}");
+    let (status, created) = call(
+        app,
+        "POST",
+        &base,
+        Some(&h.admin),
+        Some(
+            json!({ "name": "Shop", "mode": "managed", "domains": ["shop.example"],
+                     "difficulty": 12, "ephemeral_id": true }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{created}");
+    let w = &created["result"];
+    let sitekey = w["sitekey"].as_str().unwrap().to_owned();
+    let secret = w["secret"].as_str().unwrap().to_owned();
+    assert!(sitekey.starts_with("0x4AAAAAAA"));
+    assert_eq!(w["domains"], json!(["shop.example"]));
+    assert_eq!(w["clearance_level"], "no_clearance");
+    let (_, list) = call(app, "GET", &base, Some(&h.admin), None).await;
+    assert_eq!(list["result_info"]["total_count"], 1);
+    assert!(
+        list["endpoints"]["script"]
+            .as_str()
+            .unwrap()
+            .ends_with("/api/v1/turnstile/v0/api.js")
+    );
+    assert!(list["result"][0].get("secret").is_none());
+    let (status, cf) = call(
+        app,
+        "GET",
+        &format!(
+            "/client/v4/accounts/{}/challenges/widgets/{sitekey}",
+            h.tenant
+        ),
+        Some(&h.admin),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{cf}");
+    assert_eq!(cf["result"]["secret"], secret.as_str());
+
+    // The script and the iframe.
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/turnstile/v0/api.js")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    assert!(String::from_utf8_lossy(&bytes).contains("window.turnstile = api"));
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/turnstile/v0/widget?id=w1&host=evil.example")
+                .header(header::REFERER, "https://shop.example/signup")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let csp = response.headers()[header::CONTENT_SECURITY_POLICY]
+        .to_str()
+        .unwrap()
+        .to_owned();
+    assert!(csp.contains("frame-ancestors *"), "{csp}");
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    let page = String::from_utf8_lossy(&bytes);
+    assert!(page.contains("const host = \"shop.example\""));
+    assert!(!page.contains("{nonce}"));
+
+    // A challenge only for allowed hosts; one token per solved challenge.
+    let ask = |host: &str| json!({ "sitekey": sitekey, "host": host, "action": "signup", "cdata": "s-1" });
+    let (status, refused) = turnstile_post(app, "challenge", ask("evil.example")).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(refused["error"], "110200");
+    let (status, refused) = turnstile_post(
+        app,
+        "challenge",
+        json!({ "sitekey": sitekey, "host": "shop.example", "action": "a b" }),
+    )
+    .await;
+    assert_eq!(
+        (status, refused["error"].as_str()),
+        (StatusCode::BAD_REQUEST, Some("110420"))
+    );
+    let (status, refused) = turnstile_post(
+        app,
+        "challenge",
+        json!({ "sitekey": "0x4AAAAAAAnone", "host": "a.b" }),
+    )
+    .await;
+    assert_eq!(
+        (status, refused["error"].as_str()),
+        (StatusCode::BAD_REQUEST, Some("110100"))
+    );
+    let token = {
+        let (status, c) = turnstile_post(app, "challenge", ask("www.shop.example")).await;
+        assert_eq!(status, StatusCode::OK, "{c}");
+        assert_eq!(
+            (c["difficulty"].as_u64(), c["mode"].as_str()),
+            (Some(12), Some("managed"))
+        );
+        let challenge = c["challenge"].as_str().unwrap();
+        let solve =
+            |nonce: &str| json!({ "sitekey": sitekey, "challenge": challenge, "nonce": nonce });
+        let (status, _) = turnstile_post(app, "solve", solve("x")).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let nonce = turnstile_work(challenge, 12);
+        let (status, solved) = turnstile_post(app, "solve", solve(&nonce)).await;
+        assert_eq!(status, StatusCode::OK, "{solved}");
+        let (status, again) = turnstile_post(app, "solve", solve(&nonce)).await;
+        assert_eq!(
+            (status, again["error"].as_str()),
+            (StatusCode::BAD_REQUEST, Some("600010"))
+        );
+        solved["token"].as_str().unwrap().to_owned()
+    };
+
+    // siteverify: once, again only with the same idempotency key.
+    assert_eq!(
+        siteverify(app, &[("response", &token)]).await["error-codes"],
+        json!(["missing-input-secret"])
+    );
+    assert_eq!(
+        siteverify(app, &[("secret", "0x4AAAAAAAwrong"), ("response", &token)]).await["error-codes"],
+        json!(["invalid-input-secret"])
+    );
+    assert_eq!(
+        siteverify(app, &[("secret", &secret)]).await["error-codes"],
+        json!(["missing-input-response"])
+    );
+    assert_eq!(
+        siteverify(
+            app,
+            &[("secret", &secret), ("response", "XXXX.DUMMY.TOKEN.XXXX")]
+        )
+        .await["error-codes"],
+        json!(["invalid-input-response"])
+    );
+    let idempotency = "8f3b1c2e-0d4a-4b9e-9c1f-2a6d5e7f8a90";
+    let form = [
+        ("secret", secret.as_str()),
+        ("response", &token),
+        ("remoteip", "192.0.2.1"),
+        ("idempotency_key", idempotency),
+    ];
+    let first = siteverify(app, &form).await;
+    assert_eq!(first["success"], true, "{first}");
+    assert_eq!(first["hostname"], "www.shop.example");
+    assert_eq!(first["action"], "signup");
+    assert_eq!(first["cdata"], "s-1");
+    assert!(
+        first["metadata"]["ephemeral_id"]
+            .as_str()
+            .unwrap()
+            .starts_with("x:")
+    );
+    assert_eq!(siteverify(app, &form).await, first);
+    assert_eq!(
+        siteverify(app, &[("secret", &secret), ("response", &token)]).await["error-codes"],
+        json!(["timeout-or-duplicate"])
+    );
+
+    // Cloudflare's test keys need no widget.
+    let (_, test) = turnstile_post(
+        app,
+        "challenge",
+        json!({ "sitekey": "1x00000000000000000000AA", "host": "anywhere.example" }),
+    )
+    .await;
+    assert_eq!(test, json!({ "test": "pass", "mode": "managed" }));
+    let dummy = "XXXX.DUMMY.TOKEN.XXXX";
+    assert_eq!(
+        siteverify(
+            app,
+            &[
+                ("secret", "1x0000000000000000000000000000000AA"),
+                ("response", dummy)
+            ]
+        )
+        .await["success"],
+        true
+    );
+    assert_eq!(
+        siteverify(
+            app,
+            &[
+                ("secret", "2x0000000000000000000000000000000AA"),
+                ("response", dummy)
+            ]
+        )
+        .await["error-codes"],
+        json!(["invalid-input-response"])
+    );
+    assert_eq!(
+        siteverify(
+            app,
+            &[
+                ("secret", "3x0000000000000000000000000000000AA"),
+                ("response", dummy)
+            ]
+        )
+        .await["error-codes"],
+        json!(["timeout-or-duplicate"])
+    );
+
+    // A rotated secret keeps verifying for two hours, unless invalidated at once.
+    let solve_one = || async {
+        let (_, c) = turnstile_post(app, "challenge", ask("shop.example")).await;
+        let challenge = c["challenge"].as_str().unwrap().to_owned();
+        let nonce = turnstile_work(&challenge, 12);
+        let (_, solved) = turnstile_post(
+            app,
+            "solve",
+            json!({ "sitekey": sitekey, "challenge": challenge, "nonce": nonce }),
+        )
+        .await;
+        solved["token"].as_str().unwrap().to_owned()
+    };
+    let (status, rotated) = call(
+        app,
+        "POST",
+        &format!("{base}/{sitekey}/rotate_secret"),
+        Some(&h.admin),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{rotated}");
+    let new_secret = rotated["result"]["secret"].as_str().unwrap().to_owned();
+    assert_ne!(new_secret, secret);
+    let t = solve_one().await;
+    assert_eq!(
+        siteverify(app, &[("secret", &secret), ("response", &t)]).await["success"],
+        true
+    );
+    let (_, rotated) = call(
+        app,
+        "POST",
+        &format!("{base}/{sitekey}/rotate_secret"),
+        Some(&h.admin),
+        Some(json!({ "invalidate_immediately": true })),
+    )
+    .await;
+    let newest = rotated["result"]["secret"].as_str().unwrap().to_owned();
+    let t = solve_one().await;
+    assert_eq!(
+        siteverify(app, &[("secret", &new_secret), ("response", &t)]).await["error-codes"],
+        json!(["invalid-input-secret"])
+    );
+    assert_eq!(
+        siteverify(app, &[("secret", &newest), ("response", &t)]).await["success"],
+        true
+    );
+
+    // Changes and deletion.
+    let (status, changed) = call(
+        app,
+        "PUT",
+        &format!("{base}/{sitekey}"),
+        Some(&h.admin),
+        Some(json!({ "name": "Shop 2", "mode": "invisible", "domains": ["other.example"] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{changed}");
+    assert_eq!(changed["result"]["difficulty"], 12);
+    let (status, _) = turnstile_post(app, "challenge", ask("shop.example")).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, _) = call(
+        app,
+        "DELETE",
+        &format!("{base}/{sitekey}"),
+        Some(&h.admin),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, gone) = call(
+        app,
+        "GET",
+        &format!("{base}/{sitekey}"),
+        Some(&h.admin),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(gone["errors"][0]["code"], 10005);
+    assert_eq!(
+        siteverify(app, &[("secret", &newest), ("response", &t)]).await["error-codes"],
+        json!(["invalid-input-secret"])
+    );
 }

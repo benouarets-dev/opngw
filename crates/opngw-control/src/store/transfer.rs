@@ -237,6 +237,14 @@ pub const TABLES: &[TableSpec] = &[
     t("pipeline_streams", TENANT),
     t("pipeline_sinks", TENANT),
     t("pipeline_pipelines", TENANT),
+    // Turnstile widgets (ADR-0160): site key, secret and the key that signs their tokens.
+    TableSpec {
+        sealed: &[
+            ("sealed_secret", "turnstile-secret:{sitekey}"),
+            ("sealed_key", "turnstile-key:{sitekey}"),
+        ],
+        ..t("turnstile_widgets", TENANT)
+    },
     TableSpec {
         sealed: &[("sealed_key", "email-dkim:{id}")],
         ..t("email_domains", TENANT)

@@ -360,6 +360,10 @@ pub struct HostingConfig {
     /// in `queued` until a transcoder image is set).
     #[serde(default)]
     pub stream: Option<crate::stream::StreamConfig>,
+    /// Turnstile-like challenges (ADR-0160): the host of the widget script and `siteverify`.
+    /// Without it they answer below the console origin's `/api/v1/turnstile/v0/`.
+    #[serde(default)]
+    pub challenges: Option<crate::turnstile::ChallengesConfig>,
     /// GitHub REST API (only changed for tests).
     #[serde(default = "default_github_api")]
     pub github_api: String,
@@ -1043,6 +1047,11 @@ impl ControlConfig {
         }
         if let Some(stream) = self.hosting.as_ref().and_then(|h| h.stream.as_ref())
             && let Err(e) = stream.validate()
+        {
+            return Err(ConfigError::Invalid(e));
+        }
+        if let Some(challenges) = self.hosting.as_ref().and_then(|h| h.challenges.as_ref())
+            && let Err(e) = challenges.validate()
         {
             return Err(ConfigError::Invalid(e));
         }

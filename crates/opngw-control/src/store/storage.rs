@@ -310,6 +310,10 @@ pub trait StorageStore: Send + Sync + std::fmt::Debug {
     fn pipelines(&self) -> Option<super::pipelines::PipelinesDb> {
         None
     }
+    /// Turnstile's tables (ADR-0160).
+    fn turnstile(&self) -> Option<super::turnstile::TurnstileDb> {
+        None
+    }
 }
 
 type DomainRow = (
@@ -493,6 +497,10 @@ impl StorageStore for SqliteStore {
 
     fn pipelines(&self) -> Option<super::pipelines::PipelinesDb> {
         Some(super::pipelines::PipelinesDb::new(self.pool.clone()))
+    }
+
+    fn turnstile(&self) -> Option<super::turnstile::TurnstileDb> {
+        Some(super::turnstile::TurnstileDb::new(self.pool.clone()))
     }
 
     async fn storage_buckets(

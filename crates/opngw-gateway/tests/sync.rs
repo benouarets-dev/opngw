@@ -221,6 +221,7 @@ async fn control_full(
             postgres_port: 5432,
             bindings,
             stream: None,
+            challenges: None,
             github_api: github_api.into(),
             github_web: github_api.into(),
             github_oidc: github_api.into(),

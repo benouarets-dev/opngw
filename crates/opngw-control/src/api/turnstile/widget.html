@@ -1,0 +1,133 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<title>Challenge</title>
+<style nonce="{nonce}">
+html,body{margin:0;height:100%;font:14px/1.4 system-ui,sans-serif;color:#1a1a1a;background:transparent}
+#box{box-sizing:border-box;height:100%;display:flex;align-items:center;gap:.6rem;padding:0 .9rem;border:1px solid #d4d4d8;border-radius:.375rem;background:#fafafa}
+#icon{width:1.4rem;height:1.4rem;flex:none;border-radius:50%;border:2px solid #a1a1aa;border-top-color:transparent;animation:spin 1s linear infinite}
+#box.done #icon{animation:none;border-color:#16a34a;background:#16a34a}
+#box.failed #icon{animation:none;border-color:#dc2626}
+#box.waiting #icon{animation:none;border-color:#71717a;border-radius:.25rem}
+#label{flex:1}
+button{font:inherit;padding:0;border:0;background:none;color:inherit;cursor:pointer;text-align:left;flex:1}
+small{color:#71717a}
+@keyframes spin{to{transform:rotate(360deg)}}
+@media (prefers-reduced-motion:reduce){#icon{animation:none}}
+.dark #box{background:#18181b;border-color:#3f3f46;color:#eee}
+@media (prefers-color-scheme:dark){.auto #box{background:#18181b;border-color:#3f3f46;color:#eee}}
+</style>
+</head>
+<body>
+<div id="box" role="status" aria-live="polite">
+<span id="icon" aria-hidden="true"></span>
+<span id="label">Verifying…</span>
+<button id="check" type="button" hidden>Verify you are human</button>
+<small>No tracking</small>
+</div>
+<script nonce="{nonce}">
+(() => {
+  "use strict";
+  const q = new URLSearchParams(location.search);
+  const id = q.get("id") || "";
+  const sitekey = q.get("sitekey") || "";
+  const ancestor = location.ancestorOrigins && location.ancestorOrigins.length
+    ? new URL(location.ancestorOrigins[0]).hostname : "";
+  const host = "{host}" || ancestor || q.get("host") || "";
+  const parentOrigin = location.ancestorOrigins && location.ancestorOrigins.length
+    ? location.ancestorOrigins[0] : "*";
+  const box = document.getElementById("box");
+  const label = document.getElementById("label");
+  const check = document.getElementById("check");
+  document.documentElement.className = ["light", "dark"].includes(q.get("theme")) ? q.get("theme") : "auto";
+  const post = (event, extra = {}) =>
+    parent.postMessage(Object.assign({ source: "opngw-turnstile", id, event }, extra), parentOrigin);
+  const state = (name, text) => {
+    box.className = name;
+    label.textContent = text;
+  };
+  const api = async (path, body) => {
+    const r = await fetch(path, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    const answer = await r.json();
+    if (!r.ok) throw answer.error || "600010";
+    return answer;
+  };
+  const zeros = (hash) => {
+    let n = 0;
+    for (const byte of hash) {
+      if (byte === 0) { n += 8; continue; }
+      return n + Math.clz32(byte) - 24;
+    }
+    return n;
+  };
+  const work = async (seed, bits) => {
+    const encoder = new TextEncoder();
+    for (let nonce = 0; ; nonce++) {
+      const hash = new Uint8Array(await crypto.subtle.digest("SHA-256", encoder.encode(seed + nonce)));
+      if (zeros(hash) >= bits) return String(nonce);
+    }
+  };
+  const interactive = () => new Promise((resolve) => {
+    post("before-interactive");
+    state("waiting", "");
+    label.hidden = true;
+    check.hidden = false;
+    check.focus();
+    check.addEventListener("click", () => {
+      check.hidden = true;
+      label.hidden = false;
+      post("after-interactive");
+      resolve();
+    }, { once: true });
+  });
+  let running = false;
+  const run = async () => {
+    if (running) return;
+    running = true;
+    state("", "Verifying…");
+    try {
+      if (!window.crypto || !crypto.subtle) {
+        post("unsupported");
+        throw "110500";
+      }
+      const c = await api("challenge", {
+        sitekey, host, action: q.get("action") || "", cdata: q.get("cdata") || "",
+      });
+      post("visible", { visible: c.mode !== "invisible" });
+      let token;
+      if (c.test) {
+        if (c.test === "fail") throw "600010";
+        if (c.test === "interactive") await interactive();
+        token = "XXXX.DUMMY.TOKEN.XXXX";
+      } else {
+        const claims = JSON.parse(atob(c.challenge.split(".")[0].replace(/-/g, "+").replace(/_/g, "/")));
+        const nonce = await work(claims.i, c.difficulty);
+        token = (await api("solve", { sitekey, challenge: c.challenge, nonce })).token;
+      }
+      state("done", "Success!");
+      post("success", { token });
+    } catch (code) {
+      state("failed", "Verification failed");
+      post("error", { code: typeof code === "string" ? code : "600010" });
+    } finally {
+      running = false;
+    }
+  };
+  window.addEventListener("message", (event) => {
+    const d = event.data;
+    if (event.source !== parent || !d || d.source !== "opngw-turnstile") return;
+    if (d.type === "execute") run();
+  });
+  post("ready");
+  if (q.get("execution") !== "execute") run();
+})();
+</script>
+</body>
+</html>

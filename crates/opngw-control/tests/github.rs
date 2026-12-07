@@ -158,6 +158,7 @@ async fn harness(github: &str) -> Harness {
                 postgres_port: 5432,
                 bindings: None,
                 stream: None,
+                challenges: None,
                 github_api: github.into(),
                 github_web: github.into(),
                 github_oidc: github.into(),

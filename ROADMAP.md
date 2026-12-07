@@ -1239,7 +1239,12 @@ Moved out of v0.2.0 to v0.2.2 (user decision 2026-12-06).
     (migrations 0160/0161), the SQL API in Cloudflare's paths (its documented ClickHouse subset
     translated into bound SQLite SQL; JSON, JSONEachRow, TabSeparated), retention of 92 days by
     default (`[analytics_engine] retention_days`), console datasets and SQL pages
-  - [ ] Turnstile-like challenges
+  - [x] Turnstile-like challenges (ADR-0160): widgets per tenant in Cloudflare's API shape
+    (`/client/v4/accounts/<tenant>/challenges/widgets`, `rotate_secret`), Cloudflare's `api.js`
+    (implicit and explicit rendering, the `turnstile.*` functions) and `siteverify` on
+    `[hosting.challenges] host` (`/turnstile/v0/`), a SHA-256 proof of work bound to the widget's
+    domains with a difficulty per widget, single-use tokens for 300 s with idempotency keys,
+    Cloudflare's test keys, no cookie or fingerprint (migration 0191), console page
   - [ ] Pub/Sub
 
 ## M31 – Database platform (Supabase-style)
