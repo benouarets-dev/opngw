@@ -243,6 +243,7 @@ async fn harness_with(
             tenant_origin: ORIGIN.into(),
             surface,
             sessions: SessionConfig::default(),
+            organizations: Default::default(),
             registry: None,
             registry_store: store.clone(),
             apps: apps.clone(),

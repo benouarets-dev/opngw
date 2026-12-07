@@ -32,6 +32,7 @@ mod apps;
 mod cli;
 mod deletions;
 mod editor;
+mod org_create;
 mod org_delete;
 mod pipelines;
 mod postgres;
@@ -120,6 +121,9 @@ thread_local! {
 thread_local! {
     /// `[domains] trusted_suffixes` of the next harness on this test's thread (ADR-0115 §5).
     static TRUSTED: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// `[organizations]` of the next harness on this test's thread (ADR-0165).
+    static ORGANIZATIONS: std::cell::Cell<opngw_control::config::OrganizationsConfig> =
+        const { std::cell::Cell::new(opngw_control::config::OrganizationsConfig { self_service: false, max_per_user: None }) };
 }
 
 async fn harness(setup_done: bool) -> Harness {
@@ -376,6 +380,7 @@ async fn harness_inner(
             tenant_origin: ORIGIN.into(),
             surface,
             sessions: SessionConfig::default(),
+            organizations: ORGANIZATIONS.with(std::cell::Cell::get),
             registry: registry.clone(),
             registry_store: store.clone(),
             apps: apps.clone(),

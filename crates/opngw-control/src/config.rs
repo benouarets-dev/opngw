@@ -49,6 +49,9 @@ pub struct ControlConfig {
     /// Operator MFA through the mobile apps (ADR-0163 §5).
     #[serde(default)]
     pub mfa: MfaConfig,
+    /// Organizations people create themselves on the tenant surface (ADR-0165).
+    #[serde(default)]
+    pub organizations: OrganizationsConfig,
     /// PKCS#8 file of the Ed25519 key that signs configuration snapshots (created on first start).
     pub signing_key: PathBuf,
     /// Sync API for the nodes; without it, deployments are stored but not distributed.
@@ -1027,6 +1030,17 @@ impl Default for MfaConfig {
             required_for_admins: true,
         }
     }
+}
+
+/// `[organizations]`: whether people create organizations themselves (ADR-0165). Platform admins
+/// on the platform surface always may.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct OrganizationsConfig {
+    /// `POST /api/v1/organizations` on the tenant surface (default `false`).
+    pub self_service: bool,
+    /// Organizations one person may own through self-service; none: no limit.
+    pub max_per_user: Option<u32>,
 }
 
 /// Session lifetimes.

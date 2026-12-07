@@ -216,6 +216,7 @@ async fn harness(github: &str) -> Harness {
             tenant_origin: ORIGIN.into(),
             surface,
             sessions: SessionConfig::default(),
+            organizations: Default::default(),
             registry: None,
             registry_store: store.clone(),
             apps: apps.clone(),

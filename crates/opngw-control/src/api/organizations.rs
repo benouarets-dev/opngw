@@ -298,15 +298,23 @@ pub async fn list(
     ))
 }
 
-/// Creates an organization (platform administrators); the creator becomes owner.
+/// Creates an organization; the creator becomes owner. Platform admins on the platform surface
+/// always may; on the tenant surface people signed in themselves (a session or the command line
+/// tool's login, not a management token) may when `[organizations] self_service` is on, up to
+/// `max_per_user` organizations they own (ADR-0165).
 #[utoipa::path(post, path = "/api/v1/organizations", tag = "organizations", request_body = CreateNamed,
-    responses((status = 201, body = Organization), (status = 409, body = super::ErrorBody)))]
+    responses((status = 201, body = Organization), (status = 403, body = super::ErrorBody),
+        (status = 409, body = super::ErrorBody)))]
 pub async fn create(
     State(state): State<AppStateRef>,
     authed: Authed,
     Json(body): Json<CreateNamed>,
 ) -> ApiResult<Response> {
-    authed.require(Permission::PlatformManage, Scope::Platform)?;
+    if state.surface == crate::domain::Surface::Platform {
+        authed.require(Permission::PlatformManage, Scope::Platform)?;
+    } else {
+        self_service(&state, &authed)?;
+    }
     let org = Organization {
         id: Uuid::now_v7(),
         name: name(&body.name)?,
@@ -323,6 +331,38 @@ pub async fn create(
     .after(&org);
     state.store.create_organization(&org, actor, entry).await?;
     Ok((StatusCode::CREATED, Json(org)).into_response())
+}
+
+/// Whether the caller may create an organization on the tenant surface (ADR-0165).
+fn self_service(state: &AppState, authed: &Authed) -> ApiResult<()> {
+    if authed.actor.grant.is_some() {
+        return Err(ApiError::forbidden());
+    }
+    let config = state.organizations;
+    if !config.self_service {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "self_service_disabled",
+            "this installation does not let people create organizations; a platform \
+             administrator creates them in the platform console",
+        ));
+    }
+    if let Some(max) = config.max_per_user {
+        let owned = authed
+            .actor
+            .orgs
+            .iter()
+            .filter(|m| m.role == OrgRole::Owner)
+            .count();
+        if owned >= usize::try_from(max).unwrap_or(usize::MAX) {
+            return Err(ApiError::new(
+                StatusCode::FORBIDDEN,
+                "organization_limit",
+                format!("you own {owned} organizations; this installation allows {max} per person"),
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// One organization.

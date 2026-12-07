@@ -187,7 +187,7 @@ SETTINGS=(BASE_DOMAIN CONSOLE_DOMAIN PLATFORM_DOMAIN STORAGE_DOMAIN DATABASE_DOM
   MAIL_HOSTNAME EMAIL_RELAY EMAIL_RELAY_TLS EMAIL_SPF SMTP_BIND
   CONTROL_DATABASE_URL CONTROL_POSTGRES CONTROL_REPLICAS STREAM_HOST APPLE_APP_IDS
   PUSH_PROVIDER APNS_KEY_FILE APNS_KEY_ID APNS_TEAM_ID APNS_TOPICS PUSH_RELAY_URL
-  MFA_REQUIRED_FOR_ADMINS SANDBOX SANDBOX_POLICY)
+  MFA_REQUIRED_FOR_ADMINS SANDBOX SANDBOX_POLICY ORG_SELF_SERVICE ORG_MAX_PER_USER)
 if [[ -f "$ENV_FILE" ]]; then
   while IFS='=' read -r key value; do
     for setting in "${SETTINGS[@]}"; do
@@ -209,6 +209,9 @@ from_config() { # file sed-expression
 # A value set by hand in control.toml survives too: an update must never switch the sign-in
 # approval back on behind the operator's back (that would lock out admins without an app).
 [[ -n "${MFA_REQUIRED_FOR_ADMINS+x}" ]] || MFA_REQUIRED_FOR_ADMINS="$(from_config control.toml 's/^required_for_admins = \(true\|false\)$/\1/p')"
+# The same for self-service organizations (ADR-0165): an update never opens or closes it.
+[[ -n "${ORG_SELF_SERVICE+x}" ]] || ORG_SELF_SERVICE="$(from_config control.toml 's/^self_service = \(true\|false\)$/\1/p')"
+[[ -n "${ORG_MAX_PER_USER+x}" ]] || ORG_MAX_PER_USER="$(from_config control.toml 's/^max_per_user = \([0-9]*\)$/\1/p')"
 
 # Defaults (override via flags or environment variables)
 BASE_DOMAIN="${BASE_DOMAIN:-}"
@@ -235,6 +238,10 @@ PUSH_RELAY_URL="${PUSH_RELAY_URL:-https://apn.opngw.com}"
 # Sign-in approval in the opngw app (ADR-0163 §5) required for platform admins and organization
 # owners/admins; true unless a flag, the environment, .env or control.toml says otherwise.
 MFA_REQUIRED_FOR_ADMINS="${MFA_REQUIRED_FOR_ADMINS:-true}"
+# People create organizations themselves on the tenant console (ADR-0165); false unless a flag, the
+# environment, .env or control.toml says otherwise. Empty limit: no limit per person.
+ORG_SELF_SERVICE="${ORG_SELF_SERVICE:-false}"
+ORG_MAX_PER_USER="${ORG_MAX_PER_USER:-}"
 SYNC_HOST="${SYNC_HOST:-}"
 ACME_EMAIL="${ACME_EMAIL:-}"
 REGION="${REGION:-eu}"
@@ -362,6 +369,11 @@ Options:
   --mfa-required-for-admins <b>   true (default) or false: platform admins and organization
                                   owners/admins must approve console sign-ins in the opngw app
                                   (kept; also kept from a hand-edited control.toml)
+  --org-self-service <b>          true or false (default): signed-in people create organizations
+                                  themselves in the tenant console and the CLI; platform admins
+                                  always can in the platform console (kept, also from control.toml)
+  --org-max-per-user <n>          Organizations one person may own through self-service (default:
+                                  no limit; kept)
   --registry-domain <fqdn>        Image registry of the organizations (default: registry.<domain>)
   --database-url <url>            Control plane database on an external PostgreSQL 14+
                                   (postgres://user:password@host:5432/db; default: SQLite)
@@ -481,6 +493,8 @@ while [[ $# -gt 0 ]]; do
     --apns-topics) APNS_TOPICS="$2"; shift 2 ;;
     --push-relay-url) PUSH_RELAY_URL="$2"; shift 2 ;;
     --mfa-required-for-admins) MFA_REQUIRED_FOR_ADMINS="$2"; shift 2 ;;
+    --org-self-service) ORG_SELF_SERVICE="$2"; shift 2 ;;
+    --org-max-per-user) ORG_MAX_PER_USER="$2"; shift 2 ;;
     --sync-host) SYNC_HOST="$2"; shift 2 ;;
     --acme-email) ACME_EMAIL="$2"; shift 2 ;;
     --region) REGION="$2"; shift 2 ;;
@@ -595,11 +609,21 @@ case "$SANDBOX_POLICY" in
     exit 1
     ;;
 esac
+if [[ "$ORG_SELF_SERVICE" != "true" && "$ORG_SELF_SERVICE" != "false" ]]; then
+  echo "Error: --org-self-service must be true or false." >&2
+  exit 1
+fi
+if [[ -n "$ORG_MAX_PER_USER" && ! "$ORG_MAX_PER_USER" =~ ^[1-9][0-9]{0,5}$ ]]; then
+  echo "Error: --org-max-per-user must be a positive number (or empty for no limit)." >&2
+  exit 1
+fi
 # Test hook (scripts/install-settings-test.sh): print the resolved settings and stop.
 if [[ "${OPNGW_INSTALL_PRINT_SETTINGS:-0}" == 1 ]]; then
   echo "MFA_REQUIRED_FOR_ADMINS=${MFA_REQUIRED_FOR_ADMINS}"
   echo "SANDBOX=${SANDBOX}"
   echo "SANDBOX_POLICY=${SANDBOX_POLICY}"
+  echo "ORG_SELF_SERVICE=${ORG_SELF_SERVICE}"
+  echo "ORG_MAX_PER_USER=${ORG_MAX_PER_USER}"
   exit 0
 fi
 if [[ ! "$PUSH_RELAY_URL" =~ ^https?://[A-Za-z0-9.:-]+(/[A-Za-z0-9._/-]*)?$ ]]; then
@@ -1168,6 +1192,8 @@ APNS_TEAM_ID=${APNS_TEAM_ID}
 APNS_TOPICS=${APNS_TOPICS}
 PUSH_RELAY_URL=${PUSH_RELAY_URL}
 MFA_REQUIRED_FOR_ADMINS=${MFA_REQUIRED_FOR_ADMINS}
+ORG_SELF_SERVICE=${ORG_SELF_SERVICE}
+ORG_MAX_PER_USER=${ORG_MAX_PER_USER}
 CONSOLE_LETSENCRYPT=${CONSOLE_LETSENCRYPT}
 PLATFORM_LETSENCRYPT=${PLATFORM_LETSENCRYPT}
 
@@ -1380,6 +1406,12 @@ ${PUSH_SECTION}
 # Sign-in approval in the opngw app (ADR-0163 §5; --mfa-required-for-admins, kept on --update).
 [mfa]
 required_for_admins = ${MFA_REQUIRED_FOR_ADMINS}
+
+# Organizations people create themselves (ADR-0165; --org-self-service and --org-max-per-user,
+# kept on --update). Platform admins always create them in the platform console.
+[organizations]
+self_service = ${ORG_SELF_SERVICE}
+${ORG_MAX_PER_USER:+max_per_user = ${ORG_MAX_PER_USER}}
 
 # The public realtime API (ADR-0155 addendum): https://${CONSOLE_DOMAIN}/realtime/v1 (TURN
 # credentials, the SFU API, meeting joins over WebSocket) goes from the gateway to this listener,

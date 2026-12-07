@@ -240,6 +240,8 @@ pub struct AppState {
     pub surface: Surface,
     /// Session lifetimes.
     pub sessions: SessionConfig,
+    /// Self-service organizations (ADR-0165).
+    pub organizations: crate::config::OrganizationsConfig,
     /// The organizations' registry (ADR-0077); `None` without `[registry]`.
     pub registry: Option<Arc<crate::registry::Registry>>,
     /// Logins at the registry.
@@ -1536,9 +1538,12 @@ pub fn router(state: AppStateRef) -> Router {
             .merge(apps::routes())
             .merge(mfa::routes());
     } else {
-        // Tenant members see their organizations; creating them is a platform task.
+        // Tenant members see their organizations and create them when self-service is on (ADR-0165).
         api = api
-            .route("/organizations", get(organizations::list))
+            .route(
+                "/organizations",
+                get(organizations::list).post(organizations::create),
+            )
             .merge(registry::routes())
             .merge(cli_login::routes())
             .merge(apps::routes())

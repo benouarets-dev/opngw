@@ -256,6 +256,7 @@ pub async fn state(config: &ControlConfig) -> Result<States, StartError> {
             tenant_origin: config.origin(),
             surface,
             sessions: config.sessions.clone(),
+            organizations: config.organizations,
             registry: registry.clone(),
             registry_store: store.clone(),
             apps: Arc::clone(&apps),
