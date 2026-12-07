@@ -1,6 +1,7 @@
 # ADR-0162: Component identities, internal mTLS and component discovery
 
-- **Status:** accepted (§1 implemented; §2–§4 decided, implemented step by step)
+- **Status:** accepted (§1 implemented; §2 certificates implemented, tokens and `callers` follow;
+  §3–§4 decided, implemented step by step)
 - **Date:** 2026-12-07
 - **Context:** v0.2.0, ROADMAP M18 ("Private network per application and environment …":
   "Scoped service identities per component, optional mTLS from the internal ACME server, stable
@@ -64,16 +65,25 @@ Every container component (not isolates, not the databases of `kind: postgres` r
 
 - **Identity.** Each component has the SPIFFE ID `spiffe://opngw/component/<app>/<env>/<component>`.
 - **Keys and certificates.**
-  - The runner generates each component's key pair on the node and sends a CSR through the
-    bindings sync. The control plane signs it with a new **workload intermediate** under the
-    installation root (ADR-0012).
+  - The runner generates each component's key pair on the node and sends a CSR with the runner
+    RPC `Identities` (one per workload, only for workloads assigned to that runner). The control
+    plane signs it with a new **workload intermediate** (`workload`), created under the
+    installation root on first use (the root key must be online then; ADR-0012).
   - The certificate carries the URI SAN above and the DNS SANs `<component>` and
     `<component>.<environment>.<application>.internal`. It serves as both server and client, is
-    valid for 7 days and is renewed with a new key pair each time.
+    valid for 7 days; the runner renews it with a new key pair when less than 2 days are left.
   - The control plane never sees a component's private key.
-- **Delivery.** The runner writes `/etc/opngw-identity/{tls.crt,tls.key,ca.pem}` into the
-  component's containers (a tmpfs mount, so read-only root file systems work too) and refreshes
-  them on renewal.
+- **Delivery.**
+  - The runner copies `/etc/opngw-identity/{tls.crt,tls.key,ca.pem}` into the component's
+    containers before they start and again into the running ones on renewal, the same way as the
+    installation's root CA (ADR-0137). It sets `OPNGW_IDENTITY_DIR=/etc/opngw-identity`.
+    `tls.crt` holds the certificate and the workload CA; `ca.pem` is the installation root.
+  - Not a tmpfs mount: Docker's archive copy does not reach into tmpfs mounts, and a host bind
+    mount would break the rule that containers get no host paths. Components with a read-only root
+    file system therefore get no identity; today only the generated PostgreSQL has one, and it
+    is reached through bindings.
+  - A control plane without the RPC or without a PKI is not an error: containers start without
+    an identity and the runner asks again after 10 minutes.
 - **Tokens for HTTP.**
   - The bindings proxy mints a token at
     `GET http://opngw-bindings/v1/identity/token?aud=<component | app/env/component>`.
