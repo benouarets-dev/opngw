@@ -1334,3 +1334,103 @@ async fn a_wrong_number_or_cancel_ends_the_pairing_and_devices_are_listed() {
         assert!(actions.iter().any(|a| a == action), "{action}");
     }
 }
+
+#[tokio::test]
+async fn an_unconfirmed_pairing_past_its_time_counts_nowhere() {
+    use opngw_control::store::{AppClient, AppLogin, AppLoginStore, PairingScan, PushRegistration};
+    let h = harness(true).await;
+    let user = admin(&h).await;
+    let session = tenant_session(&h.store, user).await;
+    let (_, pairing) = call(
+        &h.tenant_app,
+        "POST",
+        "/api/v1/me/app-pairings",
+        Some(&session),
+        Some(json!({ "client": "app" })),
+    )
+    .await;
+    // Scanned with a deadline already past, and nobody asks afterwards.
+    let now = clock::now();
+    let login = AppLogin {
+        id: Uuid::now_v7(),
+        token_hash: opngw_control::auth::hash_token("opngw_app_late"),
+        user_id: Uuid::nil(),
+        surface: Surface::Tenant,
+        label: "Late".into(),
+        created_at: now,
+        last_used_at: None,
+        expires_at: now + clock::hours(1),
+        push: None,
+        push_events: Vec::new(),
+        client: AppClient::App,
+        pending: true,
+        paired_at: None,
+    };
+    let scan = h
+        .store
+        .scan_pairing(
+            &opngw_control::auth::hash_token(pairing["code"].as_str().unwrap()),
+            AppClient::App,
+            &login,
+            42,
+            &[42, 17, 88],
+            now - time::Duration::minutes(1),
+            AuditEntry::new(None, "app.pairing.scanned", "test"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(scan, PairingScan::Scanned(user));
+    h.store
+        .set_app_push(
+            login.id,
+            Some(&PushRegistration {
+                provider: "relay".into(),
+                token: "t".into(),
+                environment: None,
+                bundle_id: None,
+            }),
+            &["mfa_challenge".to_owned()],
+        )
+        .await
+        .unwrap();
+    let (_, page) = call(
+        &h.tenant_app,
+        "GET",
+        "/api/v1/me/app-devices",
+        Some(&session),
+        None,
+    )
+    .await;
+    assert_eq!(page["total"], 0, "{page}");
+    let (_, logins) = call(
+        &h.tenant_app,
+        "GET",
+        "/api/v1/me/app-logins",
+        Some(&session),
+        None,
+    )
+    .await;
+    assert_eq!(logins, json!([]));
+    assert!(h.store.user_push_targets(user).await.unwrap().is_empty());
+    assert!(h.store.push_targets(h.tenant).await.unwrap().is_empty());
+    // The console sees it expired; the session is gone.
+    let (_, view) = call(
+        &h.tenant_app,
+        "GET",
+        &format!(
+            "/api/v1/me/app-pairings/{}",
+            pairing["id"].as_str().unwrap()
+        ),
+        Some(&session),
+        None,
+    )
+    .await;
+    assert_eq!(view["status"], "expired");
+    assert!(
+        h.store
+            .app_login(&login.token_hash)
+            .await
+            .unwrap()
+            .is_none()
+    );
+}

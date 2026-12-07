@@ -410,6 +410,15 @@ macro_rules! pairing_columns {
     };
 }
 
+/// An app session that is active, or pending within its confirmation time (binds: now). A
+/// pending session past it counts as gone everywhere, even before anyone touches it.
+macro_rules! live_login {
+    () => {
+        "(status = 'active' OR EXISTS (SELECT 1 FROM app_pairings p \
+         WHERE p.app_login_id = app_logins.id AND p.status = 'scanned' AND p.confirm_by > ?))"
+    };
+}
+
 macro_rules! columns {
     () => {
         "id, token_hash, user_id, surface, label, created_at, last_used_at, expires_at, push_token, \
@@ -469,9 +478,12 @@ impl AppLoginStore for SqliteStore {
         let rows: Vec<LoginRow> = sqlx::query_as(concat!(
             "SELECT ",
             columns!(),
-            " FROM app_logins WHERE user_id = ? ORDER BY created_at DESC"
+            " FROM app_logins WHERE user_id = ? AND ",
+            live_login!(),
+            " ORDER BY created_at DESC"
         ))
         .bind(user.to_string())
+        .bind(clock::format(clock::now()))
         .fetch_all(&self.pool)
         .await?;
         rows.into_iter().map(LoginRow::into_login).collect()
@@ -778,20 +790,24 @@ impl AppLoginStore for SqliteStore {
         offset: i64,
     ) -> StoreResult<(Vec<AppLogin>, i64)> {
         let now = clock::format(clock::now());
-        let total: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM app_logins WHERE user_id = ? AND expires_at > ?",
-        )
+        let total: i64 = sqlx::query_scalar(concat!(
+            "SELECT COUNT(*) FROM app_logins WHERE user_id = ? AND expires_at > ? AND ",
+            live_login!()
+        ))
         .bind(user.to_string())
+        .bind(&now)
         .bind(&now)
         .fetch_one(&self.pool)
         .await?;
         let rows: Vec<LoginRow> = sqlx::query_as(concat!(
             "SELECT ",
             columns!(),
-            " FROM app_logins WHERE user_id = ? AND expires_at > ? \
-              ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?"
+            " FROM app_logins WHERE user_id = ? AND expires_at > ? AND ",
+            live_login!(),
+            " ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?"
         ))
         .bind(user.to_string())
+        .bind(&now)
         .bind(&now)
         .bind(limit)
         .bind(offset)
