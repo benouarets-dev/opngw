@@ -42,6 +42,7 @@
 | [M31 – Database platform (Supabase-style)](#m31--database-platform-supabase-style) | 🟡 in progress (12/13) |
 | [M32 – Vulnerability scanning & SBOM monitoring (v0.2.1)](#m32--vulnerability-scanning--sbom-monitoring-v021) | ⚪ not started (0/9) |
 | [M33 – Consoles, design system & developer sites](#m33--consoles-design-system--developer-sites) | 🟡 in progress (8/11) |
+| [M34 – Organization security policies (v0.2.1)](#m34--organization-security-policies-v021) | ⚪ not started (0/7) |
 | [Later](#later) | ⚪ not started (0/1) |
 
 Legend: ⚪ not started · 🟡 in progress · 🟢 done. Counts are top-level items (outcome included);
@@ -50,7 +51,7 @@ struck items (`~~…~~`, superseded or redundant) are left out.
 ## Scope of v0.2.0
 
 v0.2.0 ships every open item of this roadmap that is not struck through, except the items marked
-`(target: 1.0, not 0.2.0)`, milestone M32, which is the scope of v0.2.1, and milestone M29, which
+`(target: 1.0, not 0.2.0)`, milestones M32 and M34, which are the scope of v0.2.1, and milestone M29, which
 is the scope of v0.2.2, and the AI features of M30 (AI with bring your own key), which are the
 scope of v0.2.3 (user decisions 2026-12-06). Items marked
 `(needs: …)` depend on resources outside the code (servers, accounts, a cluster) and are verified
@@ -1421,6 +1422,35 @@ UI, the documentation sites, the CLI and the demos (decided 2026-12-03/04).
 - [ ] Browser walkthrough of both consoles and the sign-in pages before the tag
 - [ ] **Outcome:** everything published under opngw.com deploys itself from its repository, and
   developers find the consoles, the UI kit, the docs and working demos consistent
+
+## M34 – Organization security policies (v0.2.1)
+
+Owners and admins of an organization set its sign-in and security rules themselves, as a policy,
+instead of relying only on the installation-wide `[mfa] required_for_admins` (requested
+2026-12-07; target: 0.2.1, not 0.2.0). Builds on the operator MFA of ADR-0163 (app approval by
+number, Authenticator, recovery codes). An organization's policy can only tighten what the
+installation requires, never relax it.
+
+- [ ] Organization security policy (ADR): stored per organization, versioned, exported and applied
+  declaratively like the other settings (ADR-0071); only owners and admins change it, every change
+  is audited with old and new value; management tokens cannot weaken it
+- [ ] MFA requirement per organization: off, for owners and admins, or for all members; allowed
+  methods (opngw app approval, Authenticator TOTP, passkey with user verification) and whether
+  recovery codes must be stored before enrollment counts as complete
+- [ ] Enforcement: a member who does not meet the policy gets the forced enrollment of ADR-0163 when
+  they open the organization (not for other organizations they belong to), with an optional grace
+  period; CLI logins and app sessions of non-compliant members are refused for that organization;
+  management tokens are unaffected but listed
+- [ ] Session rules per organization: maximum session lifetime, idle timeout and re-approval for
+  sensitive actions (deleting resources, changing members, roles or the policy itself)
+- [ ] Compliance view: which members meet the policy, which are pending enrollment, and their paired
+  devices (read-only), with a reminder action; owners and admins remove a lost device of another
+  member, never their own (ADR-0163 break-glass rules)
+- [ ] Console page Settings → Security policy, API, CLI (`opngw org policy get|set`), SDKs in every
+  language, docs and skills
+- [ ] **Outcome:** an organization admin turns on "MFA for all members" in the console, and every
+  member is asked to enroll on their next visit and cannot use the organization's console, CLI or
+  apps until they have, while the installation's own minimum still applies
 
 ## Later
 
