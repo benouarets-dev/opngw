@@ -264,3 +264,24 @@ the number the console shows after the scan.
   `GET /api/v1/platform/users/{user}/app-devices` (`{user}`: id or e-mail address).
 - Audit: `app.pairing` (code made), `app.pairing.scanned`, `app.pairing.confirm`,
   `app.pairing.reject`, `app.pairing.cancel`, `app.pairing.expire`, `app.device.remove`.
+
+## Addendum 2026-12-07: a lost phone
+
+In order:
+
+1. **Recovery code** (the person): `POST /api/v1/auth/recovery` skips the approval (`mfa.bypass`);
+   the complete session removes the lost phone (`DELETE /api/v1/me/app-devices/{id}`) and pairs a
+   new one.
+2. **Another platform administrator**: `DELETE /api/v1/platform/users/{user}/app-devices/{id}`
+   (`{user}` id or e-mail, `PlatformManage`, audit `app.device.remove` with the person in `after`).
+   An administrator's own devices answer `403 own_device`: a stolen admin session must not be
+   able to drop the approval of its own sign-ins; one's own devices go through the settings.
+3. **The host** (a sole administrator without recovery codes): `opngw-control mfa reset <email>`
+   ends every app session, pairing, open sign-in request and waiting browser session of the
+   account; audit `mfa.reset` (no actor user, `before = {"actor": "host"}`, `after` the number of
+   app sessions). It prints only the account id and the count. The person signs in with a passkey
+   and connects a new phone (enrollment when required).
+
+`[mfa] required_for_admins = false` lifts the requirement for accounts without an app; it does
+not skip the approval of accounts that have one. `install.sh --mfa-required-for-admins` writes it
+and keeps it on `--update`.
