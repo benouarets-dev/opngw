@@ -279,7 +279,7 @@ pub async fn restore_objects(
             }
         }
         None if held => None,
-        None => Some(least_loaded_runner(&state, true).await?),
+        None => Some(least_loaded_runner(&state, &Need::ISOLATE_HOST).await?),
     };
     let backup =
         restore_backup(&state, (id, &environment), input.backup.as_deref(), target).await?;
@@ -1031,10 +1031,18 @@ async fn runner(
     state: &AppStateRef,
     (tenant, app): (Uuid, Uuid),
     environment: &str,
-    (isolates, objects): (bool, bool),
+    (isolates, objects, sandboxed): (bool, bool, bool),
 ) -> ApiResult<Uuid> {
+    let need = Need {
+        isolates,
+        sandboxed: if sandboxed {
+            Some(crate::sandbox::verified_runners(state.runners.as_ref()).await?)
+        } else {
+            None
+        },
+    };
     if !objects {
-        return choose_runner(state, app, environment, isolates).await;
+        return choose_runner(state, app, environment, &need).await;
     }
     if let Some(node) = state.hosting.object_storage(app, environment).await? {
         let found = state
@@ -1044,14 +1052,17 @@ async fn runner(
             .into_iter()
             .find(|n| n.id == node && n.role == NodeRole::Runner && n.approved);
         return match found {
-            Some(n) if hosts_isolates(n.software_version.as_deref()) => Ok(node),
-            Some(_) => Err(ApiError::new(
+            Some(n) if !hosts_isolates(n.software_version.as_deref()) => Err(ApiError::new(
                 StatusCode::CONFLICT,
                 "no_isolate_runner",
                 format!(
                     "isolate components need a runner from agent {ISOLATE_RUNNER} on; update the runner that holds the environment's Durable Objects"
                 ),
             )),
+            Some(n) if !need.sandbox_ok(n.id) => Err(no_sandboxed_runner(
+                "the runner that holds the environment's Durable Objects",
+            )),
+            Some(_) => Ok(node),
             None => Err(ApiError::new(
                 StatusCode::CONFLICT,
                 "object_storage_unavailable",
@@ -1061,32 +1072,68 @@ async fn runner(
             )),
         };
     }
-    let chosen = choose_runner(state, app, environment, true).await?;
+    let need = Need {
+        isolates: true,
+        ..need
+    };
+    let chosen = choose_runner(state, app, environment, &need).await?;
     Ok(state
         .hosting
         .pin_object_storage((tenant, app, environment), chosen)
         .await?)
 }
 
+/// What a deployment needs of its runner.
+struct Need {
+    /// Isolate components (ADR-0086).
+    isolates: bool,
+    /// Sandboxed components (ADR-0169): the runners with a verified gVisor sandbox.
+    sandboxed: Option<std::collections::BTreeSet<Uuid>>,
+}
+
+impl Need {
+    /// A runner that hosts isolates and Durable Objects, sandboxed or not.
+    const ISOLATE_HOST: Self = Self {
+        isolates: true,
+        sandboxed: None,
+    };
+
+    fn sandbox_ok(&self, node: Uuid) -> bool {
+        self.sandboxed.as_ref().is_none_or(|v| v.contains(&node))
+    }
+}
+
+fn no_sandboxed_runner(which: &str) -> ApiError {
+    ApiError::new(
+        StatusCode::CONFLICT,
+        crate::sandbox::NO_RUNNER,
+        format!(
+            "sandboxed components need a runner with a verified gVisor sandbox, and {which} has none; install gVisor on it (./install.sh --sandbox gvisor) and wait for its probe"
+        ),
+    )
+}
+
+fn without_isolates() -> ApiError {
+    ApiError::new(
+        StatusCode::CONFLICT,
+        "no_isolate_runner",
+        format!(
+            "isolate components need a runner from agent {ISOLATE_RUNNER} on; update the runner"
+        ),
+    )
+}
+
 /// The runner of an environment: the live deployment's, else an approved runner with the
-/// fewest workloads. With `isolates`, only a runner that hosts them (ADR-0086).
+/// fewest workloads. With isolates, only a runner that hosts them (ADR-0086); with sandboxed
+/// components, only one with a verified gVisor sandbox (ADR-0169).
 async fn choose_runner(
     state: &AppStateRef,
     app: Uuid,
     environment: &str,
-    isolates: bool,
+    need: &Need,
 ) -> ApiResult<Uuid> {
-    let without_isolates = || {
-        ApiError::new(
-            StatusCode::CONFLICT,
-            "no_isolate_runner",
-            format!(
-                "isolate components need a runner from agent {ISOLATE_RUNNER} on; update the runner"
-            ),
-        )
-    };
     if let Some(live) = state.hosting.live_app_deployment(app, environment).await? {
-        if isolates {
+        if need.isolates {
             let node = state
                 .config
                 .nodes()
@@ -1097,30 +1144,28 @@ async fn choose_runner(
                 return Err(without_isolates());
             }
         }
+        if !need.sandbox_ok(live.node_id) {
+            return Err(no_sandboxed_runner("the runner of the live deployment"));
+        }
         return Ok(live.node_id);
     }
-    least_loaded_runner(state, isolates).await
+    least_loaded_runner(state, need).await
 }
 
-/// The approved runner with the fewest workloads; with `isolates`, only one that hosts them.
-async fn least_loaded_runner(state: &AppStateRef, isolates: bool) -> ApiResult<Uuid> {
-    let without_isolates = || {
-        ApiError::new(
-            StatusCode::CONFLICT,
-            "no_isolate_runner",
-            format!(
-                "isolate components need a runner from agent {ISOLATE_RUNNER} on; update the runner"
-            ),
-        )
-    };
+/// The approved runner with the fewest workloads that has what the deployment needs.
+async fn least_loaded_runner(state: &AppStateRef, need: &Need) -> ApiResult<Uuid> {
     let mut best: Option<(usize, Uuid)> = None;
-    let mut skipped = false;
+    let (mut without_isolate_host, mut without_sandbox) = (false, false);
     for node in state.config.nodes().await? {
         if node.role != NodeRole::Runner || !node.approved {
             continue;
         }
-        if isolates && !hosts_isolates(node.software_version.as_deref()) {
-            skipped = true;
+        if need.isolates && !hosts_isolates(node.software_version.as_deref()) {
+            without_isolate_host = true;
+            continue;
+        }
+        if !need.sandbox_ok(node.id) {
+            without_sandbox = true;
             continue;
         }
         let load = state.runners.assignment(node.id).await?.1.len();
@@ -1129,7 +1174,10 @@ async fn least_loaded_runner(state: &AppStateRef, isolates: bool) -> ApiResult<U
         }
     }
     best.map(|(_, id)| id).ok_or_else(|| {
-        if skipped {
+        if without_sandbox {
+            return no_sandboxed_runner("no approved runner");
+        }
+        if without_isolate_host {
             return without_isolates();
         }
         ApiError::new(
@@ -1357,13 +1405,40 @@ async fn organization_images(
 
 /// Refuses a deployment whose resources need what the installation does not have, with every
 /// missing capability at once: `422 runtime_incompatible` with `diagnostics` (ADR-0166 §4).
+/// The operator's gVisor policy (`[hosting] sandbox`, ADR-0169 §4).
+fn sandbox_policy(state: &AppStateRef) -> crate::config::SandboxPolicy {
+    state.hosting_config.as_ref().map_or_default(|h| h.sandbox)
+}
+
+/// Whether an approved runner has a verified gVisor sandbox.
+async fn any_verified_runner(state: &AppStateRef) -> ApiResult<bool> {
+    let verified = crate::sandbox::verified_runners(state.runners.as_ref()).await?;
+    Ok(state
+        .config
+        .nodes()
+        .await?
+        .iter()
+        .any(|n| n.role == NodeRole::Runner && n.approved && verified.contains(&n.id)))
+}
+
 async fn preflight(
     state: &AppStateRef,
     manifest: &opngw_core::manifest::Manifest,
 ) -> ApiResult<()> {
     let capabilities = crate::runtime_compat::capabilities(state).await?;
-    let found =
+    let mut found =
         crate::runtime_compat::check(manifest, &capabilities, &|r| format!("resources.{r}"));
+    // gVisor (ADR-0169 §6): a sandboxed component needs an approved, verified runner.
+    let policy = sandbox_policy(state);
+    found.extend(crate::sandbox::unsupported(manifest));
+    if !crate::sandbox::sandboxed_components(policy, manifest).is_empty() {
+        let any_verified = any_verified_runner(state).await?;
+        found.extend(
+            crate::sandbox::check(policy, manifest, any_verified)
+                .into_iter()
+                .filter(|d| d.level == opngw_wrangler::Level::Error),
+        );
+    }
     if found.is_empty() {
         return Ok(());
     }
@@ -1495,11 +1570,17 @@ pub(super) async fn start_at(
         .resources
         .values()
         .any(|r| r.kind == opngw_core::manifest::ResourceKind::DurableObject);
+    // gVisor (ADR-0169 §2): sandboxed components need a verified runner; with "preferred" and
+    // none verified, any runner (the preflight let it through).
+    let sandboxed = !crate::sandbox::sandboxed_components(sandbox_policy(state), &manifest)
+        .is_empty()
+        && (sandbox_policy(state) != crate::config::SandboxPolicy::Preferred
+            || any_verified_runner(state).await?);
     let node_id = runner(
         state,
         (app.tenant_id, app.id),
         &input.environment,
-        (isolates, objects),
+        (isolates, objects, sandboxed),
     )
     .await?;
     // Class hosts of container components need a runner that runs them (ADR-0121).

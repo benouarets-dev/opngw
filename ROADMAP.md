@@ -632,7 +632,11 @@ DNS).
   gVisor/`runsc` sandboxing and `runwasi` shims) for hardened multi-tenant production runners
   - [x] Role `runner`, runner API with signed assignments and container reports, `opngw-agent run`
     with the Docker Engine backend (ADR-0053, [guide](https://developers.opngw.com/self-hosting/runners))
-  - [ ] containerd backend, gVisor, runwasi
+  - [x] Stage A: gVisor (`runsc`) through the Docker Engine — `isolation: sandboxed`, `[hosting]
+    sandbox` policy, runner probe (start, every 6 h) and reporting, verified-runner selection,
+    `sandbox_unavailable` preflight, `install.sh --sandbox gvisor` (ADR-0169)
+  - [ ] Stage B: containerd backend with `runsc` as runtime class (ADR-0169 §1)
+  - [ ] Stage C: runwasi shims for WebAssembly workloads (ADR-0169 §1)
 - [x] Image registry per organization: `docker push`/`pull` of `registry.<domain>/<org>/…` with
   token authentication (management tokens with `registry:pull`/`registry:push`, OAuth2 refresh
   tokens, device login via `opngw registry login`), rights from organization and tenant roles,

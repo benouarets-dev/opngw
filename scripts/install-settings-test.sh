@@ -42,3 +42,27 @@ if (cd "$work/i" && OPNGW_INSTALL_PRINT_SETTINGS=1 bash ./install.sh --mfa-requi
   exit 1
 fi
 echo "ok: invalid values are refused"
+
+# gVisor (ADR-0169): --sandbox and --sandbox-policy are kept in .env; off/available by default.
+sandbox() { # name args… → the value install.sh would render
+  local name="$1"
+  shift
+  (cd "$work/i" && env -u SANDBOX -u SANDBOX_POLICY OPNGW_INSTALL_PRINT_SETTINGS=1 bash ./install.sh "$@") |
+    sed -n "s/^${name}=//p"
+}
+setup
+expect "sandbox defaults to off" off "$(sandbox SANDBOX)"
+expect "sandbox policy defaults to available" available "$(sandbox SANDBOX_POLICY)"
+expect "--sandbox gvisor" gvisor "$(sandbox SANDBOX --sandbox gvisor)"
+printf 'SANDBOX=gvisor\nSANDBOX_POLICY=required\n' >"$work/i/.env"
+expect "--update keeps gvisor" gvisor "$(sandbox SANDBOX --update)"
+expect "--update keeps the policy" required "$(sandbox SANDBOX_POLICY --update)"
+expect "the flag overrides .env" preferred "$(sandbox SANDBOX_POLICY --update --sandbox-policy preferred)"
+for bad in "--sandbox kata" "--sandbox-policy always"; do
+  # shellcheck disable=SC2086
+  if (cd "$work/i" && OPNGW_INSTALL_PRINT_SETTINGS=1 bash ./install.sh $bad) >/dev/null 2>&1; then
+    echo "FAIL: $bad was accepted" >&2
+    exit 1
+  fi
+done
+echo "ok: invalid sandbox values are refused"

@@ -222,6 +222,11 @@ services:
       # Isolate hosts and container jobs reach the resolver's shared view on the publish address
       # (the `dns` service publishes it there; ADR-0118 addendum 2026-12-06).
       OPNGW_DNS_SHARED_ADDRESS: ${OPNGW_BRIDGE_ADDRESS:-10.233.0.1}
+      # gVisor (ADR-0169): install.sh --sandbox gvisor installs runsc into the Docker Engine; the
+      # runner probes it and runs `isolation: sandboxed` components under it (older agents
+      # ignore both).
+      OPNGW_SANDBOX: ${SANDBOX:-off}
+      OPNGW_SANDBOX_VERSION: ${OPNGW_SANDBOX_VERSION:-}
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
       - shared:/shared:ro

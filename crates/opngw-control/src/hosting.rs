@@ -892,6 +892,7 @@ pub fn workloads(
             postgres_restore: None,
             isolate: None,
             asleep: false,
+            runtime_class: None,
         };
         if let Some(isolate) = &component.isolate {
             // An isolate in the tenant's workerd host (ADR-0086): its budget is the default
@@ -2225,6 +2226,24 @@ async fn built(
         &mut services,
     )
     .await?;
+    // gVisor (ADR-0169 §2): the sandboxed components carry `runsc` to a verified runner.
+    let policy = state.hosting_config.as_ref().map_or_default(|h| h.sandbox);
+    if !crate::sandbox::sandboxed_components(policy, &manifest).is_empty() {
+        let verified = crate::sandbox::verified_runners(state.runners.as_ref())
+            .await
+            .map_err(|e| e.to_string())?
+            .contains(&d.node_id);
+        let mut warnings = crate::sandbox::classify(policy, &manifest, verified, &mut releases)?;
+        warnings.extend(crate::sandbox::classify(
+            policy,
+            &manifest,
+            verified,
+            &mut services,
+        )?);
+        for warning in warnings {
+            tracing::warn!(deployment = %d.id, warning, "sandbox policy \"preferred\"");
+        }
+    }
     state
         .hosting
         .set_deployment_workloads(d.id, &images, &releases, &services)

@@ -570,6 +570,23 @@ message RunnerReport {
   repeated Container containers = 3;
   // The runner's object hosts (ADR-0121 §16); agents before 0.1.6 send none.
   repeated ObjectHostReport object_hosts = 4;
+  // The container runtime and its verified sandboxes (ADR-0169 §3); agents before it send none.
+  optional RuntimeInfo runtime = 5;
+}
+
+// What the runner runs containers with (ADR-0169 §3).
+message RuntimeInfo {
+  // "docker" (the Docker Engine) or, later, "containerd".
+  string engine = 1;
+  // OCI runtimes whose probe passed at the last check: "runc", "runsc" (gVisor).
+  repeated string sandboxes = 2;
+  // `runsc --version`'s release, e.g. "release-20261130.0"; empty without gVisor.
+  string runsc_version = 3;
+  // Unix seconds of the last probe.
+  int64 probed_at = 4;
+  // Why the gVisor probe failed (short, no container output); empty when it passed or gVisor is
+  // not installed.
+  string probe_error = 5;
 }
 
 message Container {

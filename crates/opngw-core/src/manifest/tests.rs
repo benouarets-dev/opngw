@@ -3335,3 +3335,24 @@ fn the_pack_reports_the_imports_of_a_compatible_worker() {
         "{stderr}"
     );
 }
+
+/// `isolation: sandboxed` runs a component under gVisor (ADR-0169); the default is standard.
+#[test]
+fn isolation_is_standard_or_sandboxed() {
+    let yaml = |isolation: &str| {
+        format!(
+            "version: 1\nname: shop\ncomponents:\n  web:\n    kind: api\n    image: x\n    port: 1\n{isolation}"
+        )
+    };
+    let m = parse(&yaml("")).unwrap();
+    assert_eq!(m.components[0].isolation, Isolation::Standard);
+    let m = parse(&yaml("    isolation: sandboxed\n")).unwrap();
+    assert_eq!(m.components[0].isolation, Isolation::Sandboxed);
+    let found = problems(&yaml("    isolation: vm\n"));
+    assert!(
+        found
+            .iter()
+            .any(|p| p.contains("components.web.isolation") && p.contains("standard or sandboxed")),
+        "{found:?}"
+    );
+}

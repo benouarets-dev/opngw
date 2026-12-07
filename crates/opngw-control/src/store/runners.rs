@@ -6,8 +6,9 @@ use sqlx::FromRow;
 use time::OffsetDateTime;
 use uuid::Uuid;
 
-use super::sqlite::{ts, uuid};
+use super::sqlite::{append_audit, ts, uuid};
 use super::{SqliteStore, StoreError, StoreResult};
+use crate::audit::AuditEntry;
 use crate::clock;
 
 /// What a runner reported about one container.
@@ -25,6 +26,30 @@ pub struct ContainerState {
     pub exit_code: Option<i64>,
     pub message: Option<String>,
     pub updated_at: OffsetDateTime,
+}
+
+/// The container runtime a runner reported (ADR-0169 §3).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunnerRuntime {
+    pub node_id: Uuid,
+    /// `docker`, later `containerd`.
+    pub engine: String,
+    /// OCI runtimes whose probe passed: `runc`, `runsc`.
+    pub sandboxes: Vec<String>,
+    pub runsc_version: Option<String>,
+    pub probed_at: Option<OffsetDateTime>,
+    /// The last probe that verified gVisor; `None` while none has.
+    pub verified_at: Option<OffsetDateTime>,
+    pub probe_error: Option<String>,
+    pub updated_at: OffsetDateTime,
+}
+
+impl RunnerRuntime {
+    /// Whether the runner runs workloads under gVisor, verified by its probe.
+    #[must_use]
+    pub fn sandboxed(&self) -> bool {
+        self.sandboxes.iter().any(|s| s == "runsc")
+    }
 }
 
 #[async_trait]
@@ -71,6 +96,39 @@ pub trait RunnerStore:
     async fn application_containers(&self, application: Uuid) -> StoreResult<Vec<ContainerState>>;
     /// The reported containers of a tenant's standalone PostgreSQL databases (ADR-0081).
     async fn standalone_containers(&self, tenant: Uuid) -> StoreResult<Vec<ContainerState>>;
+    /// Stores the runtime a runner reported (ADR-0169 §3); returns the previous report.
+    async fn report_runtime(&self, runtime: &RunnerRuntime) -> StoreResult<Option<RunnerRuntime>>;
+    /// The runtimes of all runners that reported one.
+    async fn runner_runtimes(&self) -> StoreResult<Vec<RunnerRuntime>>;
+}
+
+#[derive(FromRow)]
+struct RuntimeRow {
+    node_id: String,
+    engine: String,
+    sandboxes: String,
+    runsc_version: Option<String>,
+    probed_at: Option<String>,
+    verified_at: Option<String>,
+    probe_error: Option<String>,
+    updated_at: String,
+}
+
+impl RuntimeRow {
+    fn into_runtime(self) -> StoreResult<RunnerRuntime> {
+        let opt = |v: Option<String>| v.as_deref().map(ts).transpose();
+        Ok(RunnerRuntime {
+            node_id: uuid(&self.node_id)?,
+            engine: self.engine,
+            sandboxes: serde_json::from_str(&self.sandboxes)
+                .map_err(|e| StoreError::Corrupt(format!("runner sandboxes: {e}")))?,
+            runsc_version: self.runsc_version,
+            probed_at: opt(self.probed_at)?,
+            verified_at: opt(self.verified_at)?,
+            probe_error: self.probe_error,
+            updated_at: ts(&self.updated_at)?,
+        })
+    }
 }
 
 #[derive(FromRow)]
@@ -121,6 +179,65 @@ fn decode_workload(spec: &str) -> StoreResult<Workload> {
 
 #[async_trait]
 impl RunnerStore for SqliteStore {
+    async fn report_runtime(&self, runtime: &RunnerRuntime) -> StoreResult<Option<RunnerRuntime>> {
+        let mut tx = self.pool.begin_write().await?;
+        let previous: Option<RuntimeRow> = sqlx::query_as(
+            "SELECT node_id, engine, sandboxes, runsc_version, probed_at, verified_at, \
+             probe_error, updated_at FROM runner_runtimes WHERE node_id = ?",
+        )
+        .bind(runtime.node_id.to_string())
+        .fetch_optional(&mut *tx)
+        .await?;
+        let format = |t: Option<OffsetDateTime>| t.map(clock::format);
+        sqlx::query(
+            "INSERT INTO runner_runtimes (node_id, engine, sandboxes, runsc_version, probed_at, \
+             verified_at, probe_error, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?) \
+             ON CONFLICT (node_id) DO UPDATE SET engine = excluded.engine, \
+             sandboxes = excluded.sandboxes, runsc_version = excluded.runsc_version, \
+             probed_at = excluded.probed_at, verified_at = excluded.verified_at, \
+             probe_error = excluded.probe_error, updated_at = excluded.updated_at",
+        )
+        .bind(runtime.node_id.to_string())
+        .bind(&runtime.engine)
+        .bind(serde_json::to_string(&runtime.sandboxes).unwrap_or_else(|_| "[]".into()))
+        .bind(runtime.runsc_version.as_deref())
+        .bind(format(runtime.probed_at))
+        .bind(format(runtime.verified_at))
+        .bind(runtime.probe_error.as_deref())
+        .bind(clock::format(runtime.updated_at))
+        .execute(&mut *tx)
+        .await?;
+        let previous = previous.map(RuntimeRow::into_runtime).transpose()?;
+        // A change of the verified sandbox is an event of the platform (ADR-0169 §5).
+        let was = previous.as_ref().is_some_and(RunnerRuntime::sandboxed);
+        if was != runtime.sandboxed() {
+            let action = if runtime.sandboxed() {
+                "runner.sandbox_verified"
+            } else {
+                "runner.sandbox_unverified"
+            };
+            let entry = AuditEntry::new(None, action, format!("node:{}", runtime.node_id)).after(
+                serde_json::json!({
+                    "runsc_version": runtime.runsc_version,
+                    "probe_error": runtime.probe_error,
+                }),
+            );
+            append_audit(&mut tx, entry).await?;
+        }
+        tx.commit().await?;
+        Ok(previous)
+    }
+
+    async fn runner_runtimes(&self) -> StoreResult<Vec<RunnerRuntime>> {
+        let rows: Vec<RuntimeRow> = sqlx::query_as(
+            "SELECT node_id, engine, sandboxes, runsc_version, probed_at, verified_at, \
+             probe_error, updated_at FROM runner_runtimes ORDER BY node_id",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        rows.into_iter().map(RuntimeRow::into_runtime).collect()
+    }
+
     async fn assignment(&self, node: Uuid) -> StoreResult<(u64, Vec<Workload>)> {
         let current: Option<i64> = sqlx::query_scalar(
             "SELECT assignment_version FROM nodes WHERE id = ? AND role = 'runner'",

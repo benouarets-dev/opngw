@@ -278,6 +278,7 @@ pub fn standalone_workload(
         postgres_restore: None,
         isolate: None,
         asleep: false,
+        runtime_class: None,
         id: workload_id,
     }
 }

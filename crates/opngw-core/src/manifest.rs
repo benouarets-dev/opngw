@@ -1628,6 +1628,7 @@ pub fn postgres_component(
         callers: None,
         consumers: Vec::new(),
         dev: None,
+        isolation: Isolation::Standard,
         email: false,
     }
 }
@@ -2039,6 +2040,29 @@ pub struct Component {
     /// ignore it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dev: Option<Dev>,
+    /// `sandboxed`: the component's containers run under gVisor (`runsc`) on a runner whose probe
+    /// verified it (ADR-0169); `standard` (default): the runner's default runtime.
+    #[serde(default, skip_serializing_if = "Isolation::is_standard")]
+    pub isolation: Isolation,
+}
+
+/// How strongly a component's containers are isolated from the runner's kernel (ADR-0169).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Isolation {
+    /// The runner's default OCI runtime (`runc`).
+    #[default]
+    Standard,
+    /// gVisor (`runsc`): a user-space kernel between the workload and the host.
+    Sandboxed,
+}
+
+impl Isolation {
+    /// Whether this is the default.
+    #[must_use]
+    pub const fn is_standard(&self) -> bool {
+        matches!(self, Self::Standard)
+    }
 }
 
 /// Most cron expressions of one component.
@@ -2778,6 +2802,7 @@ struct RawComponent {
     triggers: Option<Spanned<RawTriggers>>,
     callers: Option<Spanned<Vec<Spanned<String>>>>,
     dev: Option<Spanned<RawDev>>,
+    isolation: Option<Spanned<String>>,
 }
 
 /// `dev: <command>` or `dev: { command, watch }` (ADR-0124).
@@ -5253,6 +5278,21 @@ impl Check {
             }
             names
         });
+        let isolation = match raw.isolation {
+            None => Isolation::Standard,
+            Some(choice) => match choice.value.as_str() {
+                "standard" => Isolation::Standard,
+                "sandboxed" => Isolation::Sandboxed,
+                _ => {
+                    self.at(
+                        &choice.referenced,
+                        format!("{path}.isolation"),
+                        "standard or sandboxed",
+                    );
+                    Isolation::Standard
+                }
+            },
+        };
         let scale_to_zero = raw.scale_to_zero.map(|choice| {
             if workflow && choice.value {
                 self.at(
@@ -5292,6 +5332,7 @@ impl Check {
             consumers,
             email,
             dev,
+            isolation,
         }
     }
 

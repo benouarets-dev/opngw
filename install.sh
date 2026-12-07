@@ -187,7 +187,7 @@ SETTINGS=(BASE_DOMAIN CONSOLE_DOMAIN PLATFORM_DOMAIN STORAGE_DOMAIN DATABASE_DOM
   MAIL_HOSTNAME EMAIL_RELAY EMAIL_RELAY_TLS EMAIL_SPF SMTP_BIND
   CONTROL_DATABASE_URL CONTROL_POSTGRES CONTROL_REPLICAS STREAM_HOST APPLE_APP_IDS
   PUSH_PROVIDER APNS_KEY_FILE APNS_KEY_ID APNS_TEAM_ID APNS_TOPICS PUSH_RELAY_URL
-  MFA_REQUIRED_FOR_ADMINS)
+  MFA_REQUIRED_FOR_ADMINS SANDBOX SANDBOX_POLICY)
 if [[ -f "$ENV_FILE" ]]; then
   while IFS='=' read -r key value; do
     for setting in "${SETTINGS[@]}"; do
@@ -274,6 +274,16 @@ ACME_STAGING="${ACME_STAGING:-false}"
 # its user namespace, e.g. an unprivileged LXC container: a privileged BuildKit container is root
 # on the host if it is compromised, so it is a deviation from a production setup.
 BUILDKIT_MODE="${BUILDKIT_MODE:-rootless}"
+# gVisor for hosted components (ADR-0169): `gvisor` installs the pinned runsc below into the
+# Docker Engine as runtime `runsc`; the runner probes it and runs `isolation: sandboxed`
+# components under it. SANDBOX_POLICY is [hosting] sandbox: available, required or preferred.
+SANDBOX="${SANDBOX:-off}"
+SANDBOX_POLICY="${SANDBOX_POLICY:-available}"
+# The gVisor release and the SHA-256 of its tarballs: the one place it is pinned
+# (scripts/gvisor-bump.sh <release> renews the three lines).
+GVISOR_RELEASE="20261130.0"
+GVISOR_SHA256_X86_64="8a03eb66fc443b291538a7c296e71968c617856eaf647838d35b5d1bf7372db5"
+GVISOR_SHA256_AARCH64="5e386e3a10e19f37c960ff157e72518523ed3af67d2b4b9d9822b88412bb9c9f"
 # Where releases come from: the releases API (GitHub's format) and the repository; empty: GitHub.
 OPNGW_RELEASES_API="${OPNGW_RELEASES_API:-}"
 OPNGW_REPO_URL="${OPNGW_REPO_URL:-}"
@@ -392,6 +402,13 @@ Options:
                                   with --build: opngw)
   --tag <tag>                     Image tag (default: this release's version, with --build: local)
   --acme-staging                  Use Let's Encrypt staging directory (testing)
+  --sandbox <off|gvisor>          gvisor: install gVisor (runsc, the pinned release) into the
+                                  Docker Engine, so components with isolation: sandboxed run
+                                  under it (kept; default: off)
+  --sandbox-policy <available|required|preferred>
+                                  When components run under gVisor: when the manifest asks
+                                  (available, default), always (required), or when it asks and
+                                  on the default runtime while no runner has it (preferred); kept
   --buildkit <rootless|privileged>
                                   How BuildKit runs (default: rootless). privileged only where
                                   rootless BuildKit cannot work (e.g. an LXC container); kept
@@ -485,6 +502,8 @@ while [[ $# -gt 0 ]]; do
     --configure-only) CONFIGURE_ONLY="true"; shift ;;
     --acme-staging) ACME_STAGING="true"; shift ;;
     --buildkit) BUILDKIT_MODE="$2"; shift 2 ;;
+    --sandbox) SANDBOX="$2"; shift 2 ;;
+    --sandbox-policy) SANDBOX_POLICY="$2"; shift 2 ;;
     --acme-directory) ACME_DIRECTORY_URL="$2"; shift 2 ;;
     --acme-ca-bundle) ACME_CA_BUNDLE="$2"; shift 2 ;;
     --internal-acme) INTERNAL_ACME="true"; shift ;;
@@ -565,9 +584,22 @@ if [[ "$MFA_REQUIRED_FOR_ADMINS" != "true" && "$MFA_REQUIRED_FOR_ADMINS" != "fal
   echo "Error: --mfa-required-for-admins must be true or false." >&2
   exit 1
 fi
+if [[ "$SANDBOX" != "off" && "$SANDBOX" != "gvisor" ]]; then
+  echo "Error: --sandbox must be off or gvisor." >&2
+  exit 1
+fi
+case "$SANDBOX_POLICY" in
+  available | required | preferred) ;;
+  *)
+    echo "Error: --sandbox-policy must be available, required or preferred." >&2
+    exit 1
+    ;;
+esac
 # Test hook (scripts/install-settings-test.sh): print the resolved settings and stop.
 if [[ "${OPNGW_INSTALL_PRINT_SETTINGS:-0}" == 1 ]]; then
   echo "MFA_REQUIRED_FOR_ADMINS=${MFA_REQUIRED_FOR_ADMINS}"
+  echo "SANDBOX=${SANDBOX}"
+  echo "SANDBOX_POLICY=${SANDBOX_POLICY}"
   exit 0
 fi
 if [[ ! "$PUSH_RELAY_URL" =~ ^https?://[A-Za-z0-9.:-]+(/[A-Za-z0-9._/-]*)?$ ]]; then
@@ -1093,6 +1125,10 @@ AUTO_UPDATE_INTERVAL=${AUTO_UPDATE_INTERVAL}
 OPNGW_RELEASES_API=${OPNGW_RELEASES_API}
 OPNGW_REPO_URL=${OPNGW_REPO_URL}
 BUILDKIT_MODE=${BUILDKIT_MODE}
+# gVisor (ADR-0169): installed into the Docker Engine with --sandbox gvisor; the runner reports it.
+SANDBOX=${SANDBOX}
+SANDBOX_POLICY=${SANDBOX_POLICY}
+OPNGW_SANDBOX_VERSION=$( [[ "$SANDBOX" == "gvisor" ]] && echo "release-${GVISOR_RELEASE}" )
 ${COMPOSE_FILE_LINE}
 # The updater container mounts the installation at this path (ADR-0079).
 OPNGW_INSTALL_DIR=${ROOT_DIR}
@@ -1296,6 +1332,8 @@ build_registry = "registry:5000"
 pull_registry = "localhost:5000"
 # Database nodes ship every commit to the local object storage (ADR-0067).
 backup_endpoint = "http://storage:9000"
+# When components run under gVisor (ADR-0169; --sandbox-policy): available, required, preferred.
+sandbox = "${SANDBOX_POLICY}"
 ${STORAGE_ENDPOINT_LINE}# Bytes each tenant may keep in buckets (objects and unfinished uploads), e.g. 100 GiB:
 # storage_quota_bytes = 107374182400
 postgres_images = { ${POSTGRES_IMAGES} }
@@ -1538,6 +1576,41 @@ fi
 #    components, the internet and the gateway through public addresses; not other tenants, the
 #    platform's services, the host or private ranges. Applied after every start of Docker.
 root() { if [[ $EUID -eq 0 ]]; then "$@"; else sudo "$@"; fi; }
+# gVisor's runsc in /usr/local/lib/opngw/gvisor/<release>, registered with the Docker Engine.
+install_gvisor() {
+  local arch sha dir url tmp
+  case "$(uname -m)" in
+    x86_64 | amd64) arch=x86_64 sha="$GVISOR_SHA256_X86_64" ;;
+    aarch64 | arm64) arch=aarch64 sha="$GVISOR_SHA256_AARCH64" ;;
+    *)
+      echo "Error: gVisor is available for x86_64 and aarch64 only, not $(uname -m)." >&2
+      exit 1
+      ;;
+  esac
+  dir="/usr/local/lib/opngw/gvisor/${GVISOR_RELEASE}"
+  if [[ ! -x "${dir}/runsc" ]]; then
+    url="https://storage.googleapis.com/gvisor/releases/release/${GVISOR_RELEASE}/${arch}/gvisor.tar.bz2"
+    tmp="$(mktemp -d)"
+    echo "Installing gVisor ${GVISOR_RELEASE} (${arch})..."
+    curl -fsSL -o "${tmp}/gvisor.tar.bz2" "$url"
+    if ! echo "${sha}  ${tmp}/gvisor.tar.bz2" | sha256sum -c - >/dev/null 2>&1; then
+      rm -rf "$tmp"
+      echo "Error: the gVisor tarball does not match its pinned SHA-256; nothing installed." >&2
+      exit 1
+    fi
+    root install -d -m 755 "$dir"
+    root tar -xjf "${tmp}/gvisor.tar.bz2" -C "$dir" --no-same-owner
+    rm -rf "$tmp"
+  fi
+  # runsc writes its runtime into /etc/docker/daemon.json; the Engine reloads runtimes on SIGHUP.
+  root "${dir}/runsc" install --runtime runsc >/dev/null
+  if command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet docker; then
+    root systemctl reload docker
+  else
+    root pkill -HUP -x dockerd || true
+  fi
+  echo "gVisor ${GVISOR_RELEASE} is the Docker Engine's runtime runsc."
+}
 if [[ -n "$OPNGW_UPDATER" ]]; then
   # The updater has no access to the host's systemd; the firewall of the last run on the host
   # stays in place (run ./install.sh --update on the host to renew it).
@@ -1554,6 +1627,16 @@ elif command -v iptables >/dev/null 2>&1 && command -v systemctl >/dev/null 2>&1
 else
   echo "WARNING: iptables or systemd is missing; hosted applications are not isolated from the" >&2
   echo "         host's network (see docs/adr/0072-tenant-network-isolation.md)." >&2
+fi
+
+# 7. gVisor (ADR-0169, --sandbox gvisor): the pinned runsc, checked against its SHA-256, as the
+#    Docker Engine's runtime `runsc`. The runner probes it before it runs anything under it.
+if [[ "$SANDBOX" == "gvisor" ]]; then
+  if [[ -n "$OPNGW_UPDATER" ]]; then
+    echo "gVisor left as installed on the host (run ./install.sh --update on the host to renew it)."
+  else
+    install_gvisor
+  fi
 fi
 
 # Readable inside distroless / non-root containers

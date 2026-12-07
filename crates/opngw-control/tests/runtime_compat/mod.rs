@@ -121,3 +121,110 @@ async fn a_deployment_the_installation_cannot_serve_is_refused_and_the_running_o
     .await;
     assert_ne!(answer["error"], "runtime_incompatible", "{answer}");
 }
+
+/// gVisor (ADR-0169 §6): a sandboxed component needs a verified runner; the preflight names the
+/// component and the fix, and the runner's report of a passed probe lets the deployment through.
+#[tokio::test]
+async fn a_sandboxed_component_waits_for_a_verified_runner() {
+    use opngw_control::store::{RunnerRuntime, RunnerStore as _};
+
+    let h = harness_bindings("database:9100".into()).await;
+    let base = format!("/api/v1/tenants/{}/applications", h.tenant);
+    let digest = format!("@sha256:{}", "a".repeat(64));
+    let manifest = format!(
+        "version: 1\nname: shop\ncomponents:\n  api:\n    kind: api\n    image: ghcr.io/acme/api{digest}\n    port: 8080\n    isolation: sandboxed\n"
+    );
+    let (status, app) = call(
+        &h.app,
+        "POST",
+        &base,
+        Some(&h.admin),
+        Some(json!({ "manifest": manifest })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{app}");
+    let app_id = app["id"].as_str().unwrap().to_owned();
+    let (status, runner) = call(
+        &h.app,
+        "POST",
+        "/api/v1/nodes",
+        Some(&h.admin),
+        Some(json!({ "name": "runner-1", "role": "runner" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{runner}");
+    let node = Uuid::parse_str(runner["node"]["id"].as_str().unwrap()).unwrap();
+
+    let deploy = format!("{base}/{app_id}/deployments");
+    let (status, error) = call(
+        &h.app,
+        "POST",
+        &deploy,
+        Some(&h.admin),
+        Some(json!({ "environment": "production" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{error}");
+    let diagnostics = error["diagnostics"].as_array().unwrap();
+    assert_eq!(diagnostics.len(), 1, "{error}");
+    assert_eq!(diagnostics[0]["code"], "sandbox_unavailable");
+    assert_eq!(diagnostics[0]["path"], "components.api.isolation");
+    assert!(
+        diagnostics[0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("./install.sh --sandbox gvisor"),
+        "{error}"
+    );
+
+    // The runner reports a probe that failed: still refused.
+    let mut runtime = RunnerRuntime {
+        node_id: node,
+        engine: "docker".into(),
+        sandboxes: vec!["runc".into()],
+        runsc_version: Some("release-20261130.0".into()),
+        probed_at: Some(clock::now()),
+        verified_at: None,
+        probe_error: Some("the Docker Engine has no runsc runtime".into()),
+        updated_at: clock::now(),
+    };
+    h.store.report_runtime(&runtime).await.unwrap();
+    let (status, _) = call(
+        &h.app,
+        "POST",
+        &deploy,
+        Some(&h.admin),
+        Some(json!({ "environment": "production" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+
+    // A passed probe: the deployment goes to that runner.
+    runtime.sandboxes.push("runsc".into());
+    runtime.verified_at = runtime.probed_at;
+    runtime.probe_error = None;
+    h.store.report_runtime(&runtime).await.unwrap();
+    let (status, answer) = call(
+        &h.app,
+        "POST",
+        &deploy,
+        Some(&h.admin),
+        Some(json!({ "environment": "production" })),
+    )
+    .await;
+    assert!(status.is_success(), "{status}: {answer}");
+    assert_eq!(
+        answer["node_id"].as_str(),
+        Some(node.to_string().as_str()),
+        "{answer}"
+    );
+    let stored = h.store.runner_runtimes().await.unwrap();
+    assert_eq!(stored.len(), 1);
+    assert!(stored[0].sandboxed());
+
+    // Losing the verification is an event; the previous report comes back.
+    runtime.sandboxes.pop();
+    let previous = h.store.report_runtime(&runtime).await.unwrap().unwrap();
+    assert!(previous.sandboxed());
+    assert!(!h.store.runner_runtimes().await.unwrap()[0].sandboxed());
+}

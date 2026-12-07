@@ -439,6 +439,36 @@ impl RunnerHub {
     }
 }
 
+/// The runtime a runner reported, bounded (ADR-0169 §3): known sandboxes only, short strings.
+fn runner_runtime(node: Uuid, r: opngw_proto::runner::RuntimeInfo) -> crate::store::RunnerRuntime {
+    let now = crate::clock::now();
+    let short = |v: String, n: usize| {
+        let v: String = v.chars().take(n).collect();
+        (!v.is_empty()).then_some(v)
+    };
+    let mut sandboxes: Vec<String> = r
+        .sandboxes
+        .into_iter()
+        .filter(|s| s == "runc" || s == "runsc")
+        .collect();
+    sandboxes.sort();
+    sandboxes.dedup();
+    let probed_at = time::OffsetDateTime::from_unix_timestamp(r.probed_at)
+        .ok()
+        .filter(|_| r.probed_at > 0);
+    let verified = sandboxes.iter().any(|s| s == "runsc");
+    crate::store::RunnerRuntime {
+        node_id: node,
+        engine: short(r.engine, 32).unwrap_or_else(|| "docker".into()),
+        sandboxes,
+        runsc_version: short(r.runsc_version, 64),
+        probed_at,
+        verified_at: verified.then(|| probed_at.unwrap_or(now)),
+        probe_error: short(r.probe_error, 256),
+        updated_at: now,
+    }
+}
+
 /// gRPC service for runner nodes.
 #[derive(Debug, Clone)]
 pub struct RunnerService {
@@ -2151,6 +2181,24 @@ impl Runner for RunnerService {
                 tracing::error!(error = %err, "cannot store the runner's object hosts");
                 Status::internal("internal error")
             })?;
+        if let Some(runtime) = report.runtime {
+            let runtime = runner_runtime(node.id, runtime);
+            let previous = self.runners.report_runtime(&runtime).await.map_err(|err| {
+                tracing::error!(error = %err, "cannot store the runner's runtime");
+                Status::internal("internal error")
+            })?;
+            if previous
+                .as_ref()
+                .is_some_and(crate::store::RunnerRuntime::sandboxed)
+                && !runtime.sandboxed()
+            {
+                tracing::warn!(
+                    node = %node.name,
+                    error = runtime.probe_error.as_deref().unwrap_or_default(),
+                    "the runner's gVisor sandbox is no longer verified; sandboxed deployments avoid it"
+                );
+            }
+        }
         // Ready containers reach the gateways without waiting for the next pass (ADR-0085).
         self.hub.kick();
         Ok(Response::new(RunnerReportResponse {}))

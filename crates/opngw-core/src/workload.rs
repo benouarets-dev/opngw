@@ -114,6 +114,11 @@ pub struct Workload {
     /// alarm, an object event; ADR-0121 §2).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub asleep: bool,
+    /// The OCI runtime of the workload's containers: `runsc` (gVisor) for a sandboxed component
+    /// (ADR-0169); `None`: the runner's default. Not part of the fingerprint (runners on an older
+    /// core take it out before parsing); a runner recreates containers whose runtime differs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime_class: Option<String>,
 }
 
 /// A point-in-time restore of a PostgreSQL instance.
@@ -251,6 +256,15 @@ impl Workload {
         if !label(&self.id, 63) {
             return Err(format!("workload id {:?} is not a DNS label", self.id));
         }
+        if let Some(class) = &self.runtime_class
+            && class != "runc"
+            && class != "runsc"
+        {
+            return Err(format!(
+                "workload {}: runtime_class {class:?} is not runc or runsc",
+                self.id
+            ));
+        }
         for (what, value) in [
             ("component", &self.component),
             ("environment", &self.environment),
@@ -334,6 +348,7 @@ impl Workload {
         let shape = Self {
             replicas: 0,
             asleep: false,
+            runtime_class: None,
             ..self.clone()
         };
         let bytes = serde_json::to_vec(&shape).unwrap_or_default();
@@ -545,6 +560,24 @@ mod tests {
     /// ADR-0086, warm isolate hosts, and ADR-0121 §2, class hosts: isolates and containers
     /// sleep (releases do not), and sleeping changes neither the fingerprint nor the JSON of an
     /// awake workload.
+    /// The runtime class (ADR-0169) is checked and not part of the fingerprint.
+    #[test]
+    fn the_runtime_class_is_runc_or_runsc_and_keeps_the_fingerprint() {
+        let sandboxed = Workload {
+            runtime_class: Some("runsc".into()),
+            ..web()
+        };
+        assert_eq!(sandboxed.check(), Ok(()));
+        assert_eq!(sandboxed.fingerprint(), web().fingerprint());
+        let other = Workload {
+            runtime_class: Some("kata".into()),
+            ..web()
+        };
+        assert!(other.check().unwrap_err().contains("runtime_class"));
+        let json = serde_json::to_string(&web()).unwrap();
+        assert!(!json.contains("runtime_class"), "{json}");
+    }
+
     #[test]
     fn workloads_sleep_and_sleeping_keeps_the_fingerprint() {
         let mut container = web();

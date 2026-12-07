@@ -318,6 +318,7 @@ async fn harness_inner(
                     stream: None,
                     challenges: None,
                     internal_dns: opngw_control::internal_dns::InternalDnsConfig::default(),
+                    sandbox: opngw_control::config::SandboxPolicy::default(),
                 }
             }),
             runners: store.clone(),

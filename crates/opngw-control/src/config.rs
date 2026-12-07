@@ -400,6 +400,20 @@ impl RegistryConfig {
     }
 }
 
+/// The operator's gVisor policy (`[hosting] sandbox`, ADR-0169 §4).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SandboxPolicy {
+    /// Sandboxed when the manifest asks; refused without a verified runner.
+    #[default]
+    Available,
+    /// Every component sandboxed; refused without a verified runner.
+    Required,
+    /// Sandboxed when the manifest asks; without a verified runner on the default runtime, with
+    /// a warning on the deployment and in the audit log.
+    Preferred,
+}
+
 /// Where built images go and where runners pull them from.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -451,6 +465,11 @@ pub struct HostingConfig {
     /// The internal DNS zone runners answer (ADR-0118).
     #[serde(default)]
     pub internal_dns: crate::internal_dns::InternalDnsConfig,
+    /// When components run under gVisor (ADR-0169 §4): `available` (default) when the manifest
+    /// asks (`isolation: sandboxed`), `required` always, `preferred` when the manifest asks but on
+    /// the default runtime with a warning while no runner has a verified sandbox.
+    #[serde(default)]
+    pub sandbox: SandboxPolicy,
     /// Stream (ADR-0131 §4–§6): the playback host, transcoder containers and their image.
     /// Without it Stream works with the defaults (playback below the console origin, videos wait
     /// in `queued` until a transcoder image is set).
