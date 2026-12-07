@@ -2873,7 +2873,9 @@ async fn platform_and_tenant_surfaces_are_separated() {
             "{method} {path} on the tenant surface"
         );
     }
-    let (status, _) = call(
+    // On the tenant surface only self-service creates organizations (ADR-0165), off by default:
+    // a platform admin's tenant session gets no bypass there.
+    let (status, body) = call(
         &h.tenant_app,
         "POST",
         "/api/v1/organizations",
@@ -2881,11 +2883,8 @@ async fn platform_and_tenant_surfaces_are_separated() {
         Some(json!({ "name": "X", "slug": "x" })),
     )
     .await;
-    assert_eq!(
-        status,
-        StatusCode::METHOD_NOT_ALLOWED,
-        "organizations are created on the platform surface"
-    );
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body["error"], "self_service_disabled", "{body}");
     let (status, _) = call(
         &h.tenant_app,
         "GET",
