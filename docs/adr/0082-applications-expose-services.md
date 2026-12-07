@@ -65,3 +65,32 @@ pages without its own routes on them. An API in opngw is a component of an appli
   version's services and assigns them to its runner, unless the environment sleeps; every later
   deployment applies the overrides after building its workloads. Removing one restores the live
   manifest's value.
+
+## Addendum (2026-12-06): API versions and developer-portal entries
+
+The building blocks' API versions carry a lifecycle the gateway enforces (ADR-0028); an `api`
+component's contract lives in its repository instead, so its versions are read from the
+documents that went live, not declared a second time.
+
+- **A version is the document's `info.version`** (`unversioned` without one). When a deployment
+  goes live, every OpenAPI document it carries is recorded as a version of its environment
+  (`application_api_versions`, migration 0186): title, SHA-256 of the document, the newest
+  deployment that carried it (its stored document is the version's reference), first and last
+  time it went live, and the number of different documents deployed under the same version
+  (`revisions`; more than one means the contract changed without a new version). Recording a
+  deployment twice changes nothing; deployments that went live before this step are recorded the
+  first time the portal listing reads their environment. Rows go with the application and its
+  deployments; they are not exported (deployments are not).
+- **Developer-portal entry per application:** `GET …/applications/{id}/apis` lists every `api`
+  component with an `openapi:` document: title and description of the newest live document, the
+  document's path and validation mode, per environment the live version, deployment, URLs (the
+  hosts and prefixes the gateways serve for the component) and the number of operations, and the
+  20 newest versions with the environments that run them. `GET …/apis/versions` pages through all
+  of them (`environment`, `component`, `offset`, `limit` up to 200) with `live` per version.
+  `GET …/environments/{env}/openapi/{component}?version=` serves the document of a version that
+  went live there.
+- **Console:** an **APIs** tab on applications with an `api` component: the listing, the
+  reference of the chosen environment or version rendered on the server (operations by tag with
+  parameters, request body and responses) and the version history of an environment, paged by URL
+  parameters. Lifecycle states (deprecation, sunset headers) and the tenant-wide portal stay with
+  the building blocks; replica overrides in the mobile app are a later step.
