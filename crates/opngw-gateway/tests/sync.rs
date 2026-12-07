@@ -14919,6 +14919,8 @@ async fn public_buckets_serve_objects_through_the_gateway() {
                         id: Uuid::parse_str(&b.id).unwrap(),
                         tenant: Uuid::parse_str(&b.tenant).unwrap(),
                         key: b.data_key.as_slice().try_into().unwrap(),
+                        chunk_key: b.chunk_key.as_slice().try_into().unwrap(),
+                        chunks: b.chunks,
                         name: b.name,
                     })
                     .collect();

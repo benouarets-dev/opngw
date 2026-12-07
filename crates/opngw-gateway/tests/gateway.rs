@@ -428,6 +428,8 @@ async fn object_storage_works_through_the_gateway() {
                 name: "media".into(),
                 tenant,
                 key: [3; 32],
+                chunk_key: [4; 32],
+                chunks: true,
             }],
             vec![AccessKey {
                 id: "OGWTEST".into(),
