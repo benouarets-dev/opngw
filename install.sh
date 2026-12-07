@@ -185,7 +185,7 @@ SETTINGS=(BASE_DOMAIN CONSOLE_DOMAIN PLATFORM_DOMAIN STORAGE_DOMAIN DATABASE_DOM
   AUTO_UPDATES AUTO_UPDATE_INTERVAL PUBLIC_BUCKET_DOMAIN TRUSTED_DOMAINS TECHNITIUM_URLS
   DNS_UPSTREAMS INTERNAL_DNS
   MAIL_HOSTNAME EMAIL_RELAY EMAIL_RELAY_TLS EMAIL_SPF SMTP_BIND
-  CONTROL_DATABASE_URL CONTROL_POSTGRES CONTROL_REPLICAS STREAM_HOST)
+  CONTROL_DATABASE_URL CONTROL_POSTGRES CONTROL_REPLICAS STREAM_HOST APPLE_APP_IDS)
 if [[ -f "$ENV_FILE" ]]; then
   while IFS='=' read -r key value; do
     for setting in "${SETTINGS[@]}"; do
@@ -216,6 +216,9 @@ REGISTRY_DOMAIN="${REGISTRY_DOMAIN:-}"
 PUBLIC_BUCKET_DOMAIN="${PUBLIC_BUCKET_DOMAIN:-}"
 # Host of Stream's playback, upload URLs and transcoder job API (ADR-0131); empty: no Stream host.
 STREAM_HOST="${STREAM_HOST:-}"
+# <team id>.<bundle id> of the opngw iOS app, comma separated: the tenant console serves them as
+# /.well-known/apple-app-site-association (Universal Links); empty: no association.
+APPLE_APP_IDS="${APPLE_APP_IDS:-}"
 SYNC_HOST="${SYNC_HOST:-}"
 ACME_EMAIL="${ACME_EMAIL:-}"
 REGION="${REGION:-eu}"
@@ -315,6 +318,10 @@ Options:
                                   job API on this host, transcoding with the release's
                                   opngw-transcoder image (kept; needs a DNS record pointing at
                                   this host, e.g. a wildcard record of the base domain)
+  --apple-app-ids <list>          App IDs of the opngw iOS app (<team id>.<bundle id>, comma
+                                  separated, e.g. 4RBG3Z66U3.com.opngw.app): the tenant console
+                                  serves them as /.well-known/apple-app-site-association so the
+                                  app opens its device, grant and GitHub return links (kept)
   --registry-domain <fqdn>        Image registry of the organizations (default: registry.<domain>)
   --database-url <url>            Control plane database on an external PostgreSQL 14+
                                   (postgres://user:password@host:5432/db; default: SQLite)
@@ -418,6 +425,7 @@ while [[ $# -gt 0 ]]; do
     --public-bucket-domain) PUBLIC_BUCKET_DOMAIN="$2"; shift 2 ;;
     --registry-domain) REGISTRY_DOMAIN="$2"; shift 2 ;;
     --stream-host) STREAM_HOST="$2"; shift 2 ;;
+    --apple-app-ids) APPLE_APP_IDS="$2"; shift 2 ;;
     --sync-host) SYNC_HOST="$2"; shift 2 ;;
     --acme-email) ACME_EMAIL="$2"; shift 2 ;;
     --region) REGION="$2"; shift 2 ;;
@@ -487,6 +495,10 @@ if (( CONTROL_REPLICAS > 1 )) && [[ -z "$CONTROL_DATABASE_URL" && "$CONTROL_POST
 fi
 if [[ -n "$STREAM_HOST" && ! "$STREAM_HOST" =~ ^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$ ]]; then
   echo "Error: --stream-host must be a lowercase host name (e.g. stream.example.com)." >&2
+  exit 1
+fi
+if [[ -n "$APPLE_APP_IDS" && ! "$APPLE_APP_IDS" =~ ^[A-Z0-9]{10}\.[A-Za-z0-9.-]+(,[A-Z0-9]{10}\.[A-Za-z0-9.-]+)*$ ]]; then
+  echo "Error: --apple-app-ids needs <team id>.<bundle id>, comma separated (e.g. 4RBG3Z66U3.com.opngw.app)." >&2
   exit 1
 fi
 if [[ "$RELEASE_CHANNEL" != "final" && "$RELEASE_CHANNEL" != "beta" && "$RELEASE_CHANNEL" != "dev" ]]; then
@@ -1030,6 +1042,7 @@ PUBLIC_BUCKET_DOMAIN=${PUBLIC_BUCKET_DOMAIN}
 CONSOLE_ORIGIN=${CONSOLE_ORIGIN}
 PLATFORM_ORIGIN=${PLATFORM_ORIGIN}
 STREAM_HOST=${STREAM_HOST}
+APPLE_APP_IDS=${APPLE_APP_IDS}
 CONSOLE_LETSENCRYPT=${CONSOLE_LETSENCRYPT}
 PLATFORM_LETSENCRYPT=${PLATFORM_LETSENCRYPT}
 

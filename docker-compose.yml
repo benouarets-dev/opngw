@@ -108,6 +108,8 @@ services:
       OPNGW_PUBLIC_ORIGIN: ${CONSOLE_ORIGIN:-http://localhost:3000}
       # `[hosting.stream] host`: only the Stream pages' CSP allows it (ADR-0131).
       OPNGW_STREAM_HOST: ${STREAM_HOST:-}
+      # `--apple-app-ids`: /.well-known/apple-app-site-association of the opngw iOS app.
+      OPNGW_APPLE_APP_IDS: ${APPLE_APP_IDS:-}
     tmpfs: [/app/.next/cache]
 
   platform:
