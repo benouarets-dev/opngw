@@ -130,10 +130,41 @@ Where it differs from the design above:
   port; disk limits; placement other than the runner of the environment's objects; container
   metrics and logs in the console.
 
+## Addendum 2026-12-07: container images built from a Dockerfile
+
+The addendum above refused an `image` that is a Dockerfile or a build directory. It is now built
+from the repository like the Worker itself, as one more component of the translated manifest:
+
+- **Translation.** An `image` that starts with `.` or `/`, ends with `/`, names a file containing
+  `dockerfile` (any case), or comes with `image_build_context` is a build. Paths are relative to
+  the Wrangler configuration and stay inside the project (`/…` and `..` are `invalid_config`). A
+  file is the Dockerfile; a directory holds a `Dockerfile`. The context is `image_build_context`,
+  else the Dockerfile's directory, and the Dockerfile has to lie inside it. `image_vars` become
+  build arguments (strings, numbers and booleans); on an image reference they are
+  `invalid_config`. Each such class becomes a component `container-<class>` (the class as a
+  label, at most 40 characters) of `kind: worker` with `replicas: 0` and
+  `build: { context, dockerfile, args }`; its `OPNGW_CONTAINERS` entry has the image
+  `${OPNGW_IMAGE_container-<class>}`. A component of that name already in the translation is
+  `invalid_config`. The generated Dockerfiles stay the Worker's and its workflows' only.
+- **Manifest.** Two general additions carry it. A `kind: worker` may have `replicas: 0`: it is
+  built (or pulled) with the deployment but never started; any other kind still needs 1–100
+  replicas, and an environment's override cannot set 0. `${OPNGW_IMAGE_<component>}` in a
+  variable is the image the deployment runs for that component of the application, pinned by
+  digest as the runner pulls it; a name that is not a component of the manifest is an error.
+- **Deployment.** Nothing new: every `build:` component without an image is built from the
+  application's repository and branch, and the workloads expand the placeholder with the built
+  image (`<pull registry>/…@sha256:…`). A worker without replicas gets no workload.
+- **Runner (opngw-agent).** The container runner pulls with the runner's registry logins
+  (`--registry-auth`), as workloads do: a built image lies in opngw's private registry.
+- **Not covered.** A configuration a cf CLI project's build writes (`cloudflare.config.ts`) is
+  only known after the builds: a container built from a Dockerfile there fails the deployment
+  with a message asking for an image reference. Wrangler's `image` as a bare directory name
+  without `./` reads as an image reference.
+
 ## Consequences
 
 - Pipelines reuse queues and buckets: no new service, at-least-once delivery, a file per batch.
 - Containers need the filtered container API in opngw-agent and workerd's container support in
   the pinned workerd; until both exist the key stays refused (ROADMAP M23).
-- Pipelines are implemented (addendum); containers run from registry images (addendum), images
-  built from a Dockerfile stay a ROADMAP item.
+- Pipelines are implemented (addendum); containers run from registry images (addendum) and from
+  images built from a Dockerfile (addendum 2026-12-07).

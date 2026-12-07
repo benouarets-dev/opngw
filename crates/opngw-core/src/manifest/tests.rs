@@ -3183,3 +3183,32 @@ fn the_pack_lists_an_open_next_cache_to_populate() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn a_worker_without_replicas_is_built_for_its_image() {
+    let yaml = "version: 1\nname: s\ncomponents:\n  api:\n    kind: worker\n    build: { context: . , dockerfile: Dockerfile }\n    env:\n      IMAGE: \"${OPNGW_IMAGE_box}\"\n  box:\n    kind: worker\n    replicas: 0\n    build: { context: box, dockerfile: Dockerfile }\n";
+    let m = parse(yaml).unwrap();
+    assert_eq!(
+        m.components
+            .iter()
+            .find(|c| c.name == "box")
+            .unwrap()
+            .replicas,
+        0
+    );
+    let found = problems(
+        &yaml.replace("OPNGW_IMAGE_box", "OPNGW_IMAGE_nope").replace(
+            "kind: worker\n    replicas: 0",
+            "kind: api\n    port: 80\n    replicas: 0",
+        ),
+    );
+    for expected in [
+        "components.api.env.IMAGE: ${OPNGW_IMAGE_nope} is not declared under variables or resources",
+        "components.box.replicas: must be 1–100",
+    ] {
+        assert!(
+            found.iter().any(|p| p.ends_with(expected)),
+            "missing {expected:?} in {found:#?}"
+        );
+    }
+}

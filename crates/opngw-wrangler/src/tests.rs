@@ -806,7 +806,7 @@ fn containers_give_object_classes_their_image_and_limits() {
       "durable_objects": { "bindings": [{ "name": "C", "class_name": "C" }] },
       "containers": [
         { "class_name": "Missing", "image": "a:1" },
-        { "class_name": "C", "image": "./Dockerfile" },
+        { "class_name": "C", "image": "../Dockerfile" },
         { "class_name": "C", "image": "Upper:1" },
         { "class_name": "C", "image": "a:1", "instance_type": "huge" },
         { "class_name": "C", "image": "a:1", "max_instances": 50 }
@@ -817,7 +817,87 @@ fn containers_give_object_classes_their_image_and_limits() {
         codes(&t, Level::Error),
         vec![
             "invalid_config",
-            "unsupported_binding",
+            "invalid_config",
+            "invalid_config",
+            "invalid_config",
+            "invalid_config"
+        ]
+    );
+}
+
+#[test]
+fn container_images_from_a_dockerfile_become_build_only_components() {
+    let config = r#"{
+      "name": "sandbox", "main": "src/index.ts", "compatibility_date": "2026-01-01",
+      "durable_objects": { "bindings": [
+        { "name": "A", "class_name": "AppContainer" }, { "name": "B", "class_name": "Builder" },
+        { "name": "C", "class_name": "Dir" }, { "name": "D", "class_name": "Pulled" } ] },
+      "containers": [
+        { "class_name": "AppContainer", "image": "./Dockerfile", "max_instances": 2 },
+        { "class_name": "Builder", "image": "./container/build.Dockerfile", "image_build_context": ".", "image_vars": { "VERSION": "1.2", "DEBUG": false } },
+        { "class_name": "Dir", "image": "./container/" },
+        { "class_name": "Pulled", "image": "ghcr.io/acme/app:1" }
+      ] }"#;
+    let t = translate(&files(&[("wrangler.json", config)]));
+    let m = manifest(&t);
+    let worker = m.components.iter().find(|c| c.name == COMPONENT).unwrap();
+    let containers: Value = serde_json::from_str(&worker.env["OPNGW_CONTAINERS"]).unwrap();
+    assert_eq!(
+        containers["AppContainer"]["image"],
+        "${OPNGW_IMAGE_container-appcontainer}"
+    );
+    assert_eq!(
+        containers["Builder"]["image"],
+        "${OPNGW_IMAGE_container-builder}"
+    );
+    assert_eq!(containers["Dir"]["image"], "${OPNGW_IMAGE_container-dir}");
+    assert_eq!(containers["Pulled"]["image"], "ghcr.io/acme/app:1");
+    let build = |name: &str| {
+        let c = m.components.iter().find(|c| c.name == name).unwrap();
+        assert_eq!(c.kind, opngw_core::manifest::ComponentKind::Worker);
+        assert_eq!(c.replicas, 0);
+        match &c.source {
+            opngw_core::manifest::Source::Build(b) => b.clone(),
+            opngw_core::manifest::Source::Image(i) => panic!("{name}: image {i}"),
+        }
+    };
+    let app = build("container-appcontainer");
+    assert_eq!(
+        (app.context.as_str(), app.dockerfile.as_deref()),
+        (".", Some("Dockerfile"))
+    );
+    let builder = build("container-builder");
+    assert_eq!(
+        (builder.context.as_str(), builder.dockerfile.as_deref()),
+        (".", Some("container/build.Dockerfile"))
+    );
+    assert_eq!(builder.args["VERSION"], "1.2");
+    assert_eq!(builder.args["DEBUG"], "false");
+    let dir = build("container-dir");
+    assert_eq!(
+        (dir.context.as_str(), dir.dockerfile.as_deref()),
+        ("container", Some("Dockerfile"))
+    );
+    // Only the Worker and its workflows get a generated Dockerfile.
+    assert_eq!(
+        t.dockerfiles.unwrap().keys().collect::<Vec<_>>(),
+        vec![COMPONENT]
+    );
+
+    let bad = r#"{ "name": "x", "main": "i.js", "compatibility_date": "2026-01-01",
+      "durable_objects": { "bindings": [{ "name": "C", "class_name": "C" }] },
+      "containers": [
+        { "class_name": "C", "image": "/abs/Dockerfile" },
+        { "class_name": "C", "image": "./a/Dockerfile", "image_build_context": "./b" },
+        { "class_name": "C", "image": "./Dockerfile", "image_vars": { "X": [1] } },
+        { "class_name": "C", "image": "a:1", "image_vars": { "X": "1" } }
+      ] }"#;
+    let t = translate(&files(&[("wrangler.json", bad)]));
+    assert!(!t.ok);
+    assert_eq!(
+        codes(&t, Level::Error),
+        vec![
+            "invalid_config",
             "invalid_config",
             "invalid_config",
             "invalid_config"

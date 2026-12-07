@@ -714,6 +714,16 @@ pub fn workloads(
             continue;
         };
         let overrides = env.overrides.get(&component.name);
+        // A worker without replicas is only built: other components start its image
+        // (`${OPNGW_IMAGE_<component>}`, ADR-0136 §2 addendum 2026-12-07).
+        if component.kind == ComponentKind::Worker
+            && overrides
+                .and_then(|o| o.replicas)
+                .unwrap_or(component.replicas)
+                == 0
+        {
+            continue;
+        }
         let mut vars = component.env.clone();
         let mut refs = component.secrets.clone();
         if let Some(o) = overrides {
@@ -732,7 +742,9 @@ pub fn workloads(
             "OPNGW_APPLICATION" => Some(application.to_string()),
             "OPNGW_ENVIRONMENT" => Some(environment.to_owned()),
             "OPNGW_COMPONENT" => Some(component.name.clone()),
-            _ => None,
+            _ => name
+                .strip_prefix(opngw_core::manifest::IMAGE_VARIABLE_PREFIX)
+                .and_then(|c| images.get(c).cloned()),
         };
         for (key, value) in &mut vars {
             match opngw_core::manifest::expand(value, &|name| {
@@ -2003,6 +2015,18 @@ fn cf_config_manifest(
             let translated = opngw_core::manifest::parse(&text).map_err(|_| {
                 "cloudflare.config.ts: the translated manifest is invalid".to_owned()
             })?;
+            // The builds ran before the configuration was known: a container image to build
+            // from a Dockerfile has had none.
+            if let Some(c) = translated.components.iter().find(|c| {
+                matches!(&c.source, opngw_core::manifest::Source::Build(b) if b.dockerfile.is_some())
+            }) {
+                return Err(format!(
+                    "cloudflare.config.ts: the container image of {} is built from a Dockerfile, \
+                     which opngw does not build for a configuration the build writes; give an \
+                     image reference (registry/name:tag)",
+                    c.name
+                ));
+            }
             Ok(Some((text, translated)))
         }
         _ => Err(format!(
@@ -2765,6 +2789,36 @@ environments:
         )
         .unwrap_err();
         assert!(missing[0].contains("HOST"), "{missing:?}");
+    }
+
+    #[test]
+    fn build_only_workers_give_their_image_to_other_components() {
+        // A Workers project's container class built from a Dockerfile (ADR-0136 §2 addendum).
+        let manifest = opngw_core::manifest::parse(&format!(
+            "version: 1\nname: s\ncomponents:\n  api:\n    kind: worker\n    image: x{}\n    env:\n      C: '{{\"A\":{{\"image\":\"${{OPNGW_IMAGE_container-a}}\"}}}}'\n  container-a:\n    kind: worker\n    replicas: 0\n    build: {{ context: ., dockerfile: Dockerfile }}\n",
+            digest('a')
+        ))
+        .unwrap();
+        let (ready, unbuilt) = plan_images(&manifest, &BTreeMap::new()).unwrap();
+        assert_eq!(unbuilt, ["container-a"]);
+        let mut images = ready;
+        let built = format!("registry.example/b{}", digest('b'));
+        images.insert("container-a".to_owned(), built.clone());
+        let (_, services) = workloads(
+            Uuid::now_v7(),
+            Uuid::now_v7(),
+            &manifest,
+            "production",
+            &images,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        assert_eq!(services.len(), 1, "the build-only worker is not started");
+        assert_eq!(
+            services[0].env["C"],
+            format!("{{\"A\":{{\"image\":\"{built}\"}}}}")
+        );
     }
 
     #[test]

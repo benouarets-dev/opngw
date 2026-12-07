@@ -1904,6 +1904,11 @@ pub const BUILTIN_VARIABLES: [&str; 4] = [
     "OPNGW_COMPONENT",
 ];
 
+/// `${OPNGW_IMAGE_<component>}`: the image a component of the application runs, as the
+/// deployment pulls it (built or given); for a component that starts other containers, such as a
+/// Workers project's containers (ADR-0136 §2 addendum 2026-12-07).
+pub const IMAGE_VARIABLE_PREFIX: &str = "OPNGW_IMAGE_";
+
 /// Names referenced as `${name}` in `text`; `$${` is a literal `${`.
 ///
 /// # Errors
@@ -3060,6 +3065,9 @@ impl Check {
             if !variables.contains_key(&name)
                 && !BUILTIN_VARIABLES.contains(&name.as_str())
                 && !provided.0.contains(&name)
+                && !name
+                    .strip_prefix(IMAGE_VARIABLE_PREFIX)
+                    .is_some_and(|c| components.iter().any(|k| k.name == c))
             {
                 self.at(
                     &at,
@@ -5011,6 +5019,9 @@ impl Check {
                 );
                 1
             }
+            // A worker with no replicas is built but not started: its image is for other
+            // components (`${OPNGW_IMAGE_<component>}`, ADR-0136 §2 addendum 2026-12-07).
+            Some(replicas) if worker && replicas.value == 0 => 0,
             Some(replicas) => self.replicas(&replicas, &format!("{path}.replicas")),
             None if workflow => 0,
             None => 1,

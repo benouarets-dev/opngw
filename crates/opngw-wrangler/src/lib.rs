@@ -194,11 +194,11 @@ const ROADMAP: &str = "https://github.com/benouarets-dev/opngw/blob/main/ROADMAP
 const UNSUPPORTED: [(&str, &str); 3] = [
     (
         "ai",
-        "Workers AI comes as an ai binding with an AI gateway to the tenant's own provider keys (Mistral, OpenAI, Anthropic, …; no own GPU inference): ROADMAP M30, v0.2.0 (#m30--more-platform-products). Until then call the provider's HTTP API with a secret",
+        "Workers AI comes as an ai binding with an AI gateway to the tenant's own provider keys (Mistral, OpenAI, Anthropic, …; no own GPU inference): ROADMAP M30, v0.2.3 (#m30--more-platform-products). Until then call the provider's HTTP API with a secret",
     ),
     (
         "vpc_services",
-        "VPC services come with opngw's tunnels and backbone: ROADMAP M29, v0.2.0 (#m29--global-network). Until then use a service binding to an opngw application",
+        "VPC services come with opngw's tunnels and backbone: ROADMAP M29, v0.2.2 (#m29--global-network-v022). Until then use a service binding to an opngw application",
     ),
     ("unsafe", "unsafe bindings are Cloudflare internals"),
 ];
@@ -1448,7 +1448,11 @@ fn translate_config(
         .filter_map(|b| b.resource.get("class_name").and_then(Value::as_str))
         .map(str::to_owned)
         .collect();
-    let container_classes = containers::containers(config, &object_classes, out);
+    let component_names: BTreeSet<String> = std::iter::once(COMPONENT.to_owned())
+        .chain(workflows.iter().map(|w| w.0.clone()))
+        .collect();
+    let (container_classes, container_builds) =
+        containers::containers(config, &object_classes, &component_names, out);
     let names: Vec<(String, String)> = dispatches
         .iter()
         .map(|d| (d.binding.clone(), d.path.clone()))
@@ -1557,6 +1561,7 @@ fn translate_config(
     let mut components: BTreeMap<String, Value> = BTreeMap::new();
     let mut taken: BTreeSet<String> = std::iter::once(COMPONENT.to_owned())
         .chain(workflows.iter().map(|w| w.0.clone()))
+        .chain(container_builds.iter().map(|b| b.component.clone()))
         .collect();
     let mut resources: BTreeMap<String, Value> = BTreeMap::new();
     for b in &all {
@@ -1750,6 +1755,17 @@ fn translate_config(
             wf["secrets"] = serde_json::to_value(&secret_refs).unwrap_or_default();
         }
         components.insert(component.clone(), wf);
+    }
+    // Container images built from a Dockerfile: built, never started (ADR-0136 §2 addendum).
+    for b in &container_builds {
+        let mut build = serde_json::json!({ "context": b.context, "dockerfile": b.dockerfile });
+        if !b.args.is_empty() {
+            build["args"] = Value::Object(b.args.clone());
+        }
+        components.insert(
+            b.component.clone(),
+            serde_json::json!({ "kind": "worker", "replicas": 0, "build": build }),
+        );
     }
     let mut manifest = serde_json::json!({ "version": 1, "name": name, "components": components });
     if !resources.is_empty() {

@@ -26,12 +26,12 @@
 | [M15 – Infrastructure providers & internal DNS](#m15--infrastructure-providers--internal-dns) | 🟡 in progress (11/15) |
 | ~~[M16 – Kubernetes](#m16--kubernetes)~~ | struck (user decision 2026-12-05) |
 | [M17 – User directory](#m17--user-directory) | 🟢 done (20/20) |
-| [M18 – Application hosting](#m18--application-hosting) | 🟡 in progress (14/25) |
+| [M18 – Application hosting](#m18--application-hosting) | 🟡 in progress (15/25) |
 | [M19 – Data services](#m19--data-services) | 🟡 in progress (10/12) |
 | [M20 – Enterprise SSO for applications](#m20--enterprise-sso-for-applications) | 🟢 done (7/7) |
 | [M21 – Usage & billing](#m21--usage--billing) | 🟡 in progress (5/7) |
 | [M22 – Managed DNS & Email Sending](#m22--managed-dns--email-sending) | 🟡 in progress (13/14) |
-| [M23 – Bindings & runtime](#m23--bindings--runtime) | 🟡 in progress (18/21) |
+| [M23 – Bindings & runtime](#m23--bindings--runtime) | 🟡 in progress (19/21) |
 | [M24 – KV & Queues](#m24--kv--queues) | 🟢 done (4/4) |
 | [M25 – Durable Objects & Workflows](#m25--durable-objects--workflows) | 🟢 done (6/6) |
 | [M26 – Email Routing](#m26--email-routing) | 🟡 in progress (5/6) |
@@ -550,7 +550,7 @@ DNS).
   where opngw equivalents exist. Support several Wrangler configs in one monorepo. Report every
   unsupported binding/compatibility flag before deployment; never silently drop it, import a
   secret value, or change DNS during import.
-- [ ] Workers projects deploy without manual steps (user decision 2026-12-04, v0.2.0): a
+- [x] Workers projects deploy without manual steps (user decision 2026-12-04, v0.2.0): a
   repository with `wrangler.jsonc`/`wrangler.json`/`wrangler.toml` and no `opngw.yaml` is
   connected and deployed as it is — opngw translates the Wrangler configuration on every build
   (the import above is the same translator, run implicitly), and the code runs unchanged.
@@ -564,16 +564,21 @@ DNS).
   Router, TanStack Start, Hono, Qwik, Analog and the others Cloudflare documents, each with its
   own Cloudflare adapter and covered by the CI suite (user, 2026-12-04: "vinext usw soll auch
   funktionieren und alles andere auch").
+  Documented exceptions: `ai` (M30, v0.2.3), `vpc_services` (M29, v0.2.2), Angular's C3 template
+  (`allowedHosts: ['localhost']`, upstream; docs:
+  developers/applications/workers.md#angular-allow-your-hosts)
   - [x] Cloudflare's templates and C3's examples per binding kind (7 + 7) green in the e2e step
     `workers` (ADR-0122 §10)
   - [x] Framework matrix green from each framework's C3 command and Cloudflare adapter, unchanged
     (ADR-0122 addendum 2026-12-05): vinext (`cloudflare.config.ts`, the cf Build Output),
     OpenNext, Astro, SvelteKit, Nuxt, React Router, React, Vue, TanStack Start, RedwoodSDK, Qwik,
     Analog, SolidStart, Vike, Waku, Docusaurus, Gatsby, Hono
-  - [ ] Angular: blocked outside opngw. C3's template (create-cloudflare 2.75.4) constructs
+  - [ ] ~~Angular: blocked outside opngw. C3's template (create-cloudflare 2.75.4) constructs
     `AngularAppEngine({ allowedHosts: ['localhost'] })`, and `@angular/ssr` 22 answers 400 for
     every other host, on Cloudflare's `workers.dev` as on opngw (the e2e step checks that
-    identical 400). It needs a fix in C3's template or the app (`security.allowedHosts`).
+    identical 400). It needs a fix in C3's template or the app (`security.allowedHosts`).~~
+    Upstream exception (user decision 2026-12-07): the app lists its hosts
+    (developers/applications/workers.md#angular-allow-your-hosts)
   - [x] Runtime gaps closed (ADR-0122 addendum A3): R2 multipart uploads, service binding RPC and
     named entrypoints, the Cache API, version metadata, rate limits, Secrets Store, Analytics
     Engine, mTLS certificates, renamed Durable Object classes; D1 `dump()` fails as on Cloudflare
@@ -1038,8 +1043,10 @@ through bindings, a common SDK and more load per node.
   idle, instance types) from registry images (ADR-0136 §2 addendum: `ctx.container` in the entry
   module, one container per object in the environment's network run by the runner, the bindings
   proxy carries port requests; no outbound interception, no `enableInternet: false`)
-- [ ] Container images built from a Dockerfile (Wrangler `containers[].image` as a path; v0.2.0):
-  a second image per Workers project in the build and the deployment (ADR-0136 §2 follow-up)
+- [x] Container images built from a Dockerfile (Wrangler `containers[].image` as a path; v0.2.0):
+  a build-only component `container-<class>` per class (`kind: worker`, `replicas: 0`) built with
+  the deployment, its image in `OPNGW_CONTAINERS` as `${OPNGW_IMAGE_<component>}`; the runner
+  pulls it with its registry logins (ADR-0136 addendum 2026-12-07)
 - [x] Workers for Platforms (Wrangler `dispatch_namespaces`; v0.2.0): dispatch namespaces of
   tenant-uploaded Workers, a dispatch Worker that routes to them, outbound Workers and limits
   (ADR-0135 §2 and addendum: a hidden KV namespace per namespace filled through the control

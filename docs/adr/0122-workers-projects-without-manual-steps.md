@@ -404,7 +404,7 @@ store yet (M18 "request metrics per application" is open), and a table keeps Clo
 model; mTLS certificates map onto secrets because Cloudflare's binding presents a certificate the
 user uploads (usually the upstream's CA), which a certificate issued by opngw's PKI cannot replace.
 
-### A4. Still refused, and where it lands (all v0.2.0)
+### A4. Still refused, and where it lands
 
 `vectorize` is no longer refused (2026-12-05): it becomes a `kind: vectorize` resource on pgvector,
 stored in the project's PostgreSQL resource or in `vectorize` added for it (ADR-0126 §8).
@@ -429,15 +429,19 @@ resource `pipeline-<pipeline>` consumed by the Worker itself, whose batches the 
 gzip NDJSON files into a hidden bucket `pipelines` (ADR-0136 §1 and its addendum).
 `containers` is no longer refused for images from a registry (2026-12-05): the Durable Object
 class gets `ctx.container`, one container per object in the environment's network
-(`OPNGW_CONTAINERS`, ADR-0136 §2 addendum); an image built from a Dockerfile is still
-`unsupported_binding` (ROADMAP M23).
+(`OPNGW_CONTAINERS`, ADR-0136 §2 addendum). An image built from a Dockerfile is no longer
+refused (2026-12-07): each such class becomes a build-only component `container-<class>` built with
+the deployment (ADR-0136 addendum 2026-12-07).
 
-| Wrangler key | Diagnostic points to | Owner |
-|---|---|---|
-| `ai` | M30: an `ai` binding with an AI gateway to the tenant's own provider keys (bring your own key, no own GPU inference) | opngw-fd |
-| `vpc_services` | M29 tunnels and backbone | opngw-fd |
-| `containers[].image` as a Dockerfile | M23: container images built from a Dockerfile | this repository |
-| `unsafe` | — (Cloudflare internals) | — |
+| Wrangler key | Diagnostic points to | Release | Owner |
+|---|---|---|---|
+| `ai` | M30: an `ai` binding with an AI gateway to the tenant's own provider keys (bring your own key, no own GPU inference) | v0.2.3 | opngw-fd |
+| `vpc_services` | M29 tunnels and backbone | v0.2.2 | opngw-fd |
+| `unsafe` | — (Cloudflare internals) | — | — |
+
+These and Angular's C3 template (`allowedHosts: ['localhost']`, an upstream issue; docs:
+developers/applications/workers.md#angular-allow-your-hosts) are the documented exceptions of
+ROADMAP M18's "Workers projects deploy without manual steps" (user decision 2026-12-07).
 
 The message of each `unsupported_binding` names the ROADMAP item with a link. §8's catalog
 changes: `cloudflare_config_ts` is an info (an error only from the pack, A1);
