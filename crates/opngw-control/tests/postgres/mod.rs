@@ -1393,9 +1393,24 @@ async fn previews_branch_their_postgres_instances() {
             .iter()
             .any(|e| e["name"] == "preview-pr-3");
         let (_, assigned) = h.store.assignment(node).await.map_err(|e| e.to_string())?;
-        (gone && !assigned.iter().any(|w| w.id == preview))
+        // The hosting loop may still be inside `retire`, which marks the branch records last:
+        // only then does the grace period of their backups start.
+        let branches = h
+            .store
+            .app_branches(app_id)
+            .await
+            .map_err(|e| e.to_string())?;
+        let preview_branches: Vec<_> = branches
+            .iter()
+            .filter(|b| b.environment == "preview-pr-3")
+            .collect();
+        let retired = !preview_branches.is_empty()
+            && preview_branches
+                .iter()
+                .all(|b| b.message.as_deref() == Some(opngw_control::branches::RETIRED));
+        (gone && retired && !assigned.iter().any(|w| w.id == preview))
             .then_some(())
-            .ok_or_else(|| format!("{listed}"))
+            .ok_or_else(|| format!("{listed} {branches:?}"))
     })
     .await;
     // The instance's volume is retired but held while its backups exist (ADR-0120 addendum).

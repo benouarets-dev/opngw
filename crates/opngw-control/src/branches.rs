@@ -60,8 +60,9 @@ const DROP_TIMEOUT: Duration = Duration::from_mins(10);
 /// After the environment went, its instance's last uploads are waited for this long before its
 /// backups are deleted.
 const BACKUPS_GRACE: Duration = Duration::from_mins(2);
-/// Marks PostgreSQL branches whose environment is gone and whose backups go next.
-const RETIRED: &str = "the preview is removed; its instance's backups are deleted next";
+/// Marks PostgreSQL branches whose environment is gone and whose backups go next; [`retire`]
+/// sets it last, after the environment and its workloads went.
+pub const RETIRED: &str = "the preview is removed; its instance's backups are deleted next";
 /// Longest answer of the database node read for a schema copy.
 const MAX_ANSWER: usize = 48 << 20;
 /// Longest wait for one call of the query API.
