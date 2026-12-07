@@ -848,6 +848,9 @@ pub struct EnvironmentView {
     /// (`kind` `oidc`, mode `empty`: an own user directory, `shared`: an own client of the
     /// base's) (ADR-0120 addendum); empty for other environments.
     pub resources: Vec<DatabaseBranchView>,
+    /// The deployment DNS binding (ADR-0165 §3): the provider and zone its hosts are published
+    /// in; none without one.
+    pub dns: Option<super::app_dns::DnsBindingView>,
 }
 
 /// A preview's branch of one resource (ADR-0120 and its addendum): "branched from production at
@@ -1036,6 +1039,7 @@ pub async fn environments(
             object_storage: None,
             databases: Vec::new(),
             resources: Vec::new(),
+            dns: None,
         })
         .collect();
     let mut branches = crate::branches::by_environment(&state, id).await?;
@@ -1066,12 +1070,15 @@ pub async fn environments(
             object_storage: None,
             databases,
             resources,
+            dns: None,
         });
     }
     let names: Vec<&str> = views.iter().map(|v| v.name.as_str()).collect();
     let mut storage = object_storage(&state, (tenant, id), &names).await?;
+    let mut bindings = super::app_dns::binding_views(&state, tenant, id).await?;
     for view in &mut views {
         view.object_storage = storage.remove(&view.name);
+        view.dns = bindings.remove(&view.name);
     }
     Ok(Json(views))
 }

@@ -617,8 +617,16 @@ DNS).
   mandatory public route; track runs, retries, timeouts and per-run logs separately from services.~~
   Redundant: workflows and cron run on demand (M23) with durable steps, retries and a run history
   (M25), not as permanently running containers (PLATFORM.md §3.6, §4)
-- [ ] Optional deployment DNS binding: choose a configured provider and zone, publish only the
+- [x] Optional deployment DNS binding: choose a configured provider and zone, publish only the
   application's declared public hostnames, and report DNS sync status alongside deployment status.
+  As built (ADR-0165 §3): `environments.<env>.dns: {provider, zone}` in `opngw.yaml` or `PATCH
+  /tenants/{tenant}/applications/{id}/environments/{environment}`; CNAME to `[hosting] dns_target`
+  or A/AAAA of `dns_addresses` (always at a zone's apex); only owned hosts in the zone, diffed
+  against the provider and the ownership table (no writes on an unchanged redeploy); removals only
+  of records opngw owns that still hold its value; a background sync after every live deployment
+  with a `dns` status (`synced`, `pending`, `conflict`, `error`) on the deployment, retried by
+  `POST …/deployments/{id}/dns-sync` and `opngw deployments dns-sync`; `dns.record.write` and
+  `dns.record.delete` audit entries; migrations 0198.
 - [x] Routes from `opngw.yaml` in the normal route model (WAF, auth, rate limits, identity header)
 - [x] Sign-in as a manifest resource (`kind: oidc`): user directory and OpenID Connect client chosen
   or created at deployment, issuer, client ID and secret passed on (ADR-0076)

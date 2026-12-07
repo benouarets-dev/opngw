@@ -319,6 +319,9 @@ async fn harness_inner(
                     challenges: None,
                     internal_dns: opngw_control::internal_dns::InternalDnsConfig::default(),
                     sandbox: opngw_control::config::SandboxPolicy::default(),
+                    // Application environments may bind DNS (ADR-0165 §3).
+                    dns_target: Some("gateways.example.net".into()),
+                    dns_addresses: Vec::new(),
                 }
             }),
             runners: store.clone(),
@@ -11620,4 +11623,228 @@ async fn turnstile_widgets_challenges_and_siteverify_work_like_cloudflare() {
         siteverify(app, &[("secret", &newest), ("response", &t)]).await["error-codes"],
         json!(["invalid-input-secret"])
     );
+}
+
+/// A Cloudflare provider `cf` and an application of `manifest`: the application's API path and
+/// the provider's id.
+async fn dns_binding_setup(h: &Harness, manifest: &str) -> (String, Uuid) {
+    let base = format!("/api/v1/tenants/{}", h.tenant);
+    let (status, provider) = call(
+        &h.app,
+        "POST",
+        &format!("{base}/dns-providers"),
+        Some(&h.admin),
+        Some(json!({ "name": "cf", "kind": "cloudflare", "secret": "cf-test-token" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{provider}");
+    let (status, app) = call(
+        &h.app,
+        "POST",
+        &format!("{base}/applications"),
+        Some(&h.admin),
+        Some(json!({ "manifest": manifest })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{app}");
+    let app = app["id"].as_str().unwrap().to_owned();
+    (
+        format!("{base}/applications/{app}"),
+        provider["id"].as_str().unwrap().parse().unwrap(),
+    )
+}
+
+/// ADR-0165 §3: the deployment DNS binding of an environment is set and removed through the API,
+/// only with a provider of the tenant (another tenant's is not found), and only when the operator
+/// says where hosts point.
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn environments_bind_a_dns_provider_of_their_tenant() {
+    let digest = "a".repeat(64);
+    let manifest = &format!(
+        "version: 1\nname: shop\ncomponents:\n  web:\n    kind: application\n    \
+         image: ghcr.io/acme/web@sha256:{digest}\n    port: 3000\n    routes:\n      \
+         - {{ host: shop.example.com, access: {{ public: true }} }}\n"
+    );
+
+    // Without [hosting] dns_target or dns_addresses there is nothing to publish: 422.
+    let plain = harness(true).await;
+    let (app, _) = dns_binding_setup(&plain, manifest).await;
+    let (status, body) = call(
+        &plain.app,
+        "PATCH",
+        &format!("{app}/environments/production"),
+        Some(&plain.admin),
+        Some(json!({ "dns": { "provider": "cf", "zone": "example.com" } })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(body["error"], "dns_target_missing", "{body}");
+
+    let h = harness_with(true, Some("http://127.0.0.1:9")).await;
+    let (app, provider) = dns_binding_setup(&h, manifest).await;
+    let env = format!("{app}/environments/production");
+
+    // A provider of another tenant of the same organization is not found, by name or by id.
+    let (status, other) = call(
+        &h.app,
+        "POST",
+        &format!("/api/v1/organizations/{}/tenants", h.org),
+        Some(&h.admin),
+        Some(json!({ "name": "Other", "slug": "other" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{other}");
+    let (status, foreign) = call(
+        &h.app,
+        "POST",
+        &format!(
+            "/api/v1/tenants/{}/dns-providers",
+            other["id"].as_str().unwrap()
+        ),
+        Some(&h.admin),
+        Some(json!({ "name": "theirs", "kind": "cloudflare", "secret": "their-token" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{foreign}");
+    for reference in ["theirs", foreign["id"].as_str().unwrap()] {
+        let (status, body) = call(
+            &h.app,
+            "PATCH",
+            &env,
+            Some(&h.admin),
+            Some(json!({ "dns": { "provider": reference, "zone": "example.com" } })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{reference}: {body}");
+    }
+
+    // Unknown environments are not found; bad zones are refused.
+    let (status, _) = call(
+        &h.app,
+        "PATCH",
+        &format!("{app}/environments/staging"),
+        Some(&h.admin),
+        Some(json!({ "dns": { "provider": "cf", "zone": "example.com" } })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _) = call(
+        &h.app,
+        "PATCH",
+        &env,
+        Some(&h.admin),
+        Some(json!({ "dns": { "provider": "cf", "zone": "*.example.com" } })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+
+    // Set: shown on the environment.
+    let (status, body) = call(
+        &h.app,
+        "PATCH",
+        &env,
+        Some(&h.admin),
+        Some(json!({ "dns": { "provider": "cf", "zone": "Example.com" } })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["dns"]["provider_id"], provider.to_string());
+    assert_eq!(body["dns"]["zone"], "example.com");
+    assert_eq!(body["dns"]["source"], "api");
+    let (status, environments) = call(
+        &h.app,
+        "GET",
+        &format!("{app}/environments"),
+        Some(&h.admin),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(environments[0]["dns"]["provider"], "cf", "{environments}");
+
+    // A bound provider cannot be deleted.
+    let (status, _) = call(
+        &h.app,
+        "DELETE",
+        &format!("/api/v1/tenants/{}/dns-providers/{provider}", h.tenant),
+        Some(&h.admin),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+
+    // Leaving `dns` out keeps it, `null` removes it.
+    let (status, body) = call(&h.app, "PATCH", &env, Some(&h.admin), Some(json!({}))).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["dns"]["zone"], "example.com");
+    let (status, body) = call(
+        &h.app,
+        "PATCH",
+        &env,
+        Some(&h.admin),
+        Some(json!({ "dns": null })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body["dns"].is_null(), "{body}");
+
+    // Audited, without the provider's token.
+    let (_, audit) = call(
+        &h.app,
+        "GET",
+        &format!("/api/v1/tenants/{}/audit", h.tenant),
+        Some(&h.admin),
+        None,
+    )
+    .await;
+    let text = audit.to_string();
+    assert!(text.contains("application.dns_binding.set"), "{text}");
+    assert!(text.contains("application.dns_binding.delete"));
+    assert!(!text.contains("cf-test-token"));
+
+    // A binding declared in opngw.yaml is changed there, not through the API; the provider it
+    // names must exist.
+    let declared = format!(
+        "{manifest}environments:\n  production:\n    dns: {{ provider: cf, zone: example.com }}\n"
+    );
+    let (status, body) = call(
+        &h.app,
+        "PUT",
+        &app,
+        Some(&h.admin),
+        Some(json!({ "manifest": declared })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = call(
+        &h.app,
+        "PATCH",
+        &env,
+        Some(&h.admin),
+        Some(json!({ "dns": null })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"], "dns_in_manifest");
+    let (status, body) = call(
+        &h.app,
+        "PUT",
+        &app,
+        Some(&h.admin),
+        Some(json!({ "manifest": declared.replace("provider: cf", "provider: nope") })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+
+    // Syncing a deployment that does not exist: 404.
+    let (status, _) = call(
+        &h.app,
+        "POST",
+        &format!("{app}/deployments/{}/dns-sync", Uuid::now_v7()),
+        Some(&h.admin),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
 }

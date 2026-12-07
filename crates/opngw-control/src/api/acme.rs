@@ -2092,6 +2092,12 @@ async fn reconcile_orphaned_managed_dns(
         if record.state != "active" || record.pending_action.is_some() {
             continue;
         }
+        // Records with a purpose (records API, verification, application environments) are
+        // their own declaration and never orphans of the tenant configuration (ADR-0115,
+        // ADR-0165 §3).
+        if record.purpose.is_some() {
+            continue;
+        }
         if target_keys.contains(&(
             record.dns_provider_id,
             record.name.clone(),
@@ -2210,7 +2216,7 @@ async fn cached_provider<'a>(
     }
 }
 
-fn plan_ownership(record: &ManagedDnsRecord) -> dns::PlanOwnership<'_> {
+pub(super) fn plan_ownership(record: &ManagedDnsRecord) -> dns::PlanOwnership<'_> {
     dns::PlanOwnership {
         id: record.id,
         kind: &record.kind,

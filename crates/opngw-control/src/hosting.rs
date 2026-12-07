@@ -1933,7 +1933,7 @@ async fn advance(
 }
 
 /// One look at one deployment.
-async fn step(state: &AppState, d: &AppDeployment) -> Result<(), String> {
+async fn step(state: &Arc<AppState>, d: &AppDeployment) -> Result<(), String> {
     let elapsed = crate::clock::now() - d.updated_at;
     match d.status {
         DeploymentStatus::Building => {
@@ -2003,6 +2003,9 @@ async fn step(state: &AppState, d: &AppDeployment) -> Result<(), String> {
                         {
                             tracing::warn!(deployment = %d.id, error = %err, "API versions not recorded");
                         }
+                        // Its hosts in DNS (ADR-0165 §3), off the driver's path: a provider
+                        // failure becomes the deployment's DNS status, never its failure.
+                        crate::api::app_dns::spawn_sync(Arc::clone(state), d.clone());
                     }
                 }
                 Progress::Failed(message) => fail(state, d, &message).await?,

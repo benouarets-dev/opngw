@@ -2254,6 +2254,20 @@ pub struct Environment {
     /// Stop the sleeping components after an idle period (ADR-0085); `None`: always running.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scale_to_zero: Option<ScaleToZero>,
+    /// DNS provider and zone that publish the environment's route hosts after every successful
+    /// deployment (ADR-0165 §3); `None`: opngw writes no DNS records for it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dns: Option<EnvironmentDns>,
+}
+
+/// The deployment DNS binding of an environment (ADR-0165 §3): a DNS provider of the tenant, by
+/// name, and the zone the environment's route hosts lie in.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EnvironmentDns {
+    /// Name of a DNS provider of the tenant that manages records.
+    pub provider: String,
+    /// The zone, lower case without trailing dot, e.g. `example.com`.
+    pub zone: String,
 }
 
 impl Environment {
@@ -2961,6 +2975,14 @@ struct RawEnvironment {
     scale_to_zero: Option<Spanned<RawScaleToZero>>,
     #[serde(default)]
     hosts: BTreeMap<String, Spanned<String>>,
+    dns: Option<Spanned<RawEnvironmentDns>>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawEnvironmentDns {
+    provider: Option<Spanned<String>>,
+    zone: Option<Spanned<String>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -6365,6 +6387,7 @@ impl Check {
                 overrides: BTreeMap::new(),
                 hosts: BTreeMap::new(),
                 scale_to_zero: None,
+                dns: None,
             }];
         }
         let mut default_branch = None;
@@ -6449,6 +6472,9 @@ impl Check {
                     ScaleToZero { idle_seconds }
                 });
                 let hosts = self.environment_hosts(&path, environment.hosts);
+                let dns = environment
+                    .dns
+                    .and_then(|raw| self.environment_dns(&path, raw, environment.pull_requests));
                 Environment {
                     name,
                     branch: environment.branch.map(|b| b.value),
@@ -6456,6 +6482,7 @@ impl Check {
                     overrides,
                     hosts,
                     scale_to_zero,
+                    dns,
                 }
             })
             .collect()
@@ -6491,6 +6518,75 @@ impl Check {
             }
         }
         hosts
+    }
+
+    /// `environments.<name>.dns` (ADR-0165 §3): a provider name and a zone (a domain without
+    /// wildcard). Previews are not published: their hosts change with every pull request.
+    fn environment_dns(
+        &mut self,
+        path: &str,
+        raw: Spanned<RawEnvironmentDns>,
+        pull_requests: bool,
+    ) -> Option<EnvironmentDns> {
+        let at = format!("{path}.dns");
+        let location = raw.referenced;
+        let raw = raw.value;
+        if pull_requests {
+            self.at(
+                &location,
+                &at,
+                "pull request previews are not published in DNS; bind another environment",
+            );
+            return None;
+        }
+        let provider = match raw.provider {
+            Some(p) if !p.value.trim().is_empty() && p.value.trim().len() <= 64 => {
+                Some(p.value.trim().to_owned())
+            }
+            Some(p) => {
+                self.at(
+                    &p.referenced,
+                    format!("{at}.provider"),
+                    "the name of a DNS provider of the tenant (1 to 64 characters)",
+                );
+                None
+            }
+            None => {
+                self.at(
+                    &location,
+                    format!("{at}.provider"),
+                    "required: the name of a DNS provider of the tenant",
+                );
+                None
+            }
+        };
+        let zone = match raw.zone {
+            Some(z) => {
+                let value = z.value.trim().trim_end_matches('.');
+                let zone =
+                    normalize_host(value).filter(|h| !h.starts_with("*.") && h.contains('.'));
+                if zone.is_none() {
+                    self.at(
+                        &z.referenced,
+                        format!("{at}.zone"),
+                        "the zone must be a domain like example.com (no wildcard)",
+                    );
+                }
+                zone
+            }
+            None => {
+                self.at(
+                    &location,
+                    format!("{at}.zone"),
+                    "required: the zone the environment's hosts lie in, e.g. example.com",
+                );
+                None
+            }
+        };
+        Some(EnvironmentDns {
+            provider: provider?,
+            zone: zone?,
+        })
     }
 
     fn override_settings(

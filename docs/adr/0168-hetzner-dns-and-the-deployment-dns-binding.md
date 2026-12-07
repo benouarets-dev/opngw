@@ -60,27 +60,34 @@ one module, one `Provider` variant and one dispatch arm.
 
 ### 3. The deployment DNS binding
 
-§3 lands in a later step: it is decided here, but not built yet.
-
 - **Configuration.** An application environment may name a DNS provider of its tenant and a zone,
   in `opngw.yaml` (`environments.<env>.dns: {provider: <name>, zone: <zone>}`), or through
   `PATCH /tenants/{tenant}/applications/{app}/environments/{env}`.
   - A provider of another tenant is not found (`404`), like any foreign resource.
   - The binding is optional: without it nothing changes.
+  - A binding declared in `opngw.yaml` is applied at every deployment of the environment and
+    removed when the manifest drops it; while the manifest declares one, the API refuses to
+    change it (`409 dns_in_manifest`). `{"dns": null}` removes a binding set through the API.
+  - Pull request previews are not published: their hosts change with every pull request.
 - **Target.** The operator says where application hosts point:
   - `[hosting] dns_target` (a host name; opngw writes CNAME records);
-  - or `[hosting] dns_addresses` (IPv4 and IPv6 addresses; opngw writes A and AAAA records).
+  - or `[hosting] dns_addresses` (at most one IPv4 and one IPv6 address; opngw writes A and AAAA
+    records). A CNAME cannot sit at a zone's apex, so apex hosts always get A and AAAA records;
+    without addresses they are a conflict.
 
   Without either, a binding is refused (`422`), since there is nothing to publish.
 - **What is published.** Only the environment's public route hosts, after the environment's host
   mapping (ADR-0137). Each host must lie in the bound zone and be the tenant's (ADR-0115 claims);
-  any other host is reported as a conflict and never written.
+  any other host is reported as a conflict and never written. Wildcard hosts are skipped.
 - **When.**
   - After every successful deployment, the control plane compares the wanted records with the
     provider's records and the ownership table, and writes only the differences. A redeploy with
     unchanged hosts makes no write calls.
   - Hosts that left the environment, and every host of a deleted environment or binding, lose
-    their records, but only records opngw owns and that still hold the value opngw wrote.
+    their records, but only records opngw owns and that still hold the value opngw wrote. The
+    same holds for every environment of a deleted application.
+  - The sync runs in the background after the deployment went live; it never changes the
+    deployment's status.
 - **Failures never fail the deployment.** Each deployment carries a DNS status:
   - `dns.state` is `synced`, `pending`, `conflict` or `error`;
   - `dns.records` lists `{name, type, action, detail}`.
@@ -94,10 +101,15 @@ one module, one `Provider` variant and one dispatch arm.
 - **Audit.** Every write and delete is audited as `dns.record.write` or `dns.record.delete` with
   the provider, zone, name and type, never the token.
 - **Store.**
-  - `application_dns_bindings`: environment → provider, zone.
-  - `deployment_dns_status`: one row per deployment.
-  - The records go into the existing ownership table.
-  - Migrations come as a SQLite and PostgreSQL pair.
+  - `application_dns_bindings`: environment → provider, zone and source (`manifest` or `api`).
+    The provider reference is `ON DELETE RESTRICT`, like managed records and DNS declarations: a
+    provider an environment publishes through cannot be deleted until the binding is removed.
+  - `deployment_dns_status`: one row per deployment (`ON DELETE CASCADE`).
+  - The records go into the existing ownership table with the purpose
+    `application:<application id>:<environment>`; pending intents of an interrupted sync are
+    finished by the next one, like the managed records' reconcile does. The tenant-wide reconcile
+    leaves records with a purpose alone.
+  - Migrations come as a SQLite and PostgreSQL pair (0198).
 
 ## Consequences
 

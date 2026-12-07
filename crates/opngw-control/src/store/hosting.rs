@@ -217,9 +217,12 @@ pub struct AppDeployment {
     pub updated_at: OffsetDateTime,
 }
 
-/// Includes the API versions of `api` components ([`super::ApiVersionStore`]).
+/// Includes the API versions of `api` components ([`super::ApiVersionStore`]) and the deployment
+/// DNS binding ([`super::DnsBindingStore`], ADR-0165 §3).
 #[async_trait]
-pub trait HostingStore: super::ApiVersionStore + Send + Sync + std::fmt::Debug {
+pub trait HostingStore:
+    super::ApiVersionStore + super::DnsBindingStore + Send + Sync + std::fmt::Debug
+{
     /// Secrets of an application, by environment and name.
     async fn app_secrets(&self, application: Uuid) -> StoreResult<Vec<AppSecret>>;
     /// The sealed value and its last change.

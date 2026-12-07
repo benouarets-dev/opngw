@@ -478,6 +478,10 @@ pub struct DeploymentView {
     /// What the status does not tell, e.g. routes the gateways withhold (`routes_withheld`)
     /// although the deployment `succeeded`; empty for failed and superseded deployments.
     pub warnings: Vec<crate::hosting::DeploymentWarning>,
+    /// DNS status of the deployment's hosts (ADR-0165 §3; only on single reads, and only once
+    /// its environment's DNS binding was synced).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dns: Option<crate::store::DeploymentDnsStatus>,
 }
 
 /// One image build of a deployment.
@@ -569,6 +573,7 @@ pub(super) fn view(d: AppDeployment) -> DeploymentView {
         containers: None,
         builds: None,
         warnings: Vec::new(),
+        dns: None,
     }
 }
 
@@ -985,10 +990,12 @@ pub(super) async fn deployment_view(
         .collect();
     let directories = known_directories(state, d.tenant_id).await?;
     let schema = schema_warnings(state, d.application_id).await?;
+    let dns = state.hosting.deployment_dns_status(d.id).await?;
     Ok(Some(DeploymentView {
         containers: Some(containers),
         builds: Some(builds),
         warnings: warnings(&d, &directories, &schema),
+        dns,
         ..view(d)
     }))
 }

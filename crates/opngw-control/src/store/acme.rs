@@ -545,6 +545,17 @@ impl AcmeStore for SqliteStore {
                 "the DNS provider is referenced by a DNS declaration",
             ));
         }
+        let bound: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM application_dns_bindings WHERE dns_provider_id = ?",
+        )
+        .bind(id.to_string())
+        .fetch_one(&mut *tx)
+        .await?;
+        if bound > 0 {
+            return Err(StoreError::Rejected(
+                "the DNS provider publishes an application environment (DNS binding)",
+            ));
+        }
         let n = sqlx::query("DELETE FROM dns_providers WHERE id = ? AND tenant_id = ?")
             .bind(id.to_string())
             .bind(tenant.to_string())

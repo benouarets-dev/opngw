@@ -166,6 +166,8 @@ async fn harness(github: &str) -> Harness {
                 github_oidc: github.into(),
                 internal_dns: opngw_control::internal_dns::InternalDnsConfig::default(),
                 sandbox: opngw_control::config::SandboxPolicy::default(),
+                dns_target: None,
+                dns_addresses: Vec::new(),
             }),
             runners: store.clone(),
             runner_hub: Arc::default(),

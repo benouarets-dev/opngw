@@ -19,6 +19,7 @@ mod config;
 mod databases;
 pub mod db;
 mod directory_schema;
+mod dns_bindings;
 mod domains;
 mod email;
 mod email_routing;
@@ -103,6 +104,7 @@ pub use databases::{
     AppDatabase, DatabaseNode, DatabaseState, DatabaseStore, DatabaseToken, HostedDatabase,
 };
 pub use directory_schema::DirectorySchemaStore;
+pub use dns_bindings::{DeploymentDnsStatus, DnsBinding, DnsBindingStore, DnsRecordStatus};
 pub use domains::JitMember;
 pub use email::{
     Attempt as EmailAttempt, ClaimedMessage, EmailDomain, EmailKey, EmailMessage, EmailStore,

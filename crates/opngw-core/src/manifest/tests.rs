@@ -1729,6 +1729,61 @@ environments:
 }
 
 #[test]
+fn environments_bind_a_dns_provider_and_zone() {
+    let yaml = r#"version: 1
+name: shop
+components:
+  web:
+    kind: application
+    image: shop:1
+    port: 3000
+    routes:
+      - host: shop.example.com
+        access: { public: true }
+environments:
+  production:
+    dns: { provider: cloudflare, zone: Example.COM. }
+  preview:
+    pull_requests: true
+"#;
+    let manifest = parse(yaml).unwrap_or_else(|e| panic!("{e:?}"));
+    assert_eq!(
+        manifest.environment("production").unwrap().dns,
+        Some(EnvironmentDns {
+            provider: "cloudflare".into(),
+            zone: "example.com".into(),
+        })
+    );
+    assert_eq!(manifest.environment("preview").unwrap().dns, None);
+    let missing = yaml.replace(
+        "{ provider: cloudflare, zone: Example.COM. }",
+        "{ zone: example.com }",
+    );
+    assert!(
+        problems(&missing)
+            .iter()
+            .any(|p| p.contains("environments.production.dns.provider"))
+    );
+    let wildcard = yaml.replace("zone: Example.COM.", "zone: \"*.example.com\"");
+    assert!(
+        problems(&wildcard)
+            .iter()
+            .any(|p| p.contains("environments.production.dns.zone"))
+    );
+    let previews = yaml.replace(
+        "    pull_requests: true\n",
+        "    pull_requests: true\n    dns: { provider: cloudflare, zone: example.com }\n",
+    );
+    assert!(
+        problems(&previews)
+            .iter()
+            .any(|p| p.contains("environments.preview.dns"))
+    );
+    let unknown = yaml.replace("zone: Example.COM.", "zone: example.com, ttl: 60");
+    assert!(parse(&unknown).is_err());
+}
+
+#[test]
 fn presets_generate_their_dockerfile() {
     for preset in [
         Preset::Nextjs,

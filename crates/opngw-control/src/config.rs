@@ -479,6 +479,16 @@ pub struct HostingConfig {
     /// Without it they answer below the console origin's `/api/v1/turnstile/v0/`.
     #[serde(default)]
     pub challenges: Option<crate::turnstile::ChallengesConfig>,
+    /// Where application hosts point in DNS (ADR-0165 §3): a host name, e.g.
+    /// `gateways.example.net`; environments with a DNS binding get CNAME records to it. Hosts at
+    /// a zone's apex need [`HostingConfig::dns_addresses`] instead.
+    #[serde(default)]
+    pub dns_target: Option<String>,
+    /// The gateways' public addresses (ADR-0165 §3), at most one IPv4 and one IPv6 address:
+    /// environments with a DNS binding get A and AAAA records for hosts at a zone's apex, and for
+    /// every host when `dns_target` is not set.
+    #[serde(default)]
+    pub dns_addresses: Vec<std::net::IpAddr>,
     /// GitHub REST API (only changed for tests).
     #[serde(default = "default_github_api")]
     pub github_api: String,
@@ -494,6 +504,46 @@ pub struct HostingConfig {
 pub const OBJECTS_BACKUP_MINUTES: u32 = 15;
 
 impl HostingConfig {
+    /// Whether application environments can be published in DNS (ADR-0165 §3): a target host
+    /// name or addresses are configured.
+    #[must_use]
+    pub fn publishes_dns(&self) -> bool {
+        self.dns_target.is_some() || !self.dns_addresses.is_empty()
+    }
+
+    /// Checks `dns_target` (a lower-case host name with a dot, no wildcard) and `dns_addresses`
+    /// (public unicast, at most one per family).
+    ///
+    /// # Errors
+    ///
+    /// The message for the configuration error.
+    pub fn validate_dns(&self) -> Result<(), String> {
+        if let Some(target) = &self.dns_target
+            && (crate::domains::normalize(target).as_deref() != Some(target.as_str())
+                || !target.contains('.')
+                || target.starts_with("*."))
+        {
+            return Err(
+                "hosting.dns_target is a lower-case host name such as gateways.example.net".into(),
+            );
+        }
+        let v4 = self.dns_addresses.iter().filter(|a| a.is_ipv4()).count();
+        let v6 = self.dns_addresses.len() - v4;
+        if v4 > 1 || v6 > 1 {
+            return Err("hosting.dns_addresses holds at most one IPv4 and one IPv6 address".into());
+        }
+        if self
+            .dns_addresses
+            .iter()
+            .any(|a| a.is_unspecified() || a.is_loopback() || a.is_multicast())
+        {
+            return Err(
+                "hosting.dns_addresses must be unicast addresses the gateways answer on".into(),
+            );
+        }
+        Ok(())
+    }
+
     /// Public buckets with the storage nodes as the gateways reach them (ADR-0127), if
     /// configured: `[hosting.public_buckets]` with its own `upstream` or the bindings' storage.
     #[must_use]
@@ -1176,6 +1226,9 @@ impl ControlConfig {
             if public.rate_limit_per_minute == 0 {
                 return invalid("hosting.public_buckets.rate_limit_per_minute is at least 1");
             }
+        }
+        if let Some(hosting) = &self.hosting {
+            hosting.validate_dns().map_err(ConfigError::Invalid)?;
         }
         if let Some(stream) = self.hosting.as_ref().and_then(|h| h.stream.as_ref())
             && let Err(e) = stream.validate()

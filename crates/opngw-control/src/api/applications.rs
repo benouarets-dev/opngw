@@ -497,6 +497,7 @@ pub async fn create(
     };
     let parsed = checked(&text)?;
     super::reserved::check_manifest(&state, tenant, &parsed).await?;
+    super::app_dns::check_manifest(&state, tenant, &parsed).await?;
     let now = crate::clock::now();
     let app = Application {
         id: Uuid::now_v7(),
@@ -554,6 +555,7 @@ pub async fn update(
     authed.require(Permission::ConfigWrite, scope)?;
     let parsed = checked(&input.manifest)?;
     super::reserved::check_manifest(&state, tenant, &parsed).await?;
+    super::app_dns::check_manifest(&state, tenant, &parsed).await?;
     let mut app = state
         .applications
         .application(tenant, id)
@@ -599,6 +601,12 @@ pub async fn remove(
         .await?;
     // Runners remove the containers of the deleted application.
     state.runner_hub.notify();
+    // Its DNS records go with it (ADR-0165 §3): only those opngw owns and that hold its value.
+    super::app_dns::spawn_withdraw_application(
+        std::sync::Arc::clone(&state),
+        (org, tenant, Some(authed.actor.user.id)),
+        id,
+    );
     Ok(StatusCode::NO_CONTENT)
 }
 

@@ -190,6 +190,8 @@ pub const TABLES: &[TableSpec] = &[
         ..t("application_secrets", APPLICATION)
     },
     t("application_variables", APPLICATION),
+    // After dns_providers and applications: deleting in reverse removes it before both.
+    t("application_dns_bindings", APPLICATION),
     t("application_replicas", APPLICATION),
     TableSpec {
         // The rules act as the importing person (users are replaced on import).
@@ -462,6 +464,10 @@ pub const EXCLUDED: &[(&str, &str)] = &[
     (
         "application_routing",
         "runtime state, recreated by deployments",
+    ),
+    (
+        "deployment_dns_status",
+        "refers to deployments, which are not exported; written again by the next deployment",
     ),
     (
         "application_api_versions",
