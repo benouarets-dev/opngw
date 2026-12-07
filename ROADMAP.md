@@ -26,7 +26,7 @@
 | [M15 – Infrastructure providers & internal DNS](#m15--infrastructure-providers--internal-dns) | 🟡 in progress (11/15) |
 | ~~[M16 – Kubernetes](#m16--kubernetes)~~ | struck (user decision 2026-12-05) |
 | [M17 – User directory](#m17--user-directory) | 🟢 done (20/20) |
-| [M18 – Application hosting](#m18--application-hosting) | 🟡 in progress (17/25) |
+| [M18 – Application hosting](#m18--application-hosting) | 🟡 in progress (18/25) |
 | [M19 – Data services](#m19--data-services) | 🟡 in progress (10/12) |
 | [M20 – Enterprise SSO for applications](#m20--enterprise-sso-for-applications) | 🟢 done (7/7) |
 | [M21 – Usage & billing](#m21--usage--billing) | 🟡 in progress (5/7) |
@@ -636,14 +636,18 @@ DNS).
     redeploy (`opngw-app`)
   - [ ] App published in the App Store and Google Play (needs: App Store and Google Play
     developer accounts)
-- [ ] Single-host installation (`install.sh`, Ubuntu/Debian amd64+arm64): control plane, consoles,
+- [x] Single-host installation (`install.sh`, Ubuntu/Debian amd64+arm64): control plane, consoles,
   sign-in pages, gateway, runner, internal registry and BuildKit on one server, all nodes joined
   automatically, expandable with setup keys
   - [x] Gateway serves the consoles itself (`app.<domain>`, `admin.<domain>`, platform routes,
     certificates from opngw's ACME client; no Caddy/HAProxy, ADR-0056)
   - [x] Runner, internal registry (TLS + login, internal only) and rootless BuildKit (mTLS,
     AppArmor profile on Ubuntu 23.10+) generated and wired by the installer (ADR-0057)
-  - [ ] Verified end to end on a fresh server (needs: fresh Ubuntu/Debian server)
+  - [x] Verified end to end on a fresh server: Debian 13 amd64 (lab host TST, wiped, no Docker),
+    `install.sh --install-docker` of opngw adbaae0 with images 0.2.0-dev.202612071442 built from main;
+    consoles, registry, CLI install page, container/static/isolate deployments with HTTPS, cold start
+    and warm requests checked; the PostgreSQL allowlist bug it found fixed in 825a19d and verified
+    by an in-place update to 0.2.0-dev.202612071614 (2026-12-07)
 - [x] Wildcard hosts in `opngw.yaml` routes (e.g. customer portals on `<slug>.example.com`) with
   DNS-01 certificates; certificates for every host of a live application are requested
   automatically
