@@ -94,7 +94,7 @@ fn host_row(
 #[async_trait]
 impl ObjectHostStore for SqliteStore {
     async fn report_object_hosts(&self, node: Uuid, hosts: &[ObjectHost]) -> StoreResult<()> {
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.pool.begin_write().await?;
         sqlx::query("DELETE FROM object_hosts WHERE node_id = ?")
             .bind(node.to_string())
             .execute(&mut *tx)

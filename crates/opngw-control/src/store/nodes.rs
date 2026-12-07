@@ -64,7 +64,21 @@ impl NodeRow {
 }
 
 /// Resolves a node token. The first use of a rotated token replaces the previous one.
+///
+/// Every request of every node comes through here, so the common case (the current token) only
+/// reads: a write would contend for SQLite's single write lock on each call (TST 2026-12-06,
+/// `database is locked` while a slow disk stalled a writer).
 pub(super) async fn by_token(pool: &Db, token_hash: &[u8]) -> StoreResult<Option<Node>> {
+    if let Some(row) = with_token(pool, token_hash).await? {
+        return row.into_node().map(Some);
+    }
+    let rotated: Option<(i64,)> = sqlx::query_as("SELECT 1 FROM nodes WHERE next_token_hash = ?")
+        .bind(token_hash)
+        .fetch_optional(pool)
+        .await?;
+    if rotated.is_none() {
+        return Ok(None);
+    }
     sqlx::query(
         "UPDATE nodes SET token_hash = next_token_hash, next_token_hash = NULL, \
          token_issued_at = ? WHERE next_token_hash = ?",
@@ -73,15 +87,21 @@ pub(super) async fn by_token(pool: &Db, token_hash: &[u8]) -> StoreResult<Option
     .bind(token_hash)
     .execute(pool)
     .await?;
-    let row: Option<NodeRow> = sqlx::query_as(concat!(
+    with_token(pool, token_hash)
+        .await?
+        .map(NodeRow::into_node)
+        .transpose()
+}
+
+async fn with_token(pool: &Db, token_hash: &[u8]) -> StoreResult<Option<NodeRow>> {
+    Ok(sqlx::query_as(concat!(
         "SELECT ",
         node_columns!(),
         " FROM nodes WHERE token_hash = ?"
     ))
     .bind(token_hash)
     .fetch_optional(pool)
-    .await?;
-    row.map(NodeRow::into_node).transpose()
+    .await?)
 }
 
 #[derive(FromRow)]
