@@ -2254,6 +2254,11 @@ pub const ISOLATE_MIN_MEMORY: u64 = 128 << 20;
 /// What an isolate host takes on top of its isolates' budgets (the workerd process).
 pub const ISOLATE_HOST_BASE_MEMORY: u64 = 64 << 20;
 
+/// What an isolate host takes on top of its base for the requests in flight it serves, up to the
+/// gateway's limit per host (about 0.1 MiB each; ADR-0086 addendum 2026-12-08). A host's limit is
+/// [`ISOLATE_HOST_BASE_MEMORY`] + this + the budgets of its isolates.
+pub const ISOLATE_HOST_NATIVE_MEMORY: u64 = 32 << 20;
+
 /// The budget an isolate runs with: its `resources.memory`, at least [`ISOLATE_MIN_MEMORY`]
 /// (also without one).
 #[must_use]
@@ -2263,11 +2268,22 @@ pub fn isolate_budget(memory_bytes: Option<u64>) -> u64 {
 
 /// The heap class of an isolate budget (ADR-0086 addendum 2026-12-08): the smallest of 128, 256,
 /// 512, 1024 MiB and on, doubling, that holds it. The isolates of one tenant and class share a
-/// host on a runner; a runner needs [`ISOLATE_HOST_BASE_MEMORY`] for each such host plus the
+/// host on a runner, whose V8 heap is [`isolate_heap_mib`] of the class; a runner needs
+/// [`ISOLATE_HOST_BASE_MEMORY`] and [`ISOLATE_HOST_NATIVE_MEMORY`] for each such host plus the
 /// budgets of its isolates.
 #[must_use]
 pub fn isolate_heap_class(budget: u64) -> u64 {
     budget.max(ISOLATE_MIN_MEMORY).next_power_of_two()
+}
+
+/// The V8 heap (`--max-old-space-size`, MiB) of the hosts of a heap class, which also run with a
+/// young generation of 1 MiB (`--max-semi-space-size=1`). Measured on TST at a host's CPU limit
+/// (ADR-0086 addendum 2026-12-08), a loaded isolate takes at most 6 times its heap above its idle
+/// share of about 8 MiB, so the heap is (class − 8 MiB) / 6, at least 16 MiB: 20 for 128 MiB, 41
+/// for 256, 84 for 512, 169 for 1024.
+#[must_use]
+pub fn isolate_heap_mib(class: u64) -> u64 {
+    ((class >> 20).saturating_sub(8) / 6).max(16)
 }
 
 /// Most compatibility flags of an isolate.

@@ -5059,6 +5059,7 @@ impl FakeRunner {
                 restarted_at: None,
                 restart_reason: String::new(),
                 restarts: 0,
+                isolate_host: String::new(),
             })
             .collect();
         let report = opngw_proto::runner::RunnerReport {
@@ -5093,6 +5094,7 @@ impl FakeRunner {
                     restarted_at: None,
                     restart_reason: String::new(),
                     restarts: 0,
+                    isolate_host: String::new(),
                 })
             })
             .collect();
@@ -12579,6 +12581,7 @@ async fn applications_report_request_metrics_per_component() {
             restarted_at: None,
             restart_reason: String::new(),
             restarts: 0,
+            isolate_host: String::new(),
         })
         .collect();
     runner

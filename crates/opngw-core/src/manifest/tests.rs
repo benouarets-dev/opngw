@@ -3668,7 +3668,7 @@ fn mtls_and_acme_need_a_container_with_a_port() {
     );
 }
 
-/// Heap classes (ADR-0086 addendum 2026-12-08).
+/// Heap classes and their heaps (ADR-0086 addendum 2026-12-08).
 #[test]
 fn isolate_budgets_fall_into_heap_classes() {
     const MIB: u64 = 1 << 20;
@@ -3687,4 +3687,14 @@ fn isolate_budgets_fall_into_heap_classes() {
     ] {
         assert_eq!(isolate_heap_class(budget * MIB), class * MIB, "{budget}");
     }
+    for (class, heap) in [(128, 20), (256, 41), (512, 84), (1024, 169), (2048, 340)] {
+        assert_eq!(isolate_heap_mib(class * MIB), heap, "{class}");
+        // A loaded isolate (idle share 8 + 6 × heap, measured) fits its class.
+        assert!(8 + 6 * heap <= class, "{class}");
+    }
+    assert_eq!(isolate_heap_mib(64 * MIB), 16, "at least 16 MiB");
+    assert_eq!(
+        ISOLATE_HOST_BASE_MEMORY + ISOLATE_HOST_NATIVE_MEMORY,
+        96 * MIB
+    );
 }

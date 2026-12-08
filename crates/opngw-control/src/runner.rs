@@ -2891,6 +2891,7 @@ mod tests {
             restarted_at: None,
             restart_reason: String::new(),
             restarts: 0,
+            isolate_host: String::new(),
         };
         let state = container(node, ok.clone()).unwrap();
         assert_eq!(state.address.as_deref(), Some("10.0.0.2:32768"));

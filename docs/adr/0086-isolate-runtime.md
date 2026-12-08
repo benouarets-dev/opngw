@@ -525,12 +525,47 @@ explain it.
   smaller value is rejected. Release notes of v0.2.0: isolates run with at least 128 MiB; a
   manifest with less still deploys, with a warning, and needs 128Mi or more before v0.3.
 
+- **The heap, the young generation and requests in flight.** Measured further on TST with copies
+  of the opngw tenant's host (ui isolate without bindings, peak of the host's cgroup
+  `memory.current`, idle about 95 MiB, 90–120 s per run; keep-alive `curl`):
+
+  | Run | Load | CPU | Heap 16 MiB | Heap 65 MiB |
+  | --- | --- | --- | --- | --- |
+  | r7 | 4 connections, ~2650 req/s | unlimited | 377 MiB | 747 MiB |
+  | r7 | 50 connections, ~3100 req/s | unlimited | 400 MiB | 769 MiB |
+  | r6 | 200 connections, ~3000 req/s | unlimited | 436 MiB | 797 MiB |
+  | r7 | 800 connections, ~2850 req/s | unlimited | 456 MiB | 823 MiB |
+  | r8 | 4 connections, 182 req/s | unlimited | 165 MiB | 345 MiB |
+  | r8 | 4 connections, 819 req/s | unlimited | 317 MiB | 622 MiB |
+  | r9 | 4 connections, ~1300 req/s | 0.4 (as live) | 374 MiB | 674 MiB |
+  | r9 | 200 connections, ~1400 req/s | 0.4 | 421 MiB | 657 MiB |
+  | r10 | as r9 with `MALLOC_ARENA_MAX=2` | 0.4 | 375 MiB | 675 MiB |
+
+  Requests in flight cost about 0.1 MiB each (4 to 800 connections: about +80 MiB); the request
+  rate drives the memory, through V8's young generation, which grows with the allocation rate in
+  every isolate of the host. With `--max-semi-space-size=1` at the host's CPU limit (0.4) and
+  4 connections, at 2–6 % less throughput and without errors:
+
+  | Run | Heap | Requests/s | Peak | Above idle |
+  | --- | --- | --- | --- | --- |
+  | r11 | 16 MiB | 1285 | 168 MiB | 73 MiB |
+  | r12 | 32 MiB | 1220 | 259 MiB | 160 MiB |
+  | r11 | 65 MiB | 1262 | 472 MiB | 377 MiB |
+  | r12 | 128 MiB | 1228 | 466 MiB | 375 MiB |
+
+  So every isolate host runs with `--max-semi-space-size=1` next to its heap, and a loaded isolate
+  takes at most 6 times its heap above its idle share of about 8 MiB. The heap of a class is
+  `max(16, (class − 8 MiB) / 6)` (`opngw_core::manifest::isolate_heap_mib`: 20, 41, 84, 169 MiB
+  for 128, 256, 512, 1024), so each isolate under full load fits its own budget. A host's limit
+  is `ISOLATE_HOST_BASE_MEMORY` (64 MiB) + `ISOLATE_HOST_NATIVE_MEMORY` (32 MiB, for the requests
+  in flight) + the budgets of its isolates, and placement counts base and native share per
+  occupied class host. The gateways let at most 256 requests be in flight per isolate host;
+  beyond that they answer 503 with `Retry-After: 1` and count and log the refusal, a safety net
+  rather than the lever (4 connections already reach the host's CPU limit). Before a rollout: a
+  measurement with a working bindings socket and one with several loaded isolates in one host.
+
 **Open:**
 
-- **The heap and the native share of a class host.** The V8 heap per class and how much memory a
-  host needs per request in flight, with a limit of requests in flight per host (beyond it the
-  gateway answers 503 with `Retry-After` instead of the host running out of memory), follow in a
-  further addendum.
 - **One isolate's heap stops its host.** workerd aborts the process at any isolate's heap limit;
   isolation per isolate (a host per isolate, or terminating the isolate instead of the process) is
   ROADMAP M23 for v0.2.1.

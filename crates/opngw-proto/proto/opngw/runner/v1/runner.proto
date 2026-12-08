@@ -715,6 +715,11 @@ message Container {
   string restart_reason = 9;
   // How often the host of the current generation stopped and was started again.
   uint32 restarts = 10;
+  // The isolate's host on this runner (its group, such as "<tenant>" or "<tenant>~512"): isolates
+  // with the same value share one workerd process, and the gateways limit the requests in flight
+  // to all of them together (ADR-0086 addendum 2026-12-08). Empty for containers and from agents
+  // before it.
+  string isolate_host = 11;
 }
 
 message RunnerReportResponse {
