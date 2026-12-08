@@ -616,6 +616,33 @@ restarts of all its containers since the previous one (a crash loop restarts man
 class to set (`resources.memory: 256Mi` for 128 MiB; also as `suggested_memory`, absent at the largest budget), unlike `memory`, where the whole host
 outgrew its limit.
 
+**Raised after a heap abort (option A, decided 2026-12-08).** An update must not leave an
+isolate in a restart loop. When a live deployment's isolate restarted for `heap`, the control
+plane raises the component's effective budget one class (128 → 256 → 512 MiB), at most two
+classes above the manifest and never above 512 MiB (`application_isolate_raises`). The live
+version takes it at once (a new host generation), placement and later deployments count the
+effective budget, and the deployment carries `isolate_memory_raised` (reason `heap_exhausted`,
+"effective budget 256 instead of 128"). The first raise of a component mails the organization's
+owners, one mail for all components of the abort; every raise is audited per component
+(`application.isolate.memory_raised`). When the raise is not possible (`max_steps`, `max_memory`,
+or the runner lacks the memory: `no_capacity`) nothing changes: the old generation keeps running
+and the runner restarts it with its backoff, the deployment carries `isolate_memory_raise_failed`,
+the refusal is audited once per abort (`application.isolate.memory_raise_failed`) and logged for
+the operator. One abort raises a host once, and a host is raised at most once in 10 minutes.
+Once billing by budget comes (M21), the effective budget counts.
+
+Known limits (v0.2.0):
+
+- **Every isolate of the host is raised.** workerd's abort names no isolate, and there are no
+  heap figures per isolate yet, so all isolates of the aborted host are candidates and all are
+  raised. Targeted raises need the inspector's heap figures per isolate (v0.2.1).
+- **No memory quota or plan limit.** opngw has no tenant quota or plan limit for memory yet; a
+  raise checks the steps, the largest budget and the runner's capacity. With M21 it checks the
+  plan's limit too.
+- **The 10-minute window per host lives in the control plane's memory**; a restart of the control
+  plane forgets it (the abort handled last per component is stored, so the same abort never
+  raises twice).
+
 **Open:**
 
 - **One isolate's heap stops its host.** workerd aborts the process at any isolate's heap limit;

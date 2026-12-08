@@ -650,6 +650,13 @@ pub(super) async fn warned_view(
         d.status,
         DeploymentStatus::Failed | DeploymentStatus::Superseded
     ) {
+        let raises = state.hosting.isolate_raises(d.application_id).await?;
+        list.extend(crate::isolate_raise::warnings(&raises, &d.environment));
+    }
+    if !matches!(
+        d.status,
+        DeploymentStatus::Failed | DeploymentStatus::Superseded
+    ) {
         let containers = state
             .runners
             .application_containers(d.application_id)
@@ -1496,6 +1503,56 @@ async fn check_memory(
         Some(fit) if fit.verdict() == crate::memory_budget::Verdict::Over => Err(fit.refusal()),
         _ => Ok(()),
     }
+}
+
+/// Whether the runner of a live deployment has the memory for an isolate component raised to
+/// `memory` (ADR-0086 addendum 2026-12-08, option A); a runner that has not reported its memory
+/// takes it.
+pub(crate) async fn raise_fits(
+    state: &super::AppState,
+    d: &AppDeployment,
+    component: &str,
+    memory: u64,
+) -> ApiResult<bool> {
+    let Some(node) = state
+        .config
+        .nodes()
+        .await?
+        .into_iter()
+        .find(|n| n.id == d.node_id)
+    else {
+        return Ok(true);
+    };
+    let (own, _) = planned_workloads(
+        state,
+        node.id,
+        Some((d.application_id, &d.environment)),
+        None,
+    )
+    .await?;
+    let workloads = own
+        .into_iter()
+        .map(|mut w| {
+            if w.component == component && w.isolate.is_some() {
+                w.memory_bytes = Some(memory);
+            }
+            w
+        })
+        .collect();
+    let need = Need {
+        isolates: false,
+        sandboxed: None,
+        memory: Some(MemoryNeed {
+            application: d.application_id,
+            environment: d.environment.clone(),
+            workloads,
+            deployment: None,
+        }),
+    };
+    Ok(!matches!(
+        memory_fit(state, &node, &need).await?,
+        Some(fit) if fit.verdict() == crate::memory_budget::Verdict::Over
+    ))
 }
 
 /// Refuses replicas of a live environment's component that would take its runner over the memory

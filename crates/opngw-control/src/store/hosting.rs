@@ -247,6 +247,23 @@ pub struct AppDeployment {
 
 /// Includes the API versions of `api` components ([`super::ApiVersionStore`]) and the deployment
 /// DNS binding ([`super::DnsBindingStore`], ADR-0168 §3).
+/// An isolate raised to a larger memory class after its V8 heap ran out (ADR-0086 addendum
+/// 2026-12-08, option A).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IsolateRaise {
+    pub application_id: Uuid,
+    pub environment: String,
+    pub component: String,
+    /// The effective budget.
+    pub memory_bytes: u64,
+    /// Classes above the manifest's budget (at most 2).
+    pub steps: u32,
+    /// The restart handled last.
+    pub restarted_at: OffsetDateTime,
+    /// Why the last raise was refused: `max_steps`, `max_memory` or `no_capacity`.
+    pub refused: Option<String>,
+}
+
 #[async_trait]
 pub trait HostingStore:
     super::ApiVersionStore + super::DnsBindingStore + Send + Sync + std::fmt::Debug
@@ -429,6 +446,14 @@ pub trait HostingStore:
     ) -> StoreResult<()>;
     /// Replaces the services of a deployment (a replica change of the live version).
     async fn set_deployment_services(&self, id: Uuid, services: &[Workload]) -> StoreResult<bool>;
+    /// Isolates raised after their V8 heap ran out (ADR-0086 addendum 2026-12-08).
+    async fn isolate_raises(&self, application: Uuid) -> StoreResult<Vec<IsolateRaise>>;
+    /// Records a raise (or a refused one) with its audit record.
+    async fn record_isolate_raise(
+        &self,
+        raise: &IsolateRaise,
+        audit: AuditEntry,
+    ) -> StoreResult<()>;
     /// Open pull request previews of an application (ADR-0100), newest number first.
     async fn app_previews(&self, application: Uuid) -> StoreResult<Vec<AppPreview>>;
     /// Records a preview or its new head.
@@ -1323,6 +1348,60 @@ impl HostingStore for SqliteStore {
             .execute(&mut *tx)
             .await?;
         }
+        append_audit(&mut tx, audit).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn isolate_raises(&self, application: Uuid) -> StoreResult<Vec<IsolateRaise>> {
+        let rows: Vec<(String, String, i64, i64, String, Option<String>)> = sqlx::query_as(
+            "SELECT environment, component, memory_bytes, steps, restarted_at, refused \
+             FROM application_isolate_raises WHERE application_id = ? \
+             ORDER BY environment, component",
+        )
+        .bind(application.to_string())
+        .fetch_all(&self.pool)
+        .await?;
+        rows.into_iter()
+            .map(|(environment, component, memory, steps, at, refused)| {
+                Ok(IsolateRaise {
+                    application_id: application,
+                    environment,
+                    component,
+                    memory_bytes: u64::try_from(memory).unwrap_or(0),
+                    steps: u32::try_from(steps).unwrap_or(0),
+                    restarted_at: ts(&at)?,
+                    refused,
+                })
+            })
+            .collect()
+    }
+
+    async fn record_isolate_raise(
+        &self,
+        raise: &IsolateRaise,
+        audit: AuditEntry,
+    ) -> StoreResult<()> {
+        let mut tx = self.pool.begin_write().await?;
+        sqlx::query(
+            "INSERT INTO application_isolate_raises (application_id, environment, component, \
+             memory_bytes, steps, restarted_at, refused, updated_at) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?) \
+             ON CONFLICT (application_id, environment, component) DO UPDATE SET \
+             memory_bytes = excluded.memory_bytes, steps = excluded.steps, \
+             restarted_at = excluded.restarted_at, refused = excluded.refused, \
+             updated_at = excluded.updated_at",
+        )
+        .bind(raise.application_id.to_string())
+        .bind(&raise.environment)
+        .bind(&raise.component)
+        .bind(i64::try_from(raise.memory_bytes).unwrap_or(i64::MAX))
+        .bind(i64::from(raise.steps))
+        .bind(clock::format(raise.restarted_at))
+        .bind(raise.refused.as_deref())
+        .bind(clock::format(clock::now()))
+        .execute(&mut *tx)
+        .await?;
         append_audit(&mut tx, audit).await?;
         tx.commit().await?;
         Ok(())

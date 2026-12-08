@@ -35,6 +35,7 @@ pub mod github;
 pub mod hosting;
 pub mod internal_dns;
 pub mod invoke;
+pub mod isolate_raise;
 pub mod kit;
 pub mod leader;
 pub mod live;

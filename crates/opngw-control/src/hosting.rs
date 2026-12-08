@@ -1449,7 +1449,9 @@ fn with_openapi(
     }
 }
 
-/// Applies the replicas set without a commit (ADR-0082) to the services of an environment.
+/// Applies the replicas set without a commit (ADR-0082) and the isolates' raised budgets
+/// (ADR-0086 addendum 2026-12-08) to the services of an environment: placement and new
+/// deployments count the effective budget.
 pub(crate) async fn apply_replicas(
     state: &AppState,
     application: Uuid,
@@ -1466,6 +1468,12 @@ pub(crate) async fn apply_replicas(
             w.replicas = *replicas;
         }
     }
+    let raises = state
+        .hosting
+        .isolate_raises(application)
+        .await
+        .map_err(|e| e.to_string())?;
+    crate::isolate_raise::apply(&raises, environment, services);
     Ok(())
 }
 
@@ -1887,6 +1895,10 @@ async fn sync_routing(
             .application_containers(d.application_id)
             .await
             .map_err(|e| e.to_string())?;
+        // An isolate whose V8 heap ran out is raised instead of restarting again and again.
+        if let Err(error) = crate::isolate_raise::check(state, &d, &containers).await {
+            tracing::error!(deployment = %d.id, %error, "cannot raise an isolate's memory");
+        }
         let directories = crate::api::config::issuers(state, d.tenant_id)
             .await
             .map_err(|e| format!("{e:?}"))?;

@@ -15,6 +15,7 @@ mod github;
 mod github_oidc;
 mod grants;
 mod hosting;
+pub(crate) use hosting::raise_fits;
 mod mfa;
 mod objects;
 mod queues;
