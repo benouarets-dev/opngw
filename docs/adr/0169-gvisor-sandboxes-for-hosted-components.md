@@ -276,8 +276,21 @@ What the containerd engine does where B2 and B2a left a choice, as merged in the
   Named users resolve from the image's `/etc/passwd` and `/etc/group` with their supplementary
   groups, at create and for `exec`. Every container the runner builds sets an explicit numeric
   `uid:gid` without group 0, or leaves the user to its image for a stated reason (the tenant's
-  application and job images, PostgreSQL's entrypoint, the browser image); a test of every
-  builder (`engine::assert_group`) enforces this.
+  application images, PostgreSQL's entrypoint); a test of every builder
+  (`engine::assert_group`) enforces this. Container jobs and browser sessions run as
+  `65534:65534` (nobody), as isolate and class hosts do, whatever user their image names: jobs
+  mount nothing and write their results over the job API, Chromium needs only `/tmp` and
+  `/dev/shm`. An e2e case checks the main process's uid and gid of both under containerd.
+- **One host uid for every tenant (a known limit).** Every isolate host, class host, container
+  job and browser session of every tenant runs as the same host uid 65534. A process that breaks
+  out of its container (or of gVisor) is that uid on the host and reaches the other tenants'
+  processes of that uid (signals, `ptrace` where the host allows it, `/proc`). Container
+  isolation, seccomp, no capabilities and, where configured, gVisor stay the boundary; the uid is
+  not one. Because `RLIMIT_NPROC` counts per host uid, a runner configuration under runc never
+  sets `nproc` for these workloads (only `pids.max`); `sandbox::apply` sets it under gVisor,
+  where it counts inside the sandbox. A later step gives each tenant its own uid range: user
+  namespaces (containerd's `UidMappings`, Docker's `userns-remap`) or a host uid per tenant from
+  a range the runner manages. It is not built yet.
 - **Archives and `exec`** reach a container's files through `/proc/<pid>/root` of its task, or
   its snapshot mounted when it has none, and open every path with `openat2(RESOLVE_IN_ROOT |
   RESOLVE_NO_MAGICLINKS)`, so a link the container made resolves inside the container and never
