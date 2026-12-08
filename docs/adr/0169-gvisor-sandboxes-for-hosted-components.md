@@ -126,7 +126,7 @@ The runner gets `OPNGW_SANDBOX=gvisor` and the release, and reports both.
 
 ## Addendum 2026-12-08: stage B (containerd) and stage C (runwasi)
 
-Scope: v0.2.0, ROADMAP M15 "`opngw-agent` for remote container hosts: containerd … runwasi
+Status: accepted 2026-12-08 (opngw-cto). Scope: v0.2.0, ROADMAP M15 "`opngw-agent` for remote container hosts: containerd … runwasi
 option" and the open M18 runtime item.
 
 ### B1. One engine interface in the agent
@@ -222,6 +222,19 @@ during the rollout, so a half-ready containerd runner is never chosen for them.
    unhealthy with the error, and the control plane records `runner.engine_unavailable`. The agent
    never switches to Docker.
 6. The privileged e2e runs only in the dev-host gate.
+7. In the fast gate the privileged containerd e2e runs only when a trigger path changed, and
+   otherwise in the nightly run, like ACME. The trigger paths cover the agent's runtime and engine
+   code, `install-runner.sh` and the ADR-0169 code, and are listed in one file of the agent
+   repository (`scripts/e2e-containerd.paths`).
+8. B1, the refactoring behind the trait, is its own merge and comes first. A test proves that
+   Docker is unchanged: each `ContainerSpec` maps to exactly the Docker configuration the runner
+   built before.
+9. WASI components get no host file system and no network beyond what the manifest declares:
+   preopened directories and sockets are listed explicitly, and a test checks that nothing else
+   is reachable.
+10. A runner changes its engine only by being drained and enrolled again, never while it runs.
+    The agent refuses to start with another engine than the one recorded in its state directory,
+    and the documentation describes the drain-and-re-enroll path.
 
 ### B3. Builds
 
