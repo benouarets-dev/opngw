@@ -2569,6 +2569,7 @@ environments:
             address: None,
             exit_code: (state == "failed").then_some(1),
             message: None,
+            restart: None,
             updated_at: crate::clock::now(),
         }
     }

@@ -451,7 +451,22 @@ pub struct ContainerView {
     pub current: bool,
     pub exit_code: Option<i64>,
     pub message: Option<String>,
+    /// The isolate's host stopped while serving and was started again (ADR-0086 addendum
+    /// 2026-12-08); absent while the host of the isolate's current generation never stopped.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub restart: Option<RestartView>,
     pub updated_at: String,
+}
+
+/// When and why an isolate's host was last started again.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct RestartView {
+    /// RFC 3339 time of the latest restart.
+    pub at: String,
+    /// `memory` (killed for its memory limit), `crashed` or `stalled` (stopped answering).
+    pub reason: String,
+    /// Restarts of the current generation.
+    pub count: u32,
 }
 
 /// A deployment.
@@ -922,7 +937,9 @@ pub async fn deployments(
     }))
 }
 
-/// One deployment with the state of its containers.
+/// One deployment with the state of its containers; an isolate whose host stopped while serving
+/// and was started again carries `restart` (`at`, `reason` `memory`, `crashed` or `stalled`,
+/// `count`) until a new generation replaces it (ADR-0086 addendum 2026-12-08).
 #[utoipa::path(get, path = "/api/v1/tenants/{tenant}/applications/{id}/deployments/{deployment}",
     tag = "applications",
     params(("tenant" = Uuid, Path), ("id" = Uuid, Path), ("deployment" = Uuid, Path)),
@@ -970,6 +987,11 @@ pub(super) async fn deployment_view(
                 state: c.state,
                 exit_code: c.exit_code,
                 message: c.message,
+                restart: c.restart.map(|r| RestartView {
+                    at: crate::clock::format(r.at),
+                    reason: r.reason,
+                    count: r.count,
+                }),
                 updated_at: crate::clock::format(c.updated_at),
             })
         })

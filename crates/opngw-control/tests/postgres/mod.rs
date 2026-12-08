@@ -410,7 +410,9 @@ async fn instances_are_exported_and_imported() {
 #[tokio::test]
 #[allow(clippy::too_many_lines)] // one scenario
 async fn standalone_databases_are_created_reached_and_removed() {
-    use opngw_control::store::{ContainerState, PostgresInstanceStore as _, RunnerStore as _};
+    use opngw_control::store::{
+        ContainerState, PostgresInstanceStore as _, Restart, RunnerStore as _,
+    };
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!("http://{}", listener.local_addr().unwrap());
@@ -516,11 +518,27 @@ async fn standalone_databases_are_created_reached_and_removed() {
                 address: Some("10.1.2.3:40000".into()),
                 exit_code: None,
                 message: None,
+                restart: Some(Restart {
+                    at: time::OffsetDateTime::from_unix_timestamp(1_796_700_000).unwrap(),
+                    reason: "memory".into(),
+                    count: 2,
+                }),
                 updated_at: clock::now(),
             }],
         )
         .await
         .unwrap();
+    // A restart the runner reported is kept with the container (ADR-0086 addendum 2026-12-08).
+    let kept = h.store.standalone_containers(h.tenant).await.unwrap();
+    let restart = kept[0].restart.as_ref().unwrap();
+    assert_eq!(
+        (
+            restart.at.unix_timestamp(),
+            restart.reason.as_str(),
+            restart.count
+        ),
+        (1_796_700_000, "memory", 2)
+    );
     let one = format!("{base}/{id}");
     let (_, read) = call(&h.app, "GET", &one, Some(&h.admin), None).await;
     assert_eq!(read["state"], "running", "{read}");
@@ -806,6 +824,7 @@ async fn report(h: &Harness, node: Uuid, workload: &str, state: &str, fingerprin
                 address: Some("10.1.2.3:40000".into()),
                 exit_code: None,
                 message: (state == "failed").then(|| "the server crashed".to_owned()),
+                restart: None,
                 updated_at: clock::now(),
             }],
         )
@@ -1073,6 +1092,7 @@ async fn report_all(h: &Harness, node: Uuid, containers: &[(&str, &str, &str)]) 
             address: None,
             exit_code: None,
             message: None,
+            restart: None,
             updated_at: clock::now(),
         })
         .collect();

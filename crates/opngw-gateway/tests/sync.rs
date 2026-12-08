@@ -4707,6 +4707,7 @@ async fn runners_receive_signed_assignments_and_report_containers() {
             address: "127.0.0.1:32768".into(),
             exit_code: None,
             message: String::new(),
+            ..Container::default()
         }],
         ..RunnerReport::default()
     };
@@ -4868,6 +4869,9 @@ impl FakeRunner {
                 address: address.into(),
                 exit_code: None,
                 message: String::new(),
+                restarted_at: None,
+                restart_reason: String::new(),
+                restarts: 0,
             })
             .collect();
         let report = opngw_proto::runner::RunnerReport {
@@ -4899,6 +4903,9 @@ impl FakeRunner {
                     },
                     exit_code: (state == "failed").then_some(1),
                     message: String::new(),
+                    restarted_at: None,
+                    restart_reason: String::new(),
+                    restarts: 0,
                 })
             })
             .collect();
@@ -12382,6 +12389,9 @@ async fn applications_report_request_metrics_per_component() {
             address: [target, closed][usize::from(w.component != "api")].to_string(),
             exit_code: None,
             message: String::new(),
+            restarted_at: None,
+            restart_reason: String::new(),
+            restarts: 0,
         })
         .collect();
     runner

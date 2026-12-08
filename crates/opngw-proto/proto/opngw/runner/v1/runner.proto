@@ -667,6 +667,16 @@ message Container {
   optional int64 exit_code = 6;
   // Short reason for "failed" or "unhealthy"; never container output.
   string message = 7;
+  // An isolate's host stopped while serving and the runner started it again in place or replaced
+  // it (ADR-0086 addendum 2026-12-08): unix seconds of the latest such restart. Unset while the
+  // host of the isolate's current generation never stopped; a new generation (a new spec, e.g. a
+  // deployment) starts unset again. Agents before it send none.
+  optional int64 restarted_at = 8;
+  // Why the host stopped at `restarted_at`: "memory" (killed for its memory limit), "crashed"
+  // (exited otherwise) or "stalled" (stopped answering and was killed). Empty when unset.
+  string restart_reason = 9;
+  // How often the host of the current generation stopped and was started again.
+  uint32 restarts = 10;
 }
 
 message RunnerReportResponse {

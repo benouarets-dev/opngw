@@ -38,7 +38,7 @@ use uuid::Uuid;
 use crate::auth::hash_token;
 use crate::gateway::Node;
 use crate::node_status::Heartbeat;
-use crate::store::{ConfigStore, ContainerState, HostingStore, RunnerStore, StoreError};
+use crate::store::{ConfigStore, ContainerState, HostingStore, Restart, RunnerStore, StoreError};
 use crate::sync::Signer;
 
 /// Without a change notification the runner's assignment is still read this often, so a change
@@ -1492,7 +1492,26 @@ fn container(
         address: short(c.address),
         exit_code: c.exit_code,
         message: short(c.message),
+        restart: restart(c.restarted_at, &c.restart_reason, c.restarts),
         updated_at: crate::clock::now(),
+    })
+}
+
+/// Why an isolate's host stopped and was started again (ADR-0086 addendum 2026-12-08).
+const RESTART_REASONS: [&str; 3] = ["memory", "crashed", "stalled"];
+
+/// A reported restart of an isolate's host: an unknown reason is kept as `crashed`, a time that
+/// is no time drops the restart.
+fn restart(at: Option<i64>, reason: &str, count: u32) -> Option<Restart> {
+    let at = time::OffsetDateTime::from_unix_timestamp(at?).ok()?;
+    let reason = RESTART_REASONS
+        .iter()
+        .find(|r| **r == reason)
+        .unwrap_or(&"crashed");
+    Some(Restart {
+        at,
+        reason: (*reason).to_owned(),
+        count: count.max(1),
     })
 }
 
@@ -2677,10 +2696,35 @@ mod tests {
             address: "10.0.0.2:32768".into(),
             exit_code: None,
             message: String::new(),
+            restarted_at: None,
+            restart_reason: String::new(),
+            restarts: 0,
         };
         let state = container(node, ok.clone()).unwrap();
         assert_eq!(state.address.as_deref(), Some("10.0.0.2:32768"));
         assert_eq!(state.message, None);
+        assert_eq!(state.restart, None);
+        let restarted = |at: i64, reason: &str, restarts: u32| {
+            container(
+                node,
+                opngw_proto::runner::Container {
+                    restarted_at: Some(at),
+                    restart_reason: reason.into(),
+                    restarts,
+                    ..ok.clone()
+                },
+            )
+            .unwrap()
+            .restart
+        };
+        let oom = restarted(1_796_700_000, "memory", 2).unwrap();
+        assert_eq!(
+            (oom.at.unix_timestamp(), oom.reason.as_str(), oom.count),
+            (1_796_700_000, "memory", 2)
+        );
+        let odd = restarted(1_796_700_000, "<b>gone</b>", 0).unwrap();
+        assert_eq!((odd.reason.as_str(), odd.count), ("crashed", 1));
+        assert_eq!(restarted(i64::MAX, "memory", 1), None);
         let unknown = opngw_proto::runner::Container {
             state: "dancing".into(),
             ..ok.clone()

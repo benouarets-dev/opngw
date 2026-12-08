@@ -594,6 +594,7 @@ mod tests {
             address: Some("10.0.0.1:30000".into()),
             exit_code: None,
             message: None,
+            restart: None,
             updated_at: OffsetDateTime::UNIX_EPOCH,
         };
         let web = ["web".to_owned()];

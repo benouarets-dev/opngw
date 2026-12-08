@@ -25,7 +25,20 @@ pub struct ContainerState {
     pub address: Option<String>,
     pub exit_code: Option<i64>,
     pub message: Option<String>,
+    /// The last time an isolate's host stopped and was started again (ADR-0086 addendum
+    /// 2026-12-08), with why (`memory`, `crashed` or `stalled`) and how often, for the isolate's
+    /// current generation.
+    pub restart: Option<Restart>,
     pub updated_at: OffsetDateTime,
+}
+
+/// An isolate host's restarts as the runner reports them (ADR-0086 addendum 2026-12-08).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Restart {
+    pub at: OffsetDateTime,
+    /// `memory`, `crashed` or `stalled`.
+    pub reason: String,
+    pub count: u32,
 }
 
 /// The container runtime a runner reported (ADR-0169 §3).
@@ -141,6 +154,9 @@ struct ContainerRow {
     address: Option<String>,
     exit_code: Option<i64>,
     message: Option<String>,
+    restarted_at: Option<String>,
+    restart_reason: Option<String>,
+    restarts: i64,
     updated_at: String,
 }
 
@@ -156,6 +172,14 @@ impl ContainerRow {
             address: self.address,
             exit_code: self.exit_code,
             message: self.message,
+            restart: match self.restarted_at {
+                Some(at) => Some(Restart {
+                    at: ts(&at)?,
+                    reason: self.restart_reason.unwrap_or_default(),
+                    count: u32::try_from(self.restarts).unwrap_or(u32::MAX),
+                }),
+                None => None,
+            },
             updated_at: ts(&self.updated_at)?,
         })
     }
@@ -375,12 +399,14 @@ impl RunnerStore for SqliteStore {
         for c in containers {
             sqlx::query(
                 "INSERT INTO runner_containers (node_id, workload_id, replica, state, \
-                 fingerprint, address, exit_code, message, updated_at) \
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) \
+                 fingerprint, address, exit_code, message, restarted_at, restart_reason, \
+                 restarts, updated_at) \
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
                  ON CONFLICT (node_id, workload_id, replica) DO UPDATE SET state = excluded.state, \
                  fingerprint = excluded.fingerprint, address = excluded.address, \
                  exit_code = excluded.exit_code, message = excluded.message, \
-                 updated_at = excluded.updated_at",
+                 restarted_at = excluded.restarted_at, restart_reason = excluded.restart_reason, \
+                 restarts = excluded.restarts, updated_at = excluded.updated_at",
             )
             .bind(node.to_string())
             .bind(&c.workload_id)
@@ -390,6 +416,9 @@ impl RunnerStore for SqliteStore {
             .bind(c.address.as_deref())
             .bind(c.exit_code)
             .bind(c.message.as_deref())
+            .bind(c.restart.as_ref().map(|r| crate::clock::format(r.at)))
+            .bind(c.restart.as_ref().map(|r| r.reason.as_str()))
+            .bind(c.restart.as_ref().map_or(0, |r| i64::from(r.count)))
             .bind(&now)
             .execute(&mut *tx)
             .await?;
@@ -401,7 +430,8 @@ impl RunnerStore for SqliteStore {
     async fn application_containers(&self, application: Uuid) -> StoreResult<Vec<ContainerState>> {
         let rows: Vec<ContainerRow> = sqlx::query_as(
             "SELECT c.node_id, c.workload_id, c.replica, c.state, c.fingerprint, c.address, \
-             c.exit_code, c.message, c.updated_at FROM runner_containers c \
+             c.exit_code, c.message, c.restarted_at, c.restart_reason, c.restarts, c.updated_at \
+             FROM runner_containers c \
              JOIN runner_workloads w ON w.id = c.workload_id AND w.node_id = c.node_id \
              WHERE w.application_id = ? ORDER BY c.workload_id, c.replica",
         )
@@ -414,7 +444,8 @@ impl RunnerStore for SqliteStore {
     async fn standalone_containers(&self, tenant: Uuid) -> StoreResult<Vec<ContainerState>> {
         let rows: Vec<ContainerRow> = sqlx::query_as(
             "SELECT c.node_id, c.workload_id, c.replica, c.state, c.fingerprint, c.address, \
-             c.exit_code, c.message, c.updated_at FROM runner_containers c \
+             c.exit_code, c.message, c.restarted_at, c.restart_reason, c.restarts, c.updated_at \
+             FROM runner_containers c \
              JOIN postgres_instances w ON w.workload_id = c.workload_id AND w.node_id = c.node_id \
              WHERE w.tenant_id = ? ORDER BY c.workload_id, c.replica",
         )
