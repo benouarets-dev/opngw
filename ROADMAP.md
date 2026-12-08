@@ -26,7 +26,7 @@
 | [M15 – Infrastructure providers & internal DNS](#m15--infrastructure-providers--internal-dns) | 🟡 in progress (12/15) |
 | ~~[M16 – Kubernetes](#m16--kubernetes)~~ | struck (user decision 2026-12-05) |
 | [M17 – User directory](#m17--user-directory) | 🟢 done (20/20) |
-| [M18 – Application hosting](#m18--application-hosting) | 🟡 in progress (21/26) |
+| [M18 – Application hosting](#m18--application-hosting) | 🟡 in progress (22/26) |
 | [M19 – Data services](#m19--data-services) | 🟡 in progress (11/12) |
 | [M20 – Enterprise SSO for applications](#m20--enterprise-sso-for-applications) | 🟢 done (7/7) |
 | [M21 – Usage & billing](#m21--usage--billing) | 🟡 in progress (5/7) |
