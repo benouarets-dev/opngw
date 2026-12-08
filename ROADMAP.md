@@ -27,7 +27,7 @@
 | ~~[M16 – Kubernetes](#m16--kubernetes)~~ | struck (user decision 2026-12-05) |
 | [M17 – User directory](#m17--user-directory) | 🟢 done (20/20) |
 | [M18 – Application hosting](#m18--application-hosting) | 🟡 in progress (22/26) |
-| [M19 – Data services](#m19--data-services) | 🟡 in progress (11/12) |
+| [M19 – Data services](#m19--data-services) | 🟢 done (12/12) |
 | [M20 – Enterprise SSO for applications](#m20--enterprise-sso-for-applications) | 🟢 done (7/7) |
 | [M21 – Usage & billing](#m21--usage--billing) | 🟡 in progress (5/7) |
 | [M22 – Managed DNS & Email Sending](#m22--managed-dns--email-sending) | 🟡 in progress (13/14) |
@@ -53,7 +53,9 @@ struck items (`~~…~~`, superseded or redundant) are left out.
 v0.2.0 ships every open item of this roadmap that is not struck through, except the items marked
 `(target: 1.0, not 0.2.0)` or `(target: v0.2.1, not 0.2.0)`, milestones M32 and M34, which are the scope of v0.2.1, and milestone M29, which
 is the scope of v0.2.2, and the AI features of M30 (AI with bring your own key), which are the
-scope of v0.2.3 (user decisions 2026-12-06). Items marked
+scope of v0.2.3 (user decisions 2026-12-06). On 2026-12-08 the user cut the scope to ship v0.2.0
+before the week's usage limit: every item still open that day and not already being merged is marked
+`(target: v0.2.1, not 0.2.0)`. Items marked
 `(needs: …)` depend on resources outside the code (servers, accounts, a cluster) and are verified
 once those are available.
 
@@ -88,7 +90,7 @@ once those are available.
 - [x] Prometheus metrics (`/metrics` on the admin endpoint)
 - [x] Structured logs (JSON access log without IP, path or query)
 - [x] Fuzzing gate for config and routing parsers in `scripts/check.sh`
-- [ ] Benchmark (throughput, p99, memory under load) on Linux with a separate load generator
+- [ ] Benchmark (throughput, p99, memory under load) on Linux with a separate load generator (target: v0.2.1, not 0.2.0)
       (needs: Linux host plus a separate load-generator machine)
 - [x] **Outcome:** a gateway forwards `/auth` and `/users` to different targets
       (`crates/opngw-gateway/tests/gateway.rs`)
@@ -378,7 +380,7 @@ Builds on M6 (setup keys, images, edge); can follow right after it.
   - [x] Show adapter readiness in the provider form and explain that containerd belongs to runner nodes, not provider credentials.
   - [x] Read safe Hetzner Cloud choices (locations, server types, system images, private networks) and Proxmox nodes/image storages through a platform-only API; guide provider settings with those choices and field-level help.
   - [x] Guide provider creation and editing through provider, credentials, settings and review steps.
-- [ ] Proxmox VE provider (API token, cloud-init template clone, node/storage/bridge placement);
+- [ ] Proxmox VE provider (API token, cloud-init template clone, node/storage/bridge placement); (target: v0.2.1, not 0.2.0)
   today only a read-only catalog (`providers/proxmox.rs`) (needs: real Proxmox VE host)
 - [x] Hetzner Cloud provider (servers, private networks, firewalls, placement groups, IPs)
   (`crates/opngw-control/src/providers/hetzner.rs`; all parts below)
@@ -392,7 +394,7 @@ Builds on M6 (setup keys, images, edge); can follow right after it.
   (ADR-0119 §1: `providers/docker.rs`, Engine API over the Unix socket, hardened labelled
   containers with a state volume, configuration uploaded before start; opt-in socket mount
   `docker-compose.docker-provider.yml`)
-- [ ] `opngw-agent` for remote container hosts: containerd for Linux containers, with an explicit
+- [ ] `opngw-agent` for remote container hosts: containerd for Linux containers, with an explicit (target: v0.2.1, not 0.2.0)
   runwasi option for Wasm/WASI workloads. Outbound mTLS, setup-key enrollment, restricted operations
   and an image allowlist. Docker remains a separate single-host provider.
   - [x] Agent command checks the local containerd API and selected shim before enrollment.
@@ -402,9 +404,9 @@ Builds on M6 (setup keys, images, edge); can follow right after it.
   - [x] Restricted `opngw-agent workload` start/stop/delete operations through containerd gRPC for existing opngw-labeled containers.
   - [x] Add a `runner` node role and an authenticated outbound agent connection (setup key,
     `Join`/`Certify`, token-authenticated runner stream; ADR-0053, `opngw-agent run`).
-  - [ ] Authenticate the runner connection with its issued mTLS identity instead of the token.
-  - [ ] Create workloads with a constrained OCI spec, exact image allowlist, isolated network and volume policy; select runc or runwasi explicitly.
-  - [ ] Dispatch and audit idempotent workload commands from the control plane; report status and failures to the platform console.
+  - [ ] Authenticate the runner connection with its issued mTLS identity instead of the token. (target: v0.2.1, not 0.2.0)
+  - [ ] Create workloads with a constrained OCI spec, exact image allowlist, isolated network and volume policy; select runc or runwasi explicitly. (target: v0.2.1, not 0.2.0)
+  - [ ] Dispatch and audit idempotent workload commands from the control plane; report status and failures to the platform console. (target: v0.2.1, not 0.2.0)
 - [x] Provisioning jobs: single-use setup keys, cloud-init, state machine, cleanup on failure
   (ADR-0119 §3–§4: `provisioning.rs`, migration 0142, platform-only
   `/platform/infrastructure/provisioning-jobs`; requested → creating → enrolling → ready |
@@ -484,7 +486,7 @@ Builds on M6 (setup keys, images, edge); can follow right after it.
     audit summary).
   - Done for gateway route hosts; application hostnames are the M18 item "Optional deployment
     DNS binding" (ADR-0082: the building blocks are kept but not extended).
-- [ ] **Outcome:** a new gateway at Proxmox, Hetzner or on a Docker host is one click away and
+- [ ] **Outcome:** a new gateway at Proxmox, Hetzner or on a Docker host is one click away and (target: v0.2.1, not 0.2.0)
   reachable by name (needs: real Proxmox VE host and Hetzner Cloud account)
 
 ## M16 – Kubernetes
@@ -646,7 +648,7 @@ DNS).
   - [x] Rootless BuildKit on the single host, builds from the application's repository (token as
     a BuildKit secret only), push to the internal registry, deploy by digest (ADR-0057, ADR-0058)
   - [ ] Dedicated builder nodes, external registries
-- [ ] Deployment nodes (role `runner`, setup keys); pluggable container runtime via `opngw-agent`
+- [ ] Deployment nodes (role `runner`, setup keys); pluggable container runtime via `opngw-agent` (target: v0.2.1, not 0.2.0)
   (restricted operations, no privileged containers, image allowlist): Docker Engine for simple
   single-host setups and native `containerd` (gRPC + CNI, per-tenant namespaces, optional
   gVisor/`runsc` sandboxing and `runwasi` shims) for hardened multi-tenant production runners
@@ -655,14 +657,14 @@ DNS).
   - [x] Stage A: gVisor (`runsc`) through the Docker Engine — `isolation: sandboxed`, `[hosting]
     sandbox` policy, runner probe (start, every 6 h) and reporting, verified-runner selection,
     `sandbox_unavailable` preflight, `install.sh --sandbox gvisor` (ADR-0169)
-  - [ ] Stage B: containerd backend with `runsc` as runtime class (ADR-0169 §1)
+  - [ ] Stage B: containerd backend with `runsc` as runtime class (ADR-0169 §1) (target: v0.2.1, not 0.2.0)
     - [x] Disk watch and report: runners measure their file systems and the space of each volume,
       shown on the node list; a runner low on space is a platform event (`runner.disk_low`,
       `runner.disk_recovered`) and mails the platform admins. Per-volume quotas are not enforced
       (see Later)
-    - [ ] Follow-up after B2: a fixed numeric `uid:gid` for container jobs and browser containers
+    - [x] Follow-up after B2: a fixed numeric `uid:gid` for container jobs and browser containers
       (today their images decide; ADR-0169 notes B2b)
-  - [ ] Stage C: runwasi shims for WebAssembly workloads (ADR-0169 §1)
+  - [ ] Stage C: runwasi shims for WebAssembly workloads (ADR-0169 §1) (target: v0.2.1, not 0.2.0)
 - [x] Image registry per organization: `docker push`/`pull` of `registry.<domain>/<org>/…` with
   token authentication (management tokens with `registry:pull`/`registry:push`, OAuth2 refresh
   tokens, device login via `opngw registry login`), rights from organization and tenant roles,
@@ -675,7 +677,7 @@ DNS).
     credential helper `docker-credential-opngw`
   - [x] `opngw link|unlink`, `deploy`, `logs` and `env ls|add|rm|pull` on the existing
     application endpoints (`.opngw/project.json`, ADR-0089 step 2)
-- [ ] Mobile app for iPhone, iPad and Android (`opngw-app`): applications, deployments, traffic
+- [ ] Mobile app for iPhone, iPad and Android (`opngw-app`): applications, deployments, traffic (target: v0.2.1, not 0.2.0)
   and security events of all tenants, deploy and redeploy, notifications
   - [x] Sign-in through the console with PKCE (app sessions as bearer tokens, listed and ended in
     the console), push notifications for failed deployments, expiring certificates and security
@@ -687,7 +689,7 @@ DNS).
     native push through APNs or the opngw relay with stored notifications, sign-in approval by
     number matching for console and platform console (required for admins, recovery codes as
     fallback)
-  - [ ] App published in the App Store and Google Play (needs: App Store and Google Play
+  - [ ] App published in the App Store and Google Play (needs: App Store and Google Play (target: v0.2.1, not 0.2.0)
     developer accounts)
 - [x] Single-host installation (`install.sh`, Ubuntu/Debian amd64+arm64): control plane, consoles,
   sign-in pages, gateway, runner, internal registry and BuildKit on one server, all nodes joined
@@ -781,7 +783,7 @@ DNS).
   report their memory (opngw-proto 0.2.0-dev.11), new environments spread to the runner with the
   most room, a redeploy that needs no more is only warned about, `GET /api/v1/nodes` shows each
   runner's budget
-- [ ] **Outcome:** a push to a connected monorepo with a UI, API and workflow deploys them as one
+- [ ] **Outcome:** a push to a connected monorepo with a UI, API and workflow deploys them as one (target: v0.2.1, not 0.2.0)
   application; server-side components call each other by internal name over HTTP or gRPC
 
 ## M19 – Data services
@@ -889,7 +891,7 @@ managed PostgreSQL instances via `containerd`/Docker — for hosted applications
     resealed, API with `org:manage`, coverage test for new tables
   - [x] Bucket objects and database contents in the archive
   - [x] Console
-- [ ] **Outcome:** a hosted application gets Cloudflare-style S3 object storage and isolated SQLite
+- [x] **Outcome:** a hosted application gets Cloudflare-style S3 object storage and isolated SQLite
   or PostgreSQL databases (reachable only via API or its private application network), or swaps to
   an external provider by changing one line in `opngw.yaml`
 
@@ -974,12 +976,12 @@ This milestone adds a mail submission service; the existing SMTP client alone is
     application), the send API's checks, limits and audit (ADR-0108 §10)
   - [x] `smtp.opngw` in opngw's internal DNS (ADR-0118: answered for every tenant when
     `[email.submission]` runs, at `[hosting.internal_dns] service_addresses`)
-- [ ] Define the outbound delivery path: initially a configured upstream SMTP relay; add direct
+- [ ] Define the outbound delivery path: initially a configured upstream SMTP relay; add direct (target: v0.2.1, not 0.2.0)
   delivery only with dedicated egress IPs, reverse DNS, bounce processing and operational monitoring.
   Reuse the existing outbound SMTP client where appropriate, without implying it is an inbound MTA.
   (needs: dedicated egress IPs with reverse DNS for direct delivery)
   - [x] Upstream relay `[email.relay]` with the M17 client (ADR-0108), checked against Mailpit
-  - [ ] Direct delivery with dedicated egress IPs, reverse DNS, bounce processing and monitoring
+  - [ ] Direct delivery with dedicated egress IPs, reverse DNS, bounce processing and monitoring (target: v0.2.1, not 0.2.0)
     (the MTA, bounce processing and monitoring exist: ADR-0123, below; needs: dedicated egress
     IPs with reverse DNS and open outbound port 25 for real Internet delivery)
 - [x] Sign outgoing messages with per-domain DKIM keys held in the vault. Generate a DNS plan for a
@@ -1105,9 +1107,9 @@ through bindings, a common SDK and more load per node.
 - [x] Isolate runtime: workerd on runners for JS/TS/Wasm components, Workers-compatible `fetch`
   handler with bindings in `env` (ADR-0086; checked on a real Docker host with
   `scripts/e2e-devhost.sh`: deploy, gateway, D1/R2-like bindings, scale to zero)
-- [ ] Two isolate generations per tenant and runner (active/warm), switch over on a crash
+- [ ] Two isolate generations per tenant and runner (active/warm), switch over on a crash (target: v0.2.1, not 0.2.0)
   (target: v0.2.1, not 0.2.0)
-- [ ] Isolation per isolate: an isolate reaching its V8 heap limit stops only itself, not its
+- [ ] Isolation per isolate: an isolate reaching its V8 heap limit stops only itself, not its (target: v0.2.1, not 0.2.0)
   host's other isolates (ADR-0086 addendum 2026-12-08; target: v0.2.1, not 0.2.0)
 - [x] Workflows and cron on demand instead of permanently running containers (ADR-0087: cron
   triggers, the durable workflow engine with retries, sleeps and events, on-demand workflow
@@ -1159,7 +1161,7 @@ through bindings, a common SDK and more load per node.
   within one application keep their storage already, ADR-0122 addendum): the class keeps the
   source's unique key, the runner copies its objects once from the source's backup taken after
   it stopped running the class (ADR-0134 §2)
-- [ ] **Outcome:** an application written for Workers runs on opngw with few changes, and a node
+- [ ] **Outcome:** an application written for Workers runs on opngw with few changes, and a node (target: v0.2.1, not 0.2.0)
   carries many more idle and small applications
 
 ## M24 – KV & Queues
@@ -1208,7 +1210,7 @@ through bindings, a common SDK and more load per node.
 The receiving half of the Email Service, after Cloudflare Email Routing; builds on M22 (sending,
 domain onboarding and verification).
 
-- [ ] Inbound mail on edge nodes for verified domains: MX records applied or shown through the same
+- [ ] Inbound mail on edge nodes for verified domains: MX records applied or shown through the same (target: v0.2.1, not 0.2.0)
   DNS plan as M22, TLS, SPF/DKIM/DMARC checks of incoming mail, spam and size limits (25 MiB)
   (needs: a server reachable on port 25)
   - [x] `[smtp]` listener on `opngw-edge` (ADR-0111): ESMTP with STARTTLS on the listener
@@ -1221,7 +1223,7 @@ domain onboarding and verification).
     `--email-relay`/`--email-relay-tls`/`--email-spf` write `[email]`; `[smtp] dnsbl` refuses
     listed public clients with `554 5.7.1` at the greeting, `127.255.255.x`, timeouts and errors
     count as not listed)
-  - [ ] Verified with real senders (Gmail, Outlook) on a server reachable on port 25 (needs: a
+  - [ ] Verified with real senders (Gmail, Outlook) on a server reachable on port 25 (needs: a (target: v0.2.1, not 0.2.0)
     static public IP with port 25 open inbound, an A record for the mail host name and MX records
     of a real domain pointing at it)
 - [x] Routing rules per address: custom addresses, a catch-all, subaddressing (`user+tag@`), and per
@@ -1478,10 +1480,10 @@ UI, the documentation sites, the CLI and the demos (decided 2026-12-03/04).
   GitHub OIDC instead of stored secrets (ADR-0113); workflows for every site under opngw.com
   (opngw-ui, opngw-developers with web and strata, opngw-demo per app; opngw-docs and
   opngw-strata's docs/ trigger the developers redeploy)
-- [ ] ui.opngw.com, developers.opngw.com, strata.opngw.com and the demos live on the opngw.com
+- [ ] ui.opngw.com, developers.opngw.com, strata.opngw.com and the demos live on the opngw.com (target: v0.2.1, not 0.2.0)
   production server (after its upgrade to v0.2.0)
-- [ ] Browser walkthrough of both consoles and the sign-in pages before the tag
-- [ ] **Outcome:** everything published under opngw.com deploys itself from its repository, and
+- [ ] Browser walkthrough of both consoles and the sign-in pages before the tag (target: v0.2.1, not 0.2.0)
+- [ ] **Outcome:** everything published under opngw.com deploys itself from its repository, and (target: v0.2.1, not 0.2.0)
   developers find the consoles, the UI kit, the docs and working demos consistent
 
 ## M34 – Organization security policies (v0.2.1)
