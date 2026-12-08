@@ -597,14 +597,14 @@ async fn bindings_are_stored_per_environment_and_audited_on_change() {
     let f = fixture().await;
     let set = |zone: &'static str, source: &'static str| {
         let store = &f.store;
-        let (app, provider) = (f.application, f.provider);
+        let (app, provider, tenant) = (f.application, f.provider, f.tenant);
         async move {
             store
                 .set_dns_binding(
                     app,
                     "production",
                     Some((provider, zone, source)),
-                    AuditEntry::new(None, "application.dns_binding.set", "test"),
+                    AuditEntry::new(None, "application.dns_binding.set", "test").tenant(tenant),
                 )
                 .await
                 .unwrap()
@@ -648,7 +648,7 @@ async fn bindings_are_stored_per_environment_and_audited_on_change() {
                 f.application,
                 "production",
                 None,
-                AuditEntry::new(None, "application.dns_binding.delete", "test"),
+                AuditEntry::new(None, "application.dns_binding.delete", "test").tenant(f.tenant),
             )
             .await
             .unwrap()
