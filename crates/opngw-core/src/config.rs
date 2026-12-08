@@ -627,6 +627,11 @@ pub struct PoolConfig {
     /// holds its requests and asks the control plane to start it while it has none.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub wake: bool,
+    /// The pool of a component whose isolate host stopped and is starting again (ADR-0086
+    /// addendum 2026-12-08): it may have no targets, and the gateway answers `503` with
+    /// `Retry-After` instead of the route disappearing (`404` means there is no such route).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub restarting: bool,
 }
 
 /// HTTP version the gateway speaks with the targets of a pool.
@@ -1320,7 +1325,7 @@ fn validate_pools(pools: &[PoolConfig]) -> Result<HashSet<&str>, ConfigError> {
         if pool.name.is_empty() || !names.insert(pool.name.as_str()) {
             return invalid(format!("pool {:?}: name is empty or not unique", pool.name));
         }
-        if pool.targets.is_empty() && !pool.wake {
+        if pool.targets.is_empty() && !pool.wake && !pool.restarting {
             return invalid(format!(
                 "pool {:?}: at least one target is required",
                 pool.name

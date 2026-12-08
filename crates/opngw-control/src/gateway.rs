@@ -924,6 +924,7 @@ fn add_public_buckets(
             slow_start_ms: None,
             protocol: opngw_core::config::UpstreamProtocol::Http1,
             wake: false,
+            restarting: false,
         });
     }
 }
@@ -1086,6 +1087,7 @@ fn add_platform_routes(
             slow_start_ms: None,
             protocol: opngw_core::config::UpstreamProtocol::Http1,
             wake: false,
+            restarting: false,
         });
         let mut config = serde_json::json!({
             "host": route.host,
@@ -1413,6 +1415,7 @@ impl TenantRouting {
                     slow_start_ms: p.slow_start_ms,
                     protocol: p.protocol,
                     wake: false,
+                    restarting: false,
                 })
                 .collect(),
             routes: routes
@@ -1612,6 +1615,7 @@ fn add_realms(
         slow_start_ms: None,
         protocol: opngw_core::config::UpstreamProtocol::Http1,
         wake: false,
+        restarting: false,
     });
     snapshot
         .routes

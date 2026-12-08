@@ -268,6 +268,7 @@ mod tests {
                 slow_start_ms: None,
                 protocol: crate::config::UpstreamProtocol::Http1,
                 wake: false,
+                restarting: false,
             }],
             routes: vec![RouteConfig {
                 host: None,

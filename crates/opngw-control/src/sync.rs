@@ -1679,6 +1679,7 @@ mod tests {
                 slow_start_ms: None,
                 protocol: opngw_core::config::UpstreamProtocol::Http1,
                 wake: false,
+                restarting: false,
             }],
             routes: prefixes
                 .iter()

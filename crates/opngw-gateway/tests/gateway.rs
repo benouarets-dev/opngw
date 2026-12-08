@@ -375,6 +375,32 @@ async fn rejects_unknown_routes_unsafe_paths_and_large_bodies() {
     assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
 }
 
+/// A component whose isolate host is starting again keeps its route with an empty pool: `503`
+/// with `Retry-After: 2`, never `404` for a route that exists (opngw ADR-0086 addendum
+/// 2026-12-08).
+#[tokio::test]
+async fn a_restarting_pool_answers_503_with_retry_after() {
+    let (auth, users) = (upstream("auth").await, upstream("users").await);
+    let routes = r#"
+        [[pool]]
+        name = "web"
+        targets = []
+        restarting = true
+
+        [[route]]
+        prefix = "/web"
+        pool = "web"
+        access = { public = true }
+    "#;
+    let gw = gateway_with_routes(&auth, &users, "", "", routes).await;
+    let (status, headers) = send_headers(&gw, get(Proto::H1, "/web/")).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(headers[hyper::header::RETRY_AFTER], "2");
+    let (status, body) = send(&gw, Proto::H1, get(Proto::H1, "/web/")).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(body.contains(r#""error":"no_healthy_target""#), "{body}");
+}
+
 /// Routes without a tenant (platform routes such as the object storage) may accept larger bodies
 /// than the node's limit; tenant routes never do (ADR-0062).
 #[tokio::test]

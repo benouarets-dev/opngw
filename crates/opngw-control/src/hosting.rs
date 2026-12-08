@@ -1240,6 +1240,7 @@ fn routing(
     containers: &[ContainerState],
     directories: &[crate::gateway::Directory],
     scale: Option<&crate::store::EnvironmentScale>,
+    restarting: &BTreeSet<String>,
 ) -> Option<TenantRouting> {
     let manifest = opngw_core::manifest::parse(&d.manifest).ok()?;
     let mut routing = TenantRouting::default();
@@ -1274,7 +1275,11 @@ fn routing(
         }) {
             targets.clear();
         }
-        if targets.is_empty() && sleeps.is_none() {
+        // An isolate whose host is starting again keeps its routes, without targets: the gateway
+        // answers 503 with Retry-After, never 404 for a component that exists (ADR-0086
+        // addendum 2026-12-08).
+        let restarts = targets.is_empty() && sleeps.is_none() && restarting.contains(&workload.id);
+        if targets.is_empty() && sleeps.is_none() && !restarts {
             continue;
         }
         let pool = pool_name(d.application_id, &d.environment, &component.name);
@@ -1295,6 +1300,7 @@ fn routing(
                 Protocol::Http | Protocol::Tcp => UpstreamProtocol::Http1,
             },
             wake: sleeps.is_some(),
+            restarting: restarts,
         });
         for route in &component.routes {
             // A preview serves its routes on hosts of its own (ADR-0100).
@@ -1597,7 +1603,59 @@ pub fn withheld_routes(
 
 /// Rebuilds the routing of all live deployments and publishes a new snapshot when it changed
 /// (also when an application was deleted with its routing).
-async fn sync_routing(state: &AppState, published: &mut Option<String>) -> Result<(), String> {
+/// How long the routes of an isolate whose host is starting again stay (answered with 503).
+pub const RESTART_GRACE: Duration = Duration::from_secs(60);
+
+/// Isolates whose host stopped while serving and is starting again (ADR-0086 addendum
+/// 2026-12-08), since when by this control plane's clock.
+#[derive(Debug, Default)]
+pub struct RestartGrace {
+    since: BTreeMap<(String, i64), tokio::time::Instant>,
+    expired: BTreeSet<(String, i64)>,
+    seen: BTreeSet<(String, i64)>,
+}
+
+impl RestartGrace {
+    /// The workloads among `containers` whose routes stay: reported starting with a restart, for
+    /// at most [`RESTART_GRACE`]. One that is not back by then is logged once
+    /// (`isolate_host_not_back`) and routed as usual: left out until it answers.
+    pub fn held(&mut self, containers: &[ContainerState]) -> BTreeSet<String> {
+        let now = tokio::time::Instant::now();
+        let mut held = BTreeSet::new();
+        for c in containers.iter().filter(|c| c.state == "starting") {
+            let Some(restart) = &c.restart else {
+                continue;
+            };
+            let key = (c.workload_id.clone(), restart.at.unix_timestamp());
+            let since = *self.since.entry(key.clone()).or_insert(now);
+            self.seen.insert(key.clone());
+            if now.duration_since(since) < RESTART_GRACE {
+                held.insert(c.workload_id.clone());
+            } else if self.expired.insert(key) {
+                tracing::warn!(
+                    event = "isolate_host_not_back",
+                    workload = %c.workload_id,
+                    reason = %restart.reason,
+                    "isolate host not back within 60 s; its routes are removed"
+                );
+            }
+        }
+        held
+    }
+
+    /// Forgets restarts no pass saw since the last call.
+    pub fn finish(&mut self) {
+        let seen = std::mem::take(&mut self.seen);
+        self.since.retain(|key, _| seen.contains(key));
+        self.expired.retain(|key| seen.contains(key));
+    }
+}
+
+async fn sync_routing(
+    state: &AppState,
+    published: &mut Option<String>,
+    grace: &mut RestartGrace,
+) -> Result<(), String> {
     let mut rows = Vec::new();
     let scaled = state
         .runners
@@ -1626,14 +1684,16 @@ async fn sync_routing(state: &AppState, published: &mut Option<String>) -> Resul
             .deployment_openapi(d.id)
             .await
             .map_err(|e| e.to_string())?;
-        if let Some(mut routing) =
-            routing(&d, &containers, &directories, scale).filter(|r| !r.routes.is_empty())
+        let restarting = grace.held(&containers);
+        if let Some(mut routing) = routing(&d, &containers, &directories, scale, &restarting)
+            .filter(|r| !r.routes.is_empty())
         {
             with_openapi(&mut routing, &d, &documents);
             let text = serde_json::to_string(&routing).map_err(|e| e.to_string())?;
             rows.push((d.application_id, d.environment.clone(), d.tenant_id, text));
         }
     }
+    grace.finish();
     let stored = state
         .hosting
         .application_routing()
@@ -1817,6 +1877,7 @@ async fn ensure_certificates(
 /// Drives unfinished deployments until `stop` changes.
 pub async fn run(state: Arc<AppState>, mut stop: watch::Receiver<bool>) {
     let mut published = None;
+    let mut grace = RestartGrace::default();
     let mut certificates = BTreeSet::new();
     let mut bucket_certificates = BTreeSet::new();
     loop {
@@ -1835,7 +1896,7 @@ pub async fn run(state: Arc<AppState>, mut stop: watch::Receiver<bool>) {
         if let Err(error) = crate::changes::tick(&state).await {
             tracing::error!(error, "database change stream pass failed");
         }
-        if let Err(error) = sync_routing(&state, &mut published).await {
+        if let Err(error) = sync_routing(&state, &mut published, &mut grace).await {
             tracing::error!(error, "cannot update the application routing");
         }
         if let Err(error) = ensure_certificates(&state, &mut certificates).await {
@@ -2657,13 +2718,75 @@ environments:
             ..state(api, replica, s)
         };
         let containers = [at(0, "healthy", 32768), at(1, "starting", 32769)];
-        let routing = routing(&deployment, &containers, &[], None).unwrap();
+        let routing = routing(&deployment, &containers, &[], None, &BTreeSet::new()).unwrap();
         // web has no ready container: left out; db is never routed.
         assert_eq!(routing.pools.len(), 1);
         assert_eq!(routing.pools[0].targets, ["10.0.0.5:32768"]);
         assert_eq!(routing.routes.len(), 1);
         assert_eq!(routing.routes[0].prefix, "/v1");
         assert_eq!(routing.routes[0].tenant, Some(tenant.to_string()));
+
+        // web's host stopped and starts again (ADR-0086 addendum 2026-12-08): its routes stay,
+        // without targets, so the gateway answers 503 with Retry-After instead of 404.
+        let web = services.iter().find(|w| w.component == "web").unwrap();
+        let restarted = ContainerState {
+            restart: Some(crate::store::Restart {
+                at: now,
+                reason: "memory".into(),
+                count: 1,
+            }),
+            ..state(web, 0, "starting")
+        };
+        let containers = [at(0, "healthy", 32768), restarted];
+        let mut grace = RestartGrace::default();
+        let held = grace.held(&containers);
+        assert_eq!(held, BTreeSet::from([web.id.clone()]));
+        let mut routing = super::routing(&deployment, &containers, &[], None, &held).unwrap();
+        let pool = routing
+            .pools
+            .iter()
+            .find(|p| p.name.ends_with("web"))
+            .unwrap();
+        assert!(pool.restarting && pool.targets.is_empty() && !pool.wake);
+        assert!(routing.routes.iter().any(|r| r.pool == pool.name));
+        opngw_core::config::validate_routing(&routing.pools, &mut routing.routes).unwrap();
+    }
+
+    /// A host that is starting again keeps its routes for 60 s; one not back by then is routed
+    /// as usual (left out), and a later restart is held again.
+    #[tokio::test(start_paused = true)]
+    async fn restarting_isolates_keep_their_routes_for_a_minute() {
+        let w = Workload {
+            id: "w-web".into(),
+            ..Workload::default()
+        };
+        let restarted = |at: i64, s: &str| ContainerState {
+            restart: Some(crate::store::Restart {
+                at: OffsetDateTime::from_unix_timestamp(at).unwrap(),
+                reason: "memory".into(),
+                count: 1,
+            }),
+            ..state(&w, 0, s)
+        };
+        let mut grace = RestartGrace::default();
+        let pass = |grace: &mut RestartGrace, containers: &[ContainerState]| {
+            let held = grace.held(containers);
+            grace.finish();
+            held
+        };
+        assert_eq!(pass(&mut grace, &[restarted(100, "starting")]).len(), 1);
+        tokio::time::advance(Duration::from_secs(59)).await;
+        assert_eq!(pass(&mut grace, &[restarted(100, "starting")]).len(), 1);
+        tokio::time::advance(Duration::from_secs(2)).await;
+        assert!(pass(&mut grace, &[restarted(100, "starting")]).is_empty());
+        assert!(pass(&mut grace, &[restarted(100, "starting")]).is_empty());
+        // Back and healthy: nothing held, the restart is forgotten.
+        assert!(pass(&mut grace, &[restarted(100, "healthy")]).is_empty());
+        assert!(grace.since.is_empty());
+        // A later restart counts anew.
+        assert_eq!(pass(&mut grace, &[restarted(200, "starting")]).len(), 1);
+        // Without a restart (a first start), nothing is held.
+        assert!(pass(&mut grace, &[state(&w, 0, "starting")]).is_empty());
     }
 
     #[test]
@@ -2726,7 +2849,7 @@ environments:
             created_at: now,
             updated_at: now,
         };
-        let mut routing = routing(&deployment, &containers, &[], None).unwrap();
+        let mut routing = routing(&deployment, &containers, &[], None, &BTreeSet::new()).unwrap();
         let route = &routing.routes[0];
         assert_eq!(route.timeout_ms, Some(90_000));
         assert_eq!(route.retries.as_ref().map(|r| r.attempts), Some(3));
@@ -2834,7 +2957,7 @@ environments:
             created_at: now,
             updated_at: now,
         };
-        let routing = routing(&deployment, &containers, &[], None).unwrap();
+        let routing = routing(&deployment, &containers, &[], None, &BTreeSet::new()).unwrap();
         assert_eq!(
             routing.routes[0].host.as_deref(),
             Some("pr-7-manduo.example.com")
@@ -3102,7 +3225,7 @@ environments:
             address: Some("10.0.0.5:32768".into()),
             ..state(service("api"), 0, "running")
         }];
-        let routing = routing(&deployment, &containers, &[], None).unwrap();
+        let routing = routing(&deployment, &containers, &[], None, &BTreeSet::new()).unwrap();
         assert_eq!(routing.pools.len(), 1);
         assert!(routing.pools[0].tls);
         assert_eq!(routing.pools[0].tls_name.as_deref(), Some("api"));

@@ -469,6 +469,18 @@ explain it.
   plane plans is what the host may use, so a runner is never overbooked by its isolate hosts.
   A host killed for its memory now costs a restart of seconds instead of a rebuild.
 
+- **Routes stay while a host starts again.** On TST the first restart in place still meant
+  12.8 s without the sites: 2 s of 502 while the host was dead, then 10 s of 404 because the
+  runner reported its isolates as starting, the control plane left their routes out, and they
+  came back only with the runner's next regular report. Now a stopped host wakes the runner at
+  once (Docker's `die` and `oom` events of the host label), the runner passes at the fast pace
+  after a restart until the host answers, and the control plane keeps the routes of an isolate
+  reported starting with a restart, its pool empty and marked `restarting`: the gateway answers
+  `503` with `Retry-After: 2` (`no_healthy_target`), never `404` for a route that exists. A host
+  not back within 60 s (the control plane's clock) is logged once as `isolate_host_not_back` and
+  routed as before (left out). Gateways older than the `restarting` field reject a configuration
+  that has one, so gateways are updated before the control plane.
+
 **Open:**
 
 - **The heap limit from the budget.** The V8 heap flag is to be derived from the budgets so that

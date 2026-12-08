@@ -74,6 +74,7 @@ opngw-proxy.workspace = true
 serde-saphyr.workspace = true
 opngw-identity = { path = "../opngw-identity", features = ["test-util"] }
 opngw-pki = { path = "../opngw-pki" }
+tokio = { workspace = true, features = ["test-util"] }
 
 [lints]
 workspace = true

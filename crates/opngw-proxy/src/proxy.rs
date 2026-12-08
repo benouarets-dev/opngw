@@ -154,6 +154,9 @@ enum Reject {
     Bucket(crate::bucket::Refusal),
 }
 
+/// `Retry-After` of a request no target could take (`no_healthy_target`).
+const NO_TARGET_RETRY_AFTER_SECONDS: u32 = 2;
+
 /// State of the tightest rate limit of a request (for `RateLimit` headers and `Retry-After`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Throttle {
@@ -277,6 +280,14 @@ impl Reject {
             response.headers_mut().insert(
                 header::RETRY_AFTER,
                 HeaderValue::from(crate::wake::RETRY_AFTER_SECONDS),
+            );
+        }
+        // No target right now, e.g. an isolate host starting again (its pool stays, empty, for
+        // up to a minute; opngw ADR-0086 addendum 2026-12-08): worth trying again shortly.
+        if let Self::NoHealthyTarget = self {
+            response.headers_mut().insert(
+                header::RETRY_AFTER,
+                HeaderValue::from(NO_TARGET_RETRY_AFTER_SECONDS),
             );
         }
         if let Self::Bucket(crate::bucket::Refusal::Method) = self {
@@ -3676,5 +3687,6 @@ mod tests {
         let response = Reject::NoHealthyTarget.response("abc");
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(response.headers()[header::CONTENT_TYPE], "application/json");
+        assert_eq!(response.headers()[header::RETRY_AFTER], "2");
     }
 }
