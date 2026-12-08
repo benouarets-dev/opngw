@@ -73,7 +73,9 @@ impl Feed for SourceFeed<'_> {
                 self.source.describe(self.state).await?;
                 Ok(Slot::Ready)
             }
-            Source::Postgres(target) => crate::changes::postgres::prepare(self.state, target).await,
+            Source::Postgres(target) => {
+                crate::changes::postgres::prepare(&HubRunner(self.state), target).await
+            }
         }
     }
 
@@ -89,7 +91,8 @@ impl Feed for SourceFeed<'_> {
         match &self.source {
             Source::Sqlite { .. } => Ok(()),
             Source::Postgres(target) => {
-                crate::changes::postgres::trim(self.state, target, Some(cursor), 0).await
+                crate::changes::postgres::trim(&HubRunner(self.state), target, Some(cursor), 0)
+                    .await
             }
         }
     }
@@ -500,7 +503,9 @@ async fn stop_others(
         )
         .await
         {
-            Ok(Some(target)) => crate::changes::postgres::stop(state, &target.realtime()).await,
+            Ok(Some(target)) => {
+                crate::changes::postgres::stop(&HubRunner(state), &target.realtime()).await
+            }
             Ok(None) => Err("the database does not run".to_owned()),
             Err(e) => Err(e),
         };

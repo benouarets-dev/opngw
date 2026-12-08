@@ -321,9 +321,12 @@ impl Source {
                 *tables = sqlite::prepare(state, *database, captures).await?;
                 Ok(false)
             }
-            Self::Postgres(target) => Ok(postgres::prepare(state, target)
-                .await
-                .map_err(|e| role_hint(&e))?
+            Self::Postgres(target) => Ok(postgres::prepare(
+                &crate::realtime_changes::HubRunner(state),
+                target,
+            )
+            .await
+            .map_err(|e| role_hint(&e))?
                 == postgres::Slot::Reset),
         }
     }
@@ -361,11 +364,14 @@ impl Source {
                 )
                 .await
             }
-            Self::Postgres(target) => {
-                postgres::read(state, target, (resource, after, limit), captures)
-                    .await
-                    .map_err(|e| role_hint(&e))
-            }
+            Self::Postgres(target) => postgres::read(
+                &crate::realtime_changes::HubRunner(state),
+                target,
+                (resource, after, limit),
+                captures,
+            )
+            .await
+            .map_err(|e| role_hint(&e)),
         }
     }
 
@@ -384,7 +390,15 @@ impl Source {
             Self::Sqlite { database, .. } => {
                 sqlite::trim(state, *database, through, older_than_ms).await
             }
-            Self::Postgres(target) => postgres::trim(state, target, through, older_than_ms).await,
+            Self::Postgres(target) => {
+                postgres::trim(
+                    &crate::realtime_changes::HubRunner(state),
+                    target,
+                    through,
+                    older_than_ms,
+                )
+                .await
+            }
         }
     }
 
@@ -396,7 +410,9 @@ impl Source {
     pub async fn stop(&self, state: &AppState) -> Result<(), String> {
         match self {
             Self::Sqlite { database, .. } => sqlite::stop(state, *database).await,
-            Self::Postgres(target) => postgres::stop(state, target).await,
+            Self::Postgres(target) => {
+                postgres::stop(&crate::realtime_changes::HubRunner(state), target).await
+            }
         }
     }
 }

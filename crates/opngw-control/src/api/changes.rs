@@ -392,10 +392,13 @@ async fn realtime_view(
         )
         .await
         {
-            Ok(Some(target)) => crate::changes::postgres::row_security(state, &target)
-                .await
-                .inspect_err(|e| tracing::debug!(error = %e, resource, "cannot read row security"))
-                .ok(),
+            Ok(Some(target)) => crate::changes::postgres::row_security(
+                &crate::realtime_changes::HubRunner(state),
+                &target,
+            )
+            .await
+            .inspect_err(|e| tracing::debug!(error = %e, resource, "cannot read row security"))
+            .ok(),
             _ => None,
         }
     } else {

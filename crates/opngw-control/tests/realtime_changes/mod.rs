@@ -9,6 +9,7 @@ use opngw_control::store::{
 use super::*;
 
 mod checks;
+mod slots;
 
 /// A PostgreSQL resource opngw runs, with or without realtime changes, and an API whose
 /// `VERSION` tells manifests apart.

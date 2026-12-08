@@ -16,6 +16,7 @@ use uuid::Uuid;
 use super::{Batch, Captures, ChangeType, event, safe_integer};
 use crate::api::AppState;
 use crate::postgres::Instance;
+use crate::realtime_changes::QueryRunner;
 
 /// The slot of a stream.
 pub const SLOT: &str = "opngw_changes";
@@ -85,9 +86,11 @@ pub async fn target(
     }))
 }
 
-/// Runs one statement as the stream's role; an SQL error is an error with its SQLSTATE.
+/// Runs one statement as the stream's role on the instance's runner (the runner hub in
+/// production, [`crate::realtime_changes::HubRunner`]); an SQL error is an error with its
+/// SQLSTATE.
 async fn run(
-    state: &AppState,
+    runner: &dyn QueryRunner,
     target: &Target,
     sql: String,
     (write, max_rows): (bool, u32),
@@ -102,7 +105,7 @@ async fn run(
         timeout_ms: TIMEOUT_MS,
         ..Default::default()
     };
-    let answer = state.runner_hub.query(target.node, query, WAIT).await?;
+    let answer = runner.query(target.node, query, WAIT).await?;
     if !answer.error.is_empty() {
         return Err(answer.error);
     }
@@ -135,9 +138,9 @@ pub enum Slot {
 ///
 /// The runner or the instance failed (also: the instance predates the stream's role and has not
 /// been restarted with the new start script yet).
-pub async fn prepare(state: &AppState, target: &Target) -> Result<Slot, String> {
+pub async fn prepare(runner: &dyn QueryRunner, target: &Target) -> Result<Slot, String> {
     let answer = run(
-        state,
+        runner,
         target,
         format!(
             "SELECT plugin, coalesce(wal_status, '') FROM pg_replication_slots \
@@ -159,18 +162,18 @@ pub async fn prepare(state: &AppState, target: &Target) -> Result<Slot, String> 
     );
     match found {
         None => {
-            run(state, target, create, (true, 1)).await?;
+            run(runner, target, create, (true, 1)).await?;
             Ok(Slot::Created)
         }
         Some((plugin, status)) if plugin != "test_decoding" || status == "lost" => {
             run(
-                state,
+                runner,
                 target,
                 format!("SELECT pg_drop_replication_slot('{}')", target.slot),
                 (true, 1),
             )
             .await?;
-            run(state, target, create, (true, 1)).await?;
+            run(runner, target, create, (true, 1)).await?;
             Ok(Slot::Reset)
         }
         Some(_) => Ok(Slot::Ready),
@@ -182,9 +185,9 @@ pub async fn prepare(state: &AppState, target: &Target) -> Result<Slot, String> 
 /// # Errors
 ///
 /// The runner or the instance failed.
-pub async fn stop(state: &AppState, target: &Target) -> Result<(), String> {
+pub async fn stop(runner: &dyn QueryRunner, target: &Target) -> Result<(), String> {
     run(
-        state,
+        runner,
         target,
         format!(
             "SELECT pg_drop_replication_slot(slot_name) FROM pg_replication_slots \
@@ -263,11 +266,11 @@ fn read_sql(slot: &str, after: Option<(u64, u64)>, limit: usize) -> String {
 ///
 /// The runner or the instance failed.
 pub async fn row_security(
-    state: &AppState,
+    runner: &dyn QueryRunner,
     target: &Target,
 ) -> Result<Vec<(String, bool)>, String> {
     let answer = run(
-        state,
+        runner,
         target,
         "SELECT n.nspname || '.' || c.relname, c.relrowsecurity::text FROM pg_class c \
          JOIN pg_namespace n ON n.oid = c.relnamespace WHERE c.relkind IN ('r', 'p') \
@@ -287,11 +290,11 @@ pub async fn row_security(
 
 /// The primary key columns of every table of the database that has one.
 async fn primary_keys(
-    state: &AppState,
+    runner: &dyn QueryRunner,
     target: &Target,
 ) -> Result<HashMap<(String, String), Vec<String>>, String> {
     let answer = run(
-        state,
+        runner,
         target,
         "SELECT n.nspname, c.relname, (SELECT json_agg(a.attname ORDER BY k.o) \
          FROM unnest(i.indkey) WITH ORDINALITY AS k(attnum, o) \
@@ -324,7 +327,7 @@ async fn primary_keys(
 ///
 /// The runner or the instance failed, or the cursor is not one of this engine.
 pub async fn read(
-    state: &AppState,
+    runner: &dyn QueryRunner,
     target: &Target,
     (resource, after, limit): (&str, Option<&str>, usize),
     captures: Captures<'_>,
@@ -333,7 +336,7 @@ pub async fn read(
         .map(|c| parse_cursor(c).ok_or_else(|| "the cursor is not a PostgreSQL cursor".to_owned()))
         .transpose()?;
     let answer = run(
-        state,
+        runner,
         target,
         read_sql(target.slot, after, limit),
         (false, u32::try_from(limit + 1).unwrap_or(u32::MAX)),
@@ -368,7 +371,7 @@ pub async fn read(
             continue;
         }
         if keys.is_none() {
-            keys = Some(primary_keys(state, target).await?);
+            keys = Some(primary_keys(runner, target).await?);
         }
         let key = keys
             .as_ref()
@@ -388,7 +391,7 @@ pub async fn read(
 ///
 /// The runner or the instance failed.
 pub async fn trim(
-    state: &AppState,
+    runner: &dyn QueryRunner,
     target: &Target,
     through: Option<&str>,
     older_than_ms: i64,
@@ -400,7 +403,7 @@ pub async fn trim(
     let seconds = older_than_ms.div_euclid(1000);
     let slot = target.slot;
     run(
-        state,
+        runner,
         target,
         format!(
             "SELECT pg_replication_slot_advance('{slot}', l + 1) FROM (SELECT max(lsn) AS l \
