@@ -51,7 +51,9 @@ fn update_allowed(file: &Path) {
         .output()
         .ok()
         .filter(|o| o.status.success())
-        .map_or_else(String::new, |o| String::from_utf8_lossy(&o.stdout).trim().to_owned());
+        .map_or_else(String::new, |o| {
+            String::from_utf8_lossy(&o.stdout).trim().to_owned()
+        });
     assert!(
         !branch.is_empty() && branch != "main",
         "OPNGW_UPDATE_SKILLS refuses to write into {} (branch {:?}): use a worktree of opngw-skills on your own branch",
