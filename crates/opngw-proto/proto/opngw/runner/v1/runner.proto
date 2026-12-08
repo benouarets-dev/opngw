@@ -680,7 +680,7 @@ message VolumeUsage {
 
 // What the runner runs containers with (ADR-0169 §3).
 message RuntimeInfo {
-  // "docker" (the Docker Engine) or, later, "containerd".
+  // "docker" (the Docker Engine) or "containerd" (ADR-0169 addendum, B).
   string engine = 1;
   // OCI runtimes whose probe passed at the last check: "runc", "runsc" (gVisor).
   repeated string sandboxes = 2;
@@ -691,6 +691,12 @@ message RuntimeInfo {
   // Why the gVisor probe failed (short, no container output); empty when it passed or gVisor is
   // not installed.
   string probe_error = 5;
+  // The kinds of workload this runner's engine runs (ADR-0169 addendum, B2): "applications",
+  // "class-hosts" (class and object hosts), "container-jobs", "postgres", "isolates",
+  // "browser", "durable-containers", "builds". A new agent sends at least "applications"; the
+  // control plane ignores unknown words. Empty: an agent from before the field, a Docker runner
+  // that runs all of them. Separate from `sandboxes`, the verified OCI runtimes.
+  repeated string workloads = 6;
 }
 
 message Container {

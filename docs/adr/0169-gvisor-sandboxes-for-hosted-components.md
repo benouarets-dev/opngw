@@ -199,8 +199,12 @@ Order of the merges:
 
 Until a kind of workload is supported, the containerd runner reports it as an error in
 `RunnerReport.error`. The control plane then only places workloads that the runner reports
-support for: `RuntimeInfo.sandboxes` gains feature words (`postgres`, `isolates`, `browser`)
-during the rollout, so a half-ready containerd runner is never chosen for them.
+support for: `RuntimeInfo.workloads` lists the kinds its engine runs (`applications`,
+`class-hosts` for class and object hosts, `container-jobs`, `postgres`, `isolates`, `browser`,
+`durable-containers`, `builds`), so a half-ready containerd runner is never chosen for the rest.
+A Docker runner lists all of them; an agent from before the field sends none and counts as a
+Docker runner with all of them. `RuntimeInfo.sandboxes` stays the list of verified OCI
+runtimes.
 
 ### B2a. Operating requirements of the containerd engine
 
