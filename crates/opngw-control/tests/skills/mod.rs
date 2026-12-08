@@ -519,8 +519,12 @@ async fn skills_endpoint_reference_is_current() {
     // The merge gates (OPNGW_GATE_FAST=1) fail only when the code has an endpoint the skills do
     // not name (code without documentation). The skills repository merges on its own, so it may
     // name endpoints whose code is still on its way to main, or word one differently: there that
-    // is a warning, and the nightly full gate insists on the exact reference.
-    if std::env::var("OPNGW_GATE_FAST").as_deref() == Ok("1") {
+    // is a warning, and the nightly full gate insists on the exact reference (it runs the gate
+    // with OPNGW_SKILLS_REFERENCE=lenient, so the rest of the gate still runs, and checks the exact
+    // reference on its own afterwards).
+    let lenient = std::env::var("OPNGW_GATE_FAST").as_deref() == Ok("1")
+        || std::env::var("OPNGW_SKILLS_REFERENCE").as_deref() == Ok("lenient");
+    if lenient {
         let named: BTreeSet<&str> = current.lines().filter_map(endpoint_key).collect();
         let missing: Vec<&str> = generated
             .lines()
