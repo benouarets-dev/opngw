@@ -123,3 +123,128 @@ The runner gets `OPNGW_SANDBOX=gvisor` and the release, and reports both.
 - A sandbox nobody verified is never trusted. A deployment that needs one fails early, with the
   fix in the message.
 - Stage B (containerd) and stage C (runwasi) remain open.
+
+## Addendum 2026-12-08: stage B (containerd) and stage C (runwasi)
+
+Scope: v0.2.0, ROADMAP M15 "`opngw-agent` for remote container hosts: containerd … runwasi
+option" and the open M18 runtime item.
+
+### B1. One engine interface in the agent
+
+A `ContainerEngine` trait in `opngw-agent` covers everything the runner does with containers today:
+
+- images: present, pull with the allowlist and registry login;
+- containers: create from a hardened spec, start, stop and remove, list by label, status, exit
+  code, logs, inspect, exec, copy a tar archive in and out;
+- networks: ensure, connect, disconnect and remove an environment network; attach the resolver;
+- volumes: ensure, list and remove.
+
+The spec the runner builds (`reconcile::container_config`, class hosts, isolate hosts, jobs) becomes
+an engine-neutral `ContainerSpec`, with the following fields:
+
+- image, command and environment;
+- user, read-only root, `CapDrop ALL`, `no-new-privileges`;
+- CPU, memory and PIDs limits;
+- mounts, network and aliases, published ports;
+- labels and runtime class.
+
+`DockerEngine` maps it to the Engine API exactly as today; the first merge is a pure refactor with
+the existing tests unchanged. `--engine docker|containerd` selects the engine (`OPNGW_ENGINE`,
+default `docker`), and `RuntimeInfo.engine` reports it.
+
+### B2. The containerd engine: application containers first
+
+`ContainerdEngine` uses containerd's gRPC API (`containerd-client`, already a dependency of the
+agent's M15 commands). Everything lives in the namespace `opngw`.
+
+- **Images** are pulled through the transfer service with the runner's registry login. The image
+  allowlist is checked before the pull, as with Docker.
+- **Containers** get an OCI runtime spec built from `ContainerSpec`, with these properties:
+  - the default seccomp profile;
+  - no added capabilities;
+  - no host namespaces;
+  - masked and read-only `/proc` paths;
+  - cgroup v2 limits.
+
+  The runtime comes from the runtime class:
+  - `io.containerd.runc.v2`;
+  - `io.containerd.runsc.v1` for `runsc` (stage A's workloads);
+  - later `io.containerd.wasmtime.v1` (stage C).
+- **Networks**: CNI `bridge` and `host-local` per environment network, from the same subnet pool
+  (`--tenant-subnets`), plus `portmap` for ports published on the private address and `firewall`.
+  `opngw-firewall` (ADR-0072) keeps isolating the pool. Network aliases and internal DNS
+  (ADR-0118) come from the agent's resolver, through a generated `resolv.conf` and the resolver's
+  zone file, so they do not depend on Docker's embedded DNS.
+- **Volumes** are directories under the runner's state directory (`volumes/<name>`), bind-mounted
+  with the same names as the Docker volumes.
+- **Logs**: the task's stdio goes to files under the state directory, read like Docker's logs.
+- The containerd agent runs as a **systemd service on the host** (root, for CNI and namespaces).
+  It does not run as a container next to Docker. A new `deploy/host/install-runner.sh --engine containerd` installs
+  containerd, the CNI plugins and, with `--sandbox gvisor`, `containerd-shim-runsc-v1`, all
+  pinned and with checked hashes.
+
+Order of the merges:
+
+1. Application containers: services, release steps, health checks, publishing.
+2. Class hosts and container jobs.
+3. PostgreSQL (volumes, exec for backups and restores, `pgquery`).
+4. Isolate hosts (workerd).
+5. Browser sessions.
+
+Until a kind of workload is supported, the containerd runner reports it as an error in
+`RunnerReport.error`. The control plane then only places workloads that the runner reports
+support for: `RuntimeInfo.sandboxes` gains feature words (`postgres`, `isolates`, `browser`)
+during the rollout, so a half-ready containerd runner is never chosen for them.
+
+### B3. Builds
+
+Builds stay on BuildKit (ADR-0058), whatever the engine. BuildKit reaches the registry and runs as
+it does today. A containerd runner without `--buildkit-addr` takes no builds, like a Docker runner
+without one.
+
+### C. runwasi as an option
+
+A component may set `runtime: wasi` (default `linux`). Its image is an OCI image whose entry point
+is a WASI module. Such a component runs only on a runner that reports `wasmtime`:
+
+- the containerd engine, with `containerd-shim-wasmtime-v1` installed by
+  `install-runner.sh --wasm`;
+- the shim's own probe passed (a pinned hello-world module).
+
+Placement and the preflight work like gVisor:
+
+- 409 `no_wasm_runner`;
+- the ADR-0166 diagnostic `wasm_unavailable` on `components.<name>.runtime`.
+
+`runtime: wasi` excludes the following:
+
+- volumes;
+- `postgres: true`;
+- class hosts;
+- `isolation: sandboxed`.
+
+The manifest check refuses each of these combinations with its path.
+
+### Migrations and control plane
+
+No new table is expected: the engine and the runner's features travel in `RuntimeInfo` and are
+kept in `runner_runtimes` (migration 0209). If a column is needed after all, it takes the next
+free number, which is re-checked at merge time.
+
+### Tests
+
+- Unit tests: `ContainerSpec` maps to the same Docker configuration as before (the existing
+  reconcile tests), and to an OCI spec with the hardening above.
+- A new `scripts/e2e-containerd.sh` runs containerd, the CNI plugins and `runsc` in a privileged
+  test container. It runs the agent with `--engine containerd` against a control plane from the
+  test harness, and it checks the following:
+  - an application deploys, answers through its published port and is isolated from another
+    environment;
+  - a sandboxed component runs under gVisor: the probe passes under containerd with
+    `io.containerd.runsc.v1`;
+  - a WASI component answers.
+
+  The same script without `runsc` checks that the probe fails and that sandboxed placement is
+  refused.
+- The agent gate (`scripts/check.sh` in opngw-agent) runs the e2e only when the engine code changed
+  (path rule), plus once per release.
