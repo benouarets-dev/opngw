@@ -347,6 +347,7 @@ async fn harness_inner(
                     // Application environments may bind DNS (ADR-0168 §3).
                     dns_target: Some("gateways.example.net".into()),
                     dns_addresses: Vec::new(),
+                    allow_private_repositories: true,
                 }
             }),
             runners: store.clone(),

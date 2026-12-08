@@ -502,6 +502,11 @@ pub struct HostingConfig {
     /// GitHub web address for OAuth and app creation (only changed for tests).
     #[serde(default = "default_github_web")]
     pub github_web: String,
+    /// Whether repositories outside GitHub may be on private addresses (labs): the control plane
+    /// resolves their branches itself (ADR-0054 addendum 2026-12-08) and otherwise reaches only
+    /// public addresses, like Stream webhooks.
+    #[serde(default)]
+    pub allow_private_repositories: bool,
     /// Issuer of GitHub Actions' OIDC ID tokens (ADR-0113; only changed for tests).
     #[serde(default = "default_github_oidc")]
     pub github_oidc: String,

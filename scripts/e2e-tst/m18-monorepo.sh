@@ -25,8 +25,13 @@
 #   7. NOTE: whether the deployment says per component that it was rebuilt or reused;
 #   8. a rollback to the first shop deployment (`POST …/deployments/{first}/redeploy`): api
 #      answers v1 again, requests through web keep succeeding; the deployment's commit_sha and
-#      the api's OpenAPI document are those of the first commit (NOTE while deployments do not
-#      pin their commit).
+#      the api's OpenAPI document are those of the first commit.
+#
+# Since deployments are pinned to a commit (ADR-0054 addendum 2026-12-08) the control plane
+# resolves the branch on the Git server itself: it must reach it (`allow_private_repositories =
+# true` in [hosting] for a server on a private address) and trust its certificate (the control
+# plane trusts the public web PKI only, so the lab server needs a publicly trusted certificate or
+# the control plane a way to trust the lab CA). Neither is set up by this script yet.
 #
 # Settings (environment):
 #   TST_SSH         ssh destination of the TST host (default opngw-tst)

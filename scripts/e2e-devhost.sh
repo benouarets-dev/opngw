@@ -1143,7 +1143,7 @@ monorepo_summary() {
     else "NOTE check 7: the deployment API lists a build per component (\(.builds | keys | join(", "))) but has no rebuilt/reused field; every push builds every component (same digest as before: \([.builds | to_entries[] | select(.value.same_digest) | .key] | join(", ")))" end' "$r/monorepo-switch.json" >&2
   jq -r '"check 8 (rollback to the first shop deployment): " + (if .ok then "ok" else "FAILED" end)
     + " — \(.status), api versions \(.versions), \(.requests) requests, \(.failed | length) failed, \(.seconds)s",
-    if .commit_ok == null then "NOTE check 8: pending commit pinning — the deployment has no commit_sha; OpenAPI after the rollback: \(.openapi_version) (first commit: v1)"
+    if .commit_ok == null then "check 8 commit pinning: FAILED — the deployment has no commit_sha; OpenAPI after the rollback: \(.openapi_version) (first commit: v1)"
     else "check 8 commit pinning: commit_sha " + (if .commit_ok then "= first commit" else "\(.commit.redeployed) != \(.commit.expected)" end)
       + ", OpenAPI " + (if .openapi_ok then "v1 (first commit)" else "\(.openapi_version) (expected v1)" end) end' "$r/monorepo-rollback.json" >&2
 }

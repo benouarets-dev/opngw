@@ -386,8 +386,9 @@ def rollback():
     result["commit_ok"] = commit["redeployed"] == first_sha if commit["field"] else None
     result["openapi_ok"] = openapi == "v1"
     # Until deployments pin their commit (no commit_sha), the document is that of the branch head.
-    result["ok"] = result["api_ok"] and (result["commit_ok"] is None
-                                         or (result["commit_ok"] and result["openapi_ok"]))
+    # Deployments are pinned to their commit (ADR-0054 addendum 2026-12-08): the rollback brings
+    # back the first commit's code, commit and OpenAPI documents.
+    result["ok"] = bool(result["api_ok"] and result["commit_ok"] and result["openapi_ok"])
     return result
 
 

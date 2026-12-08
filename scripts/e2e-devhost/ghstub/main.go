@@ -10,6 +10,7 @@
 //	POST /app/installations/{id}/access_tokens an installation token (the app's RS256 JWT checked)
 //	GET  /installation/repositories           the repositories under /srv/git
 //	GET  /repos/{owner}/{repo}/contents/{path} a file at ?ref= (raw), with an installation token
+//	GET  /repos/{owner}/{repo}/commits/{ref} the commit of a branch (application/vnd.github.sha)
 //	/{owner}/{repo}.git/…                     Git smart HTTP (git http-backend, push enabled)
 //	GET  /_e2e/requests                       how often each call was made (for the test)
 //
@@ -89,6 +90,7 @@ func main() {
 	api.HandleFunc("POST /app/installations/{id}/access_tokens", s.installationToken)
 	api.HandleFunc("GET /installation/repositories", s.repositories)
 	api.HandleFunc("GET /repos/{owner}/{repo}/contents/{path...}", s.contents)
+	api.HandleFunc("GET /repos/{owner}/{repo}/commits/{ref...}", s.commit)
 	api.HandleFunc("GET /_e2e/requests", func(w http.ResponseWriter, _ *http.Request) {
 		s.mu.Lock()
 		defer s.mu.Unlock()
@@ -338,6 +340,29 @@ func (s *stub) contents(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("content-type", "application/vnd.github.raw+json")
 	_, _ = w.Write(out)
+}
+
+// commit answers the SHA of a branch or commit as plain text (application/vnd.github.sha), 404
+// when unknown; deployments are pinned to it (opngw ADR-0054 addendum 2026-12-08).
+func (s *stub) commit(w http.ResponseWriter, r *http.Request) {
+	if !s.bearer(r, s.installTokens) {
+		reply(w, http.StatusNotFound, map[string]any{"message": "Not Found"})
+		return
+	}
+	owner, repo, ref := r.PathValue("owner"), r.PathValue("repo"), r.PathValue("ref")
+	if !safeName.MatchString(owner) || !safeName.MatchString(repo) || ref == "" ||
+		strings.HasPrefix(ref, "-") || strings.Contains(ref, "..") {
+		reply(w, http.StatusBadRequest, map[string]any{"message": "bad request"})
+		return
+	}
+	dir := filepath.Join(gitRoot, owner, repo+".git")
+	out, err := exec.Command("git", "-C", dir, "rev-parse", "--verify", "--quiet", ref+"^{commit}").Output()
+	if err != nil {
+		reply(w, http.StatusNotFound, map[string]any{"message": "No commit found for SHA: " + ref})
+		return
+	}
+	w.Header().Set("content-type", "application/vnd.github.sha")
+	_, _ = w.Write([]byte(strings.TrimSpace(string(out))))
 }
 
 func reply(w http.ResponseWriter, status int, v any) {

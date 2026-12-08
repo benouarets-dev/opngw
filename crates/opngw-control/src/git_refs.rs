@@ -95,6 +95,7 @@ pub async fn resolve(
     url: &str,
     reference: &str,
     token: Option<&str>,
+    allow_private: bool,
 ) -> Result<Option<String>, String> {
     let connector = HttpsConnectorBuilder::new()
         .with_webpki_roots()
@@ -111,6 +112,11 @@ pub async fn resolve(
     .map_err(|_| "the repository URL is not valid".to_owned())?;
     let origin = target.authority().cloned();
     for _ in 0..=MAX_REDIRECTS {
+        // A tenant names the URL: only public addresses, every hop (unless a lab allows private
+        // ones).
+        crate::stream::check_url(&target.to_string(), allow_private)
+            .await
+            .map_err(|e| format!("the repository is not reachable: {e}"))?;
         let mut request = Request::builder()
             .method(Method::GET)
             .uri(target.clone())
@@ -320,30 +326,45 @@ mod tests {
         let host = git_host().await;
         let shop = format!("{host}/acme/shop.git");
         assert_eq!(
-            resolve(&shop, "main", Some("secret")).await.unwrap(),
+            resolve(&shop, "main", Some("secret"), true).await.unwrap(),
             Some("1".repeat(40))
         );
         assert_eq!(
-            resolve(&format!("{shop}/"), "develop", Some("secret"))
+            resolve(&format!("{shop}/"), "develop", Some("secret"), true)
                 .await
                 .unwrap(),
             Some("2".repeat(40))
         );
-        assert_eq!(resolve(&shop, "gone", Some("secret")).await.unwrap(), None);
+        assert_eq!(
+            resolve(&shop, "gone", Some("secret"), true).await.unwrap(),
+            None
+        );
         // Redirected on the same host, with the token.
         assert_eq!(
-            resolve(&format!("{host}/old/shop.git"), "main", Some("secret"))
-                .await
-                .unwrap(),
+            resolve(
+                &format!("{host}/old/shop.git"),
+                "main",
+                Some("secret"),
+                true
+            )
+            .await
+            .unwrap(),
             Some("1".repeat(40))
         );
         // Without the token: refused, and the error does not carry it.
-        let refused = resolve(&shop, "main", Some("wrong")).await.unwrap_err();
+        let refused = resolve(&shop, "main", Some("wrong"), true)
+            .await
+            .unwrap_err();
         assert!(refused.contains("refused access"), "{refused}");
         assert!(!refused.contains("wrong"));
-        assert!(resolve(&shop, "main", None).await.is_err());
+        assert!(resolve(&shop, "main", None, true).await.is_err());
+        // A tenant's URL on a private address is refused unless the installation allows it.
+        let private = resolve(&shop, "main", Some("secret"), false)
+            .await
+            .unwrap_err();
+        assert!(private.contains("not a public address"), "{private}");
         assert_eq!(
-            resolve(&format!("{host}/missing.git"), "main", None)
+            resolve(&format!("{host}/missing.git"), "main", None, true)
                 .await
                 .unwrap(),
             None

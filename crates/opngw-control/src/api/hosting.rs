@@ -1926,6 +1926,10 @@ pub(super) async fn resolve_commit(
             &crate::hosting::git_url(&source.repository),
             reference,
             token,
+            state
+                .hosting_config
+                .as_ref()
+                .is_some_and(|h| h.allow_private_repositories),
         )
         .await
         .map_err(unreachable)?

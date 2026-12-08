@@ -169,6 +169,7 @@ async fn harness(github: &str) -> Harness {
                 memory_reserve_bytes: None,
                 dns_target: None,
                 dns_addresses: Vec::new(),
+                allow_private_repositories: true,
             }),
             runners: store.clone(),
             runner_hub: Arc::default(),
@@ -700,7 +701,7 @@ async fn the_app_is_created_under_a_github_organization() {
 /// deploys with the stored manifest and builds from the branch; only GitHub repositories are read
 /// again through the contents API.
 #[tokio::test]
-async fn sources_outside_github_deploy_the_stored_manifest() {
+async fn sources_outside_github_are_resolved_on_their_own_host() {
     let (pem, public_key) = rsa_key();
     let github = fake_github(pem, public_key, Arc::new(Mutex::new(MANIFEST.into()))).await;
     let h = harness(&github).await;
@@ -744,9 +745,16 @@ async fn sources_outside_github_deploy_the_stored_manifest() {
         Some(json!({ "environment": "production" })),
     )
     .await;
-    assert_eq!(status, StatusCode::CREATED, "{deployment}");
-    assert_eq!(deployment["status"], "building", "{deployment}");
-    assert_eq!(deployments(&h, &app).await, 1);
+    // The manifest is not read through GitHub's contents API any more; the branch is resolved
+    // on the Git host itself (ADR-0054 addendum 2026-12-08), which this test does not run, so the
+    // deployment is refused as unreachable, not as "only GitHub".
+    assert_eq!(status, StatusCode::BAD_GATEWAY, "{deployment}");
+    assert_eq!(
+        deployment["error"], "repository_unreachable",
+        "{deployment}"
+    );
+    assert!(!deployment.to_string().contains("GitHub"), "{deployment}");
+    assert_eq!(deployments(&h, &app).await, 0);
 }
 
 #[tokio::test]
