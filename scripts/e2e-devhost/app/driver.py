@@ -36,6 +36,7 @@
                                 sent into the gateway's SMTP listener reaches email(), which
                                 replies; unknown recipients and setReject() are refused; a
                                 confirmed destination gets mail to people-<run>@ forwarded (SRS)
+  driver.py monorepo-…          step monorepo (ROADMAP M18 outcome), see monorepo.py
   driver.py coldstart <app> <runs>  waits for the app to sleep, times the held request, repeats
   driver.py objects-backup      `rooms` (ADR-0092): counters written, a backup requested and
                                 listed, one more write after it (the restore loses it)
@@ -2406,6 +2407,9 @@ if __name__ == "__main__":
         out = mail_onboard()
     elif step == "mail":
         out = mail()
+    elif step.startswith("monorepo-"):
+        import monorepo
+        out = monorepo.run(step, sys.argv[2:])
     elif step == "coldstart":
         out = coldstart(sys.argv[2], int(sys.argv[3]) if len(sys.argv) > 3 else 10)
     else:

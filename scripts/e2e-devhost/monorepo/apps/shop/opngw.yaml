@@ -1,0 +1,31 @@
+# The shop: a UI, an API and a workflow built from this directory of the monorepo and deployed as
+# one application on every push (ADR-0058, ADR-0059). Only `web` has a route; `api` and `fulfil`
+# are reached over the environment's private network (ADR-0162).
+version: 1
+name: shop
+resources:
+  orders: { kind: sqlite }
+  fulfilment: { kind: workflow, workflow: fulfil }
+  payments: { kind: service, application: billing, component: payments }
+components:
+  web:
+    kind: application
+    build: { context: ., dockerfile: web/Dockerfile }
+    port: 8080
+    health: { path: /healthz, interval: 5s, timeout: 2s }
+    routes:
+      - { host: shop.__DOMAIN__, access: { public: true } }
+  api:
+    kind: api
+    build: { context: ., dockerfile: api/Dockerfile }
+    port: 8080
+    mtls: optional
+    callers: [shop/web, shop/fulfil]
+    health: { path: /healthz, interval: 5s, timeout: 2s }
+  fulfil:
+    kind: workflow
+    build: { context: ., dockerfile: fulfil/Dockerfile }
+    port: 8080
+    workflow: { api: true, timeout: 5m }
+environments:
+  production: {}

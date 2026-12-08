@@ -69,6 +69,22 @@
 #     bridge's gateway address, job_url), HLS plays through the gateway (manifest, rendition,
 #     init and media segment), then only with a signed URL (unsigned and tampered tokens refused);
 #     the video is deleted;
+#   - a monorepo deployed by one push (ROADMAP M18 outcome, step monorepo): scripts/e2e-devhost/monorepo
+#     (`shop`: a Node.js UI with the public route, a Go API without a route, `mtls: optional`,
+#     `callers`, SQLite, a workflow binding and a service binding; a Go workflow; `billing`: a Go
+#     gRPC service) is committed to a lab Git server and pushed. The real push path runs: the
+#     stand-in for GitHub (scripts/e2e-devhost/ghstub: Git over HTTPS as github.com with a lab CA
+#     BuildKit trusts, and the REST calls of ADR-0058/0059) is the control plane's github_api;
+#     the GitHub App comes from its manifest conversion, the installation is bound to the
+#     organization, both applications are imported with automatic deployment, and a signed push
+#     event reaches /api/v1/github/webhook. Checked: one deployment per application with a build
+#     per component, all ready; an order end to end (web → api with a caller token over mTLS →
+#     SQLite and the workflow → api → payments over the service binding with gRPC); api has no
+#     public host; a caller token of billing is refused by the shop's api; web never answers an
+#     internal name; a second push changing api only deploys the whole application while
+#     requests through web keep succeeding; whether a deployment tells rebuilt from reused
+#     components (a NOTE when it does not). The runner's image has buildctl and the installation
+#     runs BuildKit for this step;
 #   - backups of Durable Objects and restores (ADR-0092, step restore, after the cold starts: it
 #     replaces the runner): counters written and backed up on request, one more write after the
 #     backup; two restores on the same runner (the first over namespace directories as workerd
@@ -93,7 +109,9 @@
 #   E2E_HOST=opngw-dev E2E_KEEP=1 scripts/e2e-devhost.sh # leave the installation running
 #   E2E_HOST=opngw-dev scripts/e2e-devhost.sh down       # clean up a kept installation
 #   (`sleep` alone reruns the sleeping class host check of step matrix on a kept installation)
-#   steps: build prepare images up test kvq objects matrix workers branches replicas previews mail stream ha coldstart restore down (default:
+#   E2E_HOST=local E2E_KEEP=1 scripts/e2e-devhost.sh build prepare images up setup monorepo
+#                                                        # on this machine (see E2E_HOST)
+#   steps: build prepare images up test kvq objects matrix workers branches replicas previews mail stream ha monorepo coldstart restore down (default:
 #   all of them in this order);
 #   `reset` removes the installation but keeps the images (then `up test` again); `setup` creates
 #   only the first user (for `up setup workers`)
@@ -101,7 +119,13 @@
 # Settings (environment):
 #   E2E_HOST            ssh destination of the Docker host (root, or sudo without a password);
 #                       required. The host is changed: opngw-firewall.service is installed while
-#                       the test runs and removed by `down`.
+#                       the test runs and removed by `down`. `local`: a privileged Docker-in-Docker
+#                       container on this machine is the host (E2E_LOCAL_CONTAINER, default
+#                       opngw-e2e-host, at most E2E_LOCAL_MEMORY, default 14g); the binaries are
+#                       built here (through opngw-slot, again only for other commits) in E2E_STAGE
+#                       (default ~/.cache/opngw-e2e/<E2E_BUILD_NAME>), BuildKit runs privileged,
+#                       there is no host firewall (no systemd), and `down` removes the container
+#                       and its volume only.
 #   E2E_DOCKER_CONTEXT  docker context of that host (default: E2E_HOST)
 #   E2E_PUBLIC_ADDRESS  the host's address this machine connects to (default: first of hostname -I)
 #   E2E_DIR             installation directory on the host (default: /root/opngw-e2e; removed by down)
@@ -169,18 +193,42 @@ results=${E2E_RESULTS:-$stage/results}
 
 remote() { ssh -o BatchMode=yes "$host" "$@"; }
 dk() { docker --context "$context" "$@"; }
+# E2E_HOST=local: the Docker host is a privileged Docker-in-Docker container on this machine
+# (scripts/e2e-devhost/host), the sources are built here (opngw-slot when it exists, sccache as
+# configured) and mounted into it; nothing else of the local Docker Engine is touched.
+local_host=${E2E_LOCAL_CONTAINER:-opngw-e2e-host}
+if [[ $host == local ]]; then
+  [[ -n "${E2E_STAGE:-}" ]] || stage=$HOME/.cache/opngw-e2e/$build_name
+  src="$stage/e2e-src"
+  results=${E2E_RESULTS:-$stage/results}
+  remote_src=/srv/build/$build_name/e2e-src
+  remote_bin=$remote_src/bin
+  heavy=""
+  remote() { docker exec -i "$local_host" bash -c "$*"; }
+  dk() { docker exec -i "$local_host" docker "$@"; }
+fi
 say() { printf '\n== %s\n' "$*" >&2; }
 public_address() {
-  [[ -n "${E2E_PUBLIC_ADDRESS:-}" ]] || E2E_PUBLIC_ADDRESS=$(remote "hostname -I | awk '{print \$1}'")
+  # (The local host is Alpine, whose hostname has no -I.)
+  [[ -n "${E2E_PUBLIC_ADDRESS:-}" ]] || E2E_PUBLIC_ADDRESS=$(remote "ip -4 -o addr show scope global | awk '{sub(\"/.*\", \"\", \$4); print \$4; exit}'")
   echo "$E2E_PUBLIC_ADDRESS"
 }
 compose() { remote "cd '$dir' && docker compose $*"; }
 
 step_build() {
   say "sources: opngw ${E2E_OPNGW_REF:-HEAD}, opngw-agent ${E2E_AGENT_REF:-HEAD} (staged in $src)"
-  rm -rf "$src" && mkdir -p "$src/opngw" "$src/agent" "$src/e2e"
-  git -C "$ROOT" archive "${E2E_OPNGW_REF:-HEAD}" | tar -x -C "$src/opngw"
-  git -C "$agent_repo" archive "${E2E_AGENT_REF:-HEAD}" | tar -x -C "$src/agent"
+  if [[ $host == local ]]; then
+    # The Cargo target directories stay (dependencies are not built again); everything else is
+    # staged anew, with the extraction time as modification time so Cargo rebuilds what changed.
+    mkdir -p "$src"
+    find "$src" -mindepth 1 -maxdepth 1 ! -name opngw ! -name agent ! -name bin -exec rm -rf {} +
+    find "$src/opngw" "$src/agent" -mindepth 1 -maxdepth 1 ! -name target -exec rm -rf {} + 2>/dev/null || true
+  else
+    rm -rf "$src"
+  fi
+  mkdir -p "$src/opngw" "$src/agent" "$src/e2e"
+  git -C "$ROOT" archive "${E2E_OPNGW_REF:-HEAD}" | tar -x -m -C "$src/opngw"
+  git -C "$agent_repo" archive "${E2E_AGENT_REF:-HEAD}" | tar -x -m -C "$src/agent"
   local agent_locked=--locked
   if [[ -n "${OPNGW_DATABASE_DIR:-}" ]]; then
     mkdir -p "$src/database"
@@ -207,10 +255,31 @@ step_build() {
     export CARGO_PROFILE_RELEASE_LTO=false CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16
     (cd opngw && cargo build -q --release --locked -p opngw-control -p opngw-gateway)
     (cd agent && cargo build -q --release '"$agent_locked"' -p opngw-agent)'
+  # Locally the binaries of the same commits (and settings) are not built again.
+  local refs=""
+  if [[ $host == local ]]; then
+    refs="$(git -C "$ROOT" rev-parse "${E2E_OPNGW_REF:-HEAD}") $(git -C "$agent_repo" rev-parse "${E2E_AGENT_REF:-HEAD}") ${OPNGW_DATABASE_DIR:+$(git -C "$OPNGW_DATABASE_DIR" rev-parse "${E2E_DATABASE_REF:-HEAD}")} ${E2E_AGENT_VERSION:-}"
+    if [[ -f "$src/bin/.refs" && "$(cat "$src/bin/.refs")" == "$refs" ]]; then
+      say "binaries of these commits are in $src/bin already"
+      script='set -e'
+    fi
+  fi
+  if [[ $with_matrix == 1 || $with_monorepo == 1 ]]; then
+    stage_sdk
+    script+='
+    (cd sdk/js && pnpm install --frozen-lockfile --silent && cd sdk && pnpm -s build)'
+  fi
+  if [[ $with_monorepo == 1 ]]; then
+    stage_monorepo
+    script+='
+    for app in shop billing; do mkdir -p monorepo/apps/$app/sdk-go && cp sdk/go.mod sdk/*.go monorepo/apps/$app/sdk-go/ \
+      && rm -f monorepo/apps/$app/sdk-go/*_test.go; done
+    mkdir -p monorepo/apps/shop/web/node_modules/@opngw/sdk
+    cp -R sdk/js/sdk/dist sdk/js/sdk/package.json monorepo/apps/shop/web/node_modules/@opngw/sdk/'
+  fi
   if [[ $with_matrix == 1 ]]; then
     stage_matrix
     script+='
-    (cd sdk/js && pnpm install --frozen-lockfile --silent && cd sdk && pnpm -s build)
     mkdir -p matrix/ts/node_modules/@opngw/sdk
     cp -R sdk/js/sdk/dist sdk/js/sdk/package.json matrix/ts/node_modules/@opngw/sdk/
     rm -rf matrix/py/opngw && cp -R sdk/python/src/opngw matrix/py/opngw
@@ -219,10 +288,23 @@ step_build() {
       -replace "github.com/benouarets-dev/opngw-sdk/objects=$sdk/objects" \
       && GOFLAGS=-mod=mod CGO_ENABLED=0 go build -trimpath -o matrix-go .)
     (cd matrix/rs && sed -i "s#__SDK__#$sdk/rust#" Cargo.toml && cargo build -q --release)
-    cp "$CARGO_TARGET_DIR/release/matrix-rs" matrix/rs/matrix-rs
+    cp "${CARGO_TARGET_DIR:-matrix/rs/target}/release/matrix-rs" matrix/rs/matrix-rs
     (cd matrix/edge && npm install --silent --no-audit --no-fund \
       && npx esbuild index.js --bundle --format=esm --platform=neutral --conditions=workerd,worker \
         "--external:cloudflare:*" "--external:node:*" --outfile=dist/index.js --log-level=warning)'
+  fi
+  if [[ $host == local ]]; then
+    say "building here in $src (opngw-slot when it exists)"
+    local slot=""
+    command -v opngw-slot >/dev/null && slot=opngw-slot
+    (cd "$src" && $slot bash -c "$script")
+    if [[ ! -f "$src/bin/.refs" || "$(cat "$src/bin/.refs")" != "$refs" ]]; then
+      mkdir -p "$src/bin"
+      cp "$src/opngw/target/release/opngw-control" "$src/opngw/target/release/opngw-gateway" \
+        "$src/agent/target/release/opngw-agent" "$src/bin/"
+      echo "$refs" >"$src/bin/.refs"
+    fi
+    return
   fi
   say "building on $host with devbuild ($remote_src, behind the host's build lock)"
   "$devbuild" -n "$build_name" "$src" -- "$script"
@@ -233,12 +315,51 @@ step_build() {
 # their images, the isolate is bundled with esbuild.
 stage_matrix() {
   say "matrix applications against opngw-sdk ${E2E_SDK_REF:-HEAD}"
-  mkdir -p "$src/sdk"
-  git -C "$sdk_repo" archive "${E2E_SDK_REF:-HEAD}" | tar -x -C "$src/sdk"
   cp -R "$ROOT/scripts/e2e-devhost/matrix" "$src/matrix"
 }
 
+# The SDK's committed sources (steps matrix and monorepo).
+stage_sdk() {
+  [[ -d "$src/sdk" ]] && return
+  mkdir -p "$src/sdk"
+  git -C "$sdk_repo" archive "${E2E_SDK_REF:-HEAD}" | tar -x -C "$src/sdk"
+}
+
+# The monorepo of step monorepo (scripts/e2e-devhost/monorepo) with the SDK's Go package and
+# TypeScript build staged next to its applications, and the stand-in for GitHub.
+stage_monorepo() {
+  say "monorepo applications against opngw-sdk ${E2E_SDK_REF:-HEAD}"
+  cp -R "$ROOT/scripts/e2e-devhost/monorepo" "$src/monorepo"
+  cp -R "$ROOT/scripts/e2e-devhost/ghstub" "$src/e2e/ghstub"
+}
+
+# E2E_HOST=local: the Docker-in-Docker host, with the staged sources and binaries mounted
+# read-only where devbuild would have left them, and this machine's two heavy-build slots
+# (opngw-slot's locks) as the host's slots of slot.sh.
+local_host_up() {
+  if docker inspect "$local_host" >/dev/null 2>&1; then return; fi
+  say "local Docker host $local_host (Docker in Docker)"
+  docker build -q -t e2e/host:local "$ROOT/scripts/e2e-devhost/host" >/dev/null
+  local locks=() i=1 lock
+  for lock in "$HOME/.cache/opngw-heavy.lock" "$HOME/.cache/opngw-heavy-2.lock"; do
+    touch "$lock"
+    locks+=(-v "$lock:/srv/build/.heavy.$i.lock")
+    i=$((i + 1))
+  done
+  docker run -d --name "$local_host" --hostname "$local_host" --privileged --memory "${E2E_LOCAL_MEMORY:-14g}" \
+    -e DOCKER_TLS_CERTDIR= -v "$local_host-docker:/var/lib/docker" -v "$src:$remote_src:ro" "${locks[@]}" \
+    e2e/host:local >/dev/null
+  for _ in $(seq 1 60); do
+    remote "docker info" >/dev/null 2>&1 && return
+    sleep 1
+  done
+  echo "the Docker engine in $local_host did not start" >&2
+  docker logs --tail 30 "$local_host" >&2
+  exit 1
+}
+
 step_prepare() {
+  [[ $host != local ]] || local_host_up
   say "preparing $dir on $host"
   remote "set -e; if [ -e '$dir' ]; then echo '$dir exists: run down first' >&2; exit 1; fi
     mkdir -p '$dir/.e2e/driver'
@@ -247,7 +368,7 @@ step_prepare() {
     [ -e \$HOME/.docker ] && touch '$dir/.e2e/docker-config-existed' || true"
   # install.sh needs the compose file, deploy/ (firewall, systemd unit, Dockerfile check) and
   # Cargo.toml (the checkout's version names the images unless a release is given).
-  COPYFILE_DISABLE=1 tar --no-xattrs --no-mac-metadata -C "$ROOT" -cf - install.sh docker-compose.yml deploy Cargo.toml \
+  COPYFILE_DISABLE=1 tar --no-xattrs $(tar --version | grep -q GNU || echo --no-mac-metadata) -C "$ROOT" -cf - install.sh docker-compose.yml deploy Cargo.toml \
     | remote "tar --no-same-owner -xf - -C '$dir'"
   # The heavy-build slot helper of steps images and workers.
   remote "mkdir -p '$dir/.e2e'"
@@ -260,21 +381,22 @@ step_images() {
   say "images $registry/{control,gateway,agent,workerd}:local and the test applications (on $host)"
   remote "$heavy$(heavy_cpus) sh '$dir/.e2e/slot.sh' bash -c '
     set -e; cd $remote_src
-    rm -rf ctx workerd && mkdir ctx workerd
-    cp e2e/node/Dockerfile $remote_bin/opngw-control $remote_bin/opngw-gateway $remote_bin/opngw-agent ctx/
+    ctx=\$(mktemp -d) workerd=\$(mktemp -d)
+    cp e2e/node/Dockerfile $remote_bin/opngw-control $remote_bin/opngw-gateway $remote_bin/opngw-agent \$ctx/
     for name in control gateway agent; do
-      docker build -q --target \$name -t $registry/\$name:local ctx >/dev/null
+      docker build -q --target \$name -t $registry/\$name:local \$ctx >/dev/null
     done
     # workerd (ADR-0086): the agent Dockerfile needs only itself and the NOTICE for this target.
-    cp agent/Dockerfile agent/NOTICE.workerd workerd/
-    docker build -q --target workerd -t $registry/workerd:local workerd >/dev/null
+    cp agent/Dockerfile agent/NOTICE.workerd \$workerd/
+    docker build -q --target workerd -t $registry/workerd:local \$workerd >/dev/null
     docker build -q -t $registry/opngw-transcoder:local opngw/deploy/transcoder >/dev/null
     docker build -q -t e2e/app:local e2e/app >/dev/null
     docker build -q -t e2e/isolate:local e2e/isolate >/dev/null
+    if [ $with_monorepo = 1 ]; then docker build -q -t e2e/ghstub:local e2e/ghstub >/dev/null; fi
     if [ $with_matrix = 1 ]; then
       for app in ${matrix_apps[*]}; do docker build -q -t e2e/matrix-\$app:local matrix/\$app >/dev/null; done
     fi
-    rm -rf ctx workerd'"
+    rm -rf \$ctx \$workerd'"
 }
 
 step_up() {
@@ -286,7 +408,8 @@ step_up() {
     --no-console-letsencrypt --no-platform-letsencrypt --acme-staging \
     --registry '$registry' --tag local --sync-host '$address' \
     --mail-hostname 'mx.$domain' --email-relay mailpit:1025 --email-relay-tls none \
-    --smtp-bind '0.0.0.0:$smtp_port' --stream-host 'stream.$domain'" >&2
+    --smtp-bind '0.0.0.0:$smtp_port' --stream-host 'stream.$domain' \
+    $([[ $host != local ]] || echo --buildkit privileged)" >&2
   # Stream's transcoders run on Docker's default bridge and would reach the job API through the
   # gateway with a certificate of the made-up domain; here they reach the Stream host's listener
   # directly on the bridge's gateway address (published only there).
@@ -296,6 +419,11 @@ step_up() {
     printf 'services:\n  control:\n    ports:\n      - \"%s:18448:8448\"\n' '$bridge' > docker-compose.override.yml
     sed -i 's|^listen = \"0.0.0.0:8448\"\$|&\njob_url = \"http://$bridge:18448/api/v1/stream\"|' .opngw/config/control.toml
     grep -q '^job_url = ' .opngw/config/control.toml" >&2
+  # The driver's passkey is the only factor: no app approves its sign-ins (ADR-0163 §5, a lab).
+  remote "set -e; toml='$dir/.opngw/config/control.toml'
+    sed -i 's/^required_for_admins = true\$/required_for_admins = false/' \$toml
+    grep -q '^\[mfa\]' \$toml || printf '\n[mfa]\nrequired_for_admins = false\n' >> \$toml
+    grep -q '^required_for_admins = false\$' \$toml"
   # Class hosts of sleeping environments stop soon, so step matrix sees them stop and start.
   remote "printf 'OPNGW_CLASS_HOST_IDLE=%s\n' '${E2E_CLASS_HOST_IDLE:-10s}' >> '$dir/.env'"
   # The host's 80 and 443 belong to the dev servers (Caddy): the gateway publishes elsewhere.
@@ -351,7 +479,7 @@ driver() { # step args...
     -e E2E_SETUP_TOKEN='$token' -e E2E_APP_IMAGE='$image' -e E2E_ISOLATE_IMAGE='$isolate' \
     -e E2E_MATRIX_IMAGES='$matrix' -v '$dir/.e2e/workers/src:/workers:ro' \
     -e E2E_PUBLIC_ADDRESS='$address' -e E2E_HTTPS_PORT='$https_port' -e E2E_SMTP_PORT='$smtp_port' \
-    -e E2E_DOMAIN='$domain' -e E2E_IDLE='$idle' -e E2E_PROBE='${E2E_PROBE:-}' \
+    -e E2E_DOMAIN='$domain' -e E2E_IDLE='$idle' -e E2E_PROBE='${E2E_PROBE:-}' -e E2E_PUSH_SHA='${E2E_PUSH_SHA:-}' \
     e2e/app:local python /app/driver.py $*"
 }
 
@@ -403,13 +531,15 @@ c3_pm() { # framework
 # fixed range such as 2-11 names cores that are not there): the host's build-cpus, which devbuild
 # uses too, else derived from the online cores.
 heavy_cpus() {
+  [[ $host != local ]] || return 0
   [ -n "${heavy_cpu_list:-}" ] || heavy_cpu_list=$(remote "command -v build-cpus >/dev/null && build-cpus" || true)
   [ -n "${heavy_cpu_list:-}" ] || heavy_cpu_list=$(remote "cat /sys/devices/system/cpu/online" | tr ',' '\n' \
     | while IFS=- read -r a b; do for ((i = a; i <= ${b:-$a}; i++)); do [ "$i" -gt 1 ] && echo "$i"; done; done \
     | paste -sd, -)
   echo "$heavy_cpu_list"
 }
-heavy="systemd-run --scope -q -p CPUWeight=50 -p IOWeight=50 -p AllowedCPUs="
+# The local host (E2E_HOST=local) has no systemd: its heavy work queues on the slots only.
+[[ $host == local ]] || heavy="systemd-run --scope -q -p CPUWeight=50 -p IOWeight=50 -p AllowedCPUs="
 
 workers_projects() {
   local p
@@ -868,12 +998,153 @@ step_stream() {
   jq -e .ok "$results/stream.json" >/dev/null || { compose logs --tail 80 control runner >&2; exit 1; }
 }
 
+# The monorepo lab of step monorepo: the stand-in for GitHub (scripts/e2e-devhost/ghstub) as the
+# compose service `ghstub` at a fixed address of the installation's network, serving Git over
+# HTTPS as github.com with a certificate of a lab CA; BuildKit resolves github.com to it and trusts
+# that CA; the control plane's github_api and github_web point at it. The webhook secret and the
+# lab CA's key stay in E2E_DIR/.e2e (the driver reads the secret from its state directory).
+monorepo_lab_up() {
+  local subnet ip build_ip image lab="$dir/.e2e/monorepo"
+  subnet=$(remote "sed -n 's/^OPNGW_SUBNET=//p' '$dir/.env'")
+  ip="${subnet%.*/*}.252"
+  # BuildKit is only on the build network (opngw-build): the stand-in joins it too.
+  subnet=$(remote "sed -n 's/^OPNGW_BUILD_SUBNET=//p' '$dir/.env'")
+  subnet=${subnet:-10.234.255.0/24}
+  build_ip="${subnet%.*/*}.252"
+  image=$(remote "cd '$dir' && docker compose config --format json" | jq -r .services.buildkit.image)
+  remote "bash -s" >&2 <<SH
+set -e
+mkdir -p '$lab/tls'; cd '$lab'
+if [ ! -f tls/tls.crt ]; then
+  openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 7 \
+    -subj '/CN=opngw e2e lab CA' -keyout ca.key -out ca.crt 2>/dev/null
+  openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -subj /CN=github.com \
+    -keyout tls/tls.key -out tls.csr 2>/dev/null
+  printf 'subjectAltName=DNS:github.com\nextendedKeyUsage=serverAuth\n' > tls.ext
+  openssl x509 -req -in tls.csr -CA ca.crt -CAkey ca.key -CAcreateserial -days 7 -extfile tls.ext \
+    -out tls/tls.crt 2>/dev/null
+  chmod 644 tls/tls.key
+fi
+secret='$dir/.e2e/driver/github-webhook-secret'
+[ -f "\$secret" ] || openssl rand -hex 32 > "\$secret"
+chown 65532:65532 "\$secret"; chmod 600 "\$secret"
+docker run --rm --entrypoint cat '$image' /etc/ssl/certs/ca-certificates.crt > ca-bundle.crt
+cat ca.crt >> ca-bundle.crt
+cat > '$dir/monorepo-lab.yml' <<YAML
+# Generated by scripts/e2e-devhost.sh step monorepo (ROADMAP M18 outcome).
+services:
+  ghstub:
+    image: e2e/ghstub:local
+    restart: unless-stopped
+    networks:
+      opngw: { ipv4_address: $ip }
+      build: { ipv4_address: $build_ip }
+    environment:
+      GHSTUB_TLS_DIR: /tls
+      GHSTUB_WEBHOOK_SECRET_FILE: /run/e2e/webhook-secret
+    volumes:
+      - ./.e2e/monorepo/tls:/tls:ro
+      - ./.e2e/driver/github-webhook-secret:/run/e2e/webhook-secret:ro
+      - ghstub-git:/srv/git
+  buildkit:
+    extra_hosts: ['github.com:$build_ip']
+    volumes:
+      - ./.e2e/monorepo/ca-bundle.crt:/etc/ssl/certs/ca-certificates.crt:ro
+volumes:
+  ghstub-git: {}
+YAML
+cd '$dir'
+files=\$(sed -n 's/^COMPOSE_FILE=//p' .env)
+case ":\$files:" in *:monorepo-lab.yml:*) ;; *)
+  sed -i '/^COMPOSE_FILE=/d' .env
+  echo "COMPOSE_FILE=\${files:-docker-compose.yml}:monorepo-lab.yml" >> .env ;;
+esac
+toml=.opngw/config/control.toml
+grep -q '^github_api = ' \$toml \
+  || sed -i 's|^\[hosting\]\$|&\ngithub_api = "http://ghstub:8080"\ngithub_web = "http://ghstub:8080"|' \$toml
+grep -q '^github_api = "http://ghstub:8080"\$' \$toml
+docker compose up -d ghstub buildkit control runner >/dev/null 2>&1
+SH
+  for _ in $(seq 1 60); do
+    remote "curl -fsS http://127.0.0.1:9090/readyz" >/dev/null 2>&1 && break
+    sleep 2
+  done
+  echo "$ip"
+}
+
+# Commits the work tree of the monorepo and pushes it to the lab Git server; prints the commit.
+monorepo_commit() { # ghstub address, message
+  remote "set -e; cd '$dir/.e2e/monorepo/work'
+    git add -A >/dev/null
+    git -c user.name=e2e -c user.email=e2e@$domain commit -q -m '$2' >/dev/null
+    git push -q -f http://$1:8080/e2e/monorepo.git HEAD:main >/dev/null 2>&1
+    git rev-parse HEAD"
+}
+
+step_monorepo() {
+  mkdir -p "$results"
+  local ip sha out failed=0
+  say "monorepo (ROADMAP M18): lab Git server and GitHub stand-in, BuildKit trusts it as github.com"
+  ip=$(monorepo_lab_up)
+  remote "set -e; rm -rf '$dir/.e2e/monorepo/work'; cp -R $remote_src/monorepo '$dir/.e2e/monorepo/work'
+    cd '$dir/.e2e/monorepo/work'; sed -i 's/__DOMAIN__/$domain/g' apps/*/opngw.yaml
+    git init -q -b main ."
+  sha=$(monorepo_commit "$ip" "shop and billing")
+  say "monorepo: GitHub App, installation and the applications imported from github.com/e2e/monorepo@${sha:0:12}"
+  driver monorepo-setup | tail -n 1 | tee "$results/monorepo-setup.json"
+  jq -e .ok "$results/monorepo-setup.json" >/dev/null || { compose logs --tail 60 control ghstub >&2; exit 1; }
+
+  say "monorepo 1: one push deploys both applications, every component built from the repository"
+  remote "cd '$dir/.e2e/monorepo/work' && echo 'Release 1.' >> README.md"
+  sha=$(monorepo_commit "$ip" "release 1")
+  E2E_PUSH_SHA=$sha driver monorepo-push first | tail -n 1 | tee "$results/monorepo-push.json"
+  jq -e .ok "$results/monorepo-push.json" >/dev/null || failed=1
+
+  say "monorepo 2-5: an order end to end, api private, a foreign caller refused, no internal names"
+  driver monorepo-check | tail -n 1 | tee "$results/monorepo-check.json"
+  jq -e .ok "$results/monorepo-check.json" >/dev/null || failed=1
+
+  say "monorepo 6-7: a change to api only, pushed while requests go through web"
+  remote "cd '$dir/.e2e/monorepo/work' && sed -i 's/^const version = \"v1\"/const version = \"v2\"/' apps/shop/api/main.go \
+    && grep -q 'const version = \"v2\"' apps/shop/api/main.go"
+  sha=$(monorepo_commit "$ip" "api v2")
+  E2E_PUSH_SHA=$sha driver monorepo-switch second | tail -n 1 | tee "$results/monorepo-switch.json"
+  jq -e .ok "$results/monorepo-switch.json" >/dev/null || failed=1
+
+  out=$(remote "curl -fsS http://$ip:8080/_e2e/requests" || echo '{}')
+  echo "$out" | tee "$results/monorepo-ghstub.json" >&2
+  monorepo_summary
+  [[ $failed == 0 ]] || { compose logs --tail 80 control runner buildkit ghstub >&2; exit 1; }
+}
+
+# One line per check of step monorepo.
+monorepo_summary() {
+  local r="$results"
+  jq -r '"check 1 (one push, one deployment per application, all built and ready): " + (if .ok then "ok" else "FAILED" end)
+    + " — " + ([.apps | to_entries[] | "\(.key): \(.value.new_deployments) new, \(.value.status), built \([.value.builds[]?.component] | join("+")), ready \(.value.ready | join("+")), \(.value.seconds)s"] | join("; "))' "$r/monorepo-push.json" >&2
+  jq -r '"check 2 (order end to end): " + (if .order_ok then "ok" else "FAILED" end) + " — \(.order.last)",
+    "check 3 (api has no public host): " + (if .api_public_ok then "ok" else "FAILED" end) + " — routes \([.api_public.routes[].host]), probes \(.api_public.probes)",
+    "check 4 (billing'"'"'s caller token refused by the shop'"'"'s api): " + (if .foreign_caller_ok then "ok" else "FAILED" end) + " — \(.foreign_caller[1].status // .foreign_caller)",
+    "check 5 (no internal names in web'"'"'s answers): " + (if .internal_names_ok then "ok" else "FAILED" end) + " — \(.internal_names.answers) answers, \(.internal_names.leaks | length) leaks"' "$r/monorepo-check.json" >&2
+  jq -r '"check 6 (api-only change while web serves): " + (if .ok then "ok" else "FAILED" end)
+    + " — \(.requests) requests, \(.failed | length) failed, versions \(.versions), web routed min \(.web_routed_min), shop deployments \(.push.apps.shop.new_deployments)",
+    if .rebuilt_vs_reused_in_api then "check 7: the deployment says per component whether it was rebuilt: \(.builds)"
+    else "NOTE check 7: the deployment API lists a build per component (\(.builds | keys | join(", "))) but has no rebuilt/reused field; every push builds every component (same digest as before: \([.builds | to_entries[] | select(.value.same_digest) | .key] | join(", ")))" end' "$r/monorepo-switch.json" >&2
+}
+
 step_reset() {
   say "removing the installation on $host (images stay)"
   uninstall
 }
 
 step_down() {
+  if [[ $host == local ]]; then
+    say "removing the local Docker host $local_host"
+    docker rm -f "$local_host" >/dev/null 2>&1 || true
+    docker volume rm "$local_host-docker" >/dev/null 2>&1 || true
+    docker image rm e2e/host:local >/dev/null 2>&1 || true
+    return
+  fi
   say "cleaning up $host"
   uninstall
   remote "set -u
@@ -898,14 +1169,17 @@ steps=("$@")
 # The matrix applications are built only for a run that has the step `matrix`.
 with_matrix=0
 if [[ ${#steps[@]} -eq 0 || " ${steps[*]} " == *" matrix "* ]]; then with_matrix=1; fi
+# The same for the monorepo (its SDK staging and the stand-in for GitHub).
+with_monorepo=0
+if [[ ${#steps[@]} -eq 0 || " ${steps[*]} " == *" monorepo "* ]]; then with_monorepo=1; fi
 if [[ ${#steps[@]} -eq 0 ]]; then
-  steps=(build prepare images up test kvq objects matrix workers branches replicas previews mail stream ha coldstart restore)
+  steps=(build prepare images up test kvq objects matrix workers branches replicas previews mail stream ha monorepo coldstart restore)
   # A full run cleans up after itself, also when a step fails (E2E_KEEP=1 keeps everything).
   if [[ "${E2E_KEEP:-0}" != 1 ]]; then trap step_down EXIT; fi
 fi
 for s in "${steps[@]}"; do
   case "$s" in
-    build | prepare | images | up | setup | test | kvq | objects | matrix | sleep | workers | branches | replicas | previews | mail | stream | ha | coldstart | restore | reset | down) "step_$s" ;;
+    build | prepare | images | up | setup | test | kvq | objects | matrix | sleep | workers | branches | replicas | previews | mail | stream | ha | monorepo | coldstart | restore | reset | down) "step_$s" ;;
     *) echo "unknown step: $s" >&2; exit 1 ;;
   esac
 done

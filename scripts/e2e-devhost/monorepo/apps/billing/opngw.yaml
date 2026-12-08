@@ -1,0 +1,13 @@
+# Billing: payments over gRPC, reached by the shop's api through a service binding (ADR-0087,
+# ADR-0162 §4). Built from this directory of the monorepo on every push (ADR-0058, ADR-0059).
+version: 1
+name: billing
+components:
+  payments:
+    kind: api
+    build: { context: ., dockerfile: payments/Dockerfile }
+    port: 8080
+    protocol: grpc
+    callers: [shop/api]
+environments:
+  production: {}

@@ -1,7 +1,9 @@
 # Images of control, gateway and agent from prebuilt x86_64 binaries (scripts/e2e-devhost.sh):
 # the same user and directories as deploy/docker/Dockerfile and opngw-agent's Dockerfile, on
 # distroless Debian 13 (the binaries are built natively on the Debian 13 Docker host with
-# devbuild). The agent image has no buildctl (no builds).
+# devbuild). The agent image has buildctl for builds from repositories (step monorepo).
+FROM moby/buildkit:v0.20.0 AS buildkit
+
 FROM busybox:1.37 AS dirs
 RUN mkdir -p /dirs/var/lib/opngw /dirs/shared /dirs/var/lib/opngw-agent /dirs/var/lib/opngw-storage \
       /dirs/var/lib/opngw-database /dirs/var/lib/opngw-bindings /dirs/var/lib/opngw-objects \
@@ -26,6 +28,7 @@ CMD ["--config", "/etc/opngw/gateway.toml"]
 
 FROM base AS agent
 COPY --chmod=755 opngw-agent /usr/local/bin/opngw-agent
+COPY --from=buildkit /usr/bin/buildctl /usr/local/bin/buildctl
 WORKDIR /var/lib/opngw-agent
 ENTRYPOINT ["/usr/local/bin/opngw-agent"]
 CMD ["run"]
