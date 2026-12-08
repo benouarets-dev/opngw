@@ -25,6 +25,7 @@ pub mod gossip;
 pub mod h3_server;
 pub mod health;
 pub mod hello;
+pub mod host_limit;
 pub mod images;
 pub mod leaked;
 pub mod mail;

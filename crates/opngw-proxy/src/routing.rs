@@ -61,6 +61,7 @@ fn build_pool(config: &PoolConfig) -> Pool {
         .with_slow_start(config.slow_start_ms)
         .with_http2(config.protocol == UpstreamProtocol::Http2)
         .with_wake(config.wake)
+        .with_isolate_host(config.isolate_host.clone())
 }
 
 /// Compiles the OpenAPI documents of a snapshot; documents that do not compile (the control plane
@@ -131,6 +132,8 @@ pub struct Routing {
     image_hosts: ArcSwap<HashMap<String, Arc<opngw_core::snapshot::ImageHost>>>,
     /// Pools of sleeping components: activity, held requests, wake requests (ADR-0085).
     wakes: Arc<crate::wake::Wakes>,
+    /// Requests in flight by isolate host (ADR-0086 addendum 2026-12-08).
+    host_limits: Arc<crate::host_limit::HostLimits>,
     /// TURN keys of the snapshot and relayed traffic not yet reported (ADR-0154).
     turn: Arc<crate::turn::TurnState>,
     /// Edge node: only certificates and node trust apply, no routes or target pools.
@@ -176,6 +179,7 @@ impl Routing {
             image_hosts: ArcSwap::from_pointee(HashMap::new()),
             pool_index: ArcSwap::from_pointee(HashMap::new()),
             wakes: Arc::default(),
+            host_limits: Arc::default(),
             turn: Arc::default(),
             edge: false,
         }
@@ -288,6 +292,12 @@ impl Routing {
     #[must_use]
     pub fn wakes(&self) -> &Arc<crate::wake::Wakes> {
         &self.wakes
+    }
+
+    /// Requests in flight by isolate host (ADR-0086 addendum 2026-12-08).
+    #[must_use]
+    pub fn host_limits(&self) -> &Arc<crate::host_limit::HostLimits> {
+        &self.host_limits
     }
 
     /// Whether this node is an edge load balancer (rather than a gateway).
@@ -693,6 +703,7 @@ mod tests {
             protocol: opngw_core::config::UpstreamProtocol::Http1,
             wake: false,
             restarting: false,
+            isolate_host: None,
         }
     }
 

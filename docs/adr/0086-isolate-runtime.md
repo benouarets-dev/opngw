@@ -561,7 +561,12 @@ explain it.
   in flight) + the budgets of its isolates, and placement counts base and native share per
   occupied class host. The gateways let at most 256 requests be in flight per isolate host;
   beyond that they answer 503 with `Retry-After: 1` and count and log the refusal, a safety net
-  rather than the lever (4 connections already reach the host's CPU limit). Before a rollout: a
+  rather than the lever (4 connections already reach the host's CPU limit). The runner reports
+  each isolate's host (`Container.isolate_host`, its group), and the control plane names it in the
+  pool as `<runner>/<host>` (`PoolConfig.isolate_host`), so the pools of one host share the
+  limit. Known limit: a request counts until its response head is back; a long response body
+  (server-sent events, a large download) and an upgraded WebSocket connection (its handshake
+  counts) go on without counting, which the young generation of 1 MiB keeps affordable. Before a rollout: a
   measurement with a working bindings socket and one with several loaded isolates in one host.
 
 **Open:**

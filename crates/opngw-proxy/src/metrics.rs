@@ -103,6 +103,7 @@ pub struct Metrics {
     rejected_connections_per_ip: Counter,
     cold_starts: Family<ColdStartLabels, Counter>,
     cold_start_wait: PoolHistogramFamily,
+    isolate_host_refused: Family<PoolLabels, Counter>,
 }
 
 fn duration_histogram() -> Histogram {
@@ -190,6 +191,36 @@ fn register_protection_metrics(registry: &mut Registry) -> ProtectionMetrics {
     }
 }
 
+/// Connections and requests refused for capacity: `max_connections`, `max_connections_per_ip`
+/// and the requests in flight per isolate host (ADR-0086 addendum 2026-12-08).
+fn register_refusal_metrics(
+    registry: &mut Registry,
+) -> (Counter, Counter, Family<PoolLabels, Counter>) {
+    let rejected_connections = Counter::default();
+    registry.register(
+        "rejected_connections",
+        "Connections rejected because max_connections was reached",
+        rejected_connections.clone(),
+    );
+    let rejected_connections_per_ip = Counter::default();
+    registry.register(
+        "rejected_connections_per_ip",
+        "Connections rejected because the client reached max_connections_per_ip",
+        rejected_connections_per_ip.clone(),
+    );
+    let isolate_host_refused = Family::<PoolLabels, Counter>::default();
+    registry.register(
+        "isolate_host_refused",
+        "Requests refused with 503 because their isolate host had the most requests in flight",
+        isolate_host_refused.clone(),
+    );
+    (
+        rejected_connections,
+        rejected_connections_per_ip,
+        isolate_host_refused,
+    )
+}
+
 /// Requests held for sleeping components (ADR-0085).
 fn register_cold_start_metrics(
     registry: &mut Registry,
@@ -247,8 +278,6 @@ impl Default for Metrics {
             edge_steered,
         } = register_protection_metrics(&mut registry);
         let tls_failures = Counter::default();
-        let rejected_connections = Counter::default();
-        let rejected_connections_per_ip = Counter::default();
         registry.register("requests", "Requests by route and status", requests.clone());
         registry.register(
             "request_duration_seconds",
@@ -275,16 +304,8 @@ impl Default for Metrics {
             "Failed TLS handshakes",
             tls_failures.clone(),
         );
-        registry.register(
-            "rejected_connections",
-            "Connections rejected because max_connections was reached",
-            rejected_connections.clone(),
-        );
-        registry.register(
-            "rejected_connections_per_ip",
-            "Connections rejected because the client reached max_connections_per_ip",
-            rejected_connections_per_ip.clone(),
-        );
+        let (rejected_connections, rejected_connections_per_ip, isolate_host_refused) =
+            register_refusal_metrics(&mut registry);
         let (cold_starts, cold_start_wait) = register_cold_start_metrics(&mut registry);
         Self {
             registry,
@@ -310,6 +331,7 @@ impl Default for Metrics {
             rejected_connections_per_ip,
             cold_starts,
             cold_start_wait,
+            isolate_host_refused,
         }
     }
 }
@@ -355,6 +377,16 @@ impl Metrics {
         self.retries
             .get_or_create(&RouteLabels {
                 route: route.to_owned(),
+            })
+            .inc();
+    }
+
+    /// Counts a request refused because its isolate host had the most requests in flight
+    /// (ADR-0086 addendum 2026-12-08).
+    pub fn isolate_host_refused(&self, pool: &str) {
+        self.isolate_host_refused
+            .get_or_create(&PoolLabels {
+                pool: pool.to_owned(),
             })
             .inc();
     }

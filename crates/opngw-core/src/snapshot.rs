@@ -269,6 +269,7 @@ mod tests {
                 protocol: crate::config::UpstreamProtocol::Http1,
                 wake: false,
                 restarting: false,
+                isolate_host: None,
             }],
             routes: vec![RouteConfig {
                 host: None,

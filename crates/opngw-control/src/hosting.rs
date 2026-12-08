@@ -1271,6 +1271,12 @@ fn routing(
             .collect();
         targets.sort();
         targets.dedup();
+        // The isolate host it runs in, for the gateways' limit of requests in flight per host.
+        let isolate_host = containers
+            .iter()
+            .filter(|c| c.node_id == d.node_id && ready(c, workload) && c.address.is_some())
+            .find_map(|c| c.isolate_host.as_deref())
+            .map(|host| format!("{}/{host}", d.node_id));
         // A sleeping component keeps its pool (empty while it sleeps), so the gateway holds its
         // requests and wakes it (ADR-0085).
         let sleeps = scale.filter(|s| s.config.participants.contains(&component.name));
@@ -1289,6 +1295,7 @@ fn routing(
         if targets.is_empty() && sleeps.is_none() && !restarts {
             continue;
         }
+        let isolate_host = isolate_host.filter(|_| !targets.is_empty());
         let pool = pool_name(d.application_id, &d.environment, &component.name);
         routing.pools.push(PoolConfig {
             name: pool.clone(),
@@ -1308,6 +1315,7 @@ fn routing(
             },
             wake: sleeps.is_some(),
             restarting: restarts,
+            isolate_host,
         });
         for route in &component.routes {
             // A preview serves its routes on hosts of its own (ADR-0100).
@@ -2898,12 +2906,13 @@ environments:
             exit_code: (state == "failed").then_some(1),
             message: None,
             restart: None,
+            isolate_host: None,
             updated_at: crate::clock::now(),
         }
     }
 
-    #[test]
-    fn routing_points_at_ready_containers_only() {
+    /// A live deployment of MANDUO on the nil runner, with its workloads.
+    fn manduo_deployment() -> (AppDeployment, Vec<Workload>) {
         let manifest = opngw_core::manifest::parse(MANDUO).unwrap();
         let requested = BTreeMap::from([
             (
@@ -2948,6 +2957,14 @@ environments:
             created_at: now,
             updated_at: now,
         };
+        (deployment, services)
+    }
+
+    #[test]
+    fn routing_points_at_ready_containers_only() {
+        let (deployment, services) = manduo_deployment();
+        let now = crate::clock::now();
+        let tenant = deployment.tenant_id;
         let api = services.iter().find(|w| w.component == "api").unwrap();
         let at = |replica: u32, s: &str, port: u16| ContainerState {
             address: Some(format!("10.0.0.5:{port}")),
@@ -2987,8 +3004,48 @@ environments:
             .find(|p| p.name.ends_with("web"))
             .unwrap();
         assert!(pool.restarting && pool.targets.is_empty() && !pool.wake);
+        assert_eq!(pool.isolate_host, None, "no host while it restarts");
         assert!(routing.routes.iter().any(|r| r.pool == pool.name));
         opngw_core::config::validate_routing(&routing.pools, &mut routing.routes).unwrap();
+    }
+
+    /// A ready isolate names its host on its runner, for the gateways' limit of requests in
+    /// flight per host (ADR-0086 addendum 2026-12-08); a container names none.
+    #[test]
+    fn pools_of_isolates_name_their_isolate_host() {
+        let (deployment, services) = manduo_deployment();
+        let (api, web) = (
+            services.iter().find(|w| w.component == "api").unwrap(),
+            services.iter().find(|w| w.component == "web").unwrap(),
+        );
+        let at = |replica: u32, s: &str, port: u16| ContainerState {
+            address: Some(format!("10.0.0.5:{port}")),
+            ..state(api, replica, s)
+        };
+        let hosted = ContainerState {
+            address: Some("10.0.0.5:40000".into()),
+            isolate_host: Some("t1~512".into()),
+            ..state(web, 0, "healthy")
+        };
+        let routing = super::routing(
+            &deployment,
+            &[at(0, "healthy", 32768), hosted],
+            &[],
+            None,
+            &BTreeSet::new(),
+        )
+        .unwrap();
+        let host = |suffix: &str| {
+            routing
+                .pools
+                .iter()
+                .find(|p| p.name.ends_with(suffix))
+                .unwrap()
+                .isolate_host
+                .clone()
+        };
+        assert_eq!(host("web"), Some(format!("{}/t1~512", Uuid::nil())));
+        assert_eq!(host("api"), None);
     }
 
     const EDGE: &str = r"

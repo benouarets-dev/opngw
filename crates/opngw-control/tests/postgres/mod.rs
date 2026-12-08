@@ -523,6 +523,7 @@ async fn standalone_databases_are_created_reached_and_removed() {
                     reason: "memory".into(),
                     count: 2,
                 }),
+                isolate_host: Some("t1~512".into()),
                 updated_at: clock::now(),
             }],
         )
@@ -539,6 +540,7 @@ async fn standalone_databases_are_created_reached_and_removed() {
         ),
         (1_796_700_000, "memory", 2)
     );
+    assert_eq!(kept[0].isolate_host.as_deref(), Some("t1~512"));
     let one = format!("{base}/{id}");
     let (_, read) = call(&h.app, "GET", &one, Some(&h.admin), None).await;
     assert_eq!(read["state"], "running", "{read}");
@@ -825,6 +827,7 @@ async fn report(h: &Harness, node: Uuid, workload: &str, state: &str, fingerprin
                 exit_code: None,
                 message: (state == "failed").then(|| "the server crashed".to_owned()),
                 restart: None,
+                isolate_host: None,
                 updated_at: clock::now(),
             }],
         )
@@ -1093,6 +1096,7 @@ async fn report_all(h: &Harness, node: Uuid, containers: &[(&str, &str, &str)]) 
             exit_code: None,
             message: None,
             restart: None,
+            isolate_host: None,
             updated_at: clock::now(),
         })
         .collect();

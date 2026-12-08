@@ -223,6 +223,7 @@ async fn realtime_changes_are_opt_in_and_need_a_runner_that_checks_claims() {
         exit_code: None,
         message: None,
         restart: None,
+        isolate_host: None,
         updated_at: clock::now(),
     };
     // The hosting loop assigns the deployment to the runner, which reports its container.

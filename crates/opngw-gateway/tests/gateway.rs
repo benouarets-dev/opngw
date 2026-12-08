@@ -401,6 +401,135 @@ async fn a_restarting_pool_answers_503_with_retry_after() {
     assert!(body.contains(r#""error":"no_healthy_target""#), "{body}");
 }
 
+/// A target that answers 200 after `delay`, to keep requests in flight.
+async fn slow_upstream(delay: Duration) -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let (stream, _) = listener.accept().await.unwrap();
+            tokio::spawn(async move {
+                let svc = hyper::service::service_fn(move |_req: Request<Incoming>| async move {
+                    tokio::time::sleep(delay).await;
+                    Ok::<_, Infallible>(Response::new(Full::new(Bytes::from_static(b"ok"))))
+                });
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(TokioIo::new(stream), svc)
+                    .await;
+            });
+        }
+    });
+    addr
+}
+
+/// The pools of the isolates of one isolate host share its limit of requests in flight
+/// (`ISOLATE_HOST_MAX_IN_FLIGHT`): beyond it `503 isolate_host_busy` with `Retry-After: 1`, counted
+/// in `opngw_isolate_host_refused_total` (opngw ADR-0086 addendum 2026-12-08).
+#[tokio::test]
+async fn an_isolate_host_takes_a_limited_number_of_requests_in_flight() {
+    let (auth, users) = (upstream("auth").await, upstream("users").await);
+    let slow = slow_upstream(Duration::from_millis(1500)).await;
+    let routes = format!(
+        r#"
+        [[pool]]
+        name = "iso-a"
+        targets = ["{slow}"]
+        isolate_host = "runner-1/t1"
+
+        [[pool]]
+        name = "iso-b"
+        targets = ["{slow}"]
+        isolate_host = "runner-1/t1"
+
+        [[route]]
+        prefix = "/iso-a"
+        pool = "iso-a"
+        access = {{ public = true }}
+
+        [[route]]
+        prefix = "/iso-b"
+        pool = "iso-b"
+        access = {{ public = true }}
+    "#
+    );
+    let gw = gateway_with_routes(&auth, &users, "", "", &routes).await;
+    let limit = opngw_core::config::ISOLATE_HOST_MAX_IN_FLIGHT as usize;
+    let total = limit + 44;
+    let mut tasks = Vec::new();
+    for connection in 0..3 {
+        let tls = tls_connect(&gw, Proto::H2, &[&rustls::version::TLS13])
+            .await
+            .unwrap();
+        let (sender, conn) =
+            hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(tls))
+                .await
+                .unwrap();
+        tokio::spawn(conn);
+        for i in (connection..total).step_by(3) {
+            let mut sender = sender.clone();
+            let path = if i % 2 == 0 { "/iso-a/" } else { "/iso-b/" };
+            tasks.push(tokio::spawn(async move {
+                let response = sender.send_request(get(Proto::H2, path)).await.unwrap();
+                let status = response.status();
+                let retry_after = response
+                    .headers()
+                    .get(hyper::header::RETRY_AFTER)
+                    .map(|v| v.to_str().unwrap().to_owned());
+                let body = response.into_body().collect().await.unwrap().to_bytes();
+                (
+                    status,
+                    retry_after,
+                    String::from_utf8_lossy(&body).into_owned(),
+                )
+            }));
+        }
+    }
+    let (mut ok, mut busy) = (0, 0);
+    for task in tasks {
+        let (status, retry_after, body) = task.await.unwrap();
+        match status {
+            StatusCode::OK => ok += 1,
+            StatusCode::SERVICE_UNAVAILABLE => {
+                assert!(body.contains(r#""error":"isolate_host_busy""#), "{body}");
+                assert_eq!(retry_after.as_deref(), Some("1"));
+                busy += 1;
+            }
+            other => panic!("{other}: {body}"),
+        }
+    }
+    assert_eq!((ok, busy), (limit, total - limit));
+
+    // Done: the host takes requests again.
+    let (status, _) = send(&gw, Proto::H1, get(Proto::H1, "/iso-a/")).await;
+    assert_eq!(status, StatusCode::OK);
+
+    let stream = TcpStream::connect(gw.admin).await.unwrap();
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+        .await
+        .unwrap();
+    tokio::spawn(conn);
+    let request = Request::get("/metrics")
+        .header("host", "admin")
+        .body(Full::<Bytes>::default())
+        .unwrap();
+    let text = sender
+        .send_request(request)
+        .await
+        .unwrap()
+        .into_body()
+        .collect()
+        .await
+        .unwrap()
+        .to_bytes();
+    let text = String::from_utf8_lossy(&text);
+    let refused: u64 = text
+        .lines()
+        .filter(|l| l.starts_with("opngw_isolate_host_refused_total{"))
+        .filter_map(|l| l.rsplit(' ').next()?.parse::<u64>().ok())
+        .sum();
+    assert_eq!(refused, 44, "{text}");
+}
+
 /// Routes without a tenant (platform routes such as the object storage) may accept larger bodies
 /// than the node's limit; tenant routes never do (ADR-0062).
 #[tokio::test]

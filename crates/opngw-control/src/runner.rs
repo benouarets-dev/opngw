@@ -1638,8 +1638,20 @@ fn container(
         exit_code: c.exit_code,
         message: short(c.message),
         restart: restart(c.restarted_at, &c.restart_reason, c.restarts),
+        isolate_host: isolate_host(c.isolate_host),
         updated_at: crate::clock::now(),
     })
+}
+
+/// The isolate host a runner reports for an isolate: its group name (a tenant id, `shared` or
+/// `objects-<network>`, with `~<class>`), else none.
+fn isolate_host(host: String) -> Option<String> {
+    let valid = !host.is_empty()
+        && host.len() <= 128
+        && host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~'));
+    valid.then_some(host)
 }
 
 /// Why an isolate's host stopped and was started again (ADR-0086 addendum 2026-12-08).
@@ -2928,5 +2940,18 @@ mod tests {
             ..ok
         };
         assert!(container(node, long).is_err());
+    }
+
+    /// The isolate host a runner reports is kept when it is a group name, else dropped.
+    #[test]
+    fn isolate_hosts_are_group_names() {
+        assert_eq!(isolate_host("t1~512".into()).as_deref(), Some("t1~512"));
+        assert_eq!(
+            isolate_host("objects-net-a".into()).as_deref(),
+            Some("objects-net-a")
+        );
+        assert_eq!(isolate_host(String::new()), None);
+        assert_eq!(isolate_host("a/b".into()), None);
+        assert_eq!(isolate_host("x".repeat(129)), None);
     }
 }

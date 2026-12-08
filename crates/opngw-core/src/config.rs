@@ -632,7 +632,18 @@ pub struct PoolConfig {
     /// `Retry-After` instead of the route disappearing (`404` means there is no such route).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub restarting: bool,
+    /// The isolate host the pool's isolate runs in, as `<runner>/<host>` (ADR-0086 addendum
+    /// 2026-12-08): the gateway lets at most [`ISOLATE_HOST_MAX_IN_FLIGHT`] requests be in flight
+    /// to all pools of one host together and answers `503` with `Retry-After` beyond that. Sent
+    /// only when set, as for `restarting`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub isolate_host: Option<String>,
 }
+
+/// Requests in flight a gateway lets through to one isolate host (ADR-0086 addendum 2026-12-08):
+/// a host's memory has a native share for them (`manifest::ISOLATE_HOST_NATIVE_MEMORY`, about
+/// 0.1 MiB each).
+pub const ISOLATE_HOST_MAX_IN_FLIGHT: u32 = 256;
 
 /// HTTP version the gateway speaks with the targets of a pool.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1511,6 +1522,7 @@ mod tests {
             protocol: UpstreamProtocol::Http1,
             wake: false,
             restarting: false,
+            isolate_host: None,
         };
         let normal = serde_json::to_value(&pool).unwrap();
         assert!(normal.get("restarting").is_none(), "{normal}");

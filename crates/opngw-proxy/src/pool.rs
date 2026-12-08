@@ -180,6 +180,7 @@ pub struct Pool {
     slow_start_ms: Option<u64>,
     http2: bool,
     wake: bool,
+    isolate_host: Option<String>,
 }
 
 impl Pool {
@@ -208,6 +209,7 @@ impl Pool {
             slow_start_ms: None,
             http2: false,
             wake: false,
+            isolate_host: None,
         }
     }
 
@@ -217,6 +219,20 @@ impl Pool {
     pub const fn with_wake(mut self, wake: bool) -> Self {
         self.wake = wake;
         self
+    }
+
+    /// Marks the pool as one of an isolate on the isolate host `host` (opngw ADR-0086 addendum
+    /// 2026-12-08), whose requests in flight are limited together with the host's other pools.
+    #[must_use]
+    pub fn with_isolate_host(mut self, host: Option<String>) -> Self {
+        self.isolate_host = host;
+        self
+    }
+
+    /// The isolate host of the pool's isolate.
+    #[must_use]
+    pub fn isolate_host(&self) -> Option<&str> {
+        self.isolate_host.as_deref()
     }
 
     /// Whether the pool belongs to a component that sleeps.

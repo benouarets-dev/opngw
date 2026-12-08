@@ -1680,6 +1680,7 @@ mod tests {
                 protocol: opngw_core::config::UpstreamProtocol::Http1,
                 wake: false,
                 restarting: false,
+                isolate_host: None,
             }],
             routes: prefixes
                 .iter()

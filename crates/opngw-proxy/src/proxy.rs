@@ -152,10 +152,16 @@ enum Reject {
     ColdStart(crate::wake::HoldError),
     /// A public bucket only serves reads of objects (ADR-0127).
     Bucket(crate::bucket::Refusal),
+    /// The route's isolate host has the most requests in flight it takes (ADR-0086 addendum
+    /// 2026-12-08).
+    IsolateHostBusy,
 }
 
 /// `Retry-After` of a request no target could take (`no_healthy_target`).
 const NO_TARGET_RETRY_AFTER_SECONDS: u32 = 2;
+
+/// `Retry-After` of a request its isolate host had no room for (`isolate_host_busy`).
+const HOST_BUSY_RETRY_AFTER_SECONDS: u32 = 1;
 
 /// State of the tightest rate limit of a request (for `RateLimit` headers and `Retry-After`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -198,7 +204,9 @@ impl Reject {
             Self::Misdirected => StatusCode::MISDIRECTED_REQUEST,
             Self::NotFound => StatusCode::NOT_FOUND,
             Self::PayloadTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
-            Self::NoHealthyTarget | Self::ColdStart(_) => StatusCode::SERVICE_UNAVAILABLE,
+            Self::NoHealthyTarget | Self::ColdStart(_) | Self::IsolateHostBusy => {
+                StatusCode::SERVICE_UNAVAILABLE
+            }
             Self::BadGateway => StatusCode::BAD_GATEWAY,
             Self::GatewayTimeout => StatusCode::GATEWAY_TIMEOUT,
             Self::TooManyRequests(_) => StatusCode::TOO_MANY_REQUESTS,
@@ -226,6 +234,7 @@ impl Reject {
             Self::NotFound => "no_route",
             Self::PayloadTooLarge => "payload_too_large",
             Self::NoHealthyTarget => "no_healthy_target",
+            Self::IsolateHostBusy => "isolate_host_busy",
             Self::BadGateway => "bad_gateway",
             Self::GatewayTimeout => "gateway_timeout",
             Self::TooManyRequests(_) => "rate_limited",
@@ -288,6 +297,12 @@ impl Reject {
             response.headers_mut().insert(
                 header::RETRY_AFTER,
                 HeaderValue::from(NO_TARGET_RETRY_AFTER_SECONDS),
+            );
+        }
+        if let Self::IsolateHostBusy = self {
+            response.headers_mut().insert(
+                header::RETRY_AFTER,
+                HeaderValue::from(HOST_BUSY_RETRY_AFTER_SECONDS),
             );
         }
         if let Self::Bucket(crate::bucket::Refusal::Method) = self {
@@ -1969,6 +1984,38 @@ impl Gateway {
         self.finish_l2_cache(response, cache_plan).await
     }
 
+    /// A place among the requests in flight to the pool's isolate host: at most
+    /// `ISOLATE_HOST_MAX_IN_FLIGHT` over all its pools (ADR-0086 addendum 2026-12-08), beyond it
+    /// 503 rather than the host running out of memory. It lasts until the response head is back.
+    fn isolate_host_slot(
+        &self,
+        pool: &crate::pool::Pool,
+        request_id: &str,
+    ) -> Result<Option<crate::host_limit::Slot>, Reject> {
+        let Some(host) = pool.isolate_host() else {
+            return Ok(None);
+        };
+        let limit = opngw_core::config::ISOLATE_HOST_MAX_IN_FLIGHT;
+        self.routing
+            .host_limits()
+            .enter(host, limit)
+            .map(Some)
+            .map_err(|refused| {
+                self.metrics.isolate_host_refused(pool.name());
+                if let Some(count) = refused.log {
+                    tracing::warn!(
+                        request_id,
+                        pool = pool.name(),
+                        isolate_host = host,
+                        refused = count,
+                        limit,
+                        "isolate host at its limit of requests in flight; refused with 503"
+                    );
+                }
+                Reject::IsolateHostBusy
+            })
+    }
+
     /// Signs a public bucket's request for the storage nodes with the bucket's read key
     /// (ADR-0127); without the key's secret (not fetched yet) they would refuse it.
     fn sign_public_bucket(
@@ -2495,6 +2542,7 @@ impl Gateway {
             Arc::clone(&route.pool)
         };
         let _active = pool.wake().then(|| self.routing.wakes().enter(pool.name()));
+        let _slot = self.isolate_host_slot(&pool, request_id)?;
         let deadline = Instant::now()
             + route
                 .timeout
