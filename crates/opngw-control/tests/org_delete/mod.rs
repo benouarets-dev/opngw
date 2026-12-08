@@ -20,6 +20,27 @@ async fn org_audit(h: &Harness, action: &str) -> Vec<opngw_control::audit::Audit
         .unwrap()
 }
 
+/// A platform admin's deletion of `path` answered 428; the app of `user` approves the step-up.
+/// Returns the challenge to send with the request again.
+async fn approved_step_up(h: &Harness, user: Uuid, path: &str, body: Value) -> String {
+    let console = tenant_session(&h.store, user).await;
+    let app = super::deletions::enrolled_app(h, &console).await;
+    let (status, err) = call(&h.app, "DELETE", path, Some(&h.admin), Some(body)).await;
+    assert_eq!(status, StatusCode::PRECONDITION_REQUIRED, "{err}");
+    let step = &err["diagnostics"]["step_up"];
+    let challenge = step["challenge"].as_str().unwrap().to_owned();
+    let (status, answer) = bearer(
+        &h.tenant_app,
+        "POST",
+        &format!("/api/v1/app/mfa/challenges/{challenge}/approve"),
+        &app,
+        Some(json!({ "number": step["number"] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    challenge
+}
+
 #[tokio::test]
 async fn owners_delete_empty_organizations_and_others_are_refused() {
     let h = harness(true).await;
@@ -371,12 +392,26 @@ async fn pipelines_catalogs_and_keys_block_and_cascade() {
     .await;
     assert_eq!(status, StatusCode::CONFLICT, "{body}");
 
+    let admin = h
+        .store
+        .user_by_email("admin@example.com")
+        .await
+        .unwrap()
+        .unwrap()
+        .id;
+    let challenge = approved_step_up(
+        &h,
+        admin,
+        &path,
+        json!({ "confirm": "acme", "cascade": true }),
+    )
+    .await;
     let (status, body) = call(
         &h.app,
         "DELETE",
         &path,
         Some(&h.admin),
-        Some(json!({ "confirm": "acme", "cascade": true })),
+        Some(json!({ "confirm": "acme", "cascade": true, "mfa_challenge": challenge })),
     )
     .await;
     assert_eq!(status, StatusCode::NO_CONTENT, "{body}");

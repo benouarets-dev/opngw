@@ -63,7 +63,7 @@ No migration: every table that belongs to an organization or tenant already refe
 ## Addendum 2026-12-07: deleting tenants and organizations from the platform console
 
 Platform admins delete a single tenant or a whole organization from the platform console, now or
-on a date. Migration 0207 adds `deletion_schedules` and the step-up columns of `mfa_challenges`.
+on a date. Migration 0214 adds `deletion_schedules` and the step-up columns of `mfa_challenges`.
 
 1. **API.** All on the platform surface and only for platform admins (`PlatformManage`):
    - `GET /api/v1/platform/deletions` lists the deletions.
