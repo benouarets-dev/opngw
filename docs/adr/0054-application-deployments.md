@@ -21,7 +21,8 @@ new targets, and fall back cleanly when anything fails. The first production app
   (`application_deployments`), so a rollback is a new deployment of an earlier one's images
   (`…/deployments/{id}/redeploy`). Every deployment — new, redeploy, rollback, push, PostgreSQL
   restore — uses the current `opngw.yaml`: read again from the connected repository (a changed one
-  is stored and audited first), else the stored one. Starting a deployment supersedes an unfinished one of the
+  is stored and audited first), else the stored one. (Changed by the addendum 2026-12-08: every
+  deployment reads one commit, and a rollback deploys the earlier deployment's snapshot.) Starting a deployment supersedes an unfinished one of the
   same environment. Creating needs `config:deploy`; audit action `application.deploy`.
 - **Workloads from the manifest:** one service per component (replicas, resources, variables and
   secret references with the environment's overrides; `start` split at spaces, no shell), a
@@ -67,3 +68,41 @@ new targets, and fall back cleanly when anything fails. The first production app
 - Routing changes create configuration versions without a tenant revision, like other live
   changes; tenants do not see application routes in their drafts.
 - One runner per application environment; spreading replicas over several runners is additive.
+
+## Addendum (2026-12-08): deployments pinned to a commit, rollback to the deployed snapshot
+
+The manifest, the OpenAPI documents (ADR-0082) and the builds (ADR-0058) were each read from the
+connected branch at a different moment, and a rollback took the current `opngw.yaml`. A branch
+that moved in between mixed two commits in one deployment, and a rollback could go out with newer
+OpenAPI documents or configuration than the images it restored.
+
+- **One commit per deployment.** When a deployment starts, the branch is resolved to a commit
+  once, and the manifest, the OpenAPI documents and the builds (`BuildKit` Git context
+  `<repository>#<sha>`) all read that commit. A push deployment takes the webhook's `after` commit,
+  even when the branch has moved on since. A manual or API deployment resolves the branch: GitHub
+  repositories through `GET /repos/{owner}/{repo}/commits/{branch}` (`Accept:
+  application/vnd.github.sha`, with the source's installation or stored token), other Git hosts
+  through Git's smart HTTP reference advertisement (`GET <url>/info/refs?service=git-upload-pack`,
+  pkt-lines parsed by the control plane, which has no `git` binary; the token as HTTP basic
+  authentication `x-access-token`, never logged). A full commit id (a preview's head, ADR-0100)
+  is used as it is. Other Git hosts keep the stored manifest (their files cannot be read
+  directly), and their builds and documents read the resolved commit.
+- **Stored per deployment:** `commit_sha` (`application_deployments.commit_sha`, migration 0222;
+  `null` without a connected repository and for earlier deployments) next to the manifest as
+  deployed and the OpenAPI documents (`application_openapi`), which were already stored. The
+  deployment JSON (single and list) shows `commit_sha`; the audit action `application.deploy`
+  records it.
+- **Rollback is the deployed snapshot (behaviour change).** `POST …/deployments/{id}/redeploy`
+  deploys the earlier deployment's images, manifest, OpenAPI documents and commit again; the
+  repository is not read (a build that the earlier deployment lacked reads its commit). The
+  optional body `{"source": "current"}` keeps the former behaviour: the earlier images with the
+  current `opngw.yaml`, read again from the repository at the commit its branch points at now.
+  A rollback resets code and configuration only: database schemas and data, buckets, secrets and
+  variables stay as they are.
+- A redeployment by the control plane (PostgreSQL minor upgrade, ACME key or management token
+  rotation) reads the commit of the deployment it repeats; applying realtime changes (ADR-0170
+  §6) redeploys the live deployment's snapshot. PostgreSQL point-in-time and Durable Object
+  restores keep their behaviour (current `opngw.yaml`), pinned to the commit the branch points at.
+- A reference that cannot be resolved refuses a deployment that reads the repository (builds or
+  OpenAPI documents) with `502 repository_unreachable` or `422 reference_not_found`; one that
+  reads nothing goes ahead without a commit.

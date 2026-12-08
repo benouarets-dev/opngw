@@ -735,6 +735,11 @@ DNS).
     control plane retires them in the signed assignment (ADR-0120 addendum, agent 0.1.6)
 - [x] Rolling updates gated by health checks, rollback by image digest, deploy history in the audit log
   (release step, drain, `opngw app deploy --wait`, [guide](https://developers.opngw.com/developers/applications/deployments))
+  - [x] Deployments pinned to one commit (push: the pushed commit; otherwise the branch resolved
+    once, GitHub API or Git smart HTTP): manifest, OpenAPI documents and builds read it;
+    `commit_sha` per deployment; a rollback deploys the earlier deployment's images, manifest,
+    documents and commit, `"source": "current"` the current `opngw.yaml` (ADR-0054 addendum
+    2026-12-08)
 - [x] Build and runtime logs and metrics streamed to the console
   - [x] Live runtime logs (SSE), deployment progress with build results, health per component
     and cold starts in the console (ADR-0102)
