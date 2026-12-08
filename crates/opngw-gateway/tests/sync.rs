@@ -4589,6 +4589,22 @@ async fn storage_nodes_receive_buckets_and_access_keys() {
     assert!(!audit.contains(&secret));
 }
 
+/// The healthy container of `workload`, as a runner reports it.
+fn report_containers(
+    workload: &opngw_core::workload::Workload,
+) -> Vec<opngw_proto::runner::Container> {
+    vec![opngw_proto::runner::Container {
+        workload: workload.id.clone(),
+        replica: 0,
+        state: "healthy".into(),
+        fingerprint: workload.fingerprint(),
+        address: "127.0.0.1:32768".into(),
+        exit_code: None,
+        message: String::new(),
+        ..opngw_proto::runner::Container::default()
+    }]
+}
+
 #[tokio::test]
 #[allow(clippy::too_many_lines)]
 async fn runners_receive_signed_assignments_and_report_containers() {
@@ -4724,16 +4740,7 @@ async fn runners_receive_signed_assignments_and_report_containers() {
     let report = RunnerReport {
         version,
         error: String::new(),
-        containers: vec![Container {
-            workload: workload.id.clone(),
-            replica: 0,
-            state: "healthy".into(),
-            fingerprint: workload.fingerprint(),
-            address: "127.0.0.1:32768".into(),
-            exit_code: None,
-            message: String::new(),
-            ..Container::default()
-        }],
+        containers: report_containers(&workload),
         ..RunnerReport::default()
     };
     runner.report(bearer(report, &joined.token)).await.unwrap();
@@ -4746,6 +4753,77 @@ async fn runners_receive_signed_assignments_and_report_containers() {
     assert_eq!(containers.len(), 1);
     assert_eq!(containers[0].state, "healthy");
     assert_eq!(containers[0].address.as_deref(), Some("127.0.0.1:32768"));
+
+    // The disk it measured shows on the node (ADR-0169 addendum, requirement 3).
+    let gib = 1u64 << 30;
+    let disk = opngw_proto::runner::DiskReport {
+        file_systems: vec![
+            opngw_proto::runner::FileSystemSpace {
+                path: "/var/lib/opngw-agent".into(),
+                total_bytes: 100 * gib,
+                available_bytes: 40 * gib,
+            },
+            opngw_proto::runner::FileSystemSpace {
+                path: "/var/lib/containerd".into(),
+                total_bytes: 100 * gib,
+                // Under 5 %: low.
+                available_bytes: 3 * gib,
+            },
+        ],
+        volumes: vec![
+            opngw_proto::runner::VolumeUsage {
+                name: "opngw-small".into(),
+                used_bytes: 10,
+            },
+            opngw_proto::runner::VolumeUsage {
+                name: "opngw-large".into(),
+                used_bytes: 5 * gib,
+            },
+        ],
+        measured_at: 1_800_000_000,
+    };
+    let measured = RunnerReport {
+        version,
+        containers: report_containers(&workload),
+        disk: Some(disk),
+        ..RunnerReport::default()
+    };
+    runner
+        .report(bearer(measured, &joined.token))
+        .await
+        .unwrap();
+    let (_, nodes) = call(app, session, "GET", "/api/v1/nodes", None).await;
+    let node = nodes
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|n| n["role"] == "runner")
+        .unwrap();
+    assert_eq!(node["disk"]["measured_at"], "2027-01-15T08:00:00.000Z");
+    assert_eq!(node["disk"]["file_systems"][0]["low"], false);
+    assert_eq!(
+        node["disk"]["file_systems"][1]["path"],
+        "/var/lib/containerd"
+    );
+    assert_eq!(node["disk"]["file_systems"][1]["low"], true);
+    assert_eq!(node["disk"]["volumes"][0]["name"], "opngw-large");
+    assert_eq!(node["disk"]["volumes"][1]["used_bytes"], 10);
+    // A report without a measurement keeps the last one.
+    let plain = RunnerReport {
+        version,
+        containers: report_containers(&workload),
+        ..RunnerReport::default()
+    };
+    runner.report(bearer(plain, &joined.token)).await.unwrap();
+    let (_, nodes) = call(app, session, "GET", "/api/v1/nodes", None).await;
+    assert!(
+        nodes
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|n| n["disk"]["volumes"][0]["name"] == "opngw-large")
+    );
+
     let bad = RunnerReport {
         version,
         error: String::new(),

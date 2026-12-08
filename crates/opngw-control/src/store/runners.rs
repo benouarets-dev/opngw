@@ -2,6 +2,7 @@
 
 use async_trait::async_trait;
 use opngw_core::workload::Workload;
+use serde::{Deserialize, Serialize};
 use sqlx::FromRow;
 use time::OffsetDateTime;
 use uuid::Uuid;
@@ -73,6 +74,33 @@ impl RunnerRuntime {
     }
 }
 
+/// A file system of a runner and its free space (ADR-0169 addendum, requirement 3).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct FileSystemSpace {
+    /// The first watched directory on it (state directory, engine data).
+    pub path: String,
+    pub total_bytes: u64,
+    /// Free for unprivileged writers.
+    pub available_bytes: u64,
+}
+
+/// The space a named volume of a runner uses.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct VolumeUsage {
+    pub name: String,
+    pub used_bytes: u64,
+}
+
+/// The disk of a runner as it last measured it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunnerDisk {
+    pub node_id: Uuid,
+    pub file_systems: Vec<FileSystemSpace>,
+    pub volumes: Vec<VolumeUsage>,
+    pub measured_at: OffsetDateTime,
+    pub updated_at: OffsetDateTime,
+}
+
 #[async_trait]
 pub trait RunnerStore:
     super::RetiredVolumeStore
@@ -129,6 +157,35 @@ pub trait RunnerStore:
     async fn report_runtime(&self, runtime: &RunnerRuntime) -> StoreResult<Option<RunnerRuntime>>;
     /// The runtimes of all runners that reported one.
     async fn runner_runtimes(&self) -> StoreResult<Vec<RunnerRuntime>>;
+    /// Stores the disk a runner measured (ADR-0169 addendum, requirement 3).
+    async fn report_disk(&self, disk: &RunnerDisk) -> StoreResult<()>;
+    /// The disks of all runners that measured one.
+    async fn runner_disks(&self) -> StoreResult<Vec<RunnerDisk>>;
+}
+
+#[derive(FromRow)]
+struct DiskRow {
+    node_id: String,
+    file_systems: String,
+    volumes: String,
+    measured_at: String,
+    updated_at: String,
+}
+
+impl DiskRow {
+    fn into_disk(self) -> StoreResult<RunnerDisk> {
+        let corrupt = |what: &str, e: &serde_json::Error| {
+            StoreError::Corrupt(format!("runner disk {what}: {e}"))
+        };
+        Ok(RunnerDisk {
+            node_id: uuid(&self.node_id)?,
+            file_systems: serde_json::from_str(&self.file_systems)
+                .map_err(|e| corrupt("file systems", &e))?,
+            volumes: serde_json::from_str(&self.volumes).map_err(|e| corrupt("volumes", &e))?,
+            measured_at: ts(&self.measured_at)?,
+            updated_at: ts(&self.updated_at)?,
+        })
+    }
 }
 
 #[derive(FromRow)]
@@ -276,6 +333,34 @@ impl RunnerStore for SqliteStore {
         .fetch_all(&self.pool)
         .await?;
         rows.into_iter().map(RuntimeRow::into_runtime).collect()
+    }
+
+    async fn report_disk(&self, disk: &RunnerDisk) -> StoreResult<()> {
+        let json = |v: Result<String, serde_json::Error>| v.unwrap_or_else(|_| "[]".into());
+        sqlx::query(
+            "INSERT INTO runner_disks (node_id, file_systems, volumes, measured_at, updated_at) \
+             VALUES (?, ?, ?, ?, ?) ON CONFLICT (node_id) DO UPDATE SET \
+             file_systems = excluded.file_systems, volumes = excluded.volumes, \
+             measured_at = excluded.measured_at, updated_at = excluded.updated_at",
+        )
+        .bind(disk.node_id.to_string())
+        .bind(json(serde_json::to_string(&disk.file_systems)))
+        .bind(json(serde_json::to_string(&disk.volumes)))
+        .bind(clock::format(disk.measured_at))
+        .bind(clock::format(disk.updated_at))
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    async fn runner_disks(&self) -> StoreResult<Vec<RunnerDisk>> {
+        let rows: Vec<DiskRow> = sqlx::query_as(
+            "SELECT node_id, file_systems, volumes, measured_at, updated_at FROM runner_disks \
+             ORDER BY node_id",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        rows.into_iter().map(DiskRow::into_disk).collect()
     }
 
     async fn assignment(&self, node: Uuid) -> StoreResult<(u64, Vec<Workload>)> {

@@ -472,6 +472,42 @@ fn runner_runtime(node: Uuid, r: opngw_proto::runner::RuntimeInfo) -> crate::sto
     }
 }
 
+/// Most file systems and volumes of a runner's disk report that are kept.
+const MAX_DISK_ENTRIES: usize = 1000;
+
+/// The disk a runner measured, bounded: at most [`MAX_DISK_ENTRIES`] each, short names.
+fn runner_disk(node: Uuid, d: opngw_proto::runner::DiskReport) -> crate::store::RunnerDisk {
+    let now = crate::clock::now();
+    let short = |v: String, n: usize| v.chars().take(n).collect::<String>();
+    crate::store::RunnerDisk {
+        node_id: node,
+        file_systems: d
+            .file_systems
+            .into_iter()
+            .take(MAX_DISK_ENTRIES)
+            .map(|f| crate::store::FileSystemSpace {
+                path: short(f.path, 256),
+                total_bytes: f.total_bytes,
+                available_bytes: f.available_bytes.min(f.total_bytes),
+            })
+            .collect(),
+        volumes: d
+            .volumes
+            .into_iter()
+            .take(MAX_DISK_ENTRIES)
+            .map(|v| crate::store::VolumeUsage {
+                name: short(v.name, 256),
+                used_bytes: v.used_bytes,
+            })
+            .collect(),
+        measured_at: time::OffsetDateTime::from_unix_timestamp(d.measured_at)
+            .ok()
+            .filter(|_| d.measured_at > 0)
+            .unwrap_or(now),
+        updated_at: now,
+    }
+}
+
 /// gRPC service for runner nodes.
 #[derive(Debug, Clone)]
 pub struct RunnerService {
@@ -2333,6 +2369,15 @@ impl Runner for RunnerService {
                     "the runner's gVisor sandbox is no longer verified; sandboxed deployments avoid it"
                 );
             }
+        }
+        if let Some(disk) = report.disk {
+            self.runners
+                .report_disk(&runner_disk(node.id, disk))
+                .await
+                .map_err(|err| {
+                    tracing::error!(error = %err, "cannot store the runner's disk");
+                    Status::internal("internal error")
+                })?;
         }
         // Ready containers reach the gateways without waiting for the next pass (ADR-0085).
         self.hub.kick();

@@ -96,6 +96,40 @@ pub struct NodeView {
     /// generation of the host drops it; ADR-0086 addendum 2026-12-08). Absent for other roles.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub isolate_restarts: Option<Vec<IsolateRestartView>>,
+    /// Runners: the disk as the runner last measured it (every few minutes): the free space of
+    /// its file systems and the space of its volumes (ADR-0169 addendum, requirement 3). Absent
+    /// for other roles and before a runner's first measurement.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub disk: Option<DiskView>,
+}
+
+/// A runner's disk.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct DiskView {
+    /// RFC 3339 time of the measurement.
+    pub measured_at: String,
+    pub file_systems: Vec<FileSystemView>,
+    /// The runner's volumes, largest first.
+    pub volumes: Vec<crate::store::VolumeUsage>,
+}
+
+/// A file system of a runner.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct FileSystemView {
+    #[serde(flatten)]
+    pub space: crate::store::FileSystemSpace,
+    /// Little space left: under 5 %, or under 1 GiB (a tenth of a file system smaller than
+    /// 10 GiB); the runner then reports it as its error too.
+    pub low: bool,
+}
+
+/// Whether a file system of `total` bytes with `available` free is low on space (the agent's
+/// rule).
+#[must_use]
+pub fn low_space(total: u64, available: u64) -> bool {
+    let share = total / 100 * 5;
+    let floor = (1u64 << 30).min(total / 10);
+    available < share.max(floor)
 }
 
 /// The latest restart of a tenant's isolate host on a runner.
@@ -126,7 +160,32 @@ impl NodeView {
             status_reason,
             target_version: i64::try_from(target).unwrap_or(i64::MAX),
             isolate_restarts: None,
+            disk: None,
         }
+    }
+
+    /// A runner's entry of `disks` (every runner's).
+    #[must_use]
+    pub fn with_disk(mut self, disks: &[crate::store::RunnerDisk]) -> Self {
+        if self.node.role == NodeRole::Runner
+            && let Some(disk) = disks.iter().find(|d| d.node_id == self.node.id)
+        {
+            let mut volumes = disk.volumes.clone();
+            volumes.sort_by(|a, b| b.used_bytes.cmp(&a.used_bytes).then(a.name.cmp(&b.name)));
+            self.disk = Some(DiskView {
+                measured_at: crate::clock::format(disk.measured_at),
+                file_systems: disk
+                    .file_systems
+                    .iter()
+                    .map(|f| FileSystemView {
+                        low: low_space(f.total_bytes, f.available_bytes),
+                        space: f.clone(),
+                    })
+                    .collect(),
+                volumes,
+            });
+        }
+        self
     }
 
     /// A runner's entries of `restarts` (every runner's), at most [`ISOLATE_RESTARTS_LIMIT`].

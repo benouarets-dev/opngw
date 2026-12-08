@@ -1032,7 +1032,8 @@ pub async fn rollout(
 /// their assignment, database and storage nodes with the state delivered on their watch stream;
 /// `offline` after three minutes without contact. A runner lists the isolate hosts it started
 /// again in the last 24 hours (`isolate_restarts`: tenant, at, reason `memory`, `crashed` or
-/// `stalled`, count; at most 20).
+/// `stalled`, count; at most 20) and its disk (`disk`: free space of its file systems with `low`,
+/// space of its volumes, as measured every few minutes).
 #[utoipa::path(get, path = "/api/v1/nodes", tag = "configuration",
     responses((status = 200, body = Vec<NodeView>)))]
 pub async fn nodes(
@@ -1061,10 +1062,15 @@ pub async fn nodes(
             crate::node_status::ISOLATE_RESTARTS_LIMIT * nodes.len().max(1),
         )
         .await?;
+    let disks = state.runners.runner_disks().await?;
     Ok(Json(
         nodes
             .into_iter()
-            .map(|node| NodeView::new(node, &targets, now).with_restarts(&restarts))
+            .map(|node| {
+                NodeView::new(node, &targets, now)
+                    .with_restarts(&restarts)
+                    .with_disk(&disks)
+            })
             .collect(),
     ))
 }

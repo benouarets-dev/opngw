@@ -155,7 +155,10 @@ pub use realtime_kit::{DEFAULT_PRESETS, Meeting, Participant, Preset};
 pub use registry::{RegistryLogin, RegistryStore};
 pub use reserved::{ClaimedHost, ReservedDomainStore};
 pub use retired::{RETIRED_DAYS, RetiredVolume, RetiredVolumeStore};
-pub use runners::{ContainerState, IsolateRestart, Restart, RunnerRuntime, RunnerStore};
+pub use runners::{
+    ContainerState, FileSystemSpace, IsolateRestart, Restart, RunnerDisk, RunnerRuntime,
+    RunnerStore, VolumeUsage,
+};
 pub use scale::{EnvironmentScale, ScaleConfig, ScaleState, ScaleStore};
 pub use scim::{AccountChange, GroupFilter, ScimAccount, ScimStore, ScimToken, UserFilter};
 pub use secrets::SecretStore;

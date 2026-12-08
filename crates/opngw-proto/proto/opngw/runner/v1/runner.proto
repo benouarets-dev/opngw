@@ -638,6 +638,31 @@ message RunnerReport {
   // Optional features of this agent, e.g. "query-claims" (Query steps, ADR-0170 §6); agents
   // before them send none.
   repeated string capabilities = 6;
+  // Free space of the runner's file systems and the space its volumes use (ADR-0169 addendum,
+  // requirement 3); measured every few minutes, absent in between. Agents before it send none.
+  optional DiskReport disk = 7;
+}
+
+// The runner's disk: its state directory and the engine's data directories, and its volumes.
+message DiskReport {
+  repeated FileSystemSpace file_systems = 1;
+  repeated VolumeUsage volumes = 2;
+  // Unix seconds of the measurement.
+  int64 measured_at = 3;
+}
+
+// One file system, named by the first watched directory on it.
+message FileSystemSpace {
+  string path = 1;
+  uint64 total_bytes = 2;
+  // Free for unprivileged writers.
+  uint64 available_bytes = 3;
+}
+
+// The space a named volume of the runner's engine uses.
+message VolumeUsage {
+  string name = 1;
+  uint64 used_bytes = 2;
 }
 
 // What the runner runs containers with (ADR-0169 §3).
