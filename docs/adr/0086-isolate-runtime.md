@@ -629,7 +629,9 @@ or the runner lacks the memory: `no_capacity`) nothing changes: the old generati
 and the runner restarts it with its backoff, the deployment carries `isolate_memory_raise_failed`,
 the refusal is audited once per abort (`application.isolate.memory_raise_failed`) and logged for
 the operator. One abort raises a host once, and a host is raised at most once in 10 minutes.
-Once billing by budget comes (M21), the effective budget counts.
+Once billing by budget comes (M21), the effective budget counts. A tenant export carries the
+raises: after an import they are history (no raise and no mail until a new abort), and the
+effective budget applies to the next deployment.
 
 Known limits (v0.2.0):
 

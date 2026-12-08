@@ -197,6 +197,7 @@ pub const TABLES: &[TableSpec] = &[
     // environment, so clients keep working after the move.
     t("realtime_change_keys", APPLICATION),
     t("application_replicas", APPLICATION),
+    t("application_isolate_raises", APPLICATION),
     TableSpec {
         // The rules act as the importing person (users are replaced on import).
         reset: &[("last_used_at", "")],
