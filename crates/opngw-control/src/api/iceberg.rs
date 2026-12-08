@@ -881,7 +881,7 @@ pub(crate) async fn remove_catalog(
     actor: Option<Uuid>,
     org: Uuid,
     c: &Catalog,
-) -> Result<(), StoreError> {
+) -> std::result::Result<(), StoreError> {
     let audit = |action, subject: String| {
         AuditEntry::new(actor, action, subject)
             .org(org)
