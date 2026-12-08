@@ -361,12 +361,117 @@ impl ContainerRow {
 }
 
 /// The audit event of a container's (or an isolate host's) restart, under its tenant.
+/// How often a workload's restarts for one reason are an audit event at most.
+pub const RESTART_EVENT_WINDOW: time::Duration = time::Duration::minutes(10);
+
+/// A container's restarts as stored with it.
+#[derive(Debug, Clone, FromRow)]
+struct KnownRestart {
+    workload_id: String,
+    replica: i64,
+    restarted_at: Option<String>,
+    restarts: i64,
+    restart_event_at: Option<String>,
+    restart_event_reason: Option<String>,
+    restart_unreported: i64,
+}
+
+/// What a container keeps of its restart events.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct RestartBook {
+    event_at: Option<OffsetDateTime>,
+    event_reason: Option<String>,
+    /// Restarts not yet in an event.
+    unreported: u32,
+}
+
+/// The restart events of a report, summarized: at most one per workload and reason in
+/// [`RESTART_EVENT_WINDOW`], counting the restarts of all its containers since its last one
+/// (a crash loop restarts many times a minute). Returns each container's book and the events as
+/// (index of the container that names it, restarts since the last event).
+fn restart_events(
+    known: &[KnownRestart],
+    containers: &[ContainerState],
+    now: OffsetDateTime,
+) -> (Vec<RestartBook>, Vec<(usize, u32)>) {
+    let parse = |t: &Option<String>| t.as_deref().and_then(|t| ts(t).ok());
+    let mut books: Vec<RestartBook> = containers
+        .iter()
+        .map(|c| {
+            let old = known
+                .iter()
+                .find(|k| k.workload_id == c.workload_id && k.replica == i64::from(c.replica));
+            let mut book = old.map_or_else(RestartBook::default, |k| RestartBook {
+                event_at: parse(&k.restart_event_at),
+                event_reason: k.restart_event_reason.clone(),
+                unreported: u32::try_from(k.restart_unreported).unwrap_or(0),
+            });
+            if let Some(r) = &c.restart {
+                let at = clock::format(r.at);
+                let new = match old {
+                    Some(k) if k.restarted_at.as_deref() == Some(at.as_str()) => 0,
+                    // Further restarts of the same generation, or a new one counting from 1.
+                    Some(k) => match u32::try_from(k.restarts) {
+                        Ok(before) if r.count > before && k.restarted_at.is_some() => {
+                            r.count - before
+                        }
+                        _ => r.count,
+                    },
+                    None => r.count,
+                };
+                book.unreported = book.unreported.saturating_add(new);
+            }
+            book
+        })
+        .collect();
+    let mut events = Vec::new();
+    for i in 0..containers.len() {
+        let Some(reason) = containers[i].restart.as_ref().map(|r| r.reason.as_str()) else {
+            continue;
+        };
+        if books[i].unreported == 0 {
+            continue;
+        }
+        let workload = &containers[i].workload_id;
+        let same = |j: usize| {
+            containers[j].workload_id == *workload
+                && containers[j].restart.as_ref().map(|r| r.reason.as_str()) == Some(reason)
+        };
+        let recent = (0..containers.len()).any(|j| {
+            same(j)
+                && books[j].event_reason.as_deref() == Some(reason)
+                && books[j]
+                    .event_at
+                    .is_some_and(|at| now - at < RESTART_EVENT_WINDOW)
+        });
+        if recent {
+            continue;
+        }
+        let mut count = 0u32;
+        for j in (0..containers.len()).filter(|j| same(*j)) {
+            count = count.saturating_add(books[j].unreported);
+            books[j] = RestartBook {
+                event_at: Some(now),
+                event_reason: Some(reason.to_owned()),
+                unreported: 0,
+            };
+        }
+        events.push((i, count));
+    }
+    (books, events)
+}
+
+/// The audit event of a workload's restarts, under its tenant: the latest one, and how many
+/// there were since its last event.
 async fn restarted_event(
     tx: &mut super::db::Tx,
     node: Uuid,
     c: &ContainerState,
-    restart: &Restart,
+    count: u32,
 ) -> StoreResult<()> {
+    let Some(restart) = &c.restart else {
+        return Ok(());
+    };
     let tenant: Option<String> = sqlx::query_scalar(
         "SELECT tenant_id FROM runner_workloads WHERE node_id = ?1 AND id = ?2 \
          UNION ALL SELECT tenant_id FROM postgres_instances WHERE node_id = ?1 AND workload_id = ?2",
@@ -385,7 +490,7 @@ async fn restarted_event(
         "replica": c.replica,
         "reason": restart.reason,
         "exit_code": restart.exit_code,
-        "count": restart.count,
+        "count": count,
         "at": crate::clock::format(restart.at),
     }));
     entry.tenant_id = tenant.as_deref().and_then(|t| Uuid::parse_str(t).ok());
@@ -723,9 +828,11 @@ impl RunnerStore for SqliteStore {
         .bind(node.to_string())
         .execute(&mut *tx)
         .await?;
-        // The restarts known so far: a later one is an event (ADR-0086 addendum 2026-12-08).
-        let known: Vec<(String, i64, Option<String>)> = sqlx::query_as(
-            "SELECT workload_id, replica, restarted_at FROM runner_containers WHERE node_id = ?",
+        // The restarts known so far: later ones are summarized into events (ADR-0086 addendum
+        // 2026-12-08).
+        let known: Vec<KnownRestart> = sqlx::query_as(
+            "SELECT workload_id, replica, restarted_at, restarts, restart_event_at, \
+             restart_event_reason, restart_unreported FROM runner_containers WHERE node_id = ?",
         )
         .bind(node.to_string())
         .fetch_all(&mut *tx)
@@ -734,22 +841,18 @@ impl RunnerStore for SqliteStore {
             .bind(node.to_string())
             .execute(&mut *tx)
             .await?;
-        for c in containers {
-            if let Some(restart) = &c.restart {
-                let at = crate::clock::format(restart.at);
-                let seen = known.iter().any(|(w, r, k)| {
-                    *w == c.workload_id && *r == i64::from(c.replica) && k.as_deref() == Some(&at)
-                });
-                if !seen {
-                    restarted_event(&mut tx, node, c, restart).await?;
-                }
-            }
+        let (books, events) = restart_events(&known, containers, clock::now());
+        for (i, count) in events {
+            restarted_event(&mut tx, node, &containers[i], count).await?;
+        }
+        for (c, book) in containers.iter().zip(&books) {
             sqlx::query(
                 "INSERT INTO runner_containers (node_id, workload_id, replica, state, \
                  fingerprint, address, exit_code, message, restarted_at, restart_reason, \
                  restarts, isolate_host, restart_exit_code, heap_used_peak_bytes, \
-                 heap_limit_bytes, updated_at) \
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
+                 heap_limit_bytes, restart_event_at, restart_event_reason, restart_unreported, \
+                 updated_at) \
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
                  ON CONFLICT (node_id, workload_id, replica) DO UPDATE SET state = excluded.state, \
                  fingerprint = excluded.fingerprint, address = excluded.address, \
                  exit_code = excluded.exit_code, message = excluded.message, \
@@ -757,7 +860,10 @@ impl RunnerStore for SqliteStore {
                  restarts = excluded.restarts, isolate_host = excluded.isolate_host, \
                  restart_exit_code = excluded.restart_exit_code, \
                  heap_used_peak_bytes = excluded.heap_used_peak_bytes, \
-                 heap_limit_bytes = excluded.heap_limit_bytes, updated_at = excluded.updated_at",
+                 heap_limit_bytes = excluded.heap_limit_bytes, \
+                 restart_event_at = excluded.restart_event_at, \
+                 restart_event_reason = excluded.restart_event_reason, \
+                 restart_unreported = excluded.restart_unreported, updated_at = excluded.updated_at",
             )
             .bind(node.to_string())
             .bind(&c.workload_id)
@@ -780,6 +886,9 @@ impl RunnerStore for SqliteStore {
                 c.heap
                     .map(|h| i64::try_from(h.limit_bytes).unwrap_or(i64::MAX)),
             )
+            .bind(book.event_at.map(clock::format))
+            .bind(book.event_reason.as_deref())
+            .bind(i64::from(book.unreported))
             .bind(&now)
             .execute(&mut *tx)
             .await?;
@@ -866,6 +975,98 @@ impl RunnerStore for SqliteStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A container of `w-1` that restarted `count` times, the latest `second`s after the start.
+    fn crashed(replica: u32, reason: &str, count: u32, second: i64) -> ContainerState {
+        ContainerState {
+            node_id: Uuid::nil(),
+            workload_id: "w-1".into(),
+            replica,
+            state: "running".into(),
+            fingerprint: "ab".into(),
+            address: None,
+            exit_code: None,
+            message: None,
+            restart: Some(Restart {
+                at: OffsetDateTime::from_unix_timestamp(1_796_700_000 + second).unwrap(),
+                reason: reason.into(),
+                count,
+                exit_code: Some(1),
+            }),
+            isolate_host: None,
+            heap: None,
+            updated_at: OffsetDateTime::UNIX_EPOCH,
+        }
+    }
+
+    /// What the store keeps of a report, as the next report reads it.
+    fn kept(containers: &[ContainerState], books: &[RestartBook]) -> Vec<KnownRestart> {
+        containers
+            .iter()
+            .zip(books)
+            .map(|(c, b)| KnownRestart {
+                workload_id: c.workload_id.clone(),
+                replica: i64::from(c.replica),
+                restarted_at: c.restart.as_ref().map(|r| clock::format(r.at)),
+                restarts: c.restart.as_ref().map_or(0, |r| i64::from(r.count)),
+                restart_event_at: b.event_at.map(clock::format),
+                restart_event_reason: b.event_reason.clone(),
+                restart_unreported: i64::from(b.unreported),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn restart_events_of_a_crash_loop_are_summarized() {
+        let start = OffsetDateTime::from_unix_timestamp(1_796_700_000).unwrap();
+        let at = |second: i64| start + time::Duration::seconds(second);
+        // The first restart is an event at once.
+        let report = [crashed(0, "crashed", 1, 0)];
+        let (books, events) = restart_events(&[], &report, at(0));
+        assert_eq!(events, [(0, 1)]);
+        let mut known = kept(&report, &books);
+        // A crash loop: 7 restarts every 20 s for 9 minutes, then 3 more; the same report twice
+        // adds nothing.
+        let mut count = 1;
+        for second in (20..540).step_by(20) {
+            count += 7;
+            let report = [crashed(0, "crashed", count, second)];
+            for _ in 0..2 {
+                let (books, events) = restart_events(&known, &report, at(second));
+                assert_eq!(events, [], "at {second} s");
+                known = kept(&report, &books);
+            }
+        }
+        // After the window, one event counts every restart since the last one.
+        count += 3;
+        let report = [crashed(0, "crashed", count, 620)];
+        let (books, events) = restart_events(&known, &report, at(620));
+        assert_eq!(events, [(0, count - 1)]);
+        known = kept(&report, &books);
+        // Another reason is an event of its own, at once.
+        let report = [crashed(0, "pids_limit", count + 1, 640)];
+        let (_, events) = restart_events(&known, &report, at(640));
+        assert_eq!(events, [(0, 1)]);
+    }
+
+    #[test]
+    fn restart_events_count_every_replica_of_a_workload() {
+        let now = OffsetDateTime::from_unix_timestamp(1_796_700_000).unwrap();
+        let report = [crashed(0, "memory", 2, 0), crashed(1, "memory", 3, 0)];
+        let (books, events) = restart_events(&[], &report, now);
+        assert_eq!(events, [(0, 5)]);
+        assert!(
+            books
+                .iter()
+                .all(|b| b.unreported == 0 && b.event_at == Some(now))
+        );
+        // A new generation counts from 1 again.
+        let known = kept(&report, &books);
+        let later = now + RESTART_EVENT_WINDOW;
+        let report = [crashed(0, "memory", 1, 900)];
+        let (_, events) = restart_events(&known, &report, later);
+        assert_eq!(events, [(0, 1)]);
+    }
 
     #[test]
     fn standalone_workloads_of_older_versions_get_an_environment() {

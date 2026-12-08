@@ -609,8 +609,9 @@ comes as `heap_used_peak_bytes` (its peak in the current generation) and `heap_l
 when the runner cannot tell, and the control plane then shows none. The control plane keeps them
 with the container (`runner_containers`), serves them in `containers[].restart` (`at`, `reason`,
 `count`, `exit_code`) and `containers[].heap` (`used_peak_bytes`, `limit_bytes`) of a
-deployment, and records each new restart once as the audit event
-`application.container.restarted` under the tenant. A deployment whose isolate restarted for
+deployment, and records restarts as the audit event `application.container.restarted` under
+the tenant: at most one per workload and reason in 10 minutes, whose `count` is the number of
+restarts of all its containers since the previous one (a crash loop restarts many times a minute). A deployment whose isolate restarted for
 `heap` carries the warning `isolate_heap_oom` (reason `heap_exhausted`), which names the next
 class to set (`resources.memory: 256Mi` for 128 MiB), unlike `memory`, where the whole host
 outgrew its limit.
