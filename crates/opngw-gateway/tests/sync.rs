@@ -90,6 +90,8 @@ struct Control {
     stop: watch::Sender<bool>,
     /// TXT records for domain verification.
     dns: Arc<opngw_control::domains::StaticDns>,
+    /// Mails to the platform admins (runner alerts).
+    mails: Arc<opngw_control::mail::Recorder>,
 }
 
 async fn control(dir: &Path) -> Control {
@@ -330,6 +332,7 @@ async fn control_full(
         store.clone(),
         stop_rx.clone(),
     ));
+    let mails = Arc::new(opngw_control::mail::Recorder::default());
     let runner = opngw_control::runner::RunnerService::new(
         store.clone(),
         store.clone(),
@@ -338,6 +341,10 @@ async fn control_full(
     )
     .with_secrets(store.clone(), Some(Arc::clone(&vault)))
     .with_identities(store.clone(), Some(Arc::clone(&vault)))
+    .with_alerts(
+        store.clone(),
+        Some(opngw_control::mail::Mailer::start(mails.clone())),
+    )
     .with_backup(Some(opngw_control::databases::BackupTarget {
         endpoint: "http://storage:9000".into(),
         storage: store.clone(),
@@ -399,6 +406,7 @@ async fn control_full(
         tenant: tenant_id,
         sync_addr,
         stop,
+        mails,
     }
 }
 
@@ -4785,7 +4793,7 @@ async fn runners_receive_signed_assignments_and_report_containers() {
     let measured = RunnerReport {
         version,
         containers: report_containers(&workload),
-        disk: Some(disk),
+        disk: Some(disk.clone()),
         // More available than the total is cut to the total.
         memory: Some(opngw_proto::runner::MemoryReport {
             total_bytes: 8 * gib,
@@ -4819,6 +4827,38 @@ async fn runners_receive_signed_assignments_and_report_containers() {
     assert_eq!(memory.len(), 1);
     assert_eq!(memory[0].total_bytes, 8 * gib);
     assert_eq!(memory[0].available_bytes, 8 * gib);
+    // Low on space: an event of the platform and a mail to the platform admins, once.
+    let mut mails = Vec::new();
+    for _ in 0..100 {
+        mails = control.mails.take();
+        if !mails.is_empty() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert_eq!(mails.len(), 1, "{mails:?}");
+    assert_eq!(mails[0].to, "admin@example.com");
+    assert!(mails[0].subject.contains("low on disk space"));
+    assert!(
+        mails[0]
+            .text
+            .contains("/var/lib/containerd: 3.0 GiB free of 100.0 GiB"),
+        "{}",
+        mails[0].text
+    );
+    let actions = || async {
+        control
+            .state
+            .store
+            .audit_export(None)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|r| r.action)
+            .filter(|a| a.starts_with("runner.disk_"))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(actions().await, ["runner.disk_low"]);
     // A report without a measurement keeps the last one.
     let plain = RunnerReport {
         version,
@@ -4837,6 +4877,35 @@ async fn runners_receive_signed_assignments_and_report_containers() {
     assert_eq!(
         control.state.runners.runner_memory().await.unwrap().len(),
         1
+    );
+    // Still low, or back and forth around the limit: no second event or mail. Only clearly more
+    // room (over 7 % and 1.5 GiB) ends it.
+    let with_free = |bytes: u64| {
+        let mut d = disk.clone();
+        d.file_systems[1].available_bytes = bytes;
+        d
+    };
+    let pendulum = [
+        disk.clone(),
+        with_free(6 * gib),
+        with_free(4 * gib),
+        with_free(6 * gib),
+        with_free(30 * gib),
+    ];
+    for disk in pendulum {
+        let report = RunnerReport {
+            version,
+            containers: report_containers(&workload),
+            disk: Some(disk),
+            ..RunnerReport::default()
+        };
+        runner.report(bearer(report, &joined.token)).await.unwrap();
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    assert!(control.mails.take().is_empty());
+    assert_eq!(
+        actions().await,
+        ["runner.disk_low", "runner.disk_recovered"]
     );
 
     let bad = RunnerReport {

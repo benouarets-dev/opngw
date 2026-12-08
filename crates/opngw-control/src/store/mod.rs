@@ -159,7 +159,7 @@ pub use registry::{RegistryLogin, RegistryStore};
 pub use reserved::{ClaimedHost, ReservedDomainStore};
 pub use retired::{RETIRED_DAYS, RetiredVolume, RetiredVolumeStore};
 pub use runners::{
-    ContainerState, FileSystemSpace, IsolateRestart, Restart, RunnerDisk, RunnerMemory,
+    ContainerState, DiskChange, FileSystemSpace, IsolateRestart, Restart, RunnerDisk, RunnerMemory,
     RunnerRuntime, RunnerStore, VolumeUsage,
 };
 pub use scale::{EnvironmentScale, ScaleConfig, ScaleState, ScaleStore};

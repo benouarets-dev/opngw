@@ -491,6 +491,64 @@ fn runner_memory(node: Uuid, m: &opngw_proto::runner::MemoryReport) -> crate::st
 }
 
 /// The disk a runner measured, bounded: at most [`MAX_DISK_ENTRIES`] each, short names.
+impl RunnerService {
+    /// Mails every platform admin that the runner `name` became low on disk space.
+    async fn alert_disk_low(&self, name: &str, disk: &crate::store::RunnerDisk) {
+        let Some((store, mail)) = &self.alerts else {
+            return;
+        };
+        let admins = match store.platform_admins().await {
+            Ok(admins) => admins,
+            Err(error) => {
+                tracing::error!(%error, "cannot read the platform admins");
+                return;
+            }
+        };
+        let (subject, text) = disk_low_mail(name, disk);
+        for admin in admins {
+            // A full queue is logged by the mailer.
+            let _queued = mail.send(crate::mail::Message {
+                kind: "runner.disk_low",
+                to: admin.email,
+                from_name: "opngw".to_owned(),
+                subject: subject.clone(),
+                html: format!(
+                    "<p>{}</p>",
+                    text.replace('&', "&amp;")
+                        .replace('<', "&lt;")
+                        .replace('>', "&gt;")
+                        .replace('\n', "<br>")
+                ),
+                text: text.clone(),
+            });
+        }
+    }
+}
+
+/// The subject and text of the mail about a runner low on disk space.
+#[allow(clippy::cast_precision_loss)] // a rounded size for people
+fn disk_low_mail(name: &str, disk: &crate::store::RunnerDisk) -> (String, String) {
+    use std::fmt::Write as _;
+    let gib = |bytes: u64| format!("{:.1} GiB", bytes as f64 / f64::from(1u32 << 30));
+    let mut text = format!(
+        "The runner {name} is low on disk space; containers and builds on it may fail to write.\n\n"
+    );
+    for f in disk.low() {
+        let _ = writeln!(
+            text,
+            "{}: {} free of {}",
+            f.path,
+            gib(f.available_bytes),
+            gib(f.total_bytes)
+        );
+    }
+    text.push_str(
+        "\nFree space on the runner (images, volumes, logs), or give its file systems more room. \
+         The node list shows its file systems and the largest volumes.",
+    );
+    (format!("Runner {name} is low on disk space"), text)
+}
+
 fn runner_disk(node: Uuid, d: opngw_proto::runner::DiskReport) -> crate::store::RunnerDisk {
     let now = crate::clock::now();
     let short = |v: String, n: usize| v.chars().take(n).collect::<String>();
@@ -567,6 +625,8 @@ pub struct RunnerService {
     )>,
     /// The pool targets of the configuration version the gateways activated, by version.
     routed_targets: Arc<std::sync::Mutex<Option<(i64, Targets)>>>,
+    /// Who hears of a runner low on disk space: the platform admins by mail; `None`: no mail.
+    alerts: Option<(Arc<dyn crate::store::Store>, crate::mail::Mailer)>,
 }
 
 /// What the internal DNS zone of a runner is built from besides the store (ADR-0118).
@@ -865,6 +925,7 @@ impl RunnerService {
             internal_dns: None,
             identities: None,
             routed_targets: Arc::default(),
+            alerts: None,
         }
     }
 
@@ -885,6 +946,18 @@ impl RunnerService {
     #[must_use]
     pub fn with_object_backups(mut self, interval: Option<time::Duration>) -> Self {
         self.objects_backup = interval;
+        self
+    }
+
+    /// Mails the platform admins when a runner becomes low on disk space; without a mail server
+    /// the platform event is all.
+    #[must_use]
+    pub fn with_alerts(
+        mut self,
+        store: Arc<dyn crate::store::Store>,
+        mail: Option<crate::mail::Mailer>,
+    ) -> Self {
+        self.alerts = mail.map(|mail| (store, mail));
         self
     }
 
@@ -2407,13 +2480,15 @@ impl Runner for RunnerService {
             }
         }
         if let Some(disk) = report.disk {
-            self.runners
-                .report_disk(&runner_disk(node.id, disk))
-                .await
-                .map_err(|err| {
-                    tracing::error!(error = %err, "cannot store the runner's disk");
-                    Status::internal("internal error")
-                })?;
+            let disk = runner_disk(node.id, disk);
+            let change = self.runners.report_disk(&disk).await.map_err(|err| {
+                tracing::error!(error = %err, "cannot store the runner's disk");
+                Status::internal("internal error")
+            })?;
+            if change == Some(crate::store::DiskChange::Low) {
+                tracing::warn!(node = %node.name, "the runner is low on disk space");
+                self.alert_disk_low(&node.name, &disk).await;
+            }
         }
         if let Some(memory) = report.memory {
             self.runners

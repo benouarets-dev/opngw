@@ -43,7 +43,7 @@
 | [M32 – Vulnerability scanning & SBOM monitoring (v0.2.1)](#m32--vulnerability-scanning--sbom-monitoring-v021) | ⚪ not started (0/9) |
 | [M33 – Consoles, design system & developer sites](#m33--consoles-design-system--developer-sites) | 🟡 in progress (8/11) |
 | [M34 – Organization security policies (v0.2.1)](#m34--organization-security-policies-v021) | ⚪ not started (0/7) |
-| [Later](#later) | ⚪ not started (0/1) |
+| [Later](#later) | ⚪ not started (0/2) |
 
 Legend: ⚪ not started · 🟡 in progress · 🟢 done. Counts are top-level items (outcome included);
 struck items (`~~…~~`, superseded or redundant) are left out.
@@ -656,6 +656,12 @@ DNS).
     sandbox` policy, runner probe (start, every 6 h) and reporting, verified-runner selection,
     `sandbox_unavailable` preflight, `install.sh --sandbox gvisor` (ADR-0169)
   - [ ] Stage B: containerd backend with `runsc` as runtime class (ADR-0169 §1)
+    - [x] Disk watch and report: runners measure their file systems and the space of each volume,
+      shown on the node list; a runner low on space is a platform event (`runner.disk_low`,
+      `runner.disk_recovered`) and mails the platform admins. Per-volume quotas are not enforced
+      (see Later)
+    - [ ] Follow-up after B2: a fixed numeric `uid:gid` for container jobs and browser containers
+      (today their images decide; ADR-0169 notes B2b)
   - [ ] Stage C: runwasi shims for WebAssembly workloads (ADR-0169 §1)
 - [x] Image registry per organization: `docker push`/`pull` of `registry.<domain>/<org>/…` with
   token authentication (management tokens with `registry:pull`/`registry:push`, OAuth2 refresh
@@ -1501,3 +1507,6 @@ installation requires, never relax it.
 
 - [ ] Canary/weighted routing (if not in M7)
 - [ ] ~~Kubernetes operator~~ (struck: no Kubernetes, user decision 2026-12-05)
+- [ ] Enforced per-volume quotas on containerd runners (`--volume-quota`: a loop-mounted file per
+  volume, or XFS project quotas); until then a separate file system or a ZFS quota per volume path
+  (ADR-0169 notes B2b)

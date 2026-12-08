@@ -135,6 +135,15 @@ pub fn low_space(total: u64, available: u64) -> bool {
     available < share.max(floor)
 }
 
+/// Whether a file system that was low on space has clearly more room again: over 7 % free and over
+/// 1.5 GiB (or 15 % of a small one), so a runner at the limit does not go back and forth.
+#[must_use]
+pub fn recovered_space(total: u64, available: u64) -> bool {
+    let share = total / 100 * 7;
+    let floor = (3u64 << 29).min(total / 20 * 3);
+    available > share.max(floor)
+}
+
 /// The latest restart of a tenant's isolate host on a runner.
 #[derive(Debug, Clone, Serialize, ToSchema)]
 pub struct IsolateRestartView {
@@ -359,6 +368,20 @@ fn retry_delay(failures: u32) -> Duration {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn low_space_ends_only_with_clearly_more_room() {
+        let gib = 1u64 << 30;
+        // 100 GiB: low under 5 GiB, recovered over 7 GiB.
+        assert!(low_space(100 * gib, 4 * gib));
+        assert!(!low_space(100 * gib, 6 * gib));
+        assert!(!recovered_space(100 * gib, 6 * gib));
+        assert!(recovered_space(100 * gib, 8 * gib));
+        // 10 GiB: low under 1 GiB, recovered over 1.5 GiB.
+        assert!(low_space(10 * gib, gib - 1));
+        assert!(!recovered_space(10 * gib, 3 * gib / 2));
+        assert!(recovered_space(10 * gib, 3 * gib / 2 + 1));
+    }
 
     #[test]
     fn failed_reads_retry_soon_and_back_off() {

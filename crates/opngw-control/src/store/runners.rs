@@ -101,6 +101,35 @@ pub struct RunnerDisk {
     pub updated_at: OffsetDateTime,
 }
 
+impl RunnerDisk {
+    /// The file systems low on space (the agent's rule), with their free bytes.
+    #[must_use]
+    pub fn low(&self) -> Vec<&FileSystemSpace> {
+        self.file_systems
+            .iter()
+            .filter(|f| crate::node_status::low_space(f.total_bytes, f.available_bytes))
+            .collect()
+    }
+
+    /// Whether every file system has clearly more room than the low limit (the end of a low
+    /// state; [`crate::node_status::recovered_space`]).
+    #[must_use]
+    pub fn recovered(&self) -> bool {
+        self.file_systems
+            .iter()
+            .all(|f| crate::node_status::recovered_space(f.total_bytes, f.available_bytes))
+    }
+}
+
+/// A change of a runner's low-space state, an event of the platform.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiskChange {
+    /// A file system fell under the limit (`runner.disk_low`).
+    Low,
+    /// Every file system has clearly more room again (`runner.disk_recovered`).
+    Recovered,
+}
+
 /// The memory of a runner as it last measured it (M18 placement by memory budget).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RunnerMemory {
@@ -169,8 +198,10 @@ pub trait RunnerStore:
     async fn report_runtime(&self, runtime: &RunnerRuntime) -> StoreResult<Option<RunnerRuntime>>;
     /// The runtimes of all runners that reported one.
     async fn runner_runtimes(&self) -> StoreResult<Vec<RunnerRuntime>>;
-    /// Stores the disk a runner measured (ADR-0169 addendum, requirement 3).
-    async fn report_disk(&self, disk: &RunnerDisk) -> StoreResult<()>;
+    /// Stores the disk a runner measured (ADR-0169 addendum, requirement 3). A runner whose disk
+    /// becomes low on space, or has clearly more room again, is an event of the platform
+    /// (`runner.disk_low`, `runner.disk_recovered`); returns that change.
+    async fn report_disk(&self, disk: &RunnerDisk) -> StoreResult<Option<DiskChange>>;
     /// The disks of all runners that measured one.
     async fn runner_disks(&self) -> StoreResult<Vec<RunnerDisk>>;
     /// Stores the memory a runner measured (M18 placement by memory budget).
@@ -378,22 +409,51 @@ impl RunnerStore for SqliteStore {
         rows.into_iter().map(RuntimeRow::into_runtime).collect()
     }
 
-    async fn report_disk(&self, disk: &RunnerDisk) -> StoreResult<()> {
+    async fn report_disk(&self, disk: &RunnerDisk) -> StoreResult<Option<DiskChange>> {
         let json = |v: Result<String, serde_json::Error>| v.unwrap_or_else(|_| "[]".into());
+        let mut tx = self.pool.begin_write().await?;
+        let was: Option<i64> = sqlx::query_scalar("SELECT low FROM runner_disks WHERE node_id = ?")
+            .bind(disk.node_id.to_string())
+            .fetch_optional(&mut *tx)
+            .await?;
+        let was = was.unwrap_or(0) != 0;
+        // Hysteresis: low at the agent's limit, back only with clearly more room.
+        let low = if was {
+            !disk.recovered()
+        } else {
+            !disk.low().is_empty()
+        };
         sqlx::query(
-            "INSERT INTO runner_disks (node_id, file_systems, volumes, measured_at, updated_at) \
-             VALUES (?, ?, ?, ?, ?) ON CONFLICT (node_id) DO UPDATE SET \
+            "INSERT INTO runner_disks (node_id, file_systems, volumes, measured_at, updated_at, \
+             low) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (node_id) DO UPDATE SET \
              file_systems = excluded.file_systems, volumes = excluded.volumes, \
-             measured_at = excluded.measured_at, updated_at = excluded.updated_at",
+             measured_at = excluded.measured_at, updated_at = excluded.updated_at, \
+             low = excluded.low",
         )
         .bind(disk.node_id.to_string())
         .bind(json(serde_json::to_string(&disk.file_systems)))
         .bind(json(serde_json::to_string(&disk.volumes)))
         .bind(clock::format(disk.measured_at))
         .bind(clock::format(disk.updated_at))
-        .execute(&self.pool)
+        .bind(i64::from(low))
+        .execute(&mut *tx)
         .await?;
-        Ok(())
+        let change = match (was, low) {
+            (false, true) => Some(DiskChange::Low),
+            (true, false) => Some(DiskChange::Recovered),
+            _ => None,
+        };
+        if let Some(change) = change {
+            let action = match change {
+                DiskChange::Low => "runner.disk_low",
+                DiskChange::Recovered => "runner.disk_recovered",
+            };
+            let entry = AuditEntry::new(None, action, format!("node:{}", disk.node_id))
+                .after(serde_json::json!({ "file_systems": disk.file_systems }));
+            append_audit(&mut tx, entry).await?;
+        }
+        tx.commit().await?;
+        Ok(change)
     }
 
     async fn report_capabilities(&self, node: Uuid, capabilities: &[String]) -> StoreResult<()> {
