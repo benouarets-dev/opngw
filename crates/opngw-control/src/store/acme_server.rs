@@ -9,6 +9,7 @@ use super::sqlite::{append_audit, map_conflict, opt_uuid, ts, uuid};
 use super::{SqliteStore, StoreError, StoreResult};
 use crate::audit::AuditEntry;
 use crate::clock;
+use crate::store::db::DbConn;
 
 /// An external account binding key.
 #[derive(Debug, Clone)]
@@ -25,6 +26,18 @@ pub struct EabKey {
     pub created_at: OffsetDateTime,
     /// Creating user.
     pub created_by: Option<Uuid>,
+    /// The application environment the key is bound to (ADR-0162 §3); `None`: a tenant key.
+    pub environment: Option<(Uuid, String)>,
+    /// A rotated environment key stays valid until then.
+    pub retire_at: Option<OffsetDateTime>,
+}
+
+impl EabKey {
+    /// Whether the key still admits accounts and orders at `now`.
+    #[must_use]
+    pub fn valid_at(&self, now: OffsetDateTime) -> bool {
+        self.retire_at.is_none_or(|at| now < at)
+    }
 }
 
 /// An ACME account of the internal server.
@@ -85,6 +98,30 @@ pub trait AcmeServerStore: super::PlatformAcmeStore + Send + Sync + std::fmt::De
     async fn create_eab_key(&self, key: &EabKey, audit: AuditEntry) -> StoreResult<()>;
     /// Deletes a binding key and the accounts created with it.
     async fn delete_eab_key(&self, tenant: Uuid, id: Uuid, audit: AuditEntry) -> StoreResult<()>;
+    /// The keys of an application environment (ADR-0162 §3): the current one and rotated ones
+    /// that are still valid, newest first.
+    async fn environment_eab_keys(
+        &self,
+        application: Uuid,
+        environment: &str,
+    ) -> StoreResult<Vec<EabKey>>;
+    /// Stores a new key of an application environment; the environment's current keys retire at
+    /// `retire_at` (a rotation), or at once with `None`.
+    async fn replace_environment_eab_key(
+        &self,
+        key: &EabKey,
+        retire_at: Option<OffsetDateTime>,
+        audit: AuditEntry,
+    ) -> StoreResult<()>;
+    /// Deletes every key of an application environment and their accounts; how many there were.
+    async fn delete_environment_eab_keys(
+        &self,
+        application: Uuid,
+        environment: &str,
+        audit: Option<AuditEntry>,
+    ) -> StoreResult<u64>;
+    /// Deletes the keys whose rotation grace ended before `now`, and their accounts.
+    async fn purge_retired_eab_keys(&self, now: OffsetDateTime) -> StoreResult<u64>;
 
     /// Account by key thumbprint.
     async fn account_by_thumbprint(&self, thumbprint: &str) -> StoreResult<Option<ServerAccount>>;
@@ -109,10 +146,45 @@ fn corrupt(e: impl std::fmt::Display) -> StoreError {
     StoreError::Corrupt(e.to_string())
 }
 
-type EabRow = (String, String, String, Vec<u8>, String, Option<String>);
+type EabRow = (
+    String,
+    String,
+    String,
+    Vec<u8>,
+    String,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+);
+
+/// `SELECT` of every key column (static, as sqlx wants) followed by `$rest`.
+macro_rules! select_eab {
+    ($rest:literal) => {
+        concat!(
+            "SELECT id, tenant_id, name, sealed_key, created_at, created_by, application_id, \
+             environment, retire_at FROM acme_eab_keys ",
+            $rest
+        )
+    };
+}
 
 fn eab(row: EabRow) -> StoreResult<EabKey> {
-    let (id, tenant_id, name, sealed_key, created_at, created_by) = row;
+    let (
+        id,
+        tenant_id,
+        name,
+        sealed_key,
+        created_at,
+        created_by,
+        application,
+        environment,
+        retire_at,
+    ) = row;
+    let environment = match (application, environment) {
+        (Some(application), Some(environment)) => Some((uuid(&application)?, environment)),
+        _ => None,
+    };
     Ok(EabKey {
         id: uuid(&id)?,
         tenant_id: uuid(&tenant_id)?,
@@ -120,7 +192,30 @@ fn eab(row: EabRow) -> StoreResult<EabKey> {
         sealed_key,
         created_at: ts(&created_at)?,
         created_by: opt_uuid(created_by.as_deref())?,
+        environment,
+        retire_at: retire_at.as_deref().map(ts).transpose()?,
     })
+}
+
+/// Inserts a key (in the caller's transaction).
+async fn insert_eab_key(conn: &mut DbConn, key: &EabKey) -> StoreResult<()> {
+    sqlx::query(
+        "INSERT INTO acme_eab_keys (id, tenant_id, name, sealed_key, created_at, created_by, \
+         application_id, environment, retire_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+    )
+    .bind(key.id.to_string())
+    .bind(key.tenant_id.to_string())
+    .bind(&key.name)
+    .bind(&key.sealed_key)
+    .bind(clock::format(key.created_at))
+    .bind(key.created_by.map(|u| u.to_string()))
+    .bind(key.environment.as_ref().map(|(a, _)| a.to_string()))
+    .bind(key.environment.as_ref().map(|(_, e)| e.clone()))
+    .bind(key.retire_at.map(clock::format))
+    .execute(&mut *conn)
+    .await
+    .map_err(map_conflict)?;
+    Ok(())
 }
 
 type AccountRow = (String, String, String, String, String, String);
@@ -140,40 +235,25 @@ fn account(row: AccountRow) -> StoreResult<ServerAccount> {
 #[async_trait]
 impl AcmeServerStore for SqliteStore {
     async fn eab_keys(&self, tenant: Uuid) -> StoreResult<Vec<EabKey>> {
-        let rows: Vec<EabRow> = sqlx::query_as(
-            "SELECT id, tenant_id, name, sealed_key, created_at, created_by FROM acme_eab_keys \
-             WHERE tenant_id = ? ORDER BY created_at",
-        )
-        .bind(tenant.to_string())
-        .fetch_all(&self.pool)
-        .await?;
+        let rows: Vec<EabRow> =
+            sqlx::query_as(select_eab!("WHERE tenant_id = ? ORDER BY created_at, id"))
+                .bind(tenant.to_string())
+                .fetch_all(&self.pool)
+                .await?;
         rows.into_iter().map(eab).collect()
     }
 
     async fn eab_key(&self, id: Uuid) -> StoreResult<Option<EabKey>> {
-        let row: Option<EabRow> = sqlx::query_as(
-            "SELECT id, tenant_id, name, sealed_key, created_at, created_by FROM acme_eab_keys WHERE id = ?",
-        )
-        .bind(id.to_string())
-        .fetch_optional(&self.pool)
-        .await?;
+        let row: Option<EabRow> = sqlx::query_as(select_eab!("WHERE id = ?"))
+            .bind(id.to_string())
+            .fetch_optional(&self.pool)
+            .await?;
         row.map(eab).transpose()
     }
 
     async fn create_eab_key(&self, key: &EabKey, audit: AuditEntry) -> StoreResult<()> {
         let mut tx = self.pool.begin_write().await?;
-        sqlx::query(
-            "INSERT INTO acme_eab_keys (id, tenant_id, name, sealed_key, created_at, created_by) VALUES (?, ?, ?, ?, ?, ?)",
-        )
-        .bind(key.id.to_string())
-        .bind(key.tenant_id.to_string())
-        .bind(&key.name)
-        .bind(&key.sealed_key)
-        .bind(clock::format(key.created_at))
-        .bind(key.created_by.map(|u| u.to_string()))
-        .execute(&mut *tx)
-        .await
-        .map_err(map_conflict)?;
+        insert_eab_key(&mut tx, key).await?;
         append_audit(&mut tx, audit).await?;
         tx.commit().await?;
         Ok(())
@@ -193,6 +273,96 @@ impl AcmeServerStore for SqliteStore {
         append_audit(&mut tx, audit).await?;
         tx.commit().await?;
         Ok(())
+    }
+
+    async fn environment_eab_keys(
+        &self,
+        application: Uuid,
+        environment: &str,
+    ) -> StoreResult<Vec<EabKey>> {
+        let rows: Vec<EabRow> = sqlx::query_as(select_eab!(
+            "WHERE application_id = ? AND environment = ? ORDER BY created_at DESC, id DESC"
+        ))
+        .bind(application.to_string())
+        .bind(environment)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.into_iter().map(eab).collect()
+    }
+
+    async fn replace_environment_eab_key(
+        &self,
+        key: &EabKey,
+        retire_at: Option<OffsetDateTime>,
+        audit: AuditEntry,
+    ) -> StoreResult<()> {
+        let (application, environment) = key
+            .environment
+            .as_ref()
+            .ok_or_else(|| StoreError::Corrupt("not an environment key".into()))?;
+        let mut tx = self.pool.begin_write().await?;
+        match retire_at {
+            // Keys already retiring keep their earlier end.
+            Some(at) => {
+                sqlx::query(
+                    "UPDATE acme_eab_keys SET retire_at = ? WHERE application_id = ? \
+                     AND environment = ? AND retire_at IS NULL",
+                )
+                .bind(clock::format(at))
+                .bind(application.to_string())
+                .bind(environment)
+                .execute(&mut *tx)
+                .await?;
+            }
+            None => {
+                sqlx::query(
+                    "DELETE FROM acme_eab_keys WHERE application_id = ? AND environment = ?",
+                )
+                .bind(application.to_string())
+                .bind(environment)
+                .execute(&mut *tx)
+                .await?;
+            }
+        }
+        insert_eab_key(&mut tx, key).await?;
+        append_audit(&mut tx, audit).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn delete_environment_eab_keys(
+        &self,
+        application: Uuid,
+        environment: &str,
+        audit: Option<AuditEntry>,
+    ) -> StoreResult<u64> {
+        let mut tx = self.pool.begin_write().await?;
+        let n =
+            sqlx::query("DELETE FROM acme_eab_keys WHERE application_id = ? AND environment = ?")
+                .bind(application.to_string())
+                .bind(environment)
+                .execute(&mut *tx)
+                .await?
+                .rows_affected();
+        if n > 0
+            && let Some(audit) = audit
+        {
+            append_audit(&mut tx, audit).await?;
+        }
+        tx.commit().await?;
+        Ok(n)
+    }
+
+    async fn purge_retired_eab_keys(&self, now: OffsetDateTime) -> StoreResult<u64> {
+        let mut tx = self.pool.begin_write().await?;
+        let n =
+            sqlx::query("DELETE FROM acme_eab_keys WHERE retire_at IS NOT NULL AND retire_at <= ?")
+                .bind(clock::format(now))
+                .execute(&mut *tx)
+                .await?
+                .rows_affected();
+        tx.commit().await?;
+        Ok(n)
     }
 
     async fn account_by_thumbprint(&self, thumbprint: &str) -> StoreResult<Option<ServerAccount>> {

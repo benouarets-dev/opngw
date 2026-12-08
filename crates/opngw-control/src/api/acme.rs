@@ -268,6 +268,34 @@ pub struct EabKeyInfo {
     /// Creation time.
     #[serde(with = "time::serde::rfc3339")]
     pub created_at: OffsetDateTime,
+    /// The application environment the key is bound to (ADR-0162 §3); absent for a tenant key.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub application_id: Option<Uuid>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub environment: Option<String>,
+    /// A rotated key stays valid until then.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "time::serde::rfc3339::option"
+    )]
+    pub retire_at: Option<OffsetDateTime>,
+}
+
+impl From<EabKey> for EabKeyInfo {
+    fn from(k: EabKey) -> Self {
+        let (application_id, environment) = k
+            .environment
+            .map_or((None, None), |(a, e)| (Some(a), Some(e)));
+        Self {
+            id: k.id,
+            name: k.name,
+            created_at: k.created_at,
+            application_id,
+            environment,
+            retire_at: k.retire_at,
+        }
+    }
 }
 
 /// Internal ACME server of a tenant.
@@ -319,11 +347,7 @@ pub async fn server_info(
         .eab_keys(tenant)
         .await?
         .into_iter()
-        .map(|k| EabKeyInfo {
-            id: k.id,
-            name: k.name,
-            created_at: k.created_at,
-        })
+        .map(EabKeyInfo::from)
         .collect();
     Ok(Json(AcmeServerInfo {
         directory: directory_url(&state, tenant),
@@ -361,6 +385,8 @@ pub async fn create_eab_key(
         sealed_key: vault.seal(&format!("acme-eab:{id}"), &secret)?,
         created_at: clock::now(),
         created_by: Some(authed.actor.user.id),
+        environment: None,
+        retire_at: None,
     };
     let entry = AuditEntry::new(
         Some(authed.actor.user.id),
@@ -372,15 +398,209 @@ pub async fn create_eab_key(
     .after(serde_json::json!({ "name": key.name }));
     state.acme_server.create_eab_key(&key, entry).await?;
     let body = CreatedEabKey {
-        key: EabKeyInfo {
-            id,
-            name: key.name,
-            created_at: key.created_at,
-        },
+        key: EabKeyInfo::from(key),
         hmac_key: URL_SAFE_NO_PAD.encode(secret),
         directory: directory_url(&state, tenant),
     };
     Ok((StatusCode::CREATED, Json(body)).into_response())
+}
+
+/// The ACME key of an application environment (ADR-0162 §3): never its HMAC, which reaches only
+/// the environment's components with `acme: true`.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct EnvironmentAcmeKey {
+    /// The internal ACME server's directory (`OPNGW_ACME_DIRECTORY`).
+    pub directory: Option<String>,
+    /// The current key first, then rotated keys still in their grace.
+    pub keys: Vec<EabKeyInfo>,
+}
+
+/// Rotation of an environment's ACME key.
+#[derive(Debug, Default, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RotateAcmeKey {
+    /// Deploy the environment again at once, so its components get the new key; otherwise they
+    /// get it with the next deployment. The old key stays valid for 24 hours either way.
+    #[serde(default)]
+    pub restart: bool,
+}
+
+/// The rotated key.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct RotatedAcmeKey {
+    /// The new key (its HMAC is not shown).
+    pub key: EabKeyInfo,
+    /// When the previous key stops working.
+    #[serde(with = "time::serde::rfc3339")]
+    pub previous_retire_at: OffsetDateTime,
+    /// The deployment that passes the new key, with `restart`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub deployment_id: Option<Uuid>,
+}
+
+/// How long a rotated environment key keeps working.
+const ROTATION_GRACE: time::Duration = time::Duration::hours(24);
+
+/// The ACME key of an application environment.
+#[utoipa::path(get,
+    path = "/api/v1/tenants/{tenant}/applications/{id}/environments/{environment}/acme-key",
+    tag = "acme",
+    params(("tenant" = Uuid, Path), ("id" = Uuid, Path), ("environment" = String, Path)),
+    responses((status = 200, body = EnvironmentAcmeKey)))]
+pub async fn environment_key(
+    State(state): State<AppStateRef>,
+    authed: Authed,
+    Path((tenant, id, environment)): Path<(Uuid, Uuid, String)>,
+) -> ApiResult<Json<EnvironmentAcmeKey>> {
+    let (_, scope) = tenant_scope(&state, &authed, tenant).await?;
+    authed.require(Permission::ConfigRead, scope)?;
+    super::browser::application_of(&state, tenant, id).await?;
+    let now = clock::now();
+    let keys = state
+        .acme_server
+        .environment_eab_keys(id, &environment)
+        .await?
+        .into_iter()
+        .filter(|k| k.valid_at(now))
+        .map(EabKeyInfo::from)
+        .collect();
+    Ok(Json(EnvironmentAcmeKey {
+        directory: directory_url(&state, tenant),
+        keys,
+    }))
+}
+
+/// Rotates an environment's ACME key: a new key for the components with `acme: true`; the
+/// previous one keeps working for 24 hours, then it and its accounts are removed.
+#[utoipa::path(post,
+    path = "/api/v1/tenants/{tenant}/applications/{id}/environments/{environment}/acme-key/rotate",
+    tag = "acme", request_body = RotateAcmeKey,
+    params(("tenant" = Uuid, Path), ("id" = Uuid, Path), ("environment" = String, Path)),
+    responses((status = 200, body = RotatedAcmeKey), (status = 409, body = super::ErrorBody)))]
+pub async fn rotate_environment_key(
+    State(state): State<AppStateRef>,
+    authed: Authed,
+    Path((tenant, id, environment)): Path<(Uuid, Uuid, String)>,
+    input: Option<Json<RotateAcmeKey>>,
+) -> ApiResult<Json<RotatedAcmeKey>> {
+    let (org, scope) = tenant_scope(&state, &authed, tenant).await?;
+    authed.require(Permission::ConfigWrite, scope)?;
+    let input = input.map_or_else(RotateAcmeKey::default, |Json(i)| i);
+    if input.restart {
+        authed.require(Permission::ConfigDeploy, scope)?;
+    }
+    super::browser::application_of(&state, tenant, id).await?;
+    let current = state
+        .acme_server
+        .environment_eab_keys(id, &environment)
+        .await?
+        .into_iter()
+        .find(|k| k.retire_at.is_none())
+        .ok_or_else(|| {
+            ApiError::new(
+                StatusCode::CONFLICT,
+                "no_acme_key",
+                "the environment has no ACME key: deploy it with a component that has acme: true",
+            )
+        })?;
+    let vault = state.vault.as_ref().ok_or_else(|| {
+        ApiError::bad_request("no [pki] section in control.toml: the PKI is disabled")
+    })?;
+    let actor = authed.actor.user.id;
+    let (key, hmac) =
+        crate::provision::new_environment_key(vault, tenant, (id, &environment), Some(actor))
+            .map_err(super::hosting::prepare_error)?;
+    let subject = format!("application:{id}");
+    let audit = |action: &'static str| {
+        AuditEntry::new(Some(actor), action, subject.clone())
+            .org(org)
+            .tenant(tenant)
+    };
+    crate::provision::store_acme_secret(&state, vault, (id, &environment), &hmac, &audit)
+        .await
+        .map_err(super::hosting::prepare_error)?;
+    let previous_retire_at = clock::now() + ROTATION_GRACE;
+    state
+        .acme_server
+        .replace_environment_eab_key(
+            &key,
+            Some(previous_retire_at),
+            audit("acme_eab_key.rotate").after(serde_json::json!({
+                "environment": environment,
+                "id": key.id,
+                "previous": current.id,
+                "previous_retire_at": clock::format(previous_retire_at),
+            })),
+        )
+        .await?;
+    let deployment_id = if input.restart {
+        Some(
+            super::hosting::redeploy_environment(
+                &state,
+                (tenant, id),
+                &environment,
+                "ACME key rotated",
+            )
+            .await?,
+        )
+    } else {
+        None
+    };
+    Ok(Json(RotatedAcmeKey {
+        key: EabKeyInfo::from(key),
+        previous_retire_at,
+        deployment_id,
+    }))
+}
+
+/// Revokes an environment's ACME keys at once: they and their accounts are removed, and so is
+/// the key in the environment's secrets. The next deployment makes a new key if a component
+/// still has `acme: true`; certificates already issued stay valid until revoked under
+/// certificates.
+#[utoipa::path(delete,
+    path = "/api/v1/tenants/{tenant}/applications/{id}/environments/{environment}/acme-key",
+    tag = "acme",
+    params(("tenant" = Uuid, Path), ("id" = Uuid, Path), ("environment" = String, Path)),
+    responses((status = 204), (status = 404, body = super::ErrorBody)))]
+pub async fn revoke_environment_key(
+    State(state): State<AppStateRef>,
+    authed: Authed,
+    Path((tenant, id, environment)): Path<(Uuid, Uuid, String)>,
+) -> ApiResult<StatusCode> {
+    let (org, scope) = tenant_scope(&state, &authed, tenant).await?;
+    authed.require(Permission::ConfigWrite, scope)?;
+    super::browser::application_of(&state, tenant, id).await?;
+    let entry = |action: &'static str| {
+        AuditEntry::new(
+            Some(authed.actor.user.id),
+            action,
+            format!("application:{id}"),
+        )
+        .org(org)
+        .tenant(tenant)
+        .after(serde_json::json!({ "environment": environment }))
+    };
+    let removed = state
+        .acme_server
+        .delete_environment_eab_keys(id, &environment, Some(entry("acme_eab_key.revoke")))
+        .await?;
+    if removed == 0 {
+        return Err(ApiError::not_found());
+    }
+    match state
+        .hosting
+        .delete_app_secret(
+            id,
+            &environment,
+            crate::provision::ACME_SECRET,
+            entry("application.secret.delete"),
+        )
+        .await
+    {
+        Ok(()) | Err(crate::store::StoreError::NotFound) => {}
+        Err(e) => return Err(e.into()),
+    }
+    Ok(StatusCode::NO_CONTENT)
 }
 
 /// Deletes a binding key; accounts created with it stop working.

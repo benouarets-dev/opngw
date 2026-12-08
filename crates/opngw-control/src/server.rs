@@ -663,6 +663,11 @@ fn spawn_jobs(
             Arc::clone(state),
             stop_rx.clone(),
         )),
+        // Rotated environment ACME keys at the end of their grace (ADR-0162 §3).
+        tokio::spawn(crate::acme_server::run_retirement(
+            Arc::clone(state),
+            stop_rx.clone(),
+        )),
         tokio::spawn(crate::billing::run(Arc::clone(state), stop_rx.clone())),
         tokio::spawn(crate::provisioning::run(Arc::clone(state), stop_rx.clone())),
         // Domains below `[domains] trusted_suffixes` (ADR-0115 §5).

@@ -766,6 +766,7 @@ async fn require_api_version(request: Request, next: Next) -> Response {
         postgres::remove, postgres::connection, postgres::restore,
         pki::certificate_pem, acme::list, acme::create, acme::delete,
         acme::server_info, acme::create_eab_key, acme::delete_eab_key,
+        acme::environment_key, acme::rotate_environment_key, acme::revoke_environment_key,
         acme::list_dns_providers, acme::create_dns_provider, acme::delete_dns_provider, acme::preview_dns_record,
         acme::managed_dns_records, acme::managed_dns_drift, acme::reconcile_managed_dns,
         acme::create_managed_dns_record,
@@ -1197,6 +1198,14 @@ fn config_routes() -> Router<AppStateRef> {
         .route(
             "/tenants/{tenant}/acme-server/eab-keys/{id}",
             axum::routing::delete(acme::delete_eab_key),
+        )
+        .route(
+            "/tenants/{tenant}/applications/{id}/environments/{environment}/acme-key",
+            get(acme::environment_key).delete(acme::revoke_environment_key),
+        )
+        .route(
+            "/tenants/{tenant}/applications/{id}/environments/{environment}/acme-key/rotate",
+            post(acme::rotate_environment_key),
         )
         .route("/pki", get(pki::status))
         .route(

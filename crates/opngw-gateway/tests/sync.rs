@@ -15905,3 +15905,250 @@ async fn data_node(app: &axum::Router, session: &str, role: &str) -> Uuid {
     assert_eq!(status, StatusCode::CREATED, "{node}");
     Uuid::parse_str(node["node"]["id"].as_str().unwrap()).unwrap()
 }
+
+/// Lets `instant-acme` talk to the router directly; the host in ACME URLs is ignored.
+struct RouterClient(axum::Router);
+
+impl instant_acme::HttpClient for RouterClient {
+    fn request(
+        &self,
+        request: Request<instant_acme::BodyWrapper<bytes::Bytes>>,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<
+                    Output = Result<instant_acme::BytesResponse, instant_acme::Error>,
+                > + Send,
+        >,
+    > {
+        let app = self.0.clone();
+        Box::pin(async move {
+            let (mut parts, body) = request.into_parts();
+            parts.uri = parts
+                .uri
+                .path_and_query()
+                .unwrap()
+                .as_str()
+                .parse()
+                .unwrap();
+            let response = app
+                .oneshot(Request::from_parts(parts, Body::new(body)))
+                .await
+                .unwrap();
+            Ok(instant_acme::BytesResponse::from(response))
+        })
+    }
+}
+
+fn acme_account(app: &axum::Router) -> instant_acme::AccountBuilder {
+    instant_acme::Account::builder_with_http(Box::new(RouterClient(app.clone())))
+}
+
+const NEW_ACCOUNT: instant_acme::NewAccount<'static> = instant_acme::NewAccount {
+    contact: &[],
+    terms_of_service_agreed: true,
+    only_return_existing: false,
+};
+
+/// The production environment's ACME key, from its sealed secret.
+async fn acme_hmac(state: &AppState, application: Uuid) -> Vec<u8> {
+    let (sealed, _) = state
+        .hosting
+        .app_secret_value(application, "production", "opngw-acme-eab-hmac")
+        .await
+        .unwrap()
+        .unwrap_or_else(|| panic!("generated at deployment"));
+    let text = opngw_control::hosting::open_secret(
+        state.vault.as_ref().unwrap(),
+        application,
+        "production",
+        "opngw-acme-eab-hmac",
+        &sealed,
+    )
+    .unwrap();
+    base64::Engine::decode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, text).unwrap()
+}
+
+/// `acme: true` (ADR-0162 §3): one key per environment, passed only to the components that ask,
+/// its HMAC never shown; orders only for the environment's own `.internal` names, issued by the
+/// workload CA; rotation keeps the old key for its grace, revocation ends it at once.
+#[tokio::test]
+async fn environment_acme_keys_issue_only_the_environments_internal_names() {
+    use instant_acme::{ExternalAccountKey, Identifier, NewOrder, OrderStatus, RetryPolicy};
+
+    let dir = temp_dir("acme-environment");
+    let control = control(&dir).await;
+    let (app, session) = (&control.app, control.session.as_str());
+    let (status, pki) = call(app, session, "POST", "/api/v1/pki/setup", None).await;
+    assert_eq!(status, StatusCode::CREATED, "{pki}");
+    let (_stop, stop_rx) = watch::channel(false);
+    tokio::spawn(opngw_control::hosting::run(
+        Arc::clone(&control.state),
+        stop_rx,
+    ));
+    let mut runner = FakeRunner::join(&dir, &control).await;
+
+    let base = format!("/api/tenants/{}/applications", control.tenant);
+    let image = |c: char| format!("ghcr.io/acme/x@sha256:{}", c.to_string().repeat(64));
+    let manifest = format!(
+        "version: 1\nname: shop\ncomponents:\n  api:\n    kind: api\n    image: {}\n    port: 8080\n    acme: true\n  web:\n    kind: api\n    image: {}\n    port: 3000\nenvironments:\n  production: {{}}\n  staging: {{ branch: staging }}\n",
+        image('a'),
+        image('b')
+    );
+    let (status, created) = call(
+        app,
+        session,
+        "POST",
+        &format!("{base}?api-version=1"),
+        Some(json!({ "manifest": manifest })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let id = created["id"].as_str().unwrap().to_owned();
+    let application: Uuid = id.parse().unwrap();
+    let (status, deployed) = call(
+        app,
+        session,
+        "POST",
+        &format!("{base}/{id}/deployments?api-version=1"),
+        Some(json!({ "environment": "production" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{deployed}");
+    let services = runner.next().await;
+    let api = services.iter().find(|w| w.component == "api").unwrap();
+    let web = services.iter().find(|w| w.component == "web").unwrap();
+    // Only the component that asks gets the key; the HMAC is a secret, never a variable.
+    let directory = api.env["OPNGW_ACME_DIRECTORY"].clone();
+    assert_eq!(
+        directory,
+        format!("https://control.example/acme/{}/directory", control.tenant)
+    );
+    let kid = api.env["OPNGW_ACME_EAB_KID"].clone();
+    assert_eq!(api.secrets["OPNGW_ACME_EAB_HMAC"], "opngw-acme-eab-hmac");
+    for key in ["OPNGW_ACME_DIRECTORY", "OPNGW_ACME_EAB_KID"] {
+        assert!(!web.env.contains_key(key), "{key}");
+    }
+    assert!(!web.secrets.contains_key("OPNGW_ACME_EAB_HMAC"));
+
+    // The key's view names it, never its HMAC.
+    let key_path = format!(
+        "/api/v1/tenants/{}/applications/{id}/environments/production/acme-key",
+        control.tenant
+    );
+    let (status, view) = call(app, session, "GET", &key_path, None).await;
+    assert_eq!(status, StatusCode::OK, "{view}");
+    assert_eq!(view["keys"][0]["id"], kid.as_str());
+    assert_eq!(view["keys"][0]["environment"], "production");
+    assert!(!view.to_string().contains("hmac"), "{view}");
+
+    let secret = acme_hmac(&control.state, application).await;
+    let encoded =
+        base64::Engine::encode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, &secret);
+    for workload in [api, web] {
+        assert!(
+            !workload.env.values().any(|v| v.contains(&encoded)),
+            "the HMAC is no variable"
+        );
+    }
+    let acme = opngw_control::acme_server::router().with_state(Arc::clone(&control.state));
+    let (account, _) = acme_account(&acme)
+        .create(
+            &NEW_ACCOUNT,
+            directory.clone(),
+            Some(&ExternalAccountKey::new(kid.clone(), &secret)),
+        )
+        .await
+        .unwrap();
+    // Neither another environment's names, nor the short forms, nor the tenant's targets.
+    for name in [
+        "api.staging.shop.internal",
+        "api.shop.internal",
+        "api",
+        "web.production.other.internal",
+    ] {
+        let refused = account
+            .new_order(&NewOrder::new(&[Identifier::Dns(name.into())]))
+            .await;
+        assert!(refused.is_err(), "{name}");
+    }
+    let names = [
+        Identifier::Dns("api.production.shop.internal".into()),
+        Identifier::Dns("web.production.shop.internal".into()),
+    ];
+    let mut order = account.new_order(&NewOrder::new(&names)).await.unwrap();
+    let retries = RetryPolicy::new().timeout(Duration::from_secs(5));
+    assert_eq!(
+        order.poll_ready(&retries).await.unwrap(),
+        OrderStatus::Ready
+    );
+    order.finalize().await.unwrap();
+    let chain_pem = order.poll_certificate(&retries).await.unwrap();
+    let chain: Vec<_> = CertificateDer::pem_slice_iter(chain_pem.as_bytes())
+        .collect::<Result<_, _>>()
+        .unwrap();
+    let (_, ca) = x509_parser::parse_x509_certificate(&chain[1]).unwrap();
+    assert!(
+        ca.subject().to_string().contains("opngw workload CA"),
+        "issued by the workload CA: {}",
+        ca.subject()
+    );
+
+    // Rotation: a new key; the old one keeps working through its grace, then it is gone.
+    let (status, rotated) = call(
+        app,
+        session,
+        "POST",
+        &format!("{key_path}/rotate"),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{rotated}");
+    let new_kid = rotated["key"]["id"].as_str().unwrap().to_owned();
+    assert_ne!(new_kid, kid);
+    assert!(!rotated.to_string().contains("hmac"), "{rotated}");
+    let (_, view) = call(app, session, "GET", &key_path, None).await;
+    assert_eq!(view["keys"][0]["id"], new_kid.as_str());
+    assert_eq!(view["keys"][1]["id"], kid.as_str());
+    assert!(view["keys"][1]["retire_at"].is_string());
+    let one = [Identifier::Dns("api.production.shop.internal".into())];
+    assert!(account.new_order(&NewOrder::new(&one)).await.is_ok());
+    let (renewed, _) = acme_account(&acme)
+        .create(
+            &NEW_ACCOUNT,
+            directory.clone(),
+            Some(&ExternalAccountKey::new(
+                new_kid.clone(),
+                &acme_hmac(&control.state, application).await,
+            )),
+        )
+        .await
+        .unwrap();
+    assert!(renewed.new_order(&NewOrder::new(&one)).await.is_ok());
+    let purged = control
+        .state
+        .acme_server
+        .purge_retired_eab_keys(clock::now() + time::Duration::hours(25))
+        .await
+        .unwrap();
+    assert_eq!(purged, 1);
+    assert!(account.new_order(&NewOrder::new(&one)).await.is_err());
+    assert!(renewed.new_order(&NewOrder::new(&one)).await.is_ok());
+
+    // Revocation ends the key at once and removes its secret.
+    let (status, _) = call(app, session, "DELETE", &key_path, None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert!(renewed.new_order(&NewOrder::new(&one)).await.is_err());
+    let (_, view) = call(app, session, "GET", &key_path, None).await;
+    assert_eq!(view["keys"], json!([]));
+    assert!(
+        control
+            .state
+            .hosting
+            .app_secret_value(application, "production", "opngw-acme-eab-hmac")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let (status, _) = call(app, session, "DELETE", &key_path, None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}

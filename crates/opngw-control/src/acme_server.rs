@@ -34,7 +34,7 @@ use uuid::Uuid;
 use crate::api::{AppState, AppStateRef, TENANT_CA, authority, revocation};
 use crate::audit::AuditEntry;
 use crate::clock;
-use crate::store::{Identifier, ServerAccount, ServerOrder, StoredCert};
+use crate::store::{EabKey, Identifier, ServerAccount, ServerOrder, StoredCert};
 
 pub mod platform;
 
@@ -534,7 +534,7 @@ async fn verify_binding(
         .acme_server
         .eab_key(id)
         .await?
-        .filter(|k| k.tenant_id == tenant)
+        .filter(|k| k.tenant_id == tenant && k.valid_at(clock::now()))
         .ok_or_else(unauthorized)?;
     let vault = state.vault.as_ref().ok_or_else(Problem::internal)?;
     let secret = vault
@@ -577,6 +577,127 @@ async fn account(
 #[derive(Deserialize)]
 struct NewOrder {
     identifiers: Vec<Identifier>,
+}
+
+/// The binding key an account was created with, while it is valid (a rotated environment key
+/// stops at the end of its grace).
+async fn account_key(state: &AppState, account: &ServerAccount) -> AcmeResult<EabKey> {
+    state
+        .acme_server
+        .eab_key(account.eab_id)
+        .await?
+        .filter(|k| k.tenant_id == account.tenant_id && k.valid_at(clock::now()))
+        .ok_or_else(|| {
+            Problem::new(
+                StatusCode::UNAUTHORIZED,
+                "unauthorized",
+                "the account's binding key was rotated or revoked",
+            )
+        })
+}
+
+/// What an account may order: with an environment's key (ADR-0162 §3) only the explicit
+/// `.internal` names of that environment's components, never another environment's; with a
+/// tenant key the tenant's targets (ADR-0014).
+async fn allowed_for(state: &AppState, tenant: Uuid, key: &EabKey) -> AcmeResult<Vec<String>> {
+    match &key.environment {
+        Some((application, environment)) => {
+            environment_names(state, tenant, *application, environment).await
+        }
+        None => allowed_identifiers(state, tenant).await,
+    }
+}
+
+/// `<component>.<environment>.<application>.internal` of the containers with a port in the
+/// environment's newest deployments (the live one and one still rolling out).
+async fn environment_names(
+    state: &AppState,
+    tenant: Uuid,
+    application: Uuid,
+    environment: &str,
+) -> AcmeResult<Vec<String>> {
+    let Some(app) = state.applications.application(tenant, application).await? else {
+        return Ok(Vec::new());
+    };
+    let (deployments, _) = state
+        .hosting
+        .app_deployments(application, 0, ENVIRONMENT_DEPLOYMENTS)
+        .await?;
+    let mut names: Vec<String> = deployments
+        .iter()
+        .filter(|d| d.environment == environment)
+        .take(2)
+        .flat_map(|d| d.services.iter())
+        .filter(|w| w.isolate.is_none() && w.port.is_some() && !w.postgres_backup)
+        .map(|w| {
+            format!(
+                "{}.{environment}.{}.{}",
+                w.component,
+                app.name,
+                crate::internal_dns::TENANT_ZONE
+            )
+        })
+        .filter(|name| crate::internal_dns::valid_name(name))
+        .collect();
+    names.sort();
+    names.dedup();
+    Ok(names)
+}
+
+/// Deployments looked at for an environment's names (newest first, of every environment).
+const ENVIRONMENT_DEPLOYMENTS: i64 = 50;
+
+/// The CA an account's certificates come from: an environment's key issues from the workload
+/// CA, like the components' identities (ADR-0162 §3); a tenant key from the tenant CA.
+async fn issuing_ca(
+    state: &AppState,
+    key: &EabKey,
+) -> AcmeResult<(&'static str, opngw_pki::Authority)> {
+    let unavailable = || {
+        Problem::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "serverInternal",
+            "the issuing CA is not available",
+        )
+    };
+    if key.environment.is_some() {
+        let ca = crate::ca::intermediate(
+            state.pki.as_ref(),
+            state.vault.as_deref(),
+            crate::ca::WORKLOAD_CA,
+            "opngw workload CA",
+            "component identities",
+        )
+        .await
+        .map_err(|_| unavailable())?;
+        Ok((crate::ca::WORKLOAD_CA, ca))
+    } else {
+        let ca = authority(state, TENANT_CA)
+            .await
+            .map_err(|_| unavailable())?;
+        Ok((TENANT_CA, ca))
+    }
+}
+
+/// How often rotated keys past their grace are removed (orders check the grace themselves).
+const RETIREMENT_SWEEP: Duration = Duration::from_mins(10);
+
+/// Removes rotated environment keys whose grace ended, and their accounts, until `stop` changes.
+pub async fn run_retirement(
+    state: std::sync::Arc<AppState>,
+    mut stop: tokio::sync::watch::Receiver<bool>,
+) {
+    loop {
+        match state.acme_server.purge_retired_eab_keys(clock::now()).await {
+            Ok(0) => {}
+            Ok(n) => tracing::info!(keys = n, "rotated ACME keys removed"),
+            Err(error) => tracing::warn!(%error, "cannot remove rotated ACME keys"),
+        }
+        tokio::select! {
+            () = tokio::time::sleep(RETIREMENT_SWEEP) => {}
+            _ = stop.changed() => return,
+        }
+    }
 }
 
 /// Names and addresses of the tenant's targets.
@@ -655,15 +776,21 @@ async fn new_order(
                 "between 1 and 20 identifiers are required",
             ));
         }
-        let allowed = allowed_identifiers(&state, tenant).await?;
+        let key = account_key(&state, account).await?;
+        let allowed = allowed_for(&state, tenant, &key).await?;
         let mut identifiers: Vec<Identifier> = Vec::new();
         for identifier in &input.identifiers {
             let identifier = normalize(identifier)?;
             if !allowed.contains(&identifier.value) {
+                let why = if key.environment.is_some() {
+                    "is not a component name of this key's environment (<component>.<environment>.<application>.internal)"
+                } else {
+                    "is not a target of this tenant"
+                };
                 return Err(Problem::new(
                     StatusCode::FORBIDDEN,
                     "rejectedIdentifier",
-                    format!("{} is not a target of this tenant", identifier.value),
+                    format!("{} {why}", identifier.value),
                 ));
             }
             if !identifiers.contains(&identifier) {
@@ -825,13 +952,8 @@ async fn finalize(
             base64::engine::general_purpose::STANDARD.encode(&csr_der)
         );
         let names: Vec<String> = order.identifiers.iter().map(|i| i.value.clone()).collect();
-        let ca = authority(&state, TENANT_CA).await.map_err(|_| {
-            Problem::new(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "serverInternal",
-                "the tenant CA is not available",
-            )
-        })?;
+        let key = account_key(&state, request.account()?).await?;
+        let (ca_id, ca) = issuing_ca(&state, &key).await?;
         // Names always come from the order; only the public key is taken from the CSR.
         let leaf = LeafRequest {
             profile: Profile::Server,
@@ -841,12 +963,12 @@ async fn finalize(
             key: KeySource::Csr(csr_pem),
         };
         let issued = ca
-            .issue(&leaf, &revocation(&state, TENANT_CA))
+            .issue(&leaf, &revocation(&state, ca_id))
             .map_err(|e| Problem::new(StatusCode::BAD_REQUEST, "badCSR", e.to_string()))?;
         let chain_pem = export::bundle(&issued.cert, &issued.chain);
         let stored = StoredCert {
             serial: issued.serial.clone(),
-            ca_id: TENANT_CA.into(),
+            ca_id: ca_id.into(),
             tenant_id: Some(tenant),
             profile: "server".into(),
             common_name: names[0].clone(),
@@ -863,7 +985,14 @@ async fn finalize(
             format!("certificate:{}", issued.serial),
         )
         .tenant(tenant)
-        .after(json!({ "profile": "server", "names": names, "acme_order": id }));
+        .after(json!({
+            "profile": "server",
+            "names": names,
+            "acme_order": id,
+            "acme_key": key.id,
+            "application": key.environment.as_ref().map(|(a, _)| a),
+            "environment": key.environment.as_ref().map(|(_, e)| e),
+        }));
         state.pki.add_certificate(&stored, Some(entry)).await?;
         if !state
             .acme_server

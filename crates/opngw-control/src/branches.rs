@@ -1176,6 +1176,11 @@ pub async fn retire(
     remove_sign_in(state, (tenant, application), environment).await?;
     // The environment's management tokens stop working (ADR-0138).
     crate::management_access::revoke_environment(state, application, environment).await?;
+    // Its ACME binding keys stop issuing (ADR-0162 §3).
+    state
+        .acme_server
+        .delete_environment_eab_keys(application, environment, None)
+        .await?;
     let buckets = state
         .storage
         .remove_environment_buckets(tenant, application, environment, unbranch())

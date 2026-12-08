@@ -1022,7 +1022,7 @@ pub(super) async fn deployment_view(
     }))
 }
 
-fn prepare_error(error: crate::hosting::PrepareError) -> ApiError {
+pub(super) fn prepare_error(error: crate::hosting::PrepareError) -> ApiError {
     use crate::hosting::PrepareError;
     match error {
         PrepareError::Missing(missing) => ApiError::new(

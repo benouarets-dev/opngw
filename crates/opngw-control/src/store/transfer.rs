@@ -68,15 +68,6 @@ pub const TABLES: &[TableSpec] = &[
     t("routes", TENANT),
     t("api_keys", TENANT),
     TableSpec {
-        sealed: &[("sealed_key", "acme-eab:{id}")],
-        ..t("acme_eab_keys", TENANT)
-    },
-    t("acme_server_accounts", TENANT),
-    t(
-        "acme_server_orders",
-        "account_id IN (SELECT id FROM acme_server_accounts WHERE tenant_id = ?1)",
-    ),
-    TableSpec {
         sealed: &[("sealed_secret", "idp-secret:{id}")],
         ..t("identity_providers", TENANT)
     },
@@ -182,6 +173,16 @@ pub const TABLES: &[TableSpec] = &[
     t("realm_scim_group_members", REALM),
     t("developer_portals", TENANT),
     t("applications", TENANT),
+    // After the applications: a key may be bound to an application environment (ADR-0162 §3).
+    TableSpec {
+        sealed: &[("sealed_key", "acme-eab:{id}")],
+        ..t("acme_eab_keys", TENANT)
+    },
+    t("acme_server_accounts", TENANT),
+    t(
+        "acme_server_orders",
+        "account_id IN (SELECT id FROM acme_server_accounts WHERE tenant_id = ?1)",
+    ),
     TableSpec {
         sealed: &[(
             "sealed_value",

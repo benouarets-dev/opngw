@@ -1,7 +1,6 @@
 # ADR-0162: Component identities, internal mTLS and component discovery
 
-- **Status:** accepted (§1 implemented; §2 certificates implemented, tokens and `callers` follow;
-  §3–§4 decided, implemented step by step)
+- **Status:** accepted (§1, §2 with the 2026-12-08 addendum and §3 implemented; §4 decided)
 - **Date:** 2026-12-07
 - **Context:** v0.2.0, ROADMAP M18 ("Private network per application and environment …":
   "Scoped service identities per component, optional mTLS from the internal ACME server, stable
@@ -253,8 +252,34 @@ without `OPNGW_CALLERS` (an older control plane) it refuses every token.
 - **Rotation**: `POST …/environments/{env}/acme-key/rotate` makes a new key; the next
   deployment (or the restart the call triggers with `restart: true`) passes it; the old key stays
   valid for 24 hours, then it and its accounts are removed. **Revocation**:
-  `DELETE …/environments/{env}/acme-key` removes the key and its accounts at once (optionally
-  revoking the certificates issued through it); the next deployment makes a new one if a
-  component still asks. Deleting the environment removes its key.
+  `DELETE …/environments/{env}/acme-key` removes the key, its accounts and the environment's
+  secret at once; certificates already issued stay valid until revoked under certificates. The
+  next deployment makes a new key if a component still asks. Deleting the environment removes
+  its key.
 - Audit: creation, rotation, revocation and every issuance (with the key's application and
   environment) are audit events; the HMAC is never part of one.
+
+### Delivered (2026-12-08)
+
+- **Gateways.** Pools of components with `mtls` have `tls` and `tls_name` (the component's
+  name): the gateway checks that name in the certificate instead of the published address and
+  sends it as SNI, with the existing target TLS client (one cached client per name). Service
+  bindings to such a component get `tls_name` in the bindings snapshot, and the bindings
+  listener opens TLS to the target with the same client certificate. The gateways' target client
+  certificates (tenant mTLS CA) now carry `spiffe://opngw/<role>/<node id>`; the console never
+  issues `spiffe://` names, so components tell a gateway from other client certificates of that
+  CA. Gateways that have not renewed their client certificate yet are refused by `required`
+  components until they do.
+- **Readiness.** The runner checks a component with `mtls` over TLS with the component's own
+  identity (it holds the key it generated); without an identity yet the component is not ready.
+- **Manifest.** `mtls` and `acme` need a container with a port: isolates, workflows, workers
+  with no replicas and components without a port are refused with a message saying why.
+- **ACME keys.** Migration 0213 adds `application_id`, `environment` and `retire_at` to
+  `acme_eab_keys`. The allowed names come from the environment's two newest deployments, so a
+  component that is still rolling out can order. A sweeper removes rotated keys after their grace
+  every 10 minutes; orders check the grace themselves.
+- **SDKs.** Server and client helpers in all six languages with shared handshake vectors,
+  including a rotation case (new handshakes see the renewed certificate, established connections
+  stay open). Node.js and Python close a connection with a client certificate of neither kind
+  right after the handshake, before any data, as their TLS stacks have no verification hook.
+

@@ -47,6 +47,7 @@ pub(crate) async fn resources(
     variables.extend(management);
     variables.extend(services(state, scope, manifest, &mut bindings).await?);
     variables.extend(caller_applications(state, scope.0, manifest).await?);
+    variables.extend(acme_key(state, scope, manifest, present, audit).await?);
     if bindings_config(state).is_some() {
         state
             .databases
@@ -791,6 +792,132 @@ pub fn vector_target(application: &str, index: &opngw_core::manifest::VectorizeI
         "metadata_indexes": index.metadata_indexes,
     })
     .to_string()
+}
+
+/// The secret holding an environment's ACME binding key (ADR-0162 §3), base64url as ACME
+/// clients take it; it reaches only components with `acme: true`, as `OPNGW_ACME_EAB_HMAC`.
+pub const ACME_SECRET: &str = "opngw-acme-eab-hmac";
+/// Variables of [`acme_key`]: the internal ACME server's directory and the key's id.
+pub const ACME_DIRECTORY: &str = "opngw-acme-directory";
+pub const ACME_KID: &str = "opngw-acme-eab-kid";
+
+/// The environment's ACME binding key (ADR-0162 §3): created when a component has `acme: true`
+/// and none exists (or its secret is gone), removed when no component asks any more. The key
+/// is generated here, sealed twice (for the ACME server and as the environment's secret) and
+/// never shown.
+async fn acme_key(
+    state: &AppState,
+    (tenant, application, environment): (Uuid, Uuid, &str),
+    manifest: &Manifest,
+    present: &BTreeSet<String>,
+    audit: &(dyn Fn(&'static str) -> crate::audit::AuditEntry + Sync),
+) -> Result<BTreeMap<String, String>, PrepareError> {
+    let internal = |e: crate::store::StoreError| PrepareError::Internal(e.to_string());
+    if !manifest.components.iter().any(|c| c.acme) {
+        let removed = audit("acme_eab_key.delete").after(serde_json::json!({
+            "environment": environment,
+            "reason": "no component has acme: true",
+        }));
+        state
+            .acme_server
+            .delete_environment_eab_keys(application, environment, Some(removed))
+            .await
+            .map_err(internal)?;
+        return Ok(BTreeMap::new());
+    }
+    let directory = state
+        .pki_public_url
+        .as_ref()
+        .map(|base| format!("{base}/acme/{tenant}/directory"))
+        .ok_or_else(|| {
+            PrepareError::Refused(
+                "acme: true needs the internal ACME server ([pki] public_url in control.toml)"
+                    .into(),
+            )
+        })?;
+    let vault = state.vault.as_ref().ok_or(PrepareError::NoVault)?;
+    let current = state
+        .acme_server
+        .environment_eab_keys(application, environment)
+        .await
+        .map_err(internal)?
+        .into_iter()
+        .find(|k| k.retire_at.is_none());
+    let id = match current {
+        Some(key) if present.contains(ACME_SECRET) => key.id,
+        // None yet, or its secret is gone: a new key replaces every key of the environment.
+        _ => {
+            let (key, hmac) = new_environment_key(vault, tenant, (application, environment), None)?;
+            store_acme_secret(state, vault, (application, environment), &hmac, audit).await?;
+            state
+                .acme_server
+                .replace_environment_eab_key(
+                    &key,
+                    None,
+                    audit("acme_eab_key.create")
+                        .after(serde_json::json!({ "environment": environment, "id": key.id })),
+                )
+                .await
+                .map_err(internal)?;
+            key.id
+        }
+    };
+    Ok(BTreeMap::from([
+        (ACME_DIRECTORY.to_owned(), directory),
+        (ACME_KID.to_owned(), id.to_string()),
+    ]))
+}
+
+/// A new key of an application environment and its HMAC (base64url).
+pub(crate) fn new_environment_key(
+    vault: &opngw_pki::vault::Vault,
+    tenant: Uuid,
+    (application, environment): (Uuid, &str),
+    created_by: Option<Uuid>,
+) -> Result<(crate::store::EabKey, String), PrepareError> {
+    use base64::Engine as _;
+    let mut secret = [0u8; 32];
+    ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut secret)
+        .map_err(|_| PrepareError::Internal("no randomness".into()))?;
+    let id = Uuid::now_v7();
+    let sealed_key = vault
+        .seal(&format!("acme-eab:{id}"), &secret)
+        .map_err(|e| PrepareError::Internal(e.to_string()))?;
+    let key = crate::store::EabKey {
+        id,
+        tenant_id: tenant,
+        name: format!("environment {environment}")
+            .chars()
+            .take(64)
+            .collect(),
+        sealed_key,
+        created_at: crate::clock::now(),
+        created_by,
+        environment: Some((application, environment.to_owned())),
+        retire_at: None,
+    };
+    Ok((
+        key,
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(secret),
+    ))
+}
+
+/// Stores an environment key's HMAC as the environment's secret [`ACME_SECRET`].
+pub(crate) async fn store_acme_secret(
+    state: &AppState,
+    vault: &opngw_pki::vault::Vault,
+    (application, environment): (Uuid, &str),
+    hmac: &str,
+    audit: &(dyn Fn(&'static str) -> crate::audit::AuditEntry + Sync),
+) -> Result<(), PrepareError> {
+    crate::hosting::store_secret(
+        state,
+        vault,
+        (application, environment, ACME_SECRET),
+        hmac,
+        audit("application.secret.generate"),
+    )
+    .await
 }
 
 /// The secret of an environment's workflows token (ADR-0091): the bindings proxy sends it to the

@@ -892,6 +892,20 @@ pub fn workloads(
         if let Some(mtls) = component.mtls {
             vars.insert(MTLS_VARIABLE.to_owned(), mtls.as_str().to_owned());
         }
+        // The environment's ACME key, to these components only (ADR-0162 §3).
+        if component.acme
+            && let (Some(directory), Some(kid)) = (
+                variables.get(crate::provision::ACME_DIRECTORY),
+                variables.get(crate::provision::ACME_KID),
+            )
+        {
+            vars.insert("OPNGW_ACME_DIRECTORY".to_owned(), directory.clone());
+            vars.insert("OPNGW_ACME_EAB_KID".to_owned(), kid.clone());
+            refs.insert(
+                "OPNGW_ACME_EAB_HMAC".to_owned(),
+                crate::provision::ACME_SECRET.to_owned(),
+            );
+        }
         // Who may call it, for the SDKs' verifyCaller (ADR-0162 addendum 2026-12-08).
         if !component.postgres {
             vars.insert(
