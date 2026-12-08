@@ -273,8 +273,8 @@ async fn a_platform_login_is_approved_in_the_app_and_reaches_only_the_platform()
         .iter()
         .find(|r| r.action == "platform_login.approve")
         .expect("approve recorded");
-    assert_eq!(approve.actor, Some(admin));
-    let after = approve.after.clone().unwrap();
+    assert_eq!(approve.actor_user_id, Some(admin.to_string()));
+    let after: serde_json::Value = serde_json::from_str(approve.after.as_deref().unwrap()).unwrap();
     assert_eq!(after["host"], "build-laptop");
     assert_eq!(after["ip"], "203.0.113.9");
     let audit = serde_json::to_string(
@@ -410,8 +410,10 @@ async fn platform_logins_end_after_an_hour_idle_eight_hours_at_most_and_with_the
         .iter()
         .find(|r| r.action == "platform_login.revoke")
         .expect("revocation recorded");
-    assert_eq!(revoked.actor, Some(admin));
-    assert_eq!(revoked.before.as_ref().unwrap()["host"], "ops");
+    assert_eq!(revoked.actor_user_id, Some(admin.to_string()));
+    let before: serde_json::Value =
+        serde_json::from_str(revoked.before.as_deref().unwrap()).unwrap();
+    assert_eq!(before["host"], "ops");
     let (status, _) = bearer_call(&h.app, "GET", "/api/v1/platform/deletions", &secret, None).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
 }
