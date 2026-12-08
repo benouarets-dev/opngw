@@ -1293,6 +1293,7 @@ impl Gateway {
             status,
             duration_us,
         );
+        finish_response(version, &mut response);
         response
     }
 
@@ -3404,6 +3405,37 @@ fn prepare_request_headers(
     }
 }
 
+/// Headers that HTTP/2 and HTTP/3 forbid in a response (RFC 9113 §8.2.2, RFC 9114 §4.2): a
+/// client resets the stream with PROTOCOL_ERROR when one arrives.
+const CONNECTION_SPECIFIC: [HeaderName; 6] = [
+    header::CONNECTION,
+    HeaderName::from_static("keep-alive"),
+    HeaderName::from_static("proxy-connection"),
+    header::TE,
+    header::TRANSFER_ENCODING,
+    header::UPGRADE,
+];
+
+/// The last step of every response, whatever produced it (a target, a plugin, a challenge, a
+/// local error): no connection-specific header goes out over HTTP/2 or HTTP/3, and a 204 or 304
+/// carries no content (RFC 9110 §15.3.5, §15.4.5), a 204 not even a Content-Length. A client
+/// that is strict about either resets the stream instead of reading the answer.
+pub(crate) fn finish_response(version: http::Version, response: &mut Response<Body>) {
+    if version >= http::Version::HTTP_2 {
+        let headers = response.headers_mut();
+        for name in &CONNECTION_SPECIFIC {
+            headers.remove(name);
+        }
+    }
+    let status = response.status();
+    if status == StatusCode::NO_CONTENT || status == StatusCode::NOT_MODIFIED {
+        if status == StatusCode::NO_CONTENT {
+            response.headers_mut().remove(header::CONTENT_LENGTH);
+        }
+        *response.body_mut() = full(Bytes::new());
+    }
+}
+
 pub(crate) fn remove_hop_by_hop(headers: &mut HeaderMap) {
     let listed: Vec<HeaderName> = headers
         .get_all(header::CONNECTION)
@@ -3572,6 +3604,49 @@ mod tests {
         assert_eq!(headers["x-request-id"], "rid");
         assert_eq!(headers["accept"], "*/*");
         assert_eq!(headers["te"], "trailers");
+    }
+
+    #[tokio::test]
+    async fn responses_carry_no_connection_headers_over_http2_and_no_content_in_204() {
+        use http_body_util::BodyExt as _;
+        use hyper::body::Body as _;
+        let response = |status: StatusCode| {
+            let mut r = Response::new(full("stale"));
+            *r.status_mut() = status;
+            let h = r.headers_mut();
+            h.insert(header::CONNECTION, HeaderValue::from_static("keep-alive"));
+            h.insert("keep-alive", HeaderValue::from_static("timeout=5"));
+            h.insert(header::TRANSFER_ENCODING, HeaderValue::from_static("chunked"));
+            h.insert(header::UPGRADE, HeaderValue::from_static("h2c"));
+            h.insert(header::CONTENT_LENGTH, HeaderValue::from_static("5"));
+            h.insert(header::CONTENT_TYPE, HeaderValue::from_static("text/plain"));
+            r
+        };
+        for version in [http::Version::HTTP_2, http::Version::HTTP_3] {
+            let mut r = response(StatusCode::OK);
+            finish_response(version, &mut r);
+            for gone in ["connection", "keep-alive", "transfer-encoding", "upgrade"] {
+                assert!(!r.headers().contains_key(gone), "{version:?} {gone}");
+            }
+            assert_eq!(r.headers()[header::CONTENT_LENGTH], "5");
+            assert_eq!(r.into_body().collect().await.unwrap().to_bytes(), "stale");
+        }
+        // HTTP/1.1 keeps them: a switched WebSocket needs Connection and Upgrade.
+        let mut r = response(StatusCode::OK);
+        finish_response(http::Version::HTTP_11, &mut r);
+        assert!(r.headers().contains_key(header::UPGRADE));
+
+        for version in [http::Version::HTTP_11, http::Version::HTTP_2] {
+            let mut r = response(StatusCode::NO_CONTENT);
+            finish_response(version, &mut r);
+            assert!(!r.headers().contains_key(header::CONTENT_LENGTH), "{version:?}");
+            assert!(r.body().is_end_stream());
+            assert!(r.into_body().collect().await.unwrap().to_bytes().is_empty());
+        }
+        let mut r = response(StatusCode::NOT_MODIFIED);
+        finish_response(http::Version::HTTP_2, &mut r);
+        assert_eq!(r.headers()[header::CONTENT_LENGTH], "5", "a 304 names the stored length");
+        assert!(r.into_body().collect().await.unwrap().to_bytes().is_empty());
     }
 
     #[test]
