@@ -644,10 +644,10 @@ DNS).
   - [x] Roles, groups and profile fields of the directory from the manifest, applied and marked
     `managed_by` by every deployment (ADR-0076 addendum "directory schema")
   (pools from reported runner addresses, ADR-0054)
-- [ ] Builder nodes: rootless BuildKit, no control plane secrets, push to an external OCI registry
+- [ ] Builder nodes: rootless BuildKit, no control plane secrets, push to an external OCI registry (target: v0.2.1, not 0.2.0)
   - [x] Rootless BuildKit on the single host, builds from the application's repository (token as
     a BuildKit secret only), push to the internal registry, deploy by digest (ADR-0057, ADR-0058)
-  - [ ] Dedicated builder nodes, external registries
+  - [ ] Dedicated builder nodes, external registries (target: v0.2.1, not 0.2.0)
 - [ ] Deployment nodes (role `runner`, setup keys); pluggable container runtime via `opngw-agent` (target: v0.2.1, not 0.2.0)
   (restricted operations, no privileged containers, image allowlist): Docker Engine for simple
   single-host setups and native `containerd` (gRPC + CNI, per-tenant namespaces, optional
