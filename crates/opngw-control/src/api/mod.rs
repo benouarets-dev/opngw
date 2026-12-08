@@ -3,8 +3,8 @@
 
 mod account;
 mod acme;
-pub(crate) mod app_dns;
 mod app_apis;
+pub(crate) mod app_dns;
 mod app_requests;
 mod applications;
 mod apps;
