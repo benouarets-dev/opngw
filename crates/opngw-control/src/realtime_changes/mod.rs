@@ -9,6 +9,7 @@
 pub mod check;
 pub mod filter;
 pub mod subscribers;
+pub mod tail;
 
 use std::time::Duration;
 

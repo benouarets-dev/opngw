@@ -659,6 +659,12 @@ fn spawn_jobs(
             stop_rx.clone(),
         )),
         tokio::spawn(crate::hosting::run(Arc::clone(state), stop_rx.clone())),
+        // Realtime database changes: the tails, on control planes with a realtime listener
+        // (ADR-0170 §5).
+        tokio::spawn(crate::realtime_changes::tail::run(
+            Arc::clone(state),
+            stop_rx.clone(),
+        )),
         tokio::spawn(crate::apps::run(Arc::clone(state), stop_rx.clone())),
         tokio::spawn(crate::mfa::run_live_activities(
             Arc::clone(state),
