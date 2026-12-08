@@ -353,8 +353,10 @@ What the containerd engine does where B2 and B2a left a choice, as merged in the
   without `CAP_SYS_ADMIN` cannot `mount`, `unshare` or `setns`, and `clone3` fails with
   `ENOSYS`. `exec`'d processes get the same filter. A bump of the profile follows Docker's. The
   engine refuses `seccomp=unconfined` and any other profile, as it refuses `Privileged`. Under
-  gVisor the filter is in the spec as under Docker; runsc does not load it into the sandbox
-  without `--oci-seccomp`, and gVisor filters its own host calls. An e2e case shows
+  gVisor the filter is in the spec as under Docker, but runsc does not load it without
+  `--oci-seccomp`, so the tenant profile has no effect there. That is deliberate, not a gap:
+  the Sentry protects the host with its own host seccomp filter. opngw does not set
+  `--oci-seccomp` (neither engine): it would filter twice and risk compatibility. An e2e case shows
   `Seccomp: 2` with one filter for the task and its execs, and `unshare -U` refused; it
   succeeds in the same container under Docker with `seccomp=unconfined`.
 - **`--volume-quota`** stays optional, containerd only: a loop-mounted file per volume (sparse,
