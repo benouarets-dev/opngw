@@ -8416,12 +8416,27 @@ async fn tenants_move_between_installations() {
 /// An object storage node for a harness: serves S3 on `listener` and takes the installation's
 /// buckets and keys every 100 ms (as a storage node does over its Watch stream).
 async fn storage_node(store: Arc<SqliteStore>, listener: tokio::net::TcpListener) {
+    storage_node_held(store, listener).await;
+}
+
+/// [`storage_node`], whose Watch stream the test holds back while the returned flag is set: the
+/// node keeps the buckets and keys it has and receives no new ones (a lagging storage node).
+async fn storage_node_held(
+    store: Arc<SqliteStore>,
+    listener: tokio::net::TcpListener,
+) -> Arc<std::sync::atomic::AtomicBool> {
+    let held = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let holding = Arc::clone(&held);
     let dir = std::env::temp_dir().join(format!("opngw-node-{}", Uuid::new_v4().simple()));
     let storage = opngw_storage::Storage::open(&dir).await.unwrap();
     let vault = opngw_pki::vault::Vault::from_key(&[9; 32]).unwrap();
     let synced = storage.clone();
     tokio::spawn(async move {
         loop {
+            if holding.load(std::sync::atomic::Ordering::SeqCst) {
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                continue;
+            }
             if let Ok(state) = opngw_control::storage::opened(store.as_ref(), &vault, None).await {
                 let buckets = state
                     .buckets
@@ -8457,6 +8472,7 @@ async fn storage_node(store: Arc<SqliteStore>, listener: tokio::net::TcpListener
         let _dir = dir;
         let _ = axum::serve(listener, opngw_storage::s3::router(storage)).await;
     });
+    held
 }
 
 /// Removes a test directory when dropped.

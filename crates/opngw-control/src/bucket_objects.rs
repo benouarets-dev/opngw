@@ -78,6 +78,15 @@ pub enum ObjectError {
     Unreachable(String),
 }
 
+impl ObjectError {
+    /// Whether the storage node does not hold the bucket (yet: a new bucket reaches the storage
+    /// node through its watch stream, a moment after the control plane created it).
+    #[must_use]
+    pub fn no_such_bucket(&self) -> bool {
+        matches!(self, Self::Refused(message) if message.starts_with("NoSuchBucket"))
+    }
+}
+
 /// A client of the object storage with one tenant's console key.
 #[derive(Debug, Clone)]
 pub struct BucketClient {
@@ -895,5 +904,26 @@ impl BucketClient {
         )
         .await
         .map(|_| ())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_missing_bucket_is_told_apart_from_a_missing_object() {
+        let bucket = failure(
+            StatusCode::NOT_FOUND,
+            b"<Error><Code>NoSuchBucket</Code><Message>The specified bucket does not exist</Message></Error>",
+        );
+        assert!(bucket.no_such_bucket(), "{bucket:?}");
+        let object = failure(
+            StatusCode::NOT_FOUND,
+            b"<Error><Code>NoSuchKey</Code></Error>",
+        );
+        assert!(matches!(object, ObjectError::NotFound));
+        assert!(!object.no_such_bucket());
+        assert!(!ObjectError::Refused("AccessDenied".into()).no_such_bucket());
     }
 }

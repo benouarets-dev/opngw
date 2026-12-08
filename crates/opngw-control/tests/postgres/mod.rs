@@ -1500,7 +1500,7 @@ async fn previews_get_their_own_buckets_and_sign_in() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!("http://{}", listener.local_addr().unwrap());
     let h = harness_storage(endpoint.clone()).await;
-    storage_node(h.store.clone(), listener).await;
+    let held = storage_node_held(h.store.clone(), listener).await;
     let base = format!("/api/v1/tenants/{}", h.tenant);
     let manifest = format!(
         "version: 1\nname: shop\nenvironments:\n  production: {{}}\n  preview:\n    \
@@ -1615,6 +1615,9 @@ async fn previews_get_their_own_buckets_and_sign_in() {
     }
     let (_stop, stop) = tokio::sync::watch::channel(false);
     tokio::spawn(opngw_control::hosting::run(Arc::clone(&h.state), stop));
+    // The storage node lags behind: it has not received the preview's buckets when the copy
+    // would start. The branch waits for them instead of failing on NoSuchBucket.
+    held.store(true, std::sync::atomic::Ordering::SeqCst);
 
     // The preview: its buckets and its directory are its own.
     let previews = format!("{base}/applications/{app_id}/previews/5");
@@ -1628,6 +1631,24 @@ async fn previews_get_their_own_buckets_and_sign_in() {
     .await;
     assert_eq!(status, StatusCode::CREATED, "{deployment}");
     let environments = format!("{base}/applications/{app_id}/environments");
+    let waiting = until(|| async {
+        let (_, listed) = call(&h.app, "GET", &environments, Some(&h.admin), None).await;
+        let files = listed
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["name"] == "preview-pr-5")
+            .and_then(|e| e["resources"].as_array())
+            .and_then(|r| r.iter().find(|r| r["resource"] == "files"))
+            .cloned()
+            .ok_or_else(|| format!("{listed}"))?;
+        (files["message"] == opngw_control::branches::WAITING_FOR_STORAGE_NODE)
+            .then_some(files.clone())
+            .ok_or_else(|| format!("{files}"))
+    })
+    .await;
+    assert_ne!(waiting["status"], "failed", "{waiting}");
+    held.store(false, std::sync::atomic::Ordering::SeqCst);
     let view = until(|| async {
         let (_, listed) = call(&h.app, "GET", &environments, Some(&h.admin), None).await;
         let view = listed

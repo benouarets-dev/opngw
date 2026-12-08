@@ -98,3 +98,20 @@ fn healthy_instances_are_looked_for_on_the_node() {
     assert!(!healthy(&[container("running")], "w", None));
     assert!(!healthy(&[container("healthy")], "x", None));
 }
+
+#[test]
+fn a_bucket_the_storage_node_never_receives_fails_after_the_limit() {
+    let since = crate::clock::now();
+    let limit = BUCKET_ARRIVAL_TIMEOUT;
+    assert!(!waited_too_long(since, since, limit));
+    assert!(!waited_too_long(
+        since,
+        since + time::Duration::seconds(119),
+        limit
+    ));
+    assert!(waited_too_long(
+        since,
+        since + time::Duration::seconds(121),
+        limit
+    ));
+}

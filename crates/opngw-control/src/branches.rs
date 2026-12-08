@@ -53,6 +53,8 @@ pub const MAX_BUCKET_COPY_BYTES: u64 = 1 << 30;
 pub const MAX_BUCKET_COPY_OBJECTS: u64 = 10_000;
 /// Time one gate step spends copying objects before the hosting loop goes on.
 const COPY_SLICE: Duration = Duration::from_secs(2);
+/// Longest wait for the storage node to receive a preview's new bucket through its watch stream.
+const BUCKET_ARRIVAL_TIMEOUT: Duration = Duration::from_mins(2);
 /// Longest wait for the PostgreSQL branches of a deployment (dump and restore).
 const POSTGRES_TIMEOUT: Duration = Duration::from_mins(60);
 /// Longest wait for the drop jobs of a removed preview before its workloads go anyway.
@@ -601,6 +603,18 @@ async fn bucket_client(
     crate::bucket_objects::BucketClient::new(&endpoint, key, secret)
 }
 
+/// A bucket branch's message while the storage node has not received the preview's bucket yet.
+pub const WAITING_FOR_STORAGE_NODE: &str = "waiting for the preview's bucket on the storage node";
+
+/// Whether more than `limit` passed since `since`.
+fn waited_too_long(
+    since: time::OffsetDateTime,
+    now: time::OffsetDateTime,
+    limit: Duration,
+) -> bool {
+    now - since > time::Duration::try_from(limit).unwrap_or(time::Duration::MAX)
+}
+
 /// One step of a bucket `copy` (ADR-0120 addendum): checks the base's size once, then copies its
 /// objects in key order server side, for [`COPY_SLICE`] per step, going on after the last key
 /// copied (so a restarted control plane continues where it stopped).
@@ -620,6 +634,18 @@ async fn bucket_step(state: &AppState, b: &mut DatabaseBranch) -> Result<(), Str
     let source = b.source_id.clone().ok_or("the branch has no base bucket")?;
     let client = bucket_client(state, b.tenant_id).await?;
     if b.status == branch_status::PENDING {
+        // The storage node learns of the preview's bucket through its watch stream, a moment
+        // after the control plane created it: copying before would fail the branch for good.
+        if let Err(e) = client.list(&target, "", None, 1, true).await {
+            if !e.no_such_bucket() {
+                return Err(format!("reading the preview's bucket: {e}"));
+            }
+            if waited_too_long(b.created_at, crate::clock::now(), BUCKET_ARRIVAL_TIMEOUT) {
+                return Err(format!("the storage node has not received bucket {target}"));
+            }
+            b.message = Some(WAITING_FOR_STORAGE_NODE.into());
+            return Ok(());
+        }
         let usage = client
             .usage(&source)
             .await
