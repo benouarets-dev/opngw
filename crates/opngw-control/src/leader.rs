@@ -327,24 +327,35 @@ mod tests {
         blocker.execute("BEGIN IMMEDIATE").await.unwrap();
         wait_until("jobs stopped", || !leader.held()).await;
         blocker.execute("ROLLBACK").await.unwrap();
-        wait_until("jobs resumed", || leader.held()).await;
-        assert_eq!(starts.load(Ordering::Relaxed), 2, "started again");
+        wait_until("jobs resumed", || {
+            leader.held() && starts.load(Ordering::Relaxed) >= 2
+        })
+        .await;
+        // Stop first, then look: the supervisor writes the audit entry after it marks the lease
+        // held, and on a loaded machine a renewal may also miss its 200 ms besides the stall. So
+        // the test checks what holds however often that happened: every start after the first
+        // one is a resume, and every resume is audited, with the reason and the pause.
+        stop.send(true).unwrap();
+        supervisor.await.unwrap();
+        let starts = starts.load(Ordering::Relaxed);
         let audited: Vec<(String, String)> = sqlx::query_as(
             "SELECT subject, after FROM audit_log WHERE action = 'control.jobs.resume'",
         )
         .fetch_all(&mut blocker)
         .await
         .unwrap();
-        assert_eq!(audited.len(), 1, "{audited:?}");
+        assert!(starts >= 2, "started again");
         assert_eq!(
-            audited[0].0,
-            format!("control_instance:{}", leader.instance)
+            i64::try_from(audited.len()).unwrap(),
+            starts - 1,
+            "one audit entry per resume: {audited:?}"
         );
-        let after: serde_json::Value = serde_json::from_str(&audited[0].1).unwrap();
-        assert_eq!(after["reason"], "not_renewed");
-        assert!(after["paused_ms"].as_u64().is_some(), "{after}");
-        stop.send(true).unwrap();
-        supervisor.await.unwrap();
+        for (subject, after) in &audited {
+            assert_eq!(subject, &format!("control_instance:{}", leader.instance));
+            let after: serde_json::Value = serde_json::from_str(after).unwrap();
+            assert_eq!(after["reason"], "not_renewed");
+            assert!(after["paused_ms"].as_u64().is_some(), "{after}");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
