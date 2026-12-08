@@ -1922,14 +1922,22 @@ pub(super) async fn resolve_commit(
             .await
             .map_err(unreachable)?
     } else {
+        let hosting = state.hosting_config.as_ref();
+        let ca_pem = match hosting.and_then(|h| h.repository_ca_file.as_ref()) {
+            Some(path) => Some(tokio::fs::read_to_string(path).await.map_err(|e| {
+                ApiError::internal(&format!("repository_ca_file {}: {e}", path.display()))
+            })?),
+            None => None,
+        };
+        let access = crate::git_refs::Access {
+            allow_private: hosting.is_some_and(|h| h.allow_private_repositories),
+            ca_pem,
+        };
         crate::git_refs::resolve(
             &crate::hosting::git_url(&source.repository),
             reference,
             token,
-            state
-                .hosting_config
-                .as_ref()
-                .is_some_and(|h| h.allow_private_repositories),
+            &access,
         )
         .await
         .map_err(unreachable)?

@@ -234,6 +234,7 @@ async fn control_full(
             dns_target: None,
             dns_addresses: Vec::new(),
             allow_private_repositories: true,
+            repository_ca_file: None,
         }),
         runners: store.clone(),
         runner_hub: Arc::default(),

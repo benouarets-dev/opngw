@@ -87,6 +87,11 @@ OpenAPI documents or configuration than the images it restored.
   authentication `x-access-token`, never logged). A full commit id (a preview's head, ADR-0100)
   is used as it is. Other Git hosts keep the stored manifest (their files cannot be read
   directly), and their builds and documents read the resolved commit.
+- **Reaching other Git hosts:** the control plane fetches a tenant-supplied URL, so every hop
+  (redirects included) must be a public address, as for Stream webhooks;
+  `[hosting] allow_private_repositories = true` allows private ones (labs, an internal GitLab).
+  TLS trusts the web PKI plus, for repository access only, the CA certificates in
+  `[hosting] repository_ca_file` (an installation's own CA), read at every resolution.
 - **Stored per deployment:** `commit_sha` (`application_deployments.commit_sha`, migration 0222;
   `null` without a connected repository and for earlier deployments) next to the manifest as
   deployed and the OpenAPI documents (`application_openapi`), which were already stored. The

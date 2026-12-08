@@ -3,6 +3,7 @@
 //! repository's references as pkt-lines. The control plane has no `git` binary; GitHub
 //! repositories are resolved through the REST API instead ([`crate::github::GitHub::commit`]).
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use base64::Engine;
@@ -84,6 +85,48 @@ pub fn parse_advertisement(body: &[u8], reference: &str) -> Result<Option<String
         .or_else(|| find(&tag)))
 }
 
+/// How the control plane may reach a tenant's repository host.
+#[derive(Debug, Clone, Default)]
+pub struct Access {
+    /// Private addresses too (labs); otherwise public ones only, every hop.
+    pub allow_private: bool,
+    /// CA certificates (PEM) trusted for repository hosts in addition to the web PKI: an
+    /// installation's own GitLab or Gitea (`[hosting] repository_ca_file`).
+    pub ca_pem: Option<String>,
+}
+
+impl Access {
+    /// The TLS configuration: the web PKI plus [`Self::ca_pem`].
+    ///
+    /// # Errors
+    ///
+    /// The extra certificates are not valid PEM certificates.
+    fn tls(&self) -> Result<rustls::ClientConfig, String> {
+        use rustls_pki_types::pem::PemObject;
+        let mut roots = rustls::RootCertStore::empty();
+        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        if let Some(pem) = &self.ca_pem {
+            let mut added = 0;
+            for cert in rustls_pki_types::CertificateDer::pem_slice_iter(pem.as_bytes()) {
+                let cert = cert.map_err(|e| format!("repository_ca_file: {e}"))?;
+                roots
+                    .add(cert)
+                    .map_err(|e| format!("repository_ca_file: {e}"))?;
+                added += 1;
+            }
+            if added == 0 {
+                return Err("repository_ca_file holds no certificate".into());
+            }
+        }
+        rustls::ClientConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .map_err(|e| e.to_string())
+        .map(|b| b.with_root_certificates(roots).with_no_client_auth())
+    }
+}
+
 /// Resolves `reference` (a branch or tag) of the repository at `url` (`https://…`, with or without
 /// `.git`) to its commit; `token` is sent as HTTP basic authentication (`x-access-token`), like
 /// the runners' builds do. `None` if the reference does not exist.
@@ -95,10 +138,11 @@ pub async fn resolve(
     url: &str,
     reference: &str,
     token: Option<&str>,
-    allow_private: bool,
+    access: &Access,
 ) -> Result<Option<String>, String> {
+    let allow_private = access.allow_private;
     let connector = HttpsConnectorBuilder::new()
-        .with_webpki_roots()
+        .with_tls_config(access.tls()?)
         .https_or_http()
         .enable_http1()
         .build();
@@ -183,6 +227,92 @@ fn redirect(from: &Uri, location: &str) -> Result<Uri, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A lab: private addresses allowed.
+    fn lab() -> Access {
+        Access {
+            allow_private: true,
+            ca_pem: None,
+        }
+    }
+
+    /// A Git host over HTTPS with a certificate of its own CA (`localhost`, on loopback), and
+    /// that CA's certificate.
+    async fn https_git_host(sha: &'static str) -> (String, String) {
+        let ca_key = rcgen::KeyPair::generate().unwrap();
+        let mut ca_params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+        ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        ca_params
+            .distinguished_name
+            .push(rcgen::DnType::CommonName, "lab git CA");
+        let ca = ca_params.self_signed(&ca_key).unwrap();
+        let issuer = rcgen::Issuer::new(ca_params, ca_key);
+        let key = rcgen::KeyPair::generate().unwrap();
+        let leaf = rcgen::CertificateParams::new(vec!["localhost".into()])
+            .unwrap()
+            .signed_by(&key, &issuer)
+            .unwrap();
+        let config = rustls::ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![leaf.der().clone()],
+            rustls_pki_types::PrivateKeyDer::Pkcs8(key.serialize_der().into()),
+        )
+        .unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let body = advertisement(&[(sha, "refs/heads/main")]);
+        tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            while let Ok((stream, _)) = listener.accept().await {
+                let (acceptor, body) = (acceptor.clone(), body.clone());
+                tokio::spawn(async move {
+                    let Ok(mut tls) = acceptor.accept(stream).await else {
+                        return;
+                    };
+                    let mut buffer = [0u8; 4096];
+                    let _ = tls.read(&mut buffer).await;
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/x-git-upload-pack-advertisement\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = tls.write_all(head.as_bytes()).await;
+                    let _ = tls.write_all(&body).await;
+                    let _ = tls.shutdown().await;
+                });
+            }
+        });
+        (format!("https://localhost:{port}/acme/shop.git"), ca.pem())
+    }
+
+    /// An installation's own Git host (GitLab, Gitea) with its own CA: trusted only with
+    /// `repository_ca_file`.
+    #[tokio::test]
+    async fn an_own_ca_is_trusted_only_when_configured() {
+        let sha = "abcdefabcdefabcdefabcdefabcdefabcdefabcd";
+        let (url, ca) = https_git_host(sha).await;
+        let refused = resolve(&url, "main", None, &lab()).await.unwrap_err();
+        assert!(refused.contains("repository"), "{refused}");
+        let trusted = Access {
+            allow_private: true,
+            ca_pem: Some(ca),
+        };
+        assert_eq!(
+            resolve(&url, "main", None, &trusted).await.unwrap(),
+            Some(sha.to_owned())
+        );
+        let broken = Access {
+            allow_private: true,
+            ca_pem: Some("not a certificate".into()),
+        };
+        let error = resolve(&url, "main", None, &broken).await.unwrap_err();
+        assert!(error.contains("repository_ca_file"), "{error}");
+    }
 
     fn pkt(line: &str) -> String {
         format!("{:04x}{line}", line.len() + 4)
@@ -326,17 +456,21 @@ mod tests {
         let host = git_host().await;
         let shop = format!("{host}/acme/shop.git");
         assert_eq!(
-            resolve(&shop, "main", Some("secret"), true).await.unwrap(),
+            resolve(&shop, "main", Some("secret"), &lab())
+                .await
+                .unwrap(),
             Some("1".repeat(40))
         );
         assert_eq!(
-            resolve(&format!("{shop}/"), "develop", Some("secret"), true)
+            resolve(&format!("{shop}/"), "develop", Some("secret"), &lab())
                 .await
                 .unwrap(),
             Some("2".repeat(40))
         );
         assert_eq!(
-            resolve(&shop, "gone", Some("secret"), true).await.unwrap(),
+            resolve(&shop, "gone", Some("secret"), &lab())
+                .await
+                .unwrap(),
             None
         );
         // Redirected on the same host, with the token.
@@ -345,26 +479,26 @@ mod tests {
                 &format!("{host}/old/shop.git"),
                 "main",
                 Some("secret"),
-                true
+                &lab()
             )
             .await
             .unwrap(),
             Some("1".repeat(40))
         );
         // Without the token: refused, and the error does not carry it.
-        let refused = resolve(&shop, "main", Some("wrong"), true)
+        let refused = resolve(&shop, "main", Some("wrong"), &lab())
             .await
             .unwrap_err();
         assert!(refused.contains("refused access"), "{refused}");
         assert!(!refused.contains("wrong"));
-        assert!(resolve(&shop, "main", None, true).await.is_err());
+        assert!(resolve(&shop, "main", None, &lab()).await.is_err());
         // A tenant's URL on a private address is refused unless the installation allows it.
-        let private = resolve(&shop, "main", Some("secret"), false)
+        let private = resolve(&shop, "main", Some("secret"), &Access::default())
             .await
             .unwrap_err();
         assert!(private.contains("not a public address"), "{private}");
         assert_eq!(
-            resolve(&format!("{host}/missing.git"), "main", None, true)
+            resolve(&format!("{host}/missing.git"), "main", None, &lab())
                 .await
                 .unwrap(),
             None

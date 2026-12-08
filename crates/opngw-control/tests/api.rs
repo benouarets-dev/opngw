@@ -348,6 +348,7 @@ async fn harness_inner(
                     dns_target: Some("gateways.example.net".into()),
                     dns_addresses: Vec::new(),
                     allow_private_repositories: true,
+                    repository_ca_file: None,
                 }
             }),
             runners: store.clone(),

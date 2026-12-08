@@ -507,6 +507,11 @@ pub struct HostingConfig {
     /// public addresses, like Stream webhooks.
     #[serde(default)]
     pub allow_private_repositories: bool,
+    /// CA certificates (PEM) the control plane trusts for repository hosts outside GitHub in
+    /// addition to the web PKI: an installation's own GitLab or Gitea. Only repository access
+    /// uses them; read at every resolution, so a renewed CA needs no restart.
+    #[serde(default)]
+    pub repository_ca_file: Option<PathBuf>,
     /// Issuer of GitHub Actions' OIDC ID tokens (ADR-0113; only changed for tests).
     #[serde(default = "default_github_oidc")]
     pub github_oidc: String,
