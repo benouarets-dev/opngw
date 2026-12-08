@@ -4786,6 +4786,12 @@ async fn runners_receive_signed_assignments_and_report_containers() {
         version,
         containers: report_containers(&workload),
         disk: Some(disk),
+        // More available than the total is cut to the total.
+        memory: Some(opngw_proto::runner::MemoryReport {
+            total_bytes: 8 * gib,
+            available_bytes: 9 * gib,
+            measured_at: 1_800_000_000,
+        }),
         ..RunnerReport::default()
     };
     runner
@@ -4808,6 +4814,11 @@ async fn runners_receive_signed_assignments_and_report_containers() {
     assert_eq!(node["disk"]["file_systems"][1]["low"], true);
     assert_eq!(node["disk"]["volumes"][0]["name"], "opngw-large");
     assert_eq!(node["disk"]["volumes"][1]["used_bytes"], 10);
+    // The memory it measured is kept for placement (M18).
+    let memory = control.state.runners.runner_memory().await.unwrap();
+    assert_eq!(memory.len(), 1);
+    assert_eq!(memory[0].total_bytes, 8 * gib);
+    assert_eq!(memory[0].available_bytes, 8 * gib);
     // A report without a measurement keeps the last one.
     let plain = RunnerReport {
         version,
@@ -4822,6 +4833,10 @@ async fn runners_receive_signed_assignments_and_report_containers() {
             .unwrap()
             .iter()
             .any(|n| n["disk"]["volumes"][0]["name"] == "opngw-large")
+    );
+    assert_eq!(
+        control.state.runners.runner_memory().await.unwrap().len(),
+        1
     );
 
     let bad = RunnerReport {

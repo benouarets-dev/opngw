@@ -641,6 +641,19 @@ message RunnerReport {
   // Free space of the runner's file systems and the space its volumes use (ADR-0169 addendum,
   // requirement 3); measured every few minutes, absent in between. Agents before it send none.
   optional DiskReport disk = 7;
+  // The runner's memory (M18 placement by memory budget); measured with the disk, absent in
+  // between. Agents before it send none.
+  optional MemoryReport memory = 8;
+}
+
+// The memory the runner's workloads may use: its cgroup's limit when it has one, else the
+// machine's, and what is available now.
+message MemoryReport {
+  uint64 total_bytes = 1;
+  // `MemAvailable` (or the cgroup's limit minus its usage).
+  uint64 available_bytes = 2;
+  // Unix seconds of the measurement.
+  int64 measured_at = 3;
 }
 
 // The runner's disk: its state directory and the engine's data directories, and its volumes.

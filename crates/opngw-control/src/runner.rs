@@ -475,6 +475,21 @@ fn runner_runtime(node: Uuid, r: opngw_proto::runner::RuntimeInfo) -> crate::sto
 /// Most file systems and volumes of a runner's disk report that are kept.
 const MAX_DISK_ENTRIES: usize = 1000;
 
+/// The memory a runner measured (M18 placement by memory budget).
+fn runner_memory(node: Uuid, m: &opngw_proto::runner::MemoryReport) -> crate::store::RunnerMemory {
+    let now = crate::clock::now();
+    crate::store::RunnerMemory {
+        node_id: node,
+        total_bytes: m.total_bytes,
+        available_bytes: m.available_bytes.min(m.total_bytes),
+        measured_at: time::OffsetDateTime::from_unix_timestamp(m.measured_at)
+            .ok()
+            .filter(|_| m.measured_at > 0)
+            .unwrap_or(now),
+        updated_at: now,
+    }
+}
+
 /// The disk a runner measured, bounded: at most [`MAX_DISK_ENTRIES`] each, short names.
 fn runner_disk(node: Uuid, d: opngw_proto::runner::DiskReport) -> crate::store::RunnerDisk {
     let now = crate::clock::now();
@@ -2376,6 +2391,15 @@ impl Runner for RunnerService {
                 .await
                 .map_err(|err| {
                     tracing::error!(error = %err, "cannot store the runner's disk");
+                    Status::internal("internal error")
+                })?;
+        }
+        if let Some(memory) = report.memory {
+            self.runners
+                .report_memory(&runner_memory(node.id, &memory))
+                .await
+                .map_err(|err| {
+                    tracing::error!(error = %err, "cannot store the runner's memory");
                     Status::internal("internal error")
                 })?;
         }

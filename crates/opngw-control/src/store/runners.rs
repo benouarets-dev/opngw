@@ -101,6 +101,18 @@ pub struct RunnerDisk {
     pub updated_at: OffsetDateTime,
 }
 
+/// The memory of a runner as it last measured it (M18 placement by memory budget).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunnerMemory {
+    pub node_id: Uuid,
+    /// What its workloads may use: its cgroup's limit, else the machine's memory.
+    pub total_bytes: u64,
+    /// Available at the measurement.
+    pub available_bytes: u64,
+    pub measured_at: OffsetDateTime,
+    pub updated_at: OffsetDateTime,
+}
+
 #[async_trait]
 pub trait RunnerStore:
     super::RetiredVolumeStore
@@ -161,6 +173,31 @@ pub trait RunnerStore:
     async fn report_disk(&self, disk: &RunnerDisk) -> StoreResult<()>;
     /// The disks of all runners that measured one.
     async fn runner_disks(&self) -> StoreResult<Vec<RunnerDisk>>;
+    /// Stores the memory a runner measured (M18 placement by memory budget).
+    async fn report_memory(&self, memory: &RunnerMemory) -> StoreResult<()>;
+    /// The memory of all runners that measured it.
+    async fn runner_memory(&self) -> StoreResult<Vec<RunnerMemory>>;
+}
+
+#[derive(FromRow)]
+struct MemoryRow {
+    node_id: String,
+    total_bytes: i64,
+    available_bytes: i64,
+    measured_at: String,
+    updated_at: String,
+}
+
+impl MemoryRow {
+    fn into_memory(self) -> StoreResult<RunnerMemory> {
+        Ok(RunnerMemory {
+            node_id: uuid(&self.node_id)?,
+            total_bytes: u64::try_from(self.total_bytes).unwrap_or(0),
+            available_bytes: u64::try_from(self.available_bytes).unwrap_or(0),
+            measured_at: ts(&self.measured_at)?,
+            updated_at: ts(&self.updated_at)?,
+        })
+    }
 }
 
 #[derive(FromRow)]
@@ -361,6 +398,34 @@ impl RunnerStore for SqliteStore {
         .fetch_all(&self.pool)
         .await?;
         rows.into_iter().map(DiskRow::into_disk).collect()
+    }
+
+    async fn report_memory(&self, memory: &RunnerMemory) -> StoreResult<()> {
+        let bytes = |v: u64| i64::try_from(v).unwrap_or(i64::MAX);
+        sqlx::query(
+            "INSERT INTO runner_memory (node_id, total_bytes, available_bytes, measured_at, \
+             updated_at) VALUES (?, ?, ?, ?, ?) ON CONFLICT (node_id) DO UPDATE SET \
+             total_bytes = excluded.total_bytes, available_bytes = excluded.available_bytes, \
+             measured_at = excluded.measured_at, updated_at = excluded.updated_at",
+        )
+        .bind(memory.node_id.to_string())
+        .bind(bytes(memory.total_bytes))
+        .bind(bytes(memory.available_bytes))
+        .bind(clock::format(memory.measured_at))
+        .bind(clock::format(memory.updated_at))
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    async fn runner_memory(&self) -> StoreResult<Vec<RunnerMemory>> {
+        let rows: Vec<MemoryRow> = sqlx::query_as(
+            "SELECT node_id, total_bytes, available_bytes, measured_at, updated_at \
+             FROM runner_memory ORDER BY node_id",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        rows.into_iter().map(MemoryRow::into_memory).collect()
     }
 
     async fn assignment(&self, node: Uuid) -> StoreResult<(u64, Vec<Workload>)> {
