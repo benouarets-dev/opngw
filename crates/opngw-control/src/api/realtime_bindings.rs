@@ -8,6 +8,7 @@
 //! - `POST sfu/sessions/new`, `POST sfu/sessions/{id}/tracks/new`, `PUT …/renegotiate`,
 //!   `PUT …/tracks/close`, `PUT …/tracks/update`, `POST …/datachannels/new`,
 //!   `GET sfu/sessions/{id}` (Cloudflare's bodies)
+//! - `POST changes/tokens {claims, ttl?}` → `{token, expires_at, public_key}` (ADR-0170)
 //! - `POST meetings {title?}` → the meeting; `GET meetings/{id}`;
 //!   `POST meetings/{id}/participants {name, preset_name, custom_participant_id, picture?}` →
 //!   `{id, …, token}`; `POST meetings/{id}/participants/{pid}/token` → a new token
@@ -250,6 +251,7 @@ async fn call(
     let env = (application, environment.as_str());
     let parts: Vec<&str> = rest.split('/').collect();
     match (method.as_str(), parts.as_slice()) {
+        ("POST", ["changes", "tokens"]) => changes_token(&state, tenant, env, &body).await,
         ("POST", ["turn", "ice-servers"]) => {
             let key = match turn_key(&state, tenant, env).await {
                 Ok(k) => k,
@@ -452,6 +454,46 @@ async fn meetings(
         }
         _ => failure(StatusCode::NOT_FOUND, "unknown_call", "no such call"),
     }
+}
+
+/// `POST changes/tokens {claims, ttl?}` (ADR-0170 §1, `createChangesToken`): a changes token
+/// of the environment for the claims its browser subscriber's checks run with, and the public
+/// key the browser connects with.
+async fn changes_token(
+    state: &AppState,
+    tenant: Uuid,
+    (application, environment): (Uuid, &str),
+    body: &Value,
+) -> Response {
+    use crate::realtime_changes::auth;
+    let (claims, ttl) = match auth::changes_request(&body["claims"], body["ttl"].as_i64()) {
+        Ok(request) => request,
+        Err(message) => return failure(StatusCode::BAD_REQUEST, "invalid", message),
+    };
+    if !body["ttl"].is_null() && !body["ttl"].is_i64() {
+        return failure(
+            StatusCode::BAD_REQUEST,
+            "invalid",
+            "ttl is a number of seconds",
+        );
+    }
+    let key = match auth::environment_key(state, (tenant, application, environment)).await {
+        Ok(key) => key,
+        Err(e) => return failure(StatusCode::INTERNAL_SERVER_ERROR, "internal", e),
+    };
+    let master = match super::realtime::master(state).await {
+        Ok(m) => m,
+        Err(e) => return failure(e.status(), "unavailable", e.message().to_owned()),
+    };
+    let now = clock::now().unix_timestamp();
+    let (token, exp) = auth::changes_token(&master, &key, claims, (now, ttl));
+    let expires_at = time::OffsetDateTime::from_unix_timestamp(exp)
+        .map_or_else(|_| String::new(), clock::format);
+    (
+        StatusCode::OK,
+        Json(json!({ "token": token, "expires_at": expires_at, "public_key": key.public_key })),
+    )
+        .into_response()
 }
 
 async fn token_answer(

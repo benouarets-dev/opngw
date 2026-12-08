@@ -708,6 +708,8 @@ async fn require_api_version(request: Request, next: Next) -> Response {
         queues::purge, queues::redrive,
         dispatch::namespaces, dispatch::scripts, dispatch::script, dispatch::upload, dispatch::remove,
         changes::streams, changes::events, changes::deliveries, changes::retry, changes::apply_realtime,
+        changes::realtime_settings, changes::rotate_key, changes::issue_token,
+        changes::revoke_tokens, changes::connections, changes::kick,
         objects::storage, objects::hosts, objects::backups, objects::request_backup, hosting::restore_objects,
         email::domains, email::add_domain, email::domain, email::verify_domain,
         email::remove_domain, email::update_domain, email::keys, email::create_key,

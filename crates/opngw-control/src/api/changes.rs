@@ -5,7 +5,7 @@
 
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use base64::Engine as _;
 use std::collections::BTreeMap;
@@ -37,6 +37,24 @@ pub(super) fn routes() -> Router<AppStateRef> {
         .route(
             &format!("{base}/realtime/changes/apply"),
             post(apply_realtime),
+        )
+        .route(&format!("{base}/realtime/changes"), get(realtime_settings))
+        .route(&format!("{base}/realtime/changes/key"), post(rotate_key))
+        .route(
+            &format!("{base}/realtime/changes/tokens"),
+            post(issue_token),
+        )
+        .route(
+            &format!("{base}/realtime/changes/tokens/revoke"),
+            post(revoke_tokens),
+        )
+        .route(
+            &format!("{base}/realtime/changes/connections"),
+            get(connections),
+        )
+        .route(
+            &format!("{base}/realtime/changes/connections/{{connection}}"),
+            delete(kick),
         )
 }
 
@@ -91,6 +109,80 @@ pub struct RealtimeChangesView {
     /// Open WebSocket connections and their `postgres_changes` bindings on this stream.
     pub connections: u64,
     pub subscriptions: u64,
+}
+
+/// How browsers reach an environment's realtime changes (ADR-0170 §1, §7).
+#[derive(Debug, Serialize, ToSchema)]
+pub struct RealtimeChangesSettings {
+    /// `rtpk_…`: names the environment as `apikey` of the WebSocket; not a secret, it grants
+    /// nothing.
+    pub public_key: String,
+    /// Changes tokens issued before this version are revoked.
+    pub token_version: i64,
+    pub created_at: String,
+    pub rotated_at: Option<String>,
+    /// The WebSocket's base URL for `RealtimeClient` (`wss://<api host>/realtime/v1`); null
+    /// without `[realtime] hosts`.
+    pub url: Option<String>,
+    pub limits: RealtimeChangesLimits,
+}
+
+/// The limits of realtime changes (ADR-0170 §3).
+#[derive(Debug, Serialize, ToSchema)]
+pub struct RealtimeChangesLimits {
+    pub connections_per_environment: u64,
+    pub connections_per_tenant: u64,
+    pub channels_per_connection: u64,
+    pub bindings_per_channel: u64,
+    pub joins_per_second: u64,
+    pub events_per_second: u64,
+    /// Longest lifetime of a changes token, in seconds.
+    pub token_ttl_max_seconds: i64,
+    /// Events `config.opngw.after` replays at most.
+    pub replay_events: u64,
+}
+
+/// A changes token to issue (ADR-0170 §1): the claims its subscriber's checks run with.
+#[derive(Debug, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ChangesTokenInput {
+    /// The claims (`request.jwt.claims`), e.g. `identityClaims(identity)`; `{}` is `anon`.
+    #[schema(value_type = Object)]
+    #[serde(default)]
+    pub claims: Value,
+    /// Lifetime in seconds, 10 to 3600 (default 600).
+    pub ttl: Option<i64>,
+}
+
+/// An issued changes token.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct ChangesTokenIssued {
+    pub token: String,
+    pub expires_at: String,
+    /// The environment's public key, the WebSocket's `apikey`.
+    pub public_key: String,
+}
+
+/// The token version after a revoke.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct RealtimeTokensRevoked {
+    pub token_version: i64,
+}
+
+/// Open realtime connections of an environment, oldest first.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct RealtimeConnectionList {
+    pub connections: Vec<crate::realtime_changes::ConnectionView>,
+    /// Pass it as `cursor` for the next page; null on the last.
+    pub cursor: Option<String>,
+}
+
+#[derive(Debug, Deserialize, IntoParams)]
+pub struct RealtimeConnectionQuery {
+    /// 1–100, default 50.
+    pub limit: Option<u32>,
+    /// The `cursor` of the previous page.
+    pub cursor: Option<String>,
 }
 
 /// What applying realtime changes started.
@@ -321,6 +413,11 @@ async fn realtime_view(
         listed.to_vec()
     };
     let tail = tails.iter().find(|t| t.resource == resource);
+    let (connections, subscriptions) =
+        state
+            .realtime
+            .sockets
+            .counts(&(application, environment.to_owned(), resource.to_owned()));
     RealtimeChangesView {
         tables,
         deletes,
@@ -329,8 +426,8 @@ async fn realtime_view(
         status: tail.map_or_else(|| "starting".to_owned(), |t| t.status.clone()),
         error: tail.and_then(|t| t.error.clone()),
         head: tail.and_then(|t| t.cursor.clone()),
-        connections: 0,
-        subscriptions: 0,
+        connections,
+        subscriptions,
     }
 }
 
@@ -686,6 +783,302 @@ pub async fn retry(
         format!("application:{id}"),
     )
     .after(serde_json::json!({ "environment": env, "resource": resource, "webhook": webhook }));
+    state.store.record_audit(entry).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// The application and its live deployment in `environment` for a member with `permission`;
+/// the organization for the audit log.
+async fn realtime_environment(
+    state: &AppStateRef,
+    authed: &Authed,
+    (tenant, id, environment): (Uuid, Uuid, &str),
+    permission: Permission,
+) -> ApiResult<Uuid> {
+    let (org, scope) = tenant_scope(state, authed, tenant).await?;
+    authed.require(permission, scope)?;
+    state
+        .applications
+        .application(tenant, id)
+        .await?
+        .ok_or_else(ApiError::not_found)?;
+    state
+        .hosting
+        .live_app_deployment(id, environment)
+        .await?
+        .ok_or_else(ApiError::not_found)?;
+    Ok(org)
+}
+
+async fn change_key(
+    state: &AppStateRef,
+    (tenant, id, environment): (Uuid, Uuid, &str),
+) -> ApiResult<crate::store::RealtimeChangeKey> {
+    crate::realtime_changes::auth::environment_key(state, (tenant, id, environment))
+        .await
+        .map_err(|e| ApiError::internal(&e))
+}
+
+fn settings_of(
+    state: &AppStateRef,
+    key: crate::store::RealtimeChangeKey,
+) -> RealtimeChangesSettings {
+    use crate::realtime_changes as rc;
+    let (per_environment, per_tenant) = state.realtime.sockets.limits();
+    let as_u64 = |n: usize| n as u64;
+    RealtimeChangesSettings {
+        public_key: key.public_key,
+        token_version: key.token_version,
+        created_at: crate::clock::format(key.created_at),
+        rotated_at: key.rotated_at.map(crate::clock::format),
+        url: state
+            .realtime
+            .config
+            .hosts
+            .first()
+            .filter(|_| state.realtime.config.listen.is_some())
+            .map(|host| format!("wss://{host}{}", crate::realtime::PUBLIC_PREFIX)),
+        limits: RealtimeChangesLimits {
+            connections_per_environment: as_u64(per_environment),
+            connections_per_tenant: as_u64(per_tenant),
+            channels_per_connection: as_u64(rc::CHANNELS_PER_CONNECTION),
+            bindings_per_channel: as_u64(rc::BINDINGS_PER_CHANNEL),
+            joins_per_second: as_u64(rc::JOINS_PER_SECOND),
+            events_per_second: u64::from(rc::EVENTS_PER_SECOND),
+            token_ttl_max_seconds: rc::auth::MAX_TOKEN_TTL,
+            replay_events: as_u64(rc::REPLAY_EVENTS),
+        },
+    }
+}
+
+/// The environment's realtime public key (created on first read), its token version and the
+/// limits of realtime changes (ADR-0170 §7).
+#[utoipa::path(get,
+    path = "/api/v1/tenants/{tenant}/applications/{id}/environments/{environment}/realtime/changes",
+    tag = "applications",
+    params(("tenant" = Uuid, Path), ("id" = Uuid, Path), ("environment" = String, Path)),
+    responses((status = 200, body = RealtimeChangesSettings)))]
+pub async fn realtime_settings(
+    State(state): State<AppStateRef>,
+    authed: Authed,
+    Path((tenant, id, env)): Path<(Uuid, Uuid, String)>,
+) -> ApiResult<Json<RealtimeChangesSettings>> {
+    realtime_environment(&state, &authed, (tenant, id, &env), Permission::ConfigRead).await?;
+    let key = change_key(&state, (tenant, id, &env)).await?;
+    Ok(Json(settings_of(&state, key)))
+}
+
+/// Rotates the environment's realtime public key: new connections need the new one, open
+/// connections with the old one are closed (at once in this process, at their next check
+/// otherwise). Changes tokens stay valid; revoke them separately.
+#[utoipa::path(post,
+    path = "/api/v1/tenants/{tenant}/applications/{id}/environments/{environment}/realtime/changes/key",
+    tag = "applications",
+    params(("tenant" = Uuid, Path), ("id" = Uuid, Path), ("environment" = String, Path)),
+    responses((status = 200, body = RealtimeChangesSettings)))]
+pub async fn rotate_key(
+    State(state): State<AppStateRef>,
+    authed: Authed,
+    Path((tenant, id, env)): Path<(Uuid, Uuid, String)>,
+) -> ApiResult<Json<RealtimeChangesSettings>> {
+    let org = realtime_environment(
+        &state,
+        &authed,
+        (tenant, id, &env),
+        Permission::ConfigDeploy,
+    )
+    .await?;
+    change_key(&state, (tenant, id, &env)).await?;
+    let public_key =
+        crate::realtime_changes::auth::new_public_key().map_err(|e| ApiError::internal(&e))?;
+    let key = state
+        .runners
+        .rotate_realtime_change_key(id, &env, &public_key)
+        .await?
+        .ok_or_else(ApiError::not_found)?;
+    state.realtime.sockets.recheck(id, &env);
+    let entry = audit(
+        &authed,
+        org,
+        tenant,
+        "application.realtime.key.rotate",
+        format!("application:{id}"),
+    )
+    .after(serde_json::json!({ "environment": env, "public_key": key.public_key }));
+    state.store.record_audit(entry).await?;
+    Ok(Json(settings_of(&state, key)))
+}
+
+/// Issues a changes token for the environment (ADR-0170 §1), as the `realtime` binding's
+/// `createChangesToken` does for the application's backend: for tools and debugging. The
+/// claims are those the subscriber's checks run with.
+#[utoipa::path(post,
+    path = "/api/v1/tenants/{tenant}/applications/{id}/environments/{environment}/realtime/changes/tokens",
+    tag = "applications", request_body = ChangesTokenInput,
+    params(("tenant" = Uuid, Path), ("id" = Uuid, Path), ("environment" = String, Path)),
+    responses((status = 201, body = ChangesTokenIssued)))]
+pub async fn issue_token(
+    State(state): State<AppStateRef>,
+    authed: Authed,
+    Path((tenant, id, env)): Path<(Uuid, Uuid, String)>,
+    Json(input): Json<ChangesTokenInput>,
+) -> ApiResult<(StatusCode, Json<ChangesTokenIssued>)> {
+    let org = realtime_environment(
+        &state,
+        &authed,
+        (tenant, id, &env),
+        Permission::ConfigDeploy,
+    )
+    .await?;
+    let (claims, ttl) = crate::realtime_changes::auth::changes_request(&input.claims, input.ttl)
+        .map_err(ApiError::bad_request)?;
+    let key = change_key(&state, (tenant, id, &env)).await?;
+    let master = super::realtime::master(&state).await?;
+    let subject = claims.get("sub").cloned();
+    let now = crate::clock::now().unix_timestamp();
+    let (token, exp) =
+        crate::realtime_changes::auth::changes_token(&master, &key, claims, (now, ttl));
+    let entry = audit(
+        &authed,
+        org,
+        tenant,
+        "application.realtime.token.issue",
+        format!("application:{id}"),
+    )
+    .after(serde_json::json!({ "environment": env, "subject": subject, "ttl": ttl }));
+    state.store.record_audit(entry).await?;
+    let expires_at = time::OffsetDateTime::from_unix_timestamp(exp)
+        .map_or_else(|_| String::new(), crate::clock::format);
+    Ok((
+        StatusCode::CREATED,
+        Json(ChangesTokenIssued {
+            token,
+            expires_at,
+            public_key: key.public_key,
+        }),
+    ))
+}
+
+/// Revokes every changes token of the environment issued so far (raises its token version);
+/// connections with one are closed (at once in this process, at their next check otherwise).
+#[utoipa::path(post,
+    path = "/api/v1/tenants/{tenant}/applications/{id}/environments/{environment}/realtime/changes/tokens/revoke",
+    tag = "applications",
+    params(("tenant" = Uuid, Path), ("id" = Uuid, Path), ("environment" = String, Path)),
+    responses((status = 200, body = RealtimeTokensRevoked)))]
+pub async fn revoke_tokens(
+    State(state): State<AppStateRef>,
+    authed: Authed,
+    Path((tenant, id, env)): Path<(Uuid, Uuid, String)>,
+) -> ApiResult<Json<RealtimeTokensRevoked>> {
+    let org = realtime_environment(
+        &state,
+        &authed,
+        (tenant, id, &env),
+        Permission::ConfigDeploy,
+    )
+    .await?;
+    change_key(&state, (tenant, id, &env)).await?;
+    let key = state
+        .runners
+        .revoke_realtime_change_tokens(id, &env)
+        .await?
+        .ok_or_else(ApiError::not_found)?;
+    state.realtime.sockets.recheck(id, &env);
+    let entry = audit(
+        &authed,
+        org,
+        tenant,
+        "application.realtime.tokens.revoke",
+        format!("application:{id}"),
+    )
+    .after(serde_json::json!({ "environment": env, "token_version": key.token_version }));
+    state.store.record_audit(entry).await?;
+    Ok(Json(RealtimeTokensRevoked {
+        token_version: key.token_version,
+    }))
+}
+
+/// The open realtime connections of an environment on this control plane, oldest first, a
+/// page at a time.
+#[utoipa::path(get,
+    path = "/api/v1/tenants/{tenant}/applications/{id}/environments/{environment}/realtime/changes/connections",
+    tag = "applications",
+    params(("tenant" = Uuid, Path), ("id" = Uuid, Path), ("environment" = String, Path),
+        RealtimeConnectionQuery),
+    responses((status = 200, body = RealtimeConnectionList)))]
+pub async fn connections(
+    State(state): State<AppStateRef>,
+    authed: Authed,
+    Path((tenant, id, env)): Path<(Uuid, Uuid, String)>,
+    Query(query): Query<RealtimeConnectionQuery>,
+) -> ApiResult<Json<RealtimeConnectionList>> {
+    let limit = query.limit.unwrap_or(50);
+    if !(1..=100).contains(&limit) {
+        return Err(ApiError::bad_request("limit is 1 to 100"));
+    }
+    let after = match query.cursor.as_deref().filter(|c| !c.is_empty()) {
+        None => None,
+        Some(cursor) => Some(
+            base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .decode(cursor)
+                .ok()
+                .and_then(|b| String::from_utf8(b).ok())
+                .and_then(|t| Uuid::parse_str(&t).ok())
+                .ok_or_else(|| ApiError::bad_request("not a cursor of this list"))?,
+        ),
+    };
+    realtime_environment(&state, &authed, (tenant, id, &env), Permission::ConfigRead).await?;
+    let mut found: Vec<_> = state
+        .realtime
+        .sockets
+        .connections(id, &env)
+        .into_iter()
+        .filter(|c| after.is_none_or(|a| c.id > a))
+        .collect();
+    let next = (found.len() > limit as usize).then(|| {
+        found.truncate(limit as usize);
+        found
+            .last()
+            .map(|c| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(c.id.to_string()))
+    });
+    Ok(Json(RealtimeConnectionList {
+        connections: found,
+        cursor: next.flatten(),
+    }))
+}
+
+/// Closes an open realtime connection of the environment (`system kicked`, then the socket).
+/// The client may connect again; revoke its tokens to keep it out.
+#[utoipa::path(delete,
+    path = "/api/v1/tenants/{tenant}/applications/{id}/environments/{environment}/realtime/changes/connections/{connection}",
+    tag = "applications",
+    params(("tenant" = Uuid, Path), ("id" = Uuid, Path), ("environment" = String, Path),
+        ("connection" = Uuid, Path)),
+    responses((status = 204), (status = 404, body = super::ErrorBody)))]
+pub async fn kick(
+    State(state): State<AppStateRef>,
+    authed: Authed,
+    Path((tenant, id, env, connection)): Path<(Uuid, Uuid, String, Uuid)>,
+) -> ApiResult<StatusCode> {
+    let org = realtime_environment(
+        &state,
+        &authed,
+        (tenant, id, &env),
+        Permission::ConfigDeploy,
+    )
+    .await?;
+    if !state.realtime.sockets.kick(id, &env, connection) {
+        return Err(ApiError::not_found());
+    }
+    let entry = audit(
+        &authed,
+        org,
+        tenant,
+        "application.realtime.connection.kick",
+        format!("application:{id}"),
+    )
+    .after(serde_json::json!({ "environment": env, "connection": connection }));
     state.store.record_audit(entry).await?;
     Ok(StatusCode::NO_CONTENT)
 }
