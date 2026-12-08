@@ -3061,18 +3061,13 @@ mod tests {
                 .contains("BEGIN CERTIFICATE")
         );
         // GitHub needs no extra CA; without the setting nothing is sent.
-        assert!(
-            super::git_ca("https://github.com/acme/shop.git", Some(&file))
-                .await
-                .is_empty()
+        assert_eq!(
+            super::git_ca("https://github.com/acme/shop.git", Some(&file)).await,
+            ""
         );
-        assert!(super::git_ca(own, None).await.is_empty());
+        assert_eq!(super::git_ca(own, None).await, "");
         // A missing file sends nothing (the build then fails on the certificate).
-        assert!(
-            super::git_ca(own, Some(&dir.join("missing.pem")))
-                .await
-                .is_empty()
-        );
+        assert_eq!(super::git_ca(own, Some(&dir.join("missing.pem"))).await, "");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
