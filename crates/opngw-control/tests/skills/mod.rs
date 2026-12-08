@@ -511,10 +511,37 @@ async fn skills_endpoint_reference_is_current() {
     if std::env::var_os("OPNGW_UPDATE_SKILLS").is_some() {
         std::fs::write(&file, &generated).unwrap();
     }
-    assert!(
-        std::fs::read_to_string(&file).unwrap_or_default() == generated,
-        "outdated: OPNGW_UPDATE_SKILLS=1 cargo test -p opngw-control --test api skills"
-    );
+    let current = std::fs::read_to_string(&file).unwrap_or_default();
+    if current == generated {
+        return;
+    }
+    let hint = "outdated: OPNGW_UPDATE_SKILLS=1 cargo test -p opngw-control --test api skills";
+    // The merge gates (OPNGW_GATE_FAST=1) fail only when the code has an endpoint the skills do
+    // not name (code without documentation). The skills repository merges on its own, so it may
+    // name endpoints whose code is still on its way to main, or word one differently: there that
+    // is a warning, and the nightly full gate insists on the exact reference.
+    if std::env::var("OPNGW_GATE_FAST").as_deref() == Ok("1") {
+        let named: BTreeSet<&str> = current.lines().filter_map(endpoint_key).collect();
+        let missing: Vec<&str> = generated
+            .lines()
+            .filter_map(endpoint_key)
+            .filter(|key| !named.contains(key))
+            .collect();
+        assert!(
+            missing.is_empty(),
+            "endpoints missing from opngw-api/references/endpoints.md: {missing:?}; {hint}"
+        );
+        eprintln!(
+            "warning: the skills' endpoint reference differs from the code (skills ahead or reworded); {hint}"
+        );
+        return;
+    }
+    panic!("{hint}");
+}
+
+/// The `GET /path` key of a row of the reference table.
+fn endpoint_key(line: &str) -> Option<&str> {
+    line.strip_prefix("| `")?.split('`').next()
 }
 
 /// Field names of a configuration object, read from `json` and written again with its defaults.
