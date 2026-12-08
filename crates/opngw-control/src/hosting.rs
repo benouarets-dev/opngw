@@ -1000,8 +1000,10 @@ pub fn workloads(
         }
         let routed = !component.routes.is_empty() && component.protocol != Protocol::Tcp;
         // The runner calls invoked components on their published port (ADR-0087); a workflow
-        // runs one instance while it has work.
+        // runs one instance while it has work. The gateways pass service bindings to an `api`
+        // on its published port too (ADR-0087 §5), with or without a route of its own.
         let workflow = component.kind == ComponentKind::Workflow;
+        let bindable = component.kind == ComponentKind::Api && component.protocol != Protocol::Tcp;
         services.push(Workload {
             command: if component.command.is_empty() {
                 component.start.as_deref().map_or_else(Vec::new, |s| {
@@ -1011,7 +1013,7 @@ pub fn workloads(
                 component.command.clone()
             },
             port: component.port,
-            publish: routed || (invoked && component.port.is_some()),
+            publish: routed || ((invoked || bindable) && component.port.is_some()),
             replicas: if workflow {
                 1
             } else {
@@ -2738,6 +2740,32 @@ environments:
             ),
             "{json}"
         );
+    }
+
+    #[test]
+    fn apis_without_a_route_are_published_for_service_bindings() {
+        let manifest = opngw_core::manifest::parse(
+            "version: 1\nname: billing\ncomponents:\n  payments:\n    kind: api\n    image: \
+             ghcr.io/acme/payments@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n    \
+             port: 8080\n    protocol: grpc\n  cache:\n    kind: worker\n    image: \
+             ghcr.io/acme/cache@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\n    \
+             port: 6379\nenvironments:\n  production: {}\n",
+        )
+        .unwrap();
+        let images = images(&manifest, &BTreeMap::new()).unwrap();
+        let (_, services) = workloads(
+            Uuid::now_v7(),
+            Uuid::now_v7(),
+            &manifest,
+            "production",
+            &images,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        let by = |name: &str| services.iter().find(|w| w.component == name).unwrap();
+        assert!(by("payments").publish);
+        assert!(!by("cache").publish);
     }
 
     #[test]
