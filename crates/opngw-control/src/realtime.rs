@@ -98,6 +98,8 @@ pub struct Realtime {
     pub media: std::sync::Arc<crate::media::MediaHub>,
     /// Joined meeting participants (ADR-0156).
     pub rooms: crate::kit::SharedRooms,
+    /// Subscribers of realtime database changes (ADR-0170).
+    pub changes: std::sync::Arc<crate::realtime_changes::Hub>,
 }
 
 impl Realtime {
@@ -107,6 +109,7 @@ impl Realtime {
             config,
             media: std::sync::Arc::default(),
             rooms: std::sync::Arc::default(),
+            changes: std::sync::Arc::default(),
         }
     }
 }

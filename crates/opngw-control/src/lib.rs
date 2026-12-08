@@ -53,6 +53,7 @@ pub mod push;
 pub mod queues;
 pub mod realm;
 pub mod realtime;
+pub mod realtime_changes;
 pub mod regional;
 pub mod registry;
 pub mod retention;
