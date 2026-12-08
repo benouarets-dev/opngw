@@ -330,6 +330,15 @@ What the containerd engine does where B2 and B2a left a choice, as merged in the
   either, nor runs privileged (`engine::assert_parity` checks every builder's configuration
   for both engines). An e2e case runs the fork bomb as root with an application's capabilities.
 
+  `RLIMIT_NPROC` is set **only under gVisor**, where gVisor's kernel counts it inside the
+  sandbox. Under runc the kernel counts it per real user over the whole host, so containers of
+  different tenants that run as the same uid (65534 for class hosts, isolates, jobs and
+  browser sessions) would share one count, and one at its limit would stop the others' forks.
+  Under runc the cgroup's `pids.max` alone limits a container. `engine::assert_parity` fails
+  any configuration with `nproc` outside gVisor; a parity test checks that a runc workload gets
+  neither a `Ulimits` entry nor an OCI rlimit; an e2e case runs two runc containers as
+  65534:65534, one held at its limit, while the other starts all of its processes.
+
   Known differences from runc: inside the sandbox the cgroup's `pids.max` reads `max`, and the
   limit counts per user (`RLIMIT_NPROC`), so a workload that runs processes as several users
   can pass `L` up to the cgroup's limit, which then ends the sandbox. Only that workload ends:
