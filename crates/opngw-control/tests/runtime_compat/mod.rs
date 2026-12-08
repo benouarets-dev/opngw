@@ -42,6 +42,7 @@ async fn a_deployment_the_installation_cannot_serve_is_refused_and_the_running_o
         application_id: app_id,
         environment: "production".into(),
         manifest: manifest.clone(),
+        commit_sha: None,
         images: std::collections::BTreeMap::new(),
         releases: Vec::new(),
         services: Vec::new(),

@@ -466,6 +466,7 @@ mod tests {
             application_id: Uuid::from_u128(2),
             environment: "preview".into(),
             manifest: manifest.into(),
+            commit_sha: None,
             images: std::collections::BTreeMap::new(),
             releases: Vec::new(),
             services,

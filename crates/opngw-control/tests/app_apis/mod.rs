@@ -47,6 +47,7 @@ async fn live(h: &Harness, (app, node): (Uuid, Uuid), environment: &str, doc: &s
         application_id: app,
         environment: environment.into(),
         manifest: MANIFEST.into(),
+        commit_sha: None,
         images: std::collections::BTreeMap::new(),
         releases: Vec::new(),
         services: Vec::new(),

@@ -203,6 +203,10 @@ pub struct AppDeployment {
     pub environment: String,
     /// The manifest as deployed.
     pub manifest: String,
+    /// The repository commit the manifest, the OpenAPI documents and the builds were read from,
+    /// resolved once when the deployment started (ADR-0054 addendum 2026-12-08); `None` without a
+    /// connected repository and for deployments made before.
+    pub commit_sha: Option<String>,
     /// Image per component.
     pub images: BTreeMap<String, String>,
     /// Release steps, run once before the services start.
@@ -419,6 +423,7 @@ struct DeploymentRow {
     application_id: String,
     environment: String,
     manifest: String,
+    commit_sha: Option<String>,
     images: String,
     releases: String,
     services: String,
@@ -446,6 +451,7 @@ impl DeploymentRow {
             application_id: uuid(&self.application_id)?,
             environment: self.environment,
             manifest: self.manifest,
+            commit_sha: self.commit_sha,
             images: json(&self.images)?,
             releases: json(&self.releases)?,
             services: json(&self.services)?,
@@ -461,8 +467,8 @@ impl DeploymentRow {
 
 macro_rules! deployment_columns {
     () => {
-        "id, tenant_id, application_id, environment, manifest, images, releases, services, \
-         node_id, status, message, created_by, created_at, updated_at"
+        "id, tenant_id, application_id, environment, manifest, commit_sha, images, releases, \
+         services, node_id, status, message, created_by, created_at, updated_at"
     };
 }
 
@@ -931,13 +937,14 @@ impl HostingStore for SqliteStore {
         sqlx::query(concat!(
             "INSERT INTO application_deployments (",
             deployment_columns!(),
-            ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+            ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
         ))
         .bind(d.id.to_string())
         .bind(d.tenant_id.to_string())
         .bind(d.application_id.to_string())
         .bind(&d.environment)
         .bind(&d.manifest)
+        .bind(d.commit_sha.as_deref())
         .bind(text(&d.images)?)
         .bind(text(&d.releases)?)
         .bind(text(&d.services)?)

@@ -779,7 +779,20 @@ pub async fn webhook(
                     .chars()
                     .take(64)
                     .collect::<String>();
-                super::hosting::deploy_push(&state, repository, branch, &delivery).await?;
+                // The pushed commit (never the zeros of a deleted branch).
+                let after = event["after"]
+                    .as_str()
+                    .map(str::to_ascii_lowercase)
+                    .filter(|sha| {
+                        crate::git_refs::is_commit(sha) && sha.bytes().any(|b| b != b'0')
+                    });
+                super::hosting::deploy_push(
+                    &state,
+                    repository,
+                    (branch, after.as_deref()),
+                    &delivery,
+                )
+                .await?;
             }
         }
         "pull_request" => {

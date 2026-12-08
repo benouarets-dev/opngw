@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 
 use axum::Router;
 use axum::body::Body;
-use axum::extract::Path as AxumPath;
+use axum::extract::{Path as AxumPath, Query};
 use axum::http::{HeaderMap, Request, StatusCode, header};
 use axum::routing::{get, post};
 use http_body_util::BodyExt;
@@ -464,12 +464,18 @@ async fn fake_github(pem: String, public_key: Vec<u8>, manifest: Arc<Mutex<Strin
         .route(
             "/repos/{owner}/{repo}/contents/opngw.yaml",
             get(
-                move |AxumPath((owner, repo)): AxumPath<(String, String)>, headers: HeaderMap| {
-                    // Each repository's application is named after it.
-                    let manifest = manifest
+                move |AxumPath((owner, repo)): AxumPath<(String, String)>,
+                      Query(query): Query<std::collections::HashMap<String, String>>,
+                      headers: HeaderMap| {
+                    // Each repository's application is named after it; the commit `PUSHED`
+                    // (behind the branch) serves on another port.
+                    let mut manifest = manifest
                         .lock()
                         .unwrap()
                         .replace("name: shop", &format!("name: {repo}"));
+                    if query.get("ref").is_some_and(|r| r == PUSHED) {
+                        manifest = manifest.replace("port: 3000", "port: 3001");
+                    }
                     async move {
                         let token = bearer(&headers);
                         if repo == "edge" {
@@ -486,6 +492,22 @@ async fn fake_github(pem: String, public_key: Vec<u8>, manifest: Arc<Mutex<Strin
                 },
             ),
         );
+    // Every branch points at one commit (ADR-0054 addendum 2026-12-08).
+    let app = app.route(
+        "/repos/{owner}/{repo}/commits/{reference}",
+        get(
+            |AxumPath((owner, _repo, _reference)): AxumPath<(String, String, String)>,
+             headers: HeaderMap| async move {
+                let token = bearer(&headers);
+                if (owner == "acme" && token == "ghs_org") || (owner == "dev" && token == "ghs_dev")
+                {
+                    (StatusCode::OK, BRANCH_HEAD.to_owned())
+                } else {
+                    (StatusCode::NOT_FOUND, String::new())
+                }
+            },
+        ),
+    );
     let app = app.route(
         "/repos/{owner}/{repo}/contents/{file}",
         get(
@@ -549,13 +571,37 @@ async fn event(app: &Router, event: &str, body: &str, signature: &str) -> Status
     app.clone().oneshot(request).await.unwrap().status()
 }
 
+/// The commit every branch of the fake GitHub points at.
+const BRANCH_HEAD: &str = "cccccccccccccccccccccccccccccccccccccccc";
+/// A pushed commit the branch has moved past since.
+const PUSHED: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
 async fn push(h: &Harness, repository: &str) {
-    let body =
-        json!({ "ref": "refs/heads/main", "repository": { "html_url": repository } }).to_string();
+    push_at(h, repository, None).await;
+}
+
+/// A push event; `after` is the pushed commit.
+async fn push_at(h: &Harness, repository: &str, after: Option<&str>) {
+    let mut body = json!({ "ref": "refs/heads/main", "repository": { "html_url": repository } });
+    if let Some(after) = after {
+        body["after"] = json!(after);
+    }
+    let body = body.to_string();
     assert_eq!(
         event(&h.tenant_app, "push", &body, &signature(&body)).await,
         StatusCode::NO_CONTENT
     );
+}
+
+/// The newest deployment of an application, as stored.
+async fn newest_deployment(h: &Harness, app_id: &str) -> opngw_control::store::AppDeployment {
+    use opngw_control::store::HostingStore;
+    let (page, _) = h
+        .store
+        .app_deployments(app_id.parse().unwrap(), 0, 1)
+        .await
+        .unwrap();
+    page.into_iter().next().unwrap()
 }
 
 async fn deployments(h: &Harness, app_id: &str) -> i64 {
@@ -936,10 +982,23 @@ async fn organizations_and_persons_connect_installations() {
     )
     .await;
     assert_eq!(status, StatusCode::CREATED);
-    push(&h, "https://github.com/acme/shop").await;
+    // A push deploys exactly its commit, although the branch points further already
+    // (ADR-0054 addendum 2026-12-08).
+    push_at(&h, "https://github.com/acme/shop", Some(PUSHED)).await;
     push(&h, "https://github.com/dev/tool").await;
     assert_eq!(deployments(&h, &shop).await, 1);
     assert_eq!(deployments(&h, &tool).await, 1);
+    let pushed = newest_deployment(&h, &shop).await;
+    assert_eq!(pushed.commit_sha.as_deref(), Some(PUSHED));
+    assert!(
+        pushed.manifest.contains("port: 3001"),
+        "{}",
+        pushed.manifest
+    );
+    // Without the commit in the event, the branch's.
+    let tool_deployment = newest_deployment(&h, &tool).await;
+    assert_eq!(tool_deployment.commit_sha.as_deref(), Some(BRANCH_HEAD));
+    assert!(tool_deployment.manifest.contains("port: 3000"));
 
     // Disconnecting refuses while sources read through an installation, unless forced.
     let (status, body) = call(

@@ -707,7 +707,7 @@ pub fn version_at_least(version: Option<&str>, need: &str) -> bool {
 
 /// A repository address as a Git source for `BuildKit`: an `https` address without `.git` would
 /// be fetched as a web page (GitHub's HTML) and read as the Dockerfile.
-fn git_url(repository: &str) -> String {
+pub(crate) fn git_url(repository: &str) -> String {
     let url = repository.trim().trim_end_matches('/');
     if url.starts_with("https://") && !url.to_ascii_lowercase().ends_with(".git") {
         format!("{url}.git")
@@ -2947,6 +2947,7 @@ environments:
             application_id: app,
             environment: "production".into(),
             manifest: MANDUO.into(),
+            commit_sha: None,
             images,
             releases,
             services: services.clone(),
@@ -3087,6 +3088,7 @@ environments:
             application_id: app,
             environment: "production".into(),
             manifest: EDGE.into(),
+            commit_sha: None,
             images,
             releases,
             services: services.clone(),
@@ -3345,6 +3347,7 @@ environments:
             application_id: app,
             environment: "production".into(),
             manifest: text,
+            commit_sha: None,
             images,
             releases,
             services: services.clone(),
@@ -3453,6 +3456,7 @@ environments:
             application_id: app,
             environment,
             manifest: text,
+            commit_sha: None,
             images,
             releases,
             services: services.clone(),
@@ -3717,6 +3721,7 @@ environments:
             application_id: app,
             environment: "production".into(),
             manifest: text,
+            commit_sha: None,
             images,
             releases,
             services: services.clone(),
@@ -3883,6 +3888,7 @@ environments:
             application_id: app,
             environment: "production".into(),
             manifest: text,
+            commit_sha: None,
             images: BTreeMap::new(),
             releases,
             services: services.clone(),

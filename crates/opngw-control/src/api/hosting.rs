@@ -141,8 +141,7 @@ pub async fn restore_postgres(
         authed: &authed,
         org,
     };
-    let app = synced(&state, &deployer, app).await?;
-    let deployment = start(&state, &deployer, &app, &app.manifest, input).await?;
+    let deployment = deploy_current(&state, &deployer, app, input).await?;
     Ok((
         StatusCode::CREATED,
         Json(warned_view(&state, deployment).await?),
@@ -316,8 +315,7 @@ pub async fn restore_objects(
         authed: &authed,
         org,
     };
-    let app = synced(&state, &deployer, app).await?;
-    let deployment = start(&state, &deployer, &app, &app.manifest, input).await?;
+    let deployment = deploy_current(&state, &deployer, app, input).await?;
     Ok((
         StatusCode::CREATED,
         Json(warned_view(&state, deployment).await?),
@@ -479,6 +477,10 @@ pub struct DeploymentView {
     pub message: Option<String>,
     /// Image per component.
     pub images: BTreeMap<String, String>,
+    /// The repository commit (full SHA) the manifest, the OpenAPI documents and the builds were
+    /// read from; `null` without a connected repository and for deployments made before commits
+    /// were recorded.
+    pub commit_sha: Option<String>,
     /// Runner node.
     pub node_id: Uuid,
     pub created_by: Option<Uuid>,
@@ -581,6 +583,7 @@ pub(super) fn view(d: AppDeployment) -> DeploymentView {
         status: d.status.as_str(),
         message: d.message,
         images: d.images,
+        commit_sha: d.commit_sha,
         node_id: d.node_id,
         created_by: d.created_by,
         created_at: crate::clock::format(d.created_at),
@@ -1710,25 +1713,23 @@ pub(crate) async fn redeploy_environment(
         environment: earlier.environment,
         images: earlier.images,
     };
-    let deployment = start(
+    // The commit of the deployment it repeats, so builds and documents do not move on.
+    let deployment = start_at(
         state,
         &Deployer::System { reason },
         &app,
         &app.manifest,
         input,
+        earlier.commit_sha.as_deref(),
     )
     .await?;
     Ok(deployment.id)
 }
 
-/// Deploys an environment's live deployment again by a person, with its own manifest, images and
-/// OpenAPI documents (ADR-0170 §6: realtime changes applied at once), so nothing of `opngw.yaml`
-/// or of the repository that is not deployed goes out: the documents are the ones the live
-/// deployment stored when its commit was deployed, never read again from the branch's head, for
-/// every kind of environment. A live deployment without a repository (an uploaded manifest) has
-/// nothing read from one either. `reference` is a preview's commit, used only where something is
-/// still read from the repository (builds of components without an image). Returns the new
-/// deployment.
+/// Deploys an environment's live deployment again by a person, with its own manifest, images,
+/// commit and OpenAPI documents (ADR-0170 §6: realtime changes applied at once), so nothing of
+/// `opngw.yaml` that is not deployed goes out; `reference` is a preview's commit, for live
+/// deployments made before commits were recorded. Returns the new deployment.
 ///
 /// # Errors
 ///
@@ -1744,13 +1745,16 @@ pub(super) async fn redeploy_as(
         images: live.images.clone(),
     };
     let documents = state.hosting.deployment_openapi(live.id).await?;
-    start_from(
+    start_pinned(
         state,
         &Deployer::Person { authed, org },
         app,
-        (&live.manifest, input),
-        reference,
-        Some(documents),
+        &live.manifest,
+        input,
+        Pin::Snapshot {
+            commit: live.commit_sha.as_deref().or(reference),
+            documents,
+        },
     )
     .await
 }
@@ -1853,14 +1857,17 @@ async fn preflight(
     .with_diagnostics(serde_json::to_value(diagnostics).unwrap_or_default()))
 }
 
-async fn start(
-    state: &AppStateRef,
-    deployer: &Deployer<'_>,
-    app: &Application,
-    manifest_text: &str,
-    input: DeployInput,
-) -> ApiResult<AppDeployment> {
-    start_at(state, deployer, app, manifest_text, input, None).await
+/// Where a deployment's repository content comes from (ADR-0054 addendum 2026-12-08).
+pub(super) enum Pin<'a> {
+    /// A branch, tag or commit (default: the source's branch), resolved to one commit when the
+    /// deployment starts; the OpenAPI documents and the builds read that commit.
+    Reference(Option<&'a str>),
+    /// An earlier deployment's commit and OpenAPI documents (a rollback): the documents are not
+    /// read again; builds, if any are missing, read the commit.
+    Snapshot {
+        commit: Option<&'a str>,
+        documents: BTreeMap<String, String>,
+    },
 }
 
 /// Validates and stores a deployment built from `reference` of the repository (default: the
@@ -1873,27 +1880,124 @@ pub(super) async fn start_at(
     input: DeployInput,
     reference: Option<&str>,
 ) -> ApiResult<AppDeployment> {
-    start_from(
+    start_pinned(
         state,
         deployer,
         app,
-        (manifest_text, input),
-        reference,
-        None,
+        manifest_text,
+        input,
+        Pin::Reference(reference),
     )
     .await
 }
 
-/// [`start_at`], with the OpenAPI documents of the `api` components given (`stored`: those of
-/// a deployment that is deployed again) instead of read from the repository at `reference`.
+/// The commit `reference` (default: the source's branch) of the application's repository points
+/// at now; `None` without a connected repository. A full commit id is taken as it is; GitHub
+/// repositories are asked through the REST API, other Git hosts through Git's smart HTTP
+/// reference advertisement.
+///
+/// # Errors
+///
+/// `502 repository_unreachable`, or `422 reference_not_found` when the reference does not exist.
+pub(super) async fn resolve_commit(
+    state: &AppStateRef,
+    source: &crate::store::AppSource,
+    reference: Option<&str>,
+    token: Option<&str>,
+) -> ApiResult<String> {
+    let reference = reference.unwrap_or(&source.branch);
+    let lower = reference.to_ascii_lowercase();
+    if crate::git_refs::is_commit(&lower) {
+        return Ok(lower);
+    }
+    let unreachable =
+        |e: String| ApiError::new(StatusCode::BAD_GATEWAY, "repository_unreachable", e);
+    let found = if let Some(repository) = crate::github::Repository::parse(&source.repository) {
+        let api = state
+            .hosting_config
+            .as_ref()
+            .map_or("https://api.github.com", |h| h.github_api.as_str());
+        crate::github::GitHub::new(api)
+            .commit(&repository, reference, token)
+            .await
+            .map_err(unreachable)?
+    } else {
+        crate::git_refs::resolve(
+            &crate::hosting::git_url(&source.repository),
+            reference,
+            token,
+        )
+        .await
+        .map_err(unreachable)?
+    };
+    found.ok_or_else(|| {
+        ApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "reference_not_found",
+            format!(
+                "{reference} was not found in {} (a private repository needs a token)",
+                source.repository
+            ),
+        )
+    })
+}
+
+/// The commit and OpenAPI documents of a new deployment. A reference that cannot be resolved
+/// refuses the deployment only when it reads the repository (builds or OpenAPI documents);
+/// otherwise it goes ahead without a commit.
+async fn pinned_content(
+    state: &AppStateRef,
+    app: &Application,
+    manifest: &opngw_core::manifest::Manifest,
+    pin: Pin<'_>,
+    reads_repository: bool,
+) -> ApiResult<Result<(Option<String>, BTreeMap<String, String>), Vec<String>>> {
+    let reference = match pin {
+        Pin::Snapshot { commit, documents } => {
+            return Ok(Ok((commit.map(str::to_owned), documents)));
+        }
+        Pin::Reference(reference) => reference,
+    };
+    let commit = match state.hosting.app_source(app.id).await? {
+        None => None,
+        Some(source) => {
+            let resolved = match super::environments::repository_token(state, &source).await {
+                Ok(token) => resolve_commit(state, &source, reference, token.as_deref()).await,
+                Err(e) => Err(e),
+            };
+            match resolved {
+                Ok(commit) => Some(commit),
+                Err(e) if !reads_repository => {
+                    tracing::warn!(application = %app.id, error = ?e, "deployment without a commit");
+                    None
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    };
+    let documents = match super::environments::openapi_documents(
+        state,
+        app,
+        manifest,
+        commit.as_deref().or(reference),
+    )
+    .await?
+    {
+        Ok(documents) => documents,
+        Err(problems) => return Ok(Err(problems)),
+    };
+    Ok(Ok((commit, documents)))
+}
+
+/// Validates and stores a deployment whose repository content comes from `pin`.
 #[allow(clippy::too_many_lines)]
-async fn start_from(
+pub(super) async fn start_pinned(
     state: &AppStateRef,
     deployer: &Deployer<'_>,
     app: &Application,
-    (manifest_text, input): (&str, DeployInput),
-    reference: Option<&str>,
-    stored: Option<BTreeMap<String, String>>,
+    manifest_text: &str,
+    input: DeployInput,
+    pin: Pin<'_>,
 ) -> ApiResult<AppDeployment> {
     let invalid = |problems: Vec<String>| {
         ApiError::new(
@@ -1924,12 +2028,17 @@ async fn start_from(
     let images = organization_images(state, app.tenant_id, images)
         .await?
         .map_err(invalid)?;
-    let documents = match stored {
-        Some(documents) => documents,
-        None => super::environments::openapi_documents(state, app, &manifest, reference)
-            .await?
-            .map_err(invalid)?,
+    let reads_repository =
+        !unbuilt.is_empty() || manifest.components.iter().any(|c| c.openapi.is_some());
+    let fallback = match &pin {
+        Pin::Reference(reference) => *reference,
+        Pin::Snapshot { .. } => None,
     };
+    let (commit, documents) = pinned_content(state, app, &manifest, pin, reads_repository)
+        .await?
+        .map_err(invalid)?;
+    // Builds and a deployment that waits for an approval read the same commit.
+    let reference = commit.as_deref().or(fallback);
     let tenant = app.tenant_id;
     let subject = format!("application:{}", app.id);
     let entry = |action: &'static str| deployer.audit(tenant, action, subject.clone());
@@ -2088,6 +2197,7 @@ async fn start_from(
         application_id: app.id,
         environment: input.environment,
         manifest: manifest_text.to_owned(),
+        commit_sha: commit.clone(),
         images,
         releases,
         services,
@@ -2112,6 +2222,7 @@ async fn start_from(
             "deployment": deployment.id,
             "environment": deployment.environment,
             "images": deployment.images,
+            "commit_sha": deployment.commit_sha,
         }));
     state
         .hosting
@@ -2246,7 +2357,8 @@ async fn builds(
     }
 }
 
-/// Deploys the manifest to an environment (read again from the connected repository).
+/// Deploys the manifest to an environment: read again from the connected repository at the
+/// commit its branch points at now, which the OpenAPI documents and builds read too.
 #[utoipa::path(post, path = "/api/v1/tenants/{tenant}/applications/{id}/deployments",
     tag = "applications", request_body = DeployInput,
     params(("tenant" = Uuid, Path), ("id" = Uuid, Path)),
@@ -2263,43 +2375,113 @@ pub async fn deploy(
         authed: &authed,
         org,
     };
-    let app = synced(&state, &deployer, application(&state, tenant, id).await?).await?;
-    let deployment = start(&state, &deployer, &app, &app.manifest, input).await?;
+    let app = application(&state, tenant, id).await?;
+    let deployment = deploy_current(&state, &deployer, app, input).await?;
     Ok((
         StatusCode::CREATED,
         Json(warned_view(&state, deployment).await?),
     ))
 }
 
-/// Deploys the images of an earlier deployment again (redeploy, rollback) with the current
-/// `opngw.yaml`: read again from the connected repository, else the stored one (ADR-0054).
+/// Deploys the current `opngw.yaml`, read again from the connected repository at the commit its
+/// branch points at now (else the stored one); the documents and builds read that commit too.
+async fn deploy_current(
+    state: &AppStateRef,
+    deployer: &Deployer<'_>,
+    app: Application,
+    input: DeployInput,
+) -> ApiResult<AppDeployment> {
+    let (app, commit) = synced(state, deployer, app, None).await?;
+    start_at(
+        state,
+        deployer,
+        &app,
+        &app.manifest,
+        input,
+        commit.as_deref(),
+    )
+    .await
+}
+
+/// What a redeployment takes besides the earlier deployment's images.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum RedeploySource {
+    /// The earlier deployment's manifest, OpenAPI documents and commit: a rollback to exactly
+    /// what it deployed, without reading the repository.
+    #[default]
+    Deployment,
+    /// The current `opngw.yaml` (read again from the connected repository at the commit its
+    /// branch points at now, else the stored one) with the earlier deployment's images.
+    Current,
+}
+
+/// Options of a redeployment; the body may be omitted.
+#[derive(Debug, Default, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RedeployInput {
+    /// `deployment` (default) or `current`.
+    #[serde(default)]
+    pub source: RedeploySource,
+}
+
+/// Deploys an earlier deployment again (redeploy, rollback). By default it is a true rollback:
+/// the earlier deployment's images, manifest, OpenAPI documents and commit, nothing read from the
+/// repository (ADR-0054 addendum 2026-12-08). Database schemas, data, secrets and variables are
+/// not rolled back. With `"source": "current"` the earlier images go out with the current
+/// `opngw.yaml` instead.
 #[utoipa::path(post,
     path = "/api/v1/tenants/{tenant}/applications/{id}/deployments/{deployment}/redeploy",
-    tag = "applications",
+    tag = "applications", request_body = RedeployInput,
     params(("tenant" = Uuid, Path), ("id" = Uuid, Path), ("deployment" = Uuid, Path)),
     responses((status = 201, body = DeploymentView)))]
 pub async fn redeploy(
     State(state): State<AppStateRef>,
     authed: Authed,
     Path((tenant, id, deployment)): Path<(Uuid, Uuid, Uuid)>,
+    input: Option<Json<RedeployInput>>,
 ) -> ApiResult<(StatusCode, Json<DeploymentView>)> {
     let (org, scope) = tenant_scope(&state, &authed, tenant).await?;
     authed.require(Permission::ConfigDeploy, scope)?;
+    let source = input.map_or_default(|Json(i)| i.source);
     let earlier = state
         .hosting
         .app_deployment(id, deployment)
         .await?
         .ok_or_else(ApiError::not_found)?;
-    let input = DeployInput {
-        environment: earlier.environment,
-        images: earlier.images,
-    };
     let deployer = Deployer::Person {
         authed: &authed,
         org,
     };
-    let app = synced(&state, &deployer, application(&state, tenant, id).await?).await?;
-    let deployment = start(&state, &deployer, &app, &app.manifest, input).await?;
+    let app = application(&state, tenant, id).await?;
+    let deployment = match source {
+        RedeploySource::Deployment => {
+            let documents = state.hosting.deployment_openapi(earlier.id).await?;
+            let input = DeployInput {
+                environment: earlier.environment,
+                images: earlier.images,
+            };
+            start_pinned(
+                &state,
+                &deployer,
+                &app,
+                &earlier.manifest,
+                input,
+                Pin::Snapshot {
+                    commit: earlier.commit_sha.as_deref(),
+                    documents,
+                },
+            )
+            .await?
+        }
+        RedeploySource::Current => {
+            let input = DeployInput {
+                environment: earlier.environment,
+                images: earlier.images,
+            };
+            deploy_current(&state, &deployer, app, input).await?
+        }
+    };
     Ok((
         StatusCode::CREATED,
         Json(warned_view(&state, deployment).await?),
@@ -2807,23 +2989,21 @@ pub async fn delete_source(
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// The application with the `opngw.yaml` of its connected repository: a deployment follows the
-/// branch, so a changed manifest is stored (audited) before it is deployed. Applications without a
-/// source keep the stored manifest; an unreadable or invalid manifest refuses the deployment.
-/// Repositories outside GitHub keep it as well: only GitHub's contents API is read, while their
-/// components are still built from the branch (ADR-0058: create from the manifest, then connect
-/// the repository).
+/// The application with the `opngw.yaml` of its connected repository, and the commit it was read
+/// from: a deployment follows the branch, so the branch is resolved to its commit once
+/// (`pinned`: a push's commit instead) and a changed manifest is stored (audited) before it is
+/// deployed (ADR-0054 addendum 2026-12-08). Applications without a source keep the stored
+/// manifest; so do those of other Git hosts than GitHub, whose files cannot be read directly
+/// (ADR-0058). An unreadable or invalid manifest refuses the deployment.
 async fn synced(
     state: &AppStateRef,
     deployer: &Deployer<'_>,
     mut app: Application,
-) -> ApiResult<Application> {
+    pinned: Option<&str>,
+) -> ApiResult<(Application, Option<String>)> {
     let Some(source) = state.hosting.app_source(app.id).await? else {
-        return Ok(app);
+        return Ok((app, None));
     };
-    if crate::github::Repository::parse(&source.repository).is_none() {
-        return Ok(app);
-    }
     // A personal installation counts only while its person works in the tenant (ADR-0084).
     if let Some(id) = source.installation_id
         && !state
@@ -2840,32 +3020,24 @@ async fn synced(
              connect the repository again",
         ));
     }
-    let token = match (&source.sealed_token, source.installation_id) {
-        (Some(sealed), None) => {
-            let vault = state
-                .vault
-                .as_ref()
-                .ok_or_else(|| ApiError::unavailable("the vault is not configured"))?;
-            Some(
-                crate::hosting::open_source_token(vault, app.id, sealed)
-                    .map_err(|e| ApiError::internal(&e))?,
-            )
-        }
-        _ => None,
-    };
+    // One token (the installation's, else the stored one) for the commit and the files.
+    let token = super::environments::repository_token(state, &source).await?;
+    let commit = resolve_commit(state, &source, pinned, token.as_deref()).await?;
+    if crate::github::Repository::parse(&source.repository).is_none() {
+        return Ok((app, Some(commit)));
+    }
     let input = SourceInput {
         repository: source.repository,
-        branch: source.branch,
+        branch: commit.clone(),
         path: source.path,
         token,
-        installation_id: source.installation_id,
+        installation_id: None,
         auto_deploy: source.auto_deploy,
         host: None,
     };
-    let (text, manifest) =
-        read_manifest(state, &input, source.installation_id, Some(&app.manifest)).await?;
+    let (text, manifest) = read_manifest(state, &input, None, Some(&app.manifest)).await?;
     if text == app.manifest {
-        return Ok(app);
+        return Ok((app, Some(commit)));
     }
     let entry = deployer
         .audit(
@@ -2879,7 +3051,7 @@ async fn synced(
     app.manifest = text;
     app.updated_at = crate::clock::now();
     state.applications.update_application(&app, entry).await?;
-    Ok(app)
+    Ok((app, Some(commit)))
 }
 
 /// Reads and parses `opngw.yaml` of a GitHub repository (through the installation if given).
@@ -3130,7 +3302,7 @@ pub async fn logs(
 pub(super) async fn deploy_push(
     state: &AppStateRef,
     repository: &str,
-    branch: &str,
+    (branch, after): (&str, Option<&str>),
     delivery: &str,
 ) -> ApiResult<()> {
     for (tenant, source) in state
@@ -3146,8 +3318,9 @@ pub(super) async fn deploy_push(
             continue;
         };
         let deployer = Deployer::Push { delivery };
-        let app = match synced(state, &deployer, app).await {
-            Ok(app) => app,
+        // Exactly the pushed commit, even if the branch moved on since.
+        let (app, commit) = match synced(state, &deployer, app, after).await {
+            Ok(synced) => synced,
             Err(err) => {
                 tracing::warn!(application = %source.application_id, error = ?err, "push deployment refused");
                 continue;
@@ -3166,7 +3339,16 @@ pub(super) async fn deploy_push(
             environment,
             images: BTreeMap::new(),
         };
-        match start(state, &deployer, &app, &app.manifest, input).await {
+        match start_at(
+            state,
+            &deployer,
+            &app,
+            &app.manifest,
+            input,
+            commit.as_deref(),
+        )
+        .await
+        {
             Ok(d) => {
                 tracing::info!(application = %app.id, deployment = %d.id, branch, "push deployed");
             }

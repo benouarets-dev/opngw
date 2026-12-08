@@ -409,6 +409,67 @@ impl GitHub {
             s => Err(format!("GitHub answered HTTP {}", s.as_u16())),
         }
     }
+
+    /// The commit a branch, tag or commit points at now (its full SHA); `None` if the reference
+    /// does not exist (or the token cannot see the repository).
+    ///
+    /// # Errors
+    ///
+    /// Network failures and unexpected answers.
+    pub async fn commit(
+        &self,
+        repository: &Repository,
+        reference: &str,
+        token: Option<&str>,
+    ) -> Result<Option<String>, String> {
+        let encode =
+            |s: &str| -> String { url::form_urlencoded::byte_serialize(s.as_bytes()).collect() };
+        // A branch with slashes keeps them: GitHub matches the longest reference.
+        let reference: Vec<String> = reference.split('/').map(encode).collect();
+        let url = format!(
+            "{}/repos/{}/{}/commits/{}",
+            self.api,
+            repository.owner,
+            repository.name,
+            reference.join("/")
+        );
+        let mut request = Request::builder()
+            .method(Method::GET)
+            .uri(&url)
+            .header(header::ACCEPT, "application/vnd.github.sha")
+            .header(header::USER_AGENT, "opngw")
+            .header("x-github-api-version", "2022-11-28");
+        if let Some(token) = token {
+            request = request.header(header::AUTHORIZATION, format!("Bearer {token}"));
+        }
+        let request = request.body(Full::default()).map_err(|e| e.to_string())?;
+        let response = tokio::time::timeout(TIMEOUT, self.http.request(request))
+            .await
+            .map_err(|_| "GitHub did not answer in time".to_owned())?
+            .map_err(|e| format!("GitHub: {e}"))?;
+        let status = response.status();
+        let bytes = Limited::new(response.into_body(), 4096)
+            .collect()
+            .await
+            .map_err(|e| format!("GitHub: {e}"))?
+            .to_bytes();
+        match status {
+            s if s.is_success() => {
+                let sha = String::from_utf8_lossy(&bytes).trim().to_ascii_lowercase();
+                if crate::git_refs::is_commit(&sha) {
+                    Ok(Some(sha))
+                } else {
+                    Err("GitHub answered without a commit".into())
+                }
+            }
+            // 422: no commit for the reference (e.g. an empty repository).
+            StatusCode::NOT_FOUND | StatusCode::UNPROCESSABLE_ENTITY => Ok(None),
+            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => {
+                Err("GitHub refused access (check the token)".into())
+            }
+            s => Err(format!("GitHub answered HTTP {}", s.as_u16())),
+        }
+    }
 }
 
 #[cfg(test)]

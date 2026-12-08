@@ -5923,11 +5923,30 @@ async fn applications_deploy_through_release_and_rollout() {
     deployment_status(&control, &first_path, "superseded").await;
 }
 
-/// A fake GitHub contents API: one private repository `acme/shop` readable with `ghs_test`.
+/// The commit `main` of [`fake_github`]'s repository points at.
+const FAKE_COMMIT: &str = "c0ffee00c0ffee00c0ffee00c0ffee00c0ffee00";
+
+/// A fake GitHub contents API: one private repository `acme/shop` readable with `ghs_test`,
+/// whose `main` is [`FAKE_COMMIT`].
 async fn fake_github(manifest: String) -> String {
     use axum::extract::Path as AxumPath;
     use axum::http::HeaderMap;
     let app = axum::Router::new().route(
+        "/repos/acme/shop/commits/{*reference}",
+        axum::routing::get(
+            |AxumPath(reference): AxumPath<String>, headers: HeaderMap| async move {
+                let authorized = headers
+                    .get("authorization")
+                    .is_some_and(|v| v == "Bearer ghs_test");
+                if authorized && (reference == "main" || reference == FAKE_COMMIT) {
+                    (StatusCode::OK, FAKE_COMMIT.to_owned())
+                } else {
+                    (StatusCode::NOT_FOUND, String::new())
+                }
+            },
+        ),
+    );
+    let app = app.route(
         "/repos/acme/shop/contents/{*path}",
         axum::routing::get(
             move |AxumPath(path): AxumPath<String>, headers: HeaderMap| {
@@ -5949,6 +5968,248 @@ async fn fake_github(manifest: String) -> String {
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     format!("http://{addr}")
+}
+
+/// A repository on a fake GitHub whose branch `main` moves: files per commit.
+#[derive(Default)]
+struct MovingRepo {
+    head: String,
+    commits: std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>>,
+}
+
+/// A fake GitHub (contents and commits API) serving `acme/shop` from a [`MovingRepo`], readable
+/// with `ghs_test`.
+async fn moving_github(repo: Arc<Mutex<MovingRepo>>) -> String {
+    use axum::extract::{Path as AxumPath, Query};
+    use axum::http::HeaderMap;
+    let authorized = |headers: &HeaderMap| {
+        headers
+            .get("authorization")
+            .is_some_and(|v| v == "Bearer ghs_test")
+    };
+    let commits = Arc::clone(&repo);
+    let app = axum::Router::new()
+        .route(
+            "/repos/acme/shop/commits/{*reference}",
+            axum::routing::get(
+                move |AxumPath(reference): AxumPath<String>, headers: HeaderMap| {
+                    let repo = Arc::clone(&commits);
+                    async move {
+                        let repo = repo.lock().unwrap();
+                        if !authorized(&headers) {
+                            return (StatusCode::NOT_FOUND, String::new());
+                        }
+                        if reference == "main" {
+                            (StatusCode::OK, repo.head.clone())
+                        } else if repo.commits.contains_key(&reference) {
+                            (StatusCode::OK, reference)
+                        } else {
+                            (StatusCode::NOT_FOUND, String::new())
+                        }
+                    }
+                },
+            ),
+        )
+        .route(
+            "/repos/acme/shop/contents/{*path}",
+            axum::routing::get(
+                move |AxumPath(path): AxumPath<String>,
+                      Query(query): Query<std::collections::HashMap<String, String>>,
+                      headers: HeaderMap| {
+                    let repo = Arc::clone(&repo);
+                    async move {
+                        let repo = repo.lock().unwrap();
+                        let reference = query.get("ref").map_or("main", String::as_str);
+                        let commit = if reference == "main" {
+                            repo.head.as_str()
+                        } else {
+                            reference
+                        };
+                        match repo.commits.get(commit).and_then(|files| files.get(&path)) {
+                            Some(text) if authorized(&headers) => (StatusCode::OK, text.clone()),
+                            _ => (StatusCode::NOT_FOUND, String::new()),
+                        }
+                    }
+                },
+            ),
+        );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    format!("http://{addr}")
+}
+
+/// `opngw.yaml` and the OpenAPI document of one commit of the shop: both say `version`.
+fn shop_commit(version: &str) -> std::collections::BTreeMap<String, String> {
+    let manifest = format!(
+        "version: 1\nname: shop\ncomponents:\n  api:\n    kind: api\n    image: ghcr.io/acme/shop@sha256:{}\n    port: 8080\n    env:\n      RELEASE: \"{version}\"\n    openapi: {{ path: openapi.json, validation: monitor }}\n    routes:\n      - {{ host: shop.example.com, access: {{ public: true }} }}\n",
+        "a".repeat(64)
+    );
+    let document = json!({
+        "openapi": "3.1.0",
+        "info": { "title": "Shop", "version": version },
+        "paths": { format!("/v{version}/items"): { "get": { "responses": { "200": { "description": "ok" } } } } }
+    });
+    std::collections::BTreeMap::from([
+        ("opngw.yaml".to_owned(), manifest),
+        ("openapi.json".to_owned(), document.to_string()),
+    ])
+}
+
+/// ADR-0054 addendum 2026-12-08: a deployment resolves the branch to one commit and reads the
+/// manifest and the OpenAPI documents from it; a rollback deploys an earlier deployment's commit,
+/// manifest and documents again, `"source": "current"` the branch's current ones.
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn deployments_are_pinned_to_one_commit_and_roll_back_to_it() {
+    let (sha1, sha2) = ("1".repeat(40), "2".repeat(40));
+    let repo = Arc::new(Mutex::new(MovingRepo {
+        head: sha1.clone(),
+        commits: std::collections::BTreeMap::from([
+            (sha1.clone(), shop_commit("1")),
+            (sha2.clone(), shop_commit("2")),
+        ]),
+    }));
+    let github = moving_github(Arc::clone(&repo)).await;
+    let dir = temp_dir("pinned");
+    let control = control_inner(&dir, None, &github).await;
+    let (app, session) = (&control.app, control.session.as_str());
+    let base = format!("/api/tenants/{}/applications", control.tenant);
+    let (_stop, stop_rx) = watch::channel(false);
+    tokio::spawn(opngw_control::hosting::run(
+        Arc::clone(&control.state),
+        stop_rx,
+    ));
+    let (status, created) = call(
+        app,
+        session,
+        "POST",
+        &format!("{base}/import?api-version=1"),
+        Some(json!({ "repository": "https://github.com/acme/shop", "branch": "main", "token": "ghs_test" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let id = created["id"].as_str().unwrap().to_owned();
+    let app_id: Uuid = id.parse().unwrap();
+    let mut runner = FakeRunner::join(&dir, &control).await;
+    let deployments = format!("{base}/{id}/deployments?api-version=1");
+    let document = format!("{base}/{id}/environments/production/openapi/api?api-version=1");
+
+    // Deploys a request and rolls it out; answers the deployment and the RELEASE it runs with.
+    let mut roll_out = async |method: &str, path: &str, body: Option<Value>| {
+        let (status, started) = call(app, session, method, path, body).await;
+        assert_eq!(status, StatusCode::CREATED, "{started}");
+        let services = runner.next().await;
+        runner.report(&services, "healthy").await;
+        let path = format!(
+            "{base}/{id}/deployments/{}?api-version=1",
+            started["id"].as_str().unwrap()
+        );
+        let done = deployment_status(&control, &path, "succeeded").await;
+        let stored = control
+            .state
+            .hosting
+            .app_deployment(app_id, done["id"].as_str().unwrap().parse().unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+        let api = stored
+            .services
+            .iter()
+            .find(|w| w.component == "api")
+            .unwrap();
+        (done, api.env["RELEASE"].clone())
+    };
+
+    // At sha1.
+    let (first, release) = roll_out(
+        "POST",
+        &deployments,
+        Some(json!({ "environment": "production" })),
+    )
+    .await;
+    assert_eq!(first["commit_sha"], sha1.as_str());
+    assert_eq!(release, "1");
+    let (_, live) = call(app, session, "GET", &document, None).await;
+    assert_eq!(live["info"]["version"], "1", "{live}");
+
+    // The branch moves on: a new deployment reads sha2's manifest and document.
+    repo.lock().unwrap().head.clone_from(&sha2);
+    let (second, release) = roll_out(
+        "POST",
+        &deployments,
+        Some(json!({ "environment": "production" })),
+    )
+    .await;
+    assert_eq!(second["commit_sha"], sha2.as_str());
+    assert_eq!(release, "2");
+    let (_, live) = call(app, session, "GET", &document, None).await;
+    assert_eq!(live["info"]["version"], "2", "{live}");
+    let (_, page) = call(app, session, "GET", &deployments, None).await;
+    assert_eq!(page["deployments"][0]["commit_sha"], sha2.as_str());
+    assert_eq!(page["deployments"][1]["commit_sha"], sha1.as_str());
+
+    // A rollback to the first deployment takes its commit, manifest and document, although the
+    // branch points at sha2; the repository is not needed for it.
+    let redeploy = format!(
+        "{base}/{id}/deployments/{}/redeploy?api-version=1",
+        first["id"].as_str().unwrap()
+    );
+    repo.lock().unwrap().commits.remove(&sha1);
+    let (rollback, release) = roll_out("POST", &redeploy, None).await;
+    assert_eq!(rollback["commit_sha"], sha1.as_str());
+    assert_eq!(release, "1");
+    let (_, live) = call(app, session, "GET", &document, None).await;
+    assert_eq!(live["info"]["version"], "1", "{live}");
+    let stored = control
+        .state
+        .hosting
+        .app_deployment(app_id, rollback["id"].as_str().unwrap().parse().unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        stored.manifest.contains("RELEASE: \"1\""),
+        "{}",
+        stored.manifest
+    );
+    let audit = control
+        .state
+        .store
+        .audit_records(
+            opngw_control::store::AuditScope::Tenant(control.tenant),
+            0,
+            1,
+            &opngw_control::store::AuditFilter {
+                action: Some("application.deploy".into()),
+                newest: true,
+                before: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        audit[0].after.as_ref().unwrap()["commit_sha"],
+        sha1.as_str()
+    );
+
+    // With "source": "current", the first deployment's images go out with sha2's configuration.
+    let (current, release) =
+        roll_out("POST", &redeploy, Some(json!({ "source": "current" }))).await;
+    assert_eq!(current["commit_sha"], sha2.as_str());
+    assert_eq!(current["images"], first["images"]);
+    assert_eq!(release, "2");
+    let (_, live) = call(app, session, "GET", &document, None).await;
+    assert_eq!(live["info"]["version"], "2", "{live}");
+    let (status, body) = call(
+        app,
+        session,
+        "POST",
+        &redeploy,
+        Some(json!({ "source": "head" })),
+    )
+    .await;
+    assert!(status.is_client_error(), "{body}");
 }
 
 #[tokio::test]
@@ -6031,7 +6292,9 @@ async fn applications_build_from_their_repository() {
         .unwrap();
     // As a Git source for BuildKit (without `.git` it would fetch the web page).
     assert_eq!(job.repository, "https://github.com/acme/shop.git");
-    assert_eq!(job.reference, "main");
+    // The commit the branch pointed at when the deployment started (ADR-0054 addendum).
+    assert_eq!(job.reference, FAKE_COMMIT);
+    assert_eq!(started["commit_sha"], FAKE_COMMIT);
     assert_eq!(job.context, "services/api");
     assert_eq!(job.dockerfile, "Dockerfile");
     assert_eq!(job.args["VERSION"], "1");
