@@ -3411,3 +3411,27 @@ fn isolation_is_standard_or_sandboxed() {
         "{found:?}"
     );
 }
+
+/// `callers` names applications or single components of them (ADR-0162 addendum 2026-12-08).
+#[test]
+fn callers_name_applications_or_single_components() {
+    let manifest = |callers: &str| {
+        format!(
+            "version: 1\nname: shop\ncomponents:\n  api:\n    kind: api\n    image: api\n    port: 8080\n    callers: {callers}\n"
+        )
+    };
+    let parsed = parse(&manifest("[billing/api, shop]")).unwrap_or_else(|e| panic!("{e:?}"));
+    assert_eq!(
+        parsed.components[0].callers.as_deref(),
+        Some(&["billing/api".to_owned(), "shop".to_owned()][..])
+    );
+    for wrong in ["[billing/api/v1]", "[billing/]", "[/api]", "[Billing/api]"] {
+        let found = problems(&manifest(wrong));
+        assert!(
+            found
+                .iter()
+                .any(|p| p.contains("<application>/<component>")),
+            "{wrong}: {found:?}"
+        );
+    }
+}

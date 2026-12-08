@@ -529,6 +529,45 @@ pub fn images(
 
 /// The variable that describes the other components of the environment (ADR-0162 §1).
 pub const COMPONENTS_VARIABLE: &str = "OPNGW_COMPONENTS";
+/// Who may call a component (ADR-0162 addendum 2026-12-08): SPIFFE ID patterns for the SDKs'
+/// `verifyCaller`, `{"version": 1, "callers": [...]}`; a pattern ending in `/` is a prefix.
+pub const CALLERS_VARIABLE: &str = "OPNGW_CALLERS";
+/// Prefix of the provisioning variables that carry the ids of applications named in `callers`.
+pub const APPLICATION_ID_VARIABLE_PREFIX: &str = "opngw-application-id:";
+
+/// The `OPNGW_CALLERS` value of a component: its `callers` resolved to SPIFFE ID patterns in the
+/// receiver's environment; without `callers` only its own application and environment.
+fn callers_description(
+    application: Uuid,
+    manifest: &Manifest,
+    environment: &str,
+    callers: Option<&[String]>,
+    variables: &BTreeMap<String, String>,
+) -> String {
+    let prefix = opngw_core::snapshot::COMPONENT_IDENTITY;
+    let own = || format!("{prefix}{application}/{environment}/");
+    let patterns: Vec<String> = match callers {
+        None => vec![own()],
+        Some(callers) => callers
+            .iter()
+            .filter_map(|caller| {
+                let (name, component) = match caller.split_once('/') {
+                    Some((name, component)) => (name, component),
+                    None => (caller.as_str(), ""),
+                };
+                let id = if name == manifest.name {
+                    application.to_string()
+                } else {
+                    variables
+                        .get(&format!("{APPLICATION_ID_VARIABLE_PREFIX}{name}"))?
+                        .clone()
+                };
+                Some(format!("{prefix}{id}/{environment}/{component}"))
+            })
+            .collect(),
+    };
+    serde_json::json!({ "version": 1, "callers": patterns }).to_string()
+}
 
 /// Version of the `OPNGW_COMPONENTS` description; a change that breaks readers raises it.
 pub const COMPONENTS_VERSION: u32 = 1;
@@ -838,6 +877,19 @@ pub fn workloads(
             && let Some(description) = siblings.get(&component.name)
         {
             vars.insert(COMPONENTS_VARIABLE.to_owned(), description.clone());
+        }
+        // Who may call it, for the SDKs' verifyCaller (ADR-0162 addendum 2026-12-08).
+        if !component.postgres {
+            vars.insert(
+                CALLERS_VARIABLE.to_owned(),
+                callers_description(
+                    application,
+                    manifest,
+                    environment,
+                    component.callers.as_deref(),
+                    variables,
+                ),
+            );
         }
         // Object hosts answer the object protocol with the invocation token (ADR-0121 §4).
         let invoked = component_invoked(component) || defines_classes(manifest, &component.name);
@@ -2960,6 +3012,55 @@ environments:
         assert!(
             described("db").is_none(),
             "the database gets no description"
+        );
+    }
+
+    #[test]
+    fn callers_become_identity_patterns_in_the_receivers_environment() {
+        let d = digest('a');
+        let manifest = opngw_core::manifest::parse(&format!(
+            "version: 1\nname: shop\ncomponents:\n  api:\n    kind: api\n    image: x{d}\n    port: 8080\n  pay:\n    kind: api\n    image: x{d}\n    port: 8080\n    callers: [shop/api, billing, ghost]\n  admin:\n    kind: api\n    image: x{d}\n    port: 8080\n    callers: [billing/ui]\nenvironments:\n  production: {{}}\n  staging: {{ branch: staging }}\n"
+        ))
+        .unwrap();
+        let images = images(&manifest, &BTreeMap::new()).unwrap();
+        let (application, billing) = (Uuid::now_v7(), Uuid::now_v7());
+        let variables = BTreeMap::from([(
+            format!("{APPLICATION_ID_VARIABLE_PREFIX}billing"),
+            billing.to_string(),
+        )]);
+        let (_, services) = workloads(
+            Uuid::now_v7(),
+            application,
+            &manifest,
+            "staging",
+            &images,
+            &BTreeMap::new(),
+            &variables,
+        )
+        .unwrap();
+        let callers = |name: &str| -> serde_json::Value {
+            let w = services.iter().find(|w| w.component == name).unwrap();
+            serde_json::from_str(&w.env[CALLERS_VARIABLE]).unwrap()
+        };
+        let prefix = opngw_core::snapshot::COMPONENT_IDENTITY;
+        // Without callers: only the siblings in the same environment.
+        assert_eq!(
+            callers("api"),
+            serde_json::json!({ "version": 1, "callers": [format!("{prefix}{application}/staging/")] })
+        );
+        // Own application by component, another application as a whole; unknown ones are left
+        // out; every pattern stays in the receiver's environment.
+        assert_eq!(
+            callers("pay"),
+            serde_json::json!({ "version": 1, "callers": [
+                format!("{prefix}{application}/staging/api"),
+                format!("{prefix}{billing}/staging/"),
+            ]})
+        );
+        // Siblings are not admitted unless listed.
+        assert_eq!(
+            callers("admin"),
+            serde_json::json!({ "version": 1, "callers": [format!("{prefix}{billing}/staging/ui")] })
         );
     }
 

@@ -46,6 +46,7 @@ pub(crate) async fn resources(
         crate::management_access::provision(state, scope, manifest, present, &variables).await?;
     variables.extend(management);
     variables.extend(services(state, scope, manifest, &mut bindings).await?);
+    variables.extend(caller_applications(state, scope.0, manifest).await?);
     if bindings_config(state).is_some() {
         state
             .databases
@@ -2014,6 +2015,39 @@ pub(crate) async fn object_transfers(
     Ok(())
 }
 
+/// The ids of the other applications the components' `callers` name, as
+/// `opngw-application-id:<name>` variables for `OPNGW_CALLERS` (ADR-0162 addendum 2026-12-08).
+/// Applications that do not exist (yet) are left out.
+async fn caller_applications(
+    state: &AppState,
+    tenant: Uuid,
+    manifest: &Manifest,
+) -> Result<BTreeMap<String, String>, PrepareError> {
+    let mut names: BTreeSet<&str> = manifest
+        .components
+        .iter()
+        .filter_map(|c| c.callers.as_ref())
+        .flatten()
+        .filter_map(|c| c.split('/').next())
+        .collect();
+    names.remove(manifest.name.as_str());
+    let mut variables = BTreeMap::new();
+    for name in names {
+        let (found, _) = state
+            .applications
+            .applications(tenant, name, 0, 200)
+            .await
+            .map_err(|e| PrepareError::Internal(e.to_string()))?;
+        if let Some(other) = found.into_iter().find(|a| a.name == name) {
+            variables.insert(
+                format!("{}{name}", crate::hosting::APPLICATION_ID_VARIABLE_PREFIX),
+                other.id.to_string(),
+            );
+        }
+    }
+    Ok(variables)
+}
+
 /// Service bindings (ADR-0087): each names a component with an HTTP port of an application of
 /// the same tenant, which may limit its callers. Provides `${<resource>-url}` = `http://<resource>`.
 async fn services(
@@ -2083,7 +2117,9 @@ async fn services(
             )));
         }
         if let Some(callers) = &component.callers
-            && !callers.contains(&manifest.name)
+            && !callers
+                .iter()
+                .any(|c| c.split('/').next() == Some(manifest.name.as_str()))
         {
             return Err(PrepareError::Refused(format!(
                 "resources.{resource}: {}.{} does not list {} among its callers",

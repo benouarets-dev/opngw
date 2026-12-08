@@ -2025,8 +2025,11 @@ pub struct Component {
     /// or `workflow.schedules` of a workflow; ADR-0087).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub cron: Vec<String>,
-    /// Applications of the tenant that may bind the component as a service (ADR-0087), by name;
-    /// `None`: every application of the tenant.
+    /// Who may call the component: `<application>` (any of its components) or
+    /// `<application>/<component>`, by name. Service bindings (ADR-0087) check the application;
+    /// the SDKs' `verifyCaller` checks the caller's identity, in the receiver's environment only
+    /// (ADR-0162 addendum 2026-12-08). `None`: every application of the tenant may bind it, and
+    /// `verifyCaller` admits only the component's siblings.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub callers: Option<Vec<String>>,
     /// Queues of the manifest the component consumes (`triggers.queues`, ADR-0090).
@@ -5285,13 +5288,22 @@ impl Check {
                 self.at(
                     &list.referenced,
                     &callers_path,
-                    format!("at most {MAX_CALLERS} applications"),
+                    format!("at most {MAX_CALLERS} callers"),
                 );
             }
             let mut names: Vec<String> = Vec::new();
             for caller in list.value {
-                if !is_label(&caller.value) {
-                    self.at(&caller.referenced, &callers_path, LABEL);
+                let valid = match caller.value.split_once('/') {
+                    Some((application, component)) => is_label(application) && is_label(component),
+                    None => is_label(&caller.value),
+                };
+                if !valid {
+                    self.at(
+                        &caller.referenced,
+                        &callers_path,
+                        "<application> or <application>/<component>: lower-case letters, digits \
+                         and '-' (1–63, starting with a letter)",
+                    );
                 } else if names.contains(&caller.value) {
                     self.at(&caller.referenced, &callers_path, "listed twice");
                 } else {
