@@ -295,7 +295,7 @@ async fn a_platform_login_is_approved_in_the_app_and_reaches_only_the_platform()
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    assert!(h.store.platform_logins(admin).await.unwrap().is_empty());
+    assert_eq!(h.store.platform_logins(admin).await.unwrap().len(), 0);
     let (status, _) = bearer_call(&h.app, "GET", "/api/v1/platform/deletions", &token, None).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
     let records = h.store.audit_export(None).await.unwrap();
@@ -360,7 +360,7 @@ async fn platform_logins_end_after_an_hour_idle_eight_hours_at_most_and_with_the
             .count(),
         2
     );
-    assert!(h.store.platform_logins(admin).await.unwrap().is_empty());
+    assert_eq!(h.store.platform_logins(admin).await.unwrap().len(), 0);
 
     // An operator who loses the platform admin role loses their platform logins at once.
     let (operator, _) = member(&h, "operator@example.com").await;
@@ -404,7 +404,7 @@ async fn platform_logins_end_after_an_hour_idle_eight_hours_at_most_and_with_the
     )
     .await;
     assert_eq!(status, StatusCode::NO_CONTENT);
-    assert!(h.store.platform_logins(operator).await.unwrap().is_empty());
+    assert_eq!(h.store.platform_logins(operator).await.unwrap().len(), 0);
     let records = h.store.audit_export(None).await.unwrap();
     let revoked = records
         .iter()

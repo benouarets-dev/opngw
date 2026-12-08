@@ -203,7 +203,7 @@ Platform admins use the command line tool on the platform surface, first for
    - **Checked again on collect.** When the token is collected, the person must still be a
      platform admin with the app connected.
 3. **Short-lived token.**
-   - **Format.** `opngw_pt_…`. Only its SHA-256 is kept, in `platform_logins` (migration 0215,
+   - **Format.** `opngw_pt_…`. Only its SHA-256 is kept, in `platform_logins` (migration 0216,
      its own table next to `registry_logins`); the token never appears in the log or the audit
      log.
    - **Lifetime.** A login ends after an hour without use and eight hours after it began

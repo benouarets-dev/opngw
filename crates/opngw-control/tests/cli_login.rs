@@ -349,7 +349,7 @@ async fn device_logins_reach_the_api_as_the_person() {
     // A registry login (docker credential helper) does not reach the API.
     let devices = &h.tenant.apps.devices;
     let (registry_code, device) = devices
-        .start("docker".into(), LoginAccess::Registry)
+        .start("docker".into(), LoginAccess::Registry, None, None)
         .unwrap();
     let (_, me_view) = call(
         &app,
@@ -361,7 +361,7 @@ async fn device_logins_reach_the_api_as_the_person() {
     )
     .await;
     let admin: Uuid = me_view["user"]["id"].as_str().unwrap().parse().unwrap();
-    assert!(devices.decide(&device.user_code, admin, true));
+    assert!(devices.decide(&device.user_code, admin, true, false));
     let (status, answer) = form(
         &app,
         "/api/v1/cli/token",
