@@ -416,12 +416,12 @@ async fn pending_realtime(
 
 /// Applies realtime changes at once (ADR-0170 §6): restarts the database instances whose stream
 /// enables `changes.realtime` in the environment's live deployment briefly with the realtime
-/// role, instead of at the next deployment. It deploys the live deployment again (its manifest
-/// and images, previews included), so changes of `opngw.yaml` that are not deployed stay so and
-/// only instances whose shape differs restart. Nothing restarts when every such instance runs
-/// with realtime already. A live deployment without realtime is `409 realtime_not_enabled`
-/// (deploy first); a runner without the capability `query-claims` refuses it (`409
-/// runner_outdated`).
+/// role, instead of at the next deployment. It deploys the live deployment again (its manifest,
+/// images and OpenAPI documents, previews included), so changes of `opngw.yaml` or of the
+/// repository that are not deployed stay so and only instances whose shape differs restart.
+/// Nothing restarts when every such instance runs with realtime already. A live deployment
+/// without realtime is `409 realtime_not_enabled` (deploy first); a runner without the
+/// capability `query-claims` refuses it (`409 runner_outdated`).
 #[utoipa::path(post,
     path = "/api/v1/tenants/{tenant}/applications/{id}/environments/{environment}/realtime/changes/apply",
     tag = "applications",
@@ -454,7 +454,8 @@ pub async fn apply_realtime(
     })?;
     let pending = pending_realtime(&state, &live, &manifest).await?;
     realtime_preflight(&state, &manifest, live.node_id).await?;
-    // A preview's documents come from its pull request's commit.
+    // The manifest and OpenAPI documents are the live deployment's own; a preview's commit is
+    // where anything still read from its repository comes from.
     let reference = state
         .hosting
         .app_previews(id)

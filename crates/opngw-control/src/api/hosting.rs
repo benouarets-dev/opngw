@@ -1400,9 +1400,14 @@ pub(crate) async fn redeploy_environment(
     Ok(deployment.id)
 }
 
-/// Deploys an environment's live deployment again by a person, with its own manifest and images
-/// (ADR-0170 §6: realtime changes applied at once), so nothing of `opngw.yaml` that is not
-/// deployed goes out; `reference` is a preview's commit. Returns the new deployment.
+/// Deploys an environment's live deployment again by a person, with its own manifest, images and
+/// OpenAPI documents (ADR-0170 §6: realtime changes applied at once), so nothing of `opngw.yaml`
+/// or of the repository that is not deployed goes out: the documents are the ones the live
+/// deployment stored when its commit was deployed, never read again from the branch's head, for
+/// every kind of environment. A live deployment without a repository (an uploaded manifest) has
+/// nothing read from one either. `reference` is a preview's commit, used only where something is
+/// still read from the repository (builds of components without an image). Returns the new
+/// deployment.
 ///
 /// # Errors
 ///
@@ -1417,13 +1422,14 @@ pub(super) async fn redeploy_as(
         environment: live.environment.clone(),
         images: live.images.clone(),
     };
-    start_at(
+    let documents = state.hosting.deployment_openapi(live.id).await?;
+    start_from(
         state,
         &Deployer::Person { authed, org },
         app,
-        &live.manifest,
-        input,
+        (&live.manifest, input),
         reference,
+        Some(documents),
     )
     .await
 }
@@ -1538,7 +1544,6 @@ async fn start(
 
 /// Validates and stores a deployment built from `reference` of the repository (default: the
 /// source's branch), e.g. a pull request's head for its preview (ADR-0100).
-#[allow(clippy::too_many_lines)]
 pub(super) async fn start_at(
     state: &AppStateRef,
     deployer: &Deployer<'_>,
@@ -1546,6 +1551,28 @@ pub(super) async fn start_at(
     manifest_text: &str,
     input: DeployInput,
     reference: Option<&str>,
+) -> ApiResult<AppDeployment> {
+    start_from(
+        state,
+        deployer,
+        app,
+        (manifest_text, input),
+        reference,
+        None,
+    )
+    .await
+}
+
+/// [`start_at`], with the OpenAPI documents of the `api` components given (`stored`: those of
+/// a deployment that is deployed again) instead of read from the repository at `reference`.
+#[allow(clippy::too_many_lines)]
+async fn start_from(
+    state: &AppStateRef,
+    deployer: &Deployer<'_>,
+    app: &Application,
+    (manifest_text, input): (&str, DeployInput),
+    reference: Option<&str>,
+    stored: Option<BTreeMap<String, String>>,
 ) -> ApiResult<AppDeployment> {
     let invalid = |problems: Vec<String>| {
         ApiError::new(
@@ -1576,9 +1603,12 @@ pub(super) async fn start_at(
     let images = organization_images(state, app.tenant_id, images)
         .await?
         .map_err(invalid)?;
-    let documents = super::environments::openapi_documents(state, app, &manifest, reference)
-        .await?
-        .map_err(invalid)?;
+    let documents = match stored {
+        Some(documents) => documents,
+        None => super::environments::openapi_documents(state, app, &manifest, reference)
+            .await?
+            .map_err(invalid)?,
+    };
     let tenant = app.tenant_id;
     let subject = format!("application:{}", app.id);
     let entry = |action: &'static str| deployer.audit(tenant, action, subject.clone());

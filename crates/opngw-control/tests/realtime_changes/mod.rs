@@ -316,6 +316,165 @@ async fn applying_needs_realtime_in_the_manifest() {
     assert_eq!(streams["streams"][0]["realtime"], Value::Null, "{streams}");
 }
 
+/// An `api` component's OpenAPI document as deployed from one commit, told apart by `path`.
+fn openapi(version: &str, path: &str) -> String {
+    json!({
+        "openapi": "3.1.0",
+        "info": { "title": "shop", "version": version },
+        "paths": { path: { "get": { "responses": { "200": { "description": "ok" } } } } },
+    })
+    .to_string()
+}
+
+/// Realtime on PostgreSQL and an `api` component whose document is `openapi.yaml` of the
+/// repository; `VERSION` tells manifests apart.
+fn api_manifest(version: u32) -> String {
+    let digest = format!("@sha256:{}", "a".repeat(64));
+    format!(
+        "version: 1\nname: shop\nresources:\n  db:\n    kind: postgres\n    changes:\n      tables: [todos]\n      realtime:\n        tables: [todos]\ncomponents:\n  api:\n    kind: api\n    image: ghcr.io/acme/api{digest}\n    port: 8080\n    openapi: {{ path: openapi.yaml }}\n    depends_on: [db]\n    env:\n      VERSION: \"{version}\"\n"
+    )
+}
+
+/// Applying realtime changes deploys the live deployment as it was deployed from its commit: its
+/// manifest and the OpenAPI documents stored with it, not those of the branch's head the
+/// repository has moved on to (ADR-0170 §6).
+#[tokio::test]
+async fn applying_keeps_the_deployed_commits_manifest_and_documents() {
+    use axum::extract::{Path as AxumPath, Query};
+
+    // The repository: commit A is deployed, the branch `main` has moved on to commit B with
+    // another document. Every reference read is recorded.
+    let reads: Arc<Mutex<Vec<String>>> = Arc::default();
+    let github = {
+        let reads = reads.clone();
+        Router::new().route(
+            "/repos/{owner}/{repo}/contents/{file}",
+            axum::routing::get(
+                move |AxumPath((_, _, file)): AxumPath<(String, String, String)>,
+                      Query(query): Query<std::collections::HashMap<String, String>>| {
+                    let reference = query.get("ref").cloned().unwrap_or_default();
+                    reads.lock().unwrap().push(reference.clone());
+                    async move {
+                        match (file.as_str(), reference.as_str()) {
+                            ("openapi.yaml", "main") => (StatusCode::OK, openapi("2.0.0", "/b")),
+                            ("openapi.yaml", _) => (StatusCode::OK, openapi("1.0.0", "/a")),
+                            _ => (StatusCode::NOT_FOUND, String::new()),
+                        }
+                    }
+                },
+            ),
+        )
+    };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, github).await.unwrap() });
+    let bindings = opngw_control::config::BindingsConfig {
+        address: "gateway:7443".into(),
+        storage: "storage:9000".into(),
+        database: "database:9100".into(),
+        control: Some("control:8447".into()),
+        control_listen: None,
+    };
+    let h = harness_inner(true, Some(&url), None, None, None, Some(bindings), false).await;
+    let tenant = format!("/api/v1/tenants/{}", h.tenant);
+    // opngw.yaml of commit B.
+    let (status, app) = call(
+        &h.app,
+        "POST",
+        &format!("{tenant}/applications"),
+        Some(&h.admin),
+        Some(json!({ "manifest": api_manifest(2) })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{app}");
+    let app_id = Uuid::parse_str(app["id"].as_str().unwrap()).unwrap();
+    h.store
+        .set_app_source(
+            &opngw_control::store::AppSource {
+                application_id: app_id,
+                repository: "https://github.com/acme/shop".into(),
+                branch: "main".into(),
+                path: String::new(),
+                sealed_token: None,
+                installation_id: None,
+                auto_deploy: false,
+                updated_at: clock::now(),
+            },
+            AuditEntry::new(None, "test", "t"),
+        )
+        .await
+        .unwrap();
+    let (status, runner) = call(
+        &h.app,
+        "POST",
+        "/api/v1/nodes",
+        Some(&h.admin),
+        Some(json!({ "name": "runner-1", "role": "runner" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{runner}");
+    let node = Uuid::parse_str(runner["node"]["id"].as_str().unwrap()).unwrap();
+    h.store
+        .report_capabilities(node, &["query-claims".to_owned()])
+        .await
+        .unwrap();
+
+    // Live: commit A's manifest and document.
+    let now = clock::now();
+    let live = AppDeployment {
+        id: Uuid::now_v7(),
+        tenant_id: h.tenant,
+        application_id: app_id,
+        environment: "production".into(),
+        manifest: api_manifest(1),
+        images: std::collections::BTreeMap::new(),
+        releases: Vec::new(),
+        services: Vec::new(),
+        node_id: node,
+        status: DeploymentStatus::Pending,
+        message: None,
+        created_by: None,
+        created_at: now,
+        updated_at: now,
+    };
+    h.store
+        .create_app_deployment(&live, &[], AuditEntry::new(None, "test", "t"))
+        .await
+        .unwrap();
+    let deployed = std::collections::BTreeMap::from([("api".to_owned(), openapi("1.0.0", "/a"))]);
+    h.store
+        .set_deployment_openapi(live.id, &deployed)
+        .await
+        .unwrap();
+    h.store
+        .set_app_deployment_status(live.id, DeploymentStatus::Succeeded, None)
+        .await
+        .unwrap();
+
+    let apply =
+        format!("{tenant}/applications/{app_id}/environments/production/realtime/changes/apply");
+    let (status, applied) = call(&h.app, "POST", &apply, Some(&h.admin), None).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{applied}");
+    let deployment = Uuid::parse_str(applied["deployment"].as_str().unwrap()).unwrap();
+    let stored = h
+        .store
+        .app_deployment(app_id, deployment)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.manifest, api_manifest(1), "commit A's manifest");
+    assert_eq!(
+        h.store.deployment_openapi(deployment).await.unwrap(),
+        deployed,
+        "commit A's document"
+    );
+    let reads = reads.lock().unwrap().clone();
+    assert!(
+        !reads.iter().any(|r| r == "main"),
+        "nothing is read from the branch's head: {reads:?}"
+    );
+}
+
 /// A tenant with realtime changes on moves with its environment's public key (browsers embed it)
 /// but without the tail's runtime state, which the new installation recreates (ADR-0170 §6,
 /// ADR-0164 tenant transfer).
