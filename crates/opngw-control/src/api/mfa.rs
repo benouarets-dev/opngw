@@ -764,7 +764,12 @@ pub(super) async fn require_step_up(
     message: &str,
     headers: &HeaderMap,
 ) -> ApiResult<()> {
-    browser_only(authed)?;
+    // A browser session, or a platform login of the command line tool, which polls (ADR-0089
+    // addendum).
+    let platform_cli = authed.via == Via::Cli && authed.actor.platform;
+    if !platform_cli {
+        browser_only(authed)?;
+    }
     let user = authed.actor.user.id;
     if let Some(id) = challenge
         && state
@@ -781,14 +786,31 @@ pub(super) async fn require_step_up(
     {
         return Ok(());
     }
-    // Sent again before the app answered: the same challenge, no second push.
+    // Sent again before the app answered: the same challenge, no second push. A denied or
+    // expired one ends the attempt instead of asking again.
     if let Some(id) = challenge
         && let Some(open) = state.apps.mfa.mfa_challenge(id).await?
         && open.user_id == user
         && open.session_hash == authed.token_hash
-        && open.status_at(clock::now()) == "pending"
     {
-        return Err(confirmation_required(&open));
+        match open.status_at(clock::now()) {
+            "pending" => return Err(confirmation_required(&open)),
+            "denied" => {
+                return Err(ApiError::new(
+                    StatusCode::FORBIDDEN,
+                    "mfa_denied",
+                    "the confirmation was denied in the app",
+                ));
+            }
+            "expired" => {
+                return Err(ApiError::new(
+                    StatusCode::GONE,
+                    "mfa_expired",
+                    "the confirmation expired; start again",
+                ));
+            }
+            _ => {}
+        }
     }
     if !state.apps.mfa.mfa_enrolled(user).await? {
         return Err(ApiError::new(

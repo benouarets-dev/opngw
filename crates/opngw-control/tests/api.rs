@@ -35,6 +35,7 @@ mod editor;
 mod org_create;
 mod org_delete;
 mod pipelines;
+mod platform_login;
 mod postgres;
 mod realms;
 mod registry;

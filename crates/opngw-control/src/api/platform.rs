@@ -162,6 +162,8 @@ pub async fn revoke(
         format!("user:{user}"),
     );
     state.store.set_platform_admin(user, false, entry).await?;
+    // Their command line logins on the platform end with the role (ADR-0089 addendum).
+    super::platform_login::revoke_all(&state, user, Some(authed.actor.user.id)).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 

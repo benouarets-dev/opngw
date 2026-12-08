@@ -44,6 +44,7 @@ mod org_delete;
 pub mod pipelines;
 mod pki;
 mod platform_acme;
+mod platform_logins;
 mod postgres_instances;
 mod postgres_jobs;
 mod postgres_upgrades;
@@ -207,6 +208,7 @@ pub use infrastructure::InfrastructureStore;
 pub use instances::{ClusterStore, ClusterView, ControlInstance, RolloutCandidate};
 pub use pki::{PkiStore, StoredCa, StoredCert};
 pub use platform_acme::{PlatformAccount, PlatformAcmeStore, PlatformAuthorization, PlatformOrder};
+pub use platform_logins::PlatformLogin;
 pub use provisioning::{JobState, NodePool, ProvisioningJob, ProvisioningStore};
 pub use sqlite::{SqlStore, SqliteStore, postgres_url};
 pub use sso::{BindTarget, SsoStore};
@@ -539,6 +541,34 @@ pub trait Store:
     ) -> StoreResult<bool>;
     /// Deletes one tenant with everything that belongs to it (ADR-0164 addendum).
     async fn delete_tenant(&self, tenant: Uuid, audit: AuditEntry) -> StoreResult<()>;
+
+    /// Stores a platform login of the command line tool (ADR-0089 addendum).
+    async fn create_platform_login(
+        &self,
+        login: &PlatformLogin,
+        audit: AuditEntry,
+    ) -> StoreResult<()>;
+    /// A platform login by the hash of its token.
+    async fn platform_login(&self, token_hash: &[u8]) -> StoreResult<Option<PlatformLogin>>;
+    /// The platform logins of a person, newest first (expired ones included).
+    async fn platform_logins(&self, user: Uuid) -> StoreResult<Vec<PlatformLogin>>;
+    /// Records a use and the new end.
+    async fn touch_platform_login(
+        &self,
+        id: Uuid,
+        at: time::OffsetDateTime,
+        expires_at: time::OffsetDateTime,
+    ) -> StoreResult<()>;
+    /// Ends one platform login of a person; `NotFound` when it is not theirs.
+    async fn delete_platform_login(
+        &self,
+        user: Uuid,
+        id: Uuid,
+        audit: AuditEntry,
+    ) -> StoreResult<()>;
+    /// Ends every platform login of a person (they lost the platform admin role), each recorded as
+    /// `platform_login.revoke` by `actor`.
+    async fn delete_platform_logins(&self, user: Uuid, actor: Option<Uuid>) -> StoreResult<u64>;
 
     /// Tenants of an organization.
     async fn tenants(&self, org: Uuid) -> StoreResult<Vec<Tenant>>;

@@ -70,6 +70,7 @@ mod organizations;
 mod pipelines;
 mod pki;
 mod platform;
+mod platform_login;
 mod portal;
 mod postgres;
 mod postgres_upgrades;
@@ -480,6 +481,10 @@ impl FromRequestParts<AppStateRef> for Authed {
                 let path = parts.uri.path();
                 return cli_login::authenticate(state, &parts.method, path, bearer).await;
             }
+            if bearer.starts_with(crate::cli_login::PLATFORM_PREFIX) {
+                let path = parts.uri.path();
+                return platform_login::authenticate(state, &parts.method, path, bearer).await;
+            }
             return tokens::authenticate(state, parts.uri.path(), bearer).await;
         }
         let secret = parts
@@ -819,6 +824,8 @@ async fn require_api_version(request: Request, next: Next) -> Response {
         registry::revoke_login,
         cli_login::start, cli_login::token, cli_login::revoke, cli_login::install,
         cli_login::device, cli_login::approve, cli_login::deny,
+        platform_login::approve, platform_login::deny, platform_login::list,
+        platform_login::remove,
         apps::authorize, apps::token, apps::list, apps::revoke, apps::sign_out, apps::set_push,
         apps::clear_push, apps::create_pairing, apps::connect, apps::discovery, apps::push_config, apps::notifications,
         apps::ack_notifications, apps::pairing_status, apps::pairing_state,
@@ -1531,6 +1538,7 @@ pub fn router(state: AppStateRef) -> Router {
         api = api
             .merge(platform_routes())
             .merge(deletions::platform_routes())
+            .merge(platform_login::routes())
             .merge(apps::platform_routes())
             .merge(billing::platform_routes())
             .merge(github::platform_routes())
@@ -1574,6 +1582,11 @@ pub fn router(state: AppStateRef) -> Router {
             api.layer(middleware::from_fn_with_state(Arc::clone(&state), guard)),
         )
         .merge(Router::new().nest("/api/v1", pki_public_routes()));
+    if platform {
+        // `opngw login --platform`: the device flow, no credential, no `Origin` (ADR-0089
+        // addendum).
+        router = router.merge(Router::new().nest("/api/v1", cli_login::platform_public_routes()));
+    }
     if !platform {
         // ACME clients of targets use the public API (pki.public_url).
         router = router.merge(crate::acme_server::router());

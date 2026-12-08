@@ -1284,6 +1284,44 @@ impl Store for SqliteStore {
         super::deletions::delete_tenant(&self.pool, tenant, audit).await
     }
 
+    async fn create_platform_login(
+        &self,
+        login: &super::PlatformLogin,
+        audit: AuditEntry,
+    ) -> StoreResult<()> {
+        super::platform_logins::create(&self.pool, login, audit).await
+    }
+
+    async fn platform_login(&self, token_hash: &[u8]) -> StoreResult<Option<super::PlatformLogin>> {
+        super::platform_logins::by_hash(&self.pool, token_hash).await
+    }
+
+    async fn platform_logins(&self, user: Uuid) -> StoreResult<Vec<super::PlatformLogin>> {
+        super::platform_logins::of_user(&self.pool, user).await
+    }
+
+    async fn touch_platform_login(
+        &self,
+        id: Uuid,
+        at: time::OffsetDateTime,
+        expires_at: time::OffsetDateTime,
+    ) -> StoreResult<()> {
+        super::platform_logins::touch(&self.pool, id, at, expires_at).await
+    }
+
+    async fn delete_platform_login(
+        &self,
+        user: Uuid,
+        id: Uuid,
+        audit: AuditEntry,
+    ) -> StoreResult<()> {
+        super::platform_logins::delete(&self.pool, user, id, audit).await
+    }
+
+    async fn delete_platform_logins(&self, user: Uuid, actor: Option<Uuid>) -> StoreResult<u64> {
+        super::platform_logins::delete_all(&self.pool, user, actor).await
+    }
+
     async fn organization_resources(&self, id: Uuid) -> StoreResult<Vec<(&'static str, i64)>> {
         super::org_delete::organization_resources(&self.pool, id).await
     }

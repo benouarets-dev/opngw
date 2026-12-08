@@ -24,8 +24,20 @@ use crate::store::{ManagementToken, RegistryLogin};
 pub const PREFIX: &str = "opngw_rt_";
 /// A login lasts this long after its last use.
 pub const LOGIN_DAYS: i64 = 90;
+/// Prefix of platform logins (ADR-0089 addendum 2026-12-08).
+pub const PLATFORM_PREFIX: &str = "opngw_pt_";
+/// A platform login ends after this long without use…
+pub const PLATFORM_IDLE: Duration = Duration::hours(1);
+/// …and this long after it began, whatever happens.
+pub const PLATFORM_MAX: Duration = Duration::hours(8);
 /// Lifetime of a device login request.
 pub const DEVICE_MINUTES: i64 = 10;
+/// Device logins one address may start within [`RATE_WINDOW`].
+const START_LIMIT: usize = 10;
+/// Token polls one address may make within [`RATE_WINDOW`] (every 5 s for ten devices).
+const POLL_LIMIT: usize = 120;
+/// Window of the rate limits.
+const RATE_WINDOW: Duration = Duration::minutes(10);
 /// Seconds a device waits between polls.
 pub const DEVICE_INTERVAL: i64 = 5;
 /// Pending device logins at most (the endpoints need no authentication).
@@ -42,6 +54,9 @@ pub enum LoginAccess {
     Account,
     /// Only the organizations' registries: `opngw registry login` and the docker credential helper.
     Registry,
+    /// The platform API as a platform admin, briefly (`opngw login --platform`; ADR-0089
+    /// addendum): approved on the platform surface with a confirmation in the app.
+    Platform,
 }
 
 impl LoginAccess {
@@ -77,6 +92,10 @@ pub struct Device {
     pub client: String,
     /// What the login will reach.
     pub access: LoginAccess,
+    /// Host name the device reported (shown with the request, to recognize it).
+    pub host: Option<String>,
+    /// Address the device asked from.
+    pub ip: Option<String>,
     /// Start.
     pub created_at: OffsetDateTime,
     /// End of the request.
@@ -114,6 +133,9 @@ pub enum Poll {
         client: String,
         /// What the login reaches.
         access: LoginAccess,
+        /// The device as it asked.
+        host: Option<String>,
+        ip: Option<String>,
     },
 }
 
@@ -122,6 +144,27 @@ pub enum Poll {
 #[derive(Debug, Default)]
 pub struct Devices {
     pending: Mutex<HashMap<Vec<u8>, Pending>>,
+    /// Recent starts and polls by address (rate limits of the unauthenticated endpoints).
+    starts: Mutex<HashMap<String, Vec<OffsetDateTime>>>,
+    polls: Mutex<HashMap<String, Vec<OffsetDateTime>>>,
+}
+
+/// Records a request of `ip` unless it made `limit` within the window; false at the limit.
+fn admit(seen: &Mutex<HashMap<String, Vec<OffsetDateTime>>>, ip: &str, limit: usize) -> bool {
+    let mut seen = seen
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let now = clock::now();
+    seen.retain(|_, times| {
+        times.retain(|at| now - *at < RATE_WINDOW);
+        !times.is_empty()
+    });
+    let times = seen.entry(ip.to_owned()).or_default();
+    if times.len() >= limit {
+        return false;
+    }
+    times.push(now);
+    true
 }
 
 /// Removes the separators of a user code a person typed and capitalizes it.
@@ -148,9 +191,25 @@ impl Devices {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
+    /// Whether `ip` may start another device login now (counted).
+    pub fn admit_start(&self, ip: &str) -> bool {
+        admit(&self.starts, ip, START_LIMIT)
+    }
+
+    /// Whether `ip` may poll for a token now (counted).
+    pub fn admit_poll(&self, ip: &str) -> bool {
+        admit(&self.polls, ip, POLL_LIMIT)
+    }
+
     /// Starts a device login; returns the device code and the request, `None` while too many are
     /// pending.
-    pub fn start(&self, client: String, access: LoginAccess) -> Option<(String, Device)> {
+    pub fn start(
+        &self,
+        client: String,
+        access: LoginAccess,
+        host: Option<String>,
+        ip: Option<String>,
+    ) -> Option<(String, Device)> {
         let mut pending = self.lock();
         let now = clock::now();
         pending.retain(|_, p| p.device.expires_at > now);
@@ -162,6 +221,8 @@ impl Devices {
             user_code: user_code(),
             client,
             access,
+            host,
+            ip,
             created_at: now,
             expires_at: now + Duration::minutes(DEVICE_MINUTES),
             status: DeviceStatus::Pending,
@@ -192,8 +253,9 @@ impl Devices {
     }
 
     /// Approves (for `user`) or denies a pending device login; `false` if there is none.
+    /// `platform` picks platform logins or the others: a surface decides only its own.
     #[must_use]
-    pub fn decide(&self, user_code: &str, user: Uuid, approve: bool) -> bool {
+    pub fn decide(&self, user_code: &str, user: Uuid, approve: bool, platform: bool) -> bool {
         let wanted = normalize_user_code(user_code);
         let mut pending = self.lock();
         let now = clock::now();
@@ -201,6 +263,7 @@ impl Devices {
             normalize_user_code(&p.device.user_code) == wanted
                 && p.device.expires_at > now
                 && p.device.status == DeviceStatus::Pending
+                && (p.device.access == LoginAccess::Platform) == platform
         }) else {
             return false;
         };
@@ -213,27 +276,35 @@ impl Devices {
         true
     }
 
-    /// What the device with this code finds; an approval or denial is handed out once.
-    pub fn poll(&self, device_code: &str) -> Poll {
+    /// What the device with this code finds; an approval or denial is handed out once. A
+    /// platform login is collected only on the platform surface (`platform`), the others only
+    /// elsewhere: to the other side it does not exist.
+    pub fn poll(&self, device_code: &str, platform: bool) -> Poll {
         let hash = hash_token(device_code);
         let mut pending = self.lock();
         let now = clock::now();
         let Some(p) = pending.get_mut(&hash) else {
             return Poll::Expired;
         };
+        if (p.device.access == LoginAccess::Platform) != platform {
+            return Poll::Expired;
+        }
         if p.device.expires_at <= now {
             pending.remove(&hash);
             return Poll::Expired;
         }
         match (p.device.status, p.user) {
             (DeviceStatus::Approved, Some(user)) => {
-                let client = p.device.client.clone();
-                let access = p.device.access;
-                pending.remove(&hash);
+                let device = pending.remove(&hash).map(|p| p.device);
+                let Some(device) = device else {
+                    return Poll::Expired;
+                };
                 Poll::Approved {
                     user,
-                    client,
-                    access,
+                    client: device.client,
+                    access: device.access,
+                    host: device.host,
+                    ip: device.ip,
                 }
             }
             (DeviceStatus::Denied, _) => {
@@ -279,6 +350,8 @@ fn action(access: LoginAccess, login: bool) -> &'static str {
         (LoginAccess::Account, false) => "cli.logout",
         (LoginAccess::Registry, true) => "registry.login",
         (LoginAccess::Registry, false) => "registry.logout",
+        (LoginAccess::Platform, true) => "platform_login.approve",
+        (LoginAccess::Platform, false) => "platform_login.revoke",
     }
 }
 
@@ -368,33 +441,33 @@ mod tests {
     fn device_logins_wait_for_a_decision() {
         let devices = Devices::default();
         let (code, device) = devices
-            .start("opngw cli".into(), LoginAccess::Account)
+            .start("opngw cli".into(), LoginAccess::Account, None, None)
             .unwrap();
         assert_eq!(device.user_code.len(), 9);
-        assert!(matches!(devices.poll(&code), Poll::Pending));
-        assert!(matches!(devices.poll(&code), Poll::SlowDown));
+        assert!(matches!(devices.poll(&code, false), Poll::Pending));
+        assert!(matches!(devices.poll(&code, false), Poll::SlowDown));
         let typed = device.user_code.to_lowercase().replace('-', " ");
         let found = devices.find(&typed).unwrap();
         assert_eq!(found.client, "opngw cli");
         assert_eq!(found.access, LoginAccess::Account);
         let user = Uuid::now_v7();
-        assert!(devices.decide(&typed, user, true));
-        assert!(!devices.decide(&typed, user, false), "decided once");
+        assert!(devices.decide(&typed, user, true, false));
+        assert!(!devices.decide(&typed, user, false, false), "decided once");
         assert!(matches!(
-            devices.poll(&code),
+            devices.poll(&code, false),
             Poll::Approved { user: u, access: LoginAccess::Account, .. } if u == user
         ));
         assert!(
-            matches!(devices.poll(&code), Poll::Expired),
+            matches!(devices.poll(&code, false), Poll::Expired),
             "collected once"
         );
-        assert!(matches!(devices.poll("unknown"), Poll::Expired));
+        assert!(matches!(devices.poll("unknown", false), Poll::Expired));
 
         let (code, device) = devices
-            .start("docker".into(), LoginAccess::Registry)
+            .start("docker".into(), LoginAccess::Registry, None, None)
             .unwrap();
-        assert!(devices.decide(&device.user_code, user, false));
-        assert!(matches!(devices.poll(&code), Poll::Denied));
+        assert!(devices.decide(&device.user_code, user, false, false));
+        assert!(matches!(devices.poll(&code, false), Poll::Denied));
     }
 
     #[test]

@@ -38,6 +38,10 @@ pub struct DeviceView {
     /// What the login will reach: `account` (the management API as the person and the registry)
     /// or `registry` (push and pull only).
     pub access: LoginAccess,
+    /// Host name the device reported.
+    pub host: Option<String>,
+    /// Address the device asked from.
+    pub ip: Option<String>,
     /// Start (RFC 3339).
     pub created_at: String,
     /// End of the request (RFC 3339).
@@ -72,6 +76,14 @@ pub(super) fn public_routes() -> Router<AppStateRef> {
         .route("/cli/token", post(token))
         .route("/cli/revoke", post(revoke))
         .route("/cli/install", get(install))
+}
+
+/// The device flow on the platform surface (`opngw login --platform`).
+pub(super) fn platform_public_routes() -> Router<AppStateRef> {
+    Router::new()
+        .route("/cli/device", post(start))
+        .route("/cli/token", post(token))
+        .route("/cli/revoke", post(revoke))
 }
 
 /// `install.sh` of benouarets-dev/opngw-cli, vendored: keep it identical (a test compares both
@@ -177,11 +189,35 @@ pub(super) async fn authenticate(
 #[utoipa::path(post, path = "/api/v1/cli/device", tag = "account",
     responses((status = 200, description = "device authorization (RFC 8628 §3.2)"),
         (status = 503, description = "too many pending logins")))]
-pub async fn start(State(state): State<AppStateRef>, body: bytes::Bytes) -> Response {
-    if state.surface != Surface::Tenant {
-        return ApiError::not_found().into_response();
+pub async fn start(
+    State(state): State<AppStateRef>,
+    headers: axum::http::HeaderMap,
+    body: bytes::Bytes,
+) -> Response {
+    let ip = client_ip(&headers);
+    if !state.apps.devices.admit_start(&ip) {
+        return too_many();
     }
-    start_device(&state, &body, LoginAccess::Account, CLIENT)
+    match state.surface {
+        Surface::Tenant => start_device(&state, &body, LoginAccess::Account, CLIENT, Some(ip)),
+        Surface::Platform => start_device(&state, &body, LoginAccess::Platform, CLIENT, Some(ip)),
+    }
+}
+
+/// The address a request came from, as the proxy in front reports it (`unknown` without one).
+pub(super) fn client_ip(headers: &axum::http::HeaderMap) -> String {
+    crate::mfa::ClientInfo::from_headers(headers)
+        .ip
+        .unwrap_or_else(|| "unknown".to_owned())
+}
+
+/// 429 of the device flow (RFC 6749 error body).
+pub(super) fn too_many() -> Response {
+    oauth_error(
+        StatusCode::TOO_MANY_REQUESTS,
+        "slow_down",
+        "too many requests from this address; try again later",
+    )
 }
 
 /// Collects the login token once the device login is approved (form
@@ -190,10 +226,15 @@ pub async fn start(State(state): State<AppStateRef>, body: bytes::Bytes) -> Resp
 #[utoipa::path(post, path = "/api/v1/cli/token", tag = "account",
     responses((status = 200, body = CliTokenAnswer),
         (status = 400, description = "RFC 6749 §5.2 error")))]
-pub async fn token(State(state): State<AppStateRef>, body: bytes::Bytes) -> Response {
-    if state.surface != Surface::Tenant {
-        return ApiError::not_found().into_response();
+pub async fn token(
+    State(state): State<AppStateRef>,
+    headers: axum::http::HeaderMap,
+    body: bytes::Bytes,
+) -> Response {
+    if !state.apps.devices.admit_poll(&client_ip(&headers)) {
+        return too_many();
     }
+    let platform = state.surface == Surface::Platform;
     let params = params(&body);
     if param(&params, "grant_type") != Some(DEVICE_GRANT) {
         return oauth_error(
@@ -209,12 +250,14 @@ pub async fn token(State(state): State<AppStateRef>, body: bytes::Bytes) -> Resp
             "device_code is missing",
         );
     };
-    let (user, client, access) = match state.apps.devices.poll(code) {
+    let (user, client, access, host, ip) = match state.apps.devices.poll(code, platform) {
         Poll::Approved {
             user,
             client,
             access,
-        } => (user, client, access),
+            host,
+            ip,
+        } => (user, client, access, host, ip),
         Poll::Pending => {
             return oauth_error(
                 StatusCode::BAD_REQUEST,
@@ -240,6 +283,9 @@ pub async fn token(State(state): State<AppStateRef>, body: bytes::Bytes) -> Resp
             );
         }
     };
+    if platform {
+        return super::platform_login::issue(&state, user, client, host, ip).await;
+    }
     let actor = match state.store.user_with_memberships(user).await {
         Ok(Some((user, orgs, tenants))) => Actor {
             platform: false,
@@ -275,8 +321,17 @@ pub async fn token(State(state): State<AppStateRef>, body: bytes::Bytes) -> Resp
     responses((status = 200)))]
 pub async fn revoke(State(state): State<AppStateRef>, body: bytes::Bytes) -> Response {
     let params = params(&body);
-    if let Some(token) = param(&params, "token").filter(|t| t.starts_with(PREFIX)) {
-        cli_login::revoke(&state, token).await;
+    match param(&params, "token") {
+        Some(token) if state.surface == Surface::Tenant && token.starts_with(PREFIX) => {
+            cli_login::revoke(&state, token).await;
+        }
+        Some(token)
+            if state.surface == Surface::Platform
+                && token.starts_with(cli_login::PLATFORM_PREFIX) =>
+        {
+            super::platform_login::revoke(&state, token).await;
+        }
+        _ => {}
     }
     no_store(StatusCode::OK.into_response())
 }
@@ -287,18 +342,25 @@ pub async fn revoke(State(state): State<AppStateRef>, body: bytes::Bytes) -> Res
     responses((status = 200, body = DeviceView), (status = 404, body = super::ErrorBody)))]
 pub async fn device(
     State(state): State<AppStateRef>,
-    _authed: Authed,
+    authed: Authed,
     Path(code): Path<String>,
 ) -> ApiResult<Json<DeviceView>> {
+    let platform = state.surface == Surface::Platform;
+    if platform {
+        super::platform_login::approver(&authed)?;
+    }
     let device = state
         .apps
         .devices
         .find(&code)
+        .filter(|d| (d.access == LoginAccess::Platform) == platform)
         .ok_or_else(ApiError::not_found)?;
     Ok(Json(DeviceView {
         user_code: device.user_code,
         client: device.client,
         access: device.access,
+        host: device.host,
+        ip: device.ip,
         created_at: clock::format(device.created_at),
         expires_at: clock::format(device.expires_at),
         status: device.status,
@@ -343,7 +405,7 @@ pub(super) fn decide(
     if state
         .apps
         .devices
-        .decide(code, authed.actor.user.id, approve)
+        .decide(code, authed.actor.user.id, approve, false)
     {
         Ok(StatusCode::NO_CONTENT)
     } else {

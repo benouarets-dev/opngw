@@ -512,11 +512,12 @@ async fn device_token(
     code: &str,
     scopes: &[String],
 ) -> Response {
-    let (user, client, access) = match state.apps.devices.poll(code) {
+    let (user, client, access) = match state.apps.devices.poll(code, false) {
         Poll::Approved {
             user,
             client,
             access,
+            ..
         } => (user, client, access),
         Poll::Pending => {
             return oauth_error(
@@ -566,7 +567,8 @@ struct DeviceAuthorization {
     device_code: String,
     user_code: String,
     verification_uri: String,
-    verification_uri_complete: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    verification_uri_complete: Option<String>,
     expires_in: i64,
     interval: i64,
 }
@@ -577,7 +579,7 @@ pub(super) async fn device(State(state): State<AppStateRef>, body: bytes::Bytes)
     if let Err(e) = registry(&state) {
         return e.into_response();
     }
-    start_device(&state, &body, LoginAccess::Registry, "device")
+    start_device(&state, &body, LoginAccess::Registry, "device", None)
 }
 
 /// Starts a device login (form `client_id`) and answers with its codes (RFC 8628 §3.2).
@@ -586,21 +588,31 @@ pub(crate) fn start_device(
     body: &[u8],
     access: LoginAccess,
     fallback: &str,
+    ip: Option<String>,
 ) -> Response {
     let params = params(body);
     let client = label(param(&params, "client_id"), fallback);
-    let Some((device_code, device)) = state.apps.devices.start(client, access) else {
+    let host = param(&params, "device_name").map(|h| label(Some(h), ""));
+    let Some((device_code, device)) = state.apps.devices.start(client, access, host, ip) else {
         return oauth_error(
             StatusCode::SERVICE_UNAVAILABLE,
             "temporarily_unavailable",
             "too many pending logins; try again later",
         );
     };
-    let verification_uri = format!("{}/device", state.tenant_origin);
+    // A platform login is approved in the platform console, by typing the code there: no link
+    // with the code filled in (ADR-0089 addendum).
+    let platform = access == LoginAccess::Platform;
+    let verification_uri = if platform {
+        format!("{}/device", state.origin)
+    } else {
+        format!("{}/device", state.tenant_origin)
+    };
     no_store(
         Json(DeviceAuthorization {
             device_code,
-            verification_uri_complete: format!("{verification_uri}?code={}", device.user_code),
+            verification_uri_complete: (!platform)
+                .then(|| format!("{verification_uri}?code={}", device.user_code)),
             user_code: device.user_code,
             verification_uri,
             expires_in: DEVICE_MINUTES * 60,

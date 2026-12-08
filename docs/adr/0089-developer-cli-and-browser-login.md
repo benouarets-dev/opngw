@@ -171,3 +171,64 @@
 - At most 50 logins per person cover CLI and docker together (ADR-0077).
 - Step 2 builds on the same login: `opngw link` (bind a directory to an application),
   `opngw deploy`, `opngw logs` and `opngw env`, on the existing application endpoints.
+
+## Addendum 2026-12-08: platform scope (`opngw login --platform`)
+
+Platform admins use the command line tool on the platform surface, first for
+`opngw platform tenant delete` (ADR-0164 addendum).
+
+1. **Only on request.** `opngw login --platform [--server <platform console>]` starts the same
+   device login at the platform surface's `POST /api/v1/cli/device`. Plain `opngw login` never
+   gets platform scope, and the two surfaces do not share logins:
+   - a platform device code is collected only at the platform's `POST /api/v1/cli/token`;
+   - an `opngw_pt_` token works only on the platform surface;
+   - an `opngw_rt_` token works only on the tenant surface.
+
+   Management, grant and CI tokens get no platform scope: a change to the whole installation
+   needs a person who confirmed it in the app. Automation on the platform needs an ADR of its
+   own.
+2. **Approval that resists phishing.**
+   - **Code typed, no link.** The answer carries `verification_uri` (the platform console's
+     `/device`) but no `verification_uri_complete`, so the admin types the code on the page.
+   - **The asking device is shown.** The page shows the client, the host name the device sent
+     (`device_name`), its address as the proxy in front reports it (`X-Forwarded-For`), and when
+     it asked.
+   - **Short and one-time.** A device code lasts 10 minutes and is collected once.
+   - **Rate limits.** `POST /cli/device` allows 10 per address in 10 minutes on both surfaces,
+     `POST /cli/token` 120. Over the limit the answer is 429 `slow_down`.
+   - **Who approves.** Only a platform admin in a browser session approves, at
+     `POST /api/v1/device/{code}/approve`, with a confirmation in the opngw app (step-up,
+     purpose `cli_platform`, as in the ADR-0164 addendum §4). Without a connected app the answer
+     is 403 `mfa_enrollment_required`.
+   - **Checked again on collect.** When the token is collected, the person must still be a
+     platform admin with the app connected.
+3. **Short-lived token.**
+   - **Format.** `opngw_pt_…`. Only its SHA-256 is kept, in `platform_logins` (migration 0215,
+     its own table next to `registry_logins`); the token never appears in the log or the audit
+     log.
+   - **Lifetime.** A login ends after an hour without use and eight hours after it began
+     (`max_expires_at`); there is no refresh token. After that the tool answers with
+     401 `platform_login_expired` and the admin logs in again.
+   - **Reach.** The token acts as the person on the platform surface (`Actor.platform`), but not
+     for the platform admins themselves (`/platform/admins`, `/platform/super-admin`), the
+     account's credentials, device approvals or `/platform/cli-logins` (403 `cli_scope`).
+   - **Role checked on every request.** Each request checks the platform admin role.
+4. **Step-up from the command line.** A platform login may answer a step-up like a browser
+   session (bound to its token hash). `opngw platform tenant delete --now` shows the number and
+   sends the same request again every 2 seconds until the app approves.
+   - A challenge sent again while pending comes back unchanged.
+   - A denied one answers 403 `mfa_denied`, an expired one 410 `mfa_expired`. The consoles show
+     these too.
+   - `--yes` replaces only the interactive question and is refused without `--confirm-name`.
+5. **Ending.**
+   - `opngw logout --platform` (`POST /api/v1/cli/revoke`) ends a login.
+   - The platform console lists the admin's active logins (`GET /api/v1/platform/cli-logins`)
+     and revokes one (`DELETE /api/v1/platform/cli-logins/{id}`).
+   - Revoking the platform admin role ends every `opngw_pt_` login of the person at once.
+   - A login used past its end is removed.
+6. **Audit.** Every entry names the admin and the device (client, host, address), never the
+   token: `platform_login.approve` when the token is collected, `platform_login.revoke`
+   (logout, the console, or a lost role, with the revoking admin) and `platform_login.expire`.
+7. **The tool** keeps the platform login in its own `platform` object of `config.json`
+   (`server`, `token`, `user`, `expires_at`, `max_expires_at`; mode 0600), apart from the
+   tenant login. `OPNGW_TOKEN` never applies to platform commands.
