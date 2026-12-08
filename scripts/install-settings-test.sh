@@ -100,3 +100,68 @@ for bad in "--org-self-service yes" "--org-max-per-user 0" "--org-max-per-user m
   fi
 done
 echo "ok: invalid organization settings are refused"
+
+# deploy/host/install-runner.sh (containerd runners, ADR-0169 addendum B2): the flag wins, then
+# the environment, then /etc/opngw/runner.env (here a temporary directory), then the default.
+runner() { # name args… → the value install-runner.sh would use
+  local name="$1"
+  shift
+  env -u OPNGW_ENGINE -u OPNGW_ENDPOINT -u OPNGW_NODE_NAME -u OPNGW_PUBLISH_ADDRESS \
+    -u OPNGW_ALLOW_REGISTRIES -u OPNGW_TENANT_SUBNETS -u OPNGW_STATE_DIR -u OPNGW_SANDBOX \
+    OPNGW_RUNNER_ETC_DIR="$work/etc" OPNGW_INSTALL_PRINT_SETTINGS=1 \
+    bash "$ROOT/deploy/host/install-runner.sh" "$@" | sed -n "s/^${name}=//p"
+}
+rm -rf "${work:?}/etc" && mkdir -p "$work/etc"
+expect "runner: publish address defaults to 127.0.0.1" 127.0.0.1 "$(runner PUBLISH_ADDRESS --engine containerd)"
+expect "runner: sandbox defaults to off" off "$(runner SANDBOX --engine containerd)"
+expect "runner: repeated --allow-registry" "ghcr.io/acme,docker.io/library/postgres" \
+  "$(runner ALLOW_REGISTRIES --engine containerd --allow-registry ghcr.io/acme --allow-registry docker.io/library/postgres)"
+cat >"$work/etc/runner.env" <<'ENV'
+OPNGW_ENGINE=containerd
+OPNGW_ENDPOINT=https://control.example.com:8444
+OPNGW_PUBLISH_ADDRESS=10.0.0.5
+OPNGW_ALLOW_REGISTRIES=ghcr.io/acme
+OPNGW_TENANT_SUBNETS=10.240.0.0/16
+OPNGW_STATE_DIR=/srv/opngw-agent
+OPNGW_SANDBOX=gvisor
+OPNGW_NODE_NAME=runner-1
+ENV
+for kept in ENGINE=containerd ENDPOINT=https://control.example.com:8444 PUBLISH_ADDRESS=10.0.0.5 \
+  ALLOW_REGISTRIES=ghcr.io/acme TENANT_SUBNETS=10.240.0.0/16 STATE_DIR=/srv/opngw-agent \
+  SANDBOX=gvisor NODE_NAME=runner-1; do
+  expect "runner: --update keeps ${kept%%=*}" "${kept#*=}" "$(runner "${kept%%=*}" --update)"
+done
+expect "runner: the flag overrides the kept setting" off "$(runner SANDBOX --update --sandbox off)"
+expect "runner: the environment overrides the kept setting" 10.0.0.9 \
+  "$(OPNGW_PUBLISH_ADDRESS=10.0.0.9 OPNGW_RUNNER_ETC_DIR="$work/etc" OPNGW_INSTALL_PRINT_SETTINGS=1 \
+    bash "$ROOT/deploy/host/install-runner.sh" --update | sed -n 's/^PUBLISH_ADDRESS=//p')"
+rm -rf "${work:?}/etc" && mkdir -p "$work/etc"
+for bad in "" "--engine docker" "--engine podman" "--engine containerd --sandbox kata" \
+  "--engine containerd --publish-address 0.0.0.0" "--engine containerd --tenant-subnets wide" \
+  "--engine containerd --state-dir relative" "--purge"; do
+  # shellcheck disable=SC2086 # the flag and its value are two words
+  if OPNGW_RUNNER_ETC_DIR="$work/etc" OPNGW_INSTALL_PRINT_SETTINGS=1 \
+    bash "$ROOT/deploy/host/install-runner.sh" $bad >/dev/null 2>&1; then
+    echo "FAIL: install-runner.sh accepted '$bad'" >&2
+    exit 1
+  fi
+done
+echo "ok: install-runner.sh refuses invalid settings"
+
+# Its pins and opngw-runsc are copies of opngw-agent's (scripts/containerd-pins.sh,
+# scripts/opngw-runsc); compared when that checkout is next to this one.
+AGENT_DIR="$ROOT/../opngw-agent"
+if [[ -f "$AGENT_DIR/scripts/containerd-pins.sh" ]]; then
+  for name in CONTAINERD_VERSION CONTAINERD_SHA256_AMD64 CONTAINERD_SHA256_ARM64 RUNC_VERSION \
+    RUNC_SHA256_AMD64 RUNC_SHA256_ARM64 CNI_PLUGINS_VERSION CNI_PLUGINS_SHA256_AMD64 \
+    CNI_PLUGINS_SHA256_ARM64 TINI_VERSION TINI_SHA256_AMD64 TINI_SHA256_ARM64 GVISOR_RELEASE \
+    GVISOR_SHA256_AMD64 GVISOR_SHA256_ARM64; do
+    pinned() { sed -n "s/^$name=\"\([^\"]*\)\".*/\1/p" "$1" | head -n 1; }
+    expect "runner pin $name matches opngw-agent" "$(pinned "$AGENT_DIR/scripts/containerd-pins.sh")" \
+      "$(pinned "$ROOT/deploy/host/install-runner.sh")"
+  done
+  embedded="$(sed -n "/^  cat <<'RUNSC'$/,/^RUNSC$/p" "$ROOT/deploy/host/install-runner.sh" | sed '1d;$d')"
+  expect "runner: opngw-runsc matches opngw-agent" "$(cat "$AGENT_DIR/scripts/opngw-runsc")" "$embedded"
+else
+  echo "skip: no opngw-agent checkout next to this one; pins not compared"
+fi

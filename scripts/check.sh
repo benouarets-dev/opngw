@@ -34,6 +34,7 @@ require cargo rustup
 require cargo-deny cargo-deny
 require cargo-audit cargo-audit
 require gitleaks gitleaks
+require shellcheck shellcheck
 require cargo-fuzz cargo-fuzz
 require cargo-nextest cargo-nextest
 rustup toolchain list | grep -q '^nightly' || { echo "missing: nightly toolchain (rustup toolchain install nightly)" >&2; exit 1; }
@@ -124,6 +125,9 @@ fi
 
 step "install.sh: kept settings"
 scripts/install-settings-test.sh >/dev/null
+
+step "Host scripts: shellcheck"
+shellcheck -x deploy/host/install-runner.sh deploy/host/opngw-firewall.sh scripts/install-settings-test.sh
 
 step "Release images: a state directory for every volume mount"
 # A named volume takes its owner from the image only for directories the image has (65532);
