@@ -26,12 +26,27 @@ const TIMEOUT_MS: u32 = 30_000;
 /// How long the control plane waits for the runner.
 const WAIT: std::time::Duration = std::time::Duration::from_secs(45);
 
-/// Where a PostgreSQL stream is read: the instance and the runner that runs it.
+/// Where a PostgreSQL stream is read: the instance, the runner that runs it and the slot
+/// ([`SLOT`] for the stream, [`opngw_core::manifest::POSTGRES_REALTIME_SLOT`] for its realtime
+/// tail, ADR-0170 §5).
 #[derive(Debug, Clone)]
 pub struct Target {
     pub node: Uuid,
     pub instance: Instance,
     pub role: String,
+    pub slot: &'static str,
+}
+
+impl Target {
+    /// The same instance with the realtime tail's slot (ADR-0170 §5): read, advanced, created and
+    /// dropped by the same functions, as the same role, independent of the stream's own slot.
+    #[must_use]
+    pub fn realtime(&self) -> Self {
+        Self {
+            slot: opngw_core::manifest::POSTGRES_REALTIME_SLOT,
+            ..self.clone()
+        }
+    }
 }
 
 /// The running instance of an application's PostgreSQL resource; none while it does not run.
@@ -66,6 +81,7 @@ pub async fn target(
         node,
         role: opngw_core::manifest::postgres_changes_role(&instance.role_base),
         instance,
+        slot: SLOT,
     }))
 }
 
@@ -125,7 +141,8 @@ pub async fn prepare(state: &AppState, target: &Target) -> Result<Slot, String> 
         target,
         format!(
             "SELECT plugin, coalesce(wal_status, '') FROM pg_replication_slots \
-             WHERE slot_name = '{SLOT}'"
+             WHERE slot_name = '{}'",
+            target.slot
         ),
         (false, 1),
     )
@@ -136,7 +153,10 @@ pub async fn prepare(state: &AppState, target: &Target) -> Result<Slot, String> 
             text(row, 1).unwrap_or_default(),
         )
     });
-    let create = format!("SELECT pg_create_logical_replication_slot('{SLOT}', 'test_decoding')");
+    let create = format!(
+        "SELECT pg_create_logical_replication_slot('{}', 'test_decoding')",
+        target.slot
+    );
     match found {
         None => {
             run(state, target, create, (true, 1)).await?;
@@ -146,7 +166,7 @@ pub async fn prepare(state: &AppState, target: &Target) -> Result<Slot, String> 
             run(
                 state,
                 target,
-                format!("SELECT pg_drop_replication_slot('{SLOT}')"),
+                format!("SELECT pg_drop_replication_slot('{}')", target.slot),
                 (true, 1),
             )
             .await?;
@@ -168,7 +188,8 @@ pub async fn stop(state: &AppState, target: &Target) -> Result<(), String> {
         target,
         format!(
             "SELECT pg_drop_replication_slot(slot_name) FROM pg_replication_slots \
-             WHERE slot_name = '{SLOT}'"
+             WHERE slot_name = '{}'",
+            target.slot
         ),
         (true, 1),
     )
@@ -207,7 +228,7 @@ fn lsn_literal(lsn: u64) -> String {
 
 /// The statement that reads the source: the stats (events, the oldest one's commit, the newest
 /// cursor) in every row, and up to `limit` changes after `after` (none: from the start).
-fn read_sql(after: Option<(u64, u64)>, limit: usize) -> String {
+fn read_sql(slot: &str, after: Option<(u64, u64)>, limit: usize) -> String {
     let (after_lsn, after_position) = after.unwrap_or((0, 0));
     let floor = if after.is_some() {
         format!(
@@ -219,7 +240,7 @@ fn read_sql(after: Option<(u64, u64)>, limit: usize) -> String {
     };
     format!(
         "WITH p AS (SELECT lsn, data, n, sum(CASE WHEN data LIKE 'BEGIN%' THEN 1 ELSE 0 END) \
-           OVER (ORDER BY n) AS x FROM pg_logical_slot_peek_changes('{SLOT}', NULL, {DECODE}, \
+           OVER (ORDER BY n) AS x FROM pg_logical_slot_peek_changes('{slot}', NULL, {DECODE}, \
            'include-timestamp', '1', 'skip-empty-xacts', '1') WITH ORDINALITY AS t(lsn, xid, data, n)), \
          c AS (SELECT n, data, \
            max(CASE WHEN data LIKE 'COMMIT%' THEN lsn END) OVER (PARTITION BY x) AS commit_lsn, \
@@ -314,7 +335,7 @@ pub async fn read(
     let answer = run(
         state,
         target,
-        read_sql(after, limit),
+        read_sql(target.slot, after, limit),
         (false, u32::try_from(limit + 1).unwrap_or(u32::MAX)),
     )
     .await?;
@@ -377,12 +398,13 @@ pub async fn trim(
         |(l, _)| format!("lsn < {}", lsn_literal(l)),
     );
     let seconds = older_than_ms.div_euclid(1000);
+    let slot = target.slot;
     run(
         state,
         target,
         format!(
-            "SELECT pg_replication_slot_advance('{SLOT}', l + 1) FROM (SELECT max(lsn) AS l \
-             FROM pg_logical_slot_peek_changes('{SLOT}', NULL, {DECODE}, 'include-timestamp', \
+            "SELECT pg_replication_slot_advance('{slot}', l + 1) FROM (SELECT max(lsn) AS l \
+             FROM pg_logical_slot_peek_changes('{slot}', NULL, {DECODE}, 'include-timestamp', \
              '1', 'skip-empty-xacts', '1') WHERE data LIKE 'COMMIT%' AND ({before} OR \
              substring(data FROM '\\(at (.+)\\)$')::timestamptz < to_timestamp({seconds}))) s \
              WHERE l IS NOT NULL"
@@ -601,7 +623,12 @@ fn tuple(mut text: &str) -> Option<(Vec<Column>, &str)> {
 /// A value as JSON by its type (ADR-0083's rules): booleans, `smallint`/`integer`/`oid` and
 /// finite floating point numbers as numbers, `json`/`jsonb` as JSON, `bigint`, `numeric` and
 /// everything else as text.
-fn typed(kind: &str, text: Option<&str>, quoted: bool) -> Value {
+/// A value of type `kind` (as `format_type` prints it) in an event: booleans, small integers and
+/// floats as JSON, JSON as JSON, everything else as its text (`quoted`: `test_decoding` quoted
+/// it, so it is text whatever the type says). Realtime checks read rows with it too, so a row
+/// read under a subscriber's claims looks like the logged one (ADR-0170 §2).
+#[must_use]
+pub fn typed(kind: &str, text: Option<&str>, quoted: bool) -> Value {
     let Some(text) = text else {
         return Value::Null;
     };
@@ -730,9 +757,9 @@ mod tests {
 
     #[test]
     fn reads_and_trims_are_bounded() {
-        let sql = read_sql(Some((0x1C1_9238, 3)), 500);
+        let sql = read_sql(SLOT, Some((0x1C1_9238, 3)), 500);
         assert!(sql.contains("(commit_lsn, i) > ('0/1C19238'::pg_lsn, 3)"));
         assert!(sql.contains("LIMIT 500"));
-        assert!(read_sql(None, 0).contains("WHERE true ORDER BY n LIMIT 0"));
+        assert!(read_sql(SLOT, None, 0).contains("WHERE true ORDER BY n LIMIT 0"));
     }
 }

@@ -93,6 +93,9 @@ pub struct Batch {
     pub oldest_ms: Option<i64>,
     /// The newest cursor in the source.
     pub newest: Option<String>,
+    /// The oldest cursor still in the source (SQLite; a reader whose cursor is more than one
+    /// event below it lost events to a trim, ADR-0170 §5).
+    pub oldest: Option<String>,
 }
 
 /// An integer outside ±(2^53 − 1) as a decimal string (ADR-0083's rule).
@@ -261,6 +264,7 @@ pub fn realtime_deletes(
 
 /// Where a stream is read.
 #[derive(Debug, Clone)]
+#[allow(clippy::large_enum_variant)] // one per stream and pass, never in bulk
 pub enum Source {
     Sqlite {
         database: Uuid,

@@ -51,6 +51,33 @@ pub trait ChangeStore: Send + Sync + std::fmt::Debug {
         application: Uuid,
         environment: &str,
     ) -> StoreResult<Vec<RealtimeTailState>>;
+    /// Takes or renews the lease of a stream's realtime tail (ADR-0170 §5) for `holder` until
+    /// `until` (the row is created `starting` when missing): the tail's state while `holder`
+    /// holds it, none while another control plane does.
+    async fn claim_realtime_tail(
+        &self,
+        key: StreamKey<'_>,
+        tenant: Uuid,
+        holder: &str,
+        until: OffsetDateTime,
+    ) -> StoreResult<Option<RealtimeTailState>>;
+    /// Records where a realtime tail stands; false (nothing written) when `holder` no longer
+    /// holds its lease.
+    async fn save_realtime_tail(
+        &self,
+        key: StreamKey<'_>,
+        holder: &str,
+        (status, error, cursor): (&str, Option<&str>, Option<&str>),
+    ) -> StoreResult<bool>;
+    /// Gives a realtime tail's lease back.
+    async fn release_realtime_tail(&self, key: StreamKey<'_>, holder: &str) -> StoreResult<()>;
+    /// Forgets the realtime tails of an environment whose resource is not in `keep`.
+    async fn forget_realtime_tails(
+        &self,
+        application: Uuid,
+        environment: &str,
+        keep: &[String],
+    ) -> StoreResult<()>;
     /// Takes or renews the lease of a stream for `owner` until `until` (the row is created
     /// `starting` when missing); false while another control plane holds it.
     async fn claim_change_stream(
@@ -125,6 +152,125 @@ impl ChangeStore for SqliteStore {
                 })
             })
             .collect()
+    }
+
+    async fn claim_realtime_tail(
+        &self,
+        (application, environment, resource): StreamKey<'_>,
+        tenant: Uuid,
+        holder: &str,
+        until: OffsetDateTime,
+    ) -> StoreResult<Option<RealtimeTailState>> {
+        let now = clock::format(clock::now());
+        sqlx::query(
+            "INSERT INTO database_realtime_tails (tenant_id, application_id, environment, \
+             resource, updated_at) VALUES (?, ?, ?, ?, ?) ON CONFLICT DO NOTHING",
+        )
+        .bind(tenant.to_string())
+        .bind(application.to_string())
+        .bind(environment)
+        .bind(resource)
+        .bind(&now)
+        .execute(&self.pool)
+        .await?;
+        let taken = sqlx::query(
+            "UPDATE database_realtime_tails SET holder = ?, lease_until = ? \
+             WHERE application_id = ? AND environment = ? AND resource = ? \
+             AND (holder IS NULL OR holder = ? OR lease_until IS NULL OR lease_until < ?)",
+        )
+        .bind(holder)
+        .bind(clock::format(until))
+        .bind(application.to_string())
+        .bind(environment)
+        .bind(resource)
+        .bind(holder)
+        .bind(&now)
+        .execute(&self.pool)
+        .await?
+        .rows_affected();
+        if taken != 1 {
+            return Ok(None);
+        }
+        let row: Option<(String, Option<String>, Option<String>, String)> = sqlx::query_as(
+            "SELECT status, error, cursor, updated_at FROM database_realtime_tails \
+             WHERE application_id = ? AND environment = ? AND resource = ?",
+        )
+        .bind(application.to_string())
+        .bind(environment)
+        .bind(resource)
+        .fetch_optional(&self.pool)
+        .await?;
+        row.map(|(status, error, cursor, updated)| {
+            Ok(RealtimeTailState {
+                resource: resource.to_owned(),
+                status,
+                error,
+                cursor,
+                updated_at: ts(&updated)?,
+            })
+        })
+        .transpose()
+    }
+
+    async fn save_realtime_tail(
+        &self,
+        (application, environment, resource): StreamKey<'_>,
+        holder: &str,
+        (status, error, cursor): (&str, Option<&str>, Option<&str>),
+    ) -> StoreResult<bool> {
+        let saved = sqlx::query(
+            "UPDATE database_realtime_tails SET status = ?, error = ?, cursor = ?, updated_at = ? \
+             WHERE application_id = ? AND environment = ? AND resource = ? AND holder = ?",
+        )
+        .bind(status)
+        .bind(error)
+        .bind(cursor)
+        .bind(clock::format(clock::now()))
+        .bind(application.to_string())
+        .bind(environment)
+        .bind(resource)
+        .bind(holder)
+        .execute(&self.pool)
+        .await?
+        .rows_affected();
+        Ok(saved == 1)
+    }
+
+    async fn release_realtime_tail(
+        &self,
+        (application, environment, resource): StreamKey<'_>,
+        holder: &str,
+    ) -> StoreResult<()> {
+        sqlx::query(
+            "UPDATE database_realtime_tails SET holder = NULL, lease_until = NULL \
+             WHERE application_id = ? AND environment = ? AND resource = ? AND holder = ?",
+        )
+        .bind(application.to_string())
+        .bind(environment)
+        .bind(resource)
+        .bind(holder)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    async fn forget_realtime_tails(
+        &self,
+        application: Uuid,
+        environment: &str,
+        keep: &[String],
+    ) -> StoreResult<()> {
+        let keep = serde_json::to_string(keep).unwrap_or_else(|_| "[]".into());
+        sqlx::query(
+            "DELETE FROM database_realtime_tails WHERE application_id = ? AND environment = ? \
+             AND resource NOT IN (SELECT value FROM json_each(?))",
+        )
+        .bind(application.to_string())
+        .bind(environment)
+        .bind(keep)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
     }
 
     async fn claim_change_stream(

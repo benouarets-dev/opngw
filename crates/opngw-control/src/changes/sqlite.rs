@@ -366,7 +366,7 @@ pub async fn read(
         &SCHEMA,
         vec![
             statement(
-                "SELECT count(*), min(at), max(seq) FROM opngw_changes",
+                "SELECT count(*), min(at), max(seq), min(seq) FROM opngw_changes",
                 json!([]),
             ),
             statement(
@@ -381,6 +381,7 @@ pub async fn read(
         batch.pending = stats.first().and_then(Value::as_u64).unwrap_or(0);
         batch.oldest_ms = stats.get(1).and_then(Value::as_i64);
         batch.newest = stats.get(2).and_then(Value::as_i64).map(cursor);
+        batch.oldest = stats.get(3).and_then(Value::as_i64).map(cursor);
     }
     let by_name: BTreeMap<&str, &Table> = tables.iter().map(|t| (t.name.as_str(), t)).collect();
     let parse_key = |v: Option<&Value>| -> Vec<Value> {
