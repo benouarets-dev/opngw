@@ -502,6 +502,25 @@ async fn load_facts(
     Ok(())
 }
 
+/// The columns of a table (`schema.table`) the application role may select, as the checks see
+/// them; none when the instance has no such table. A join validates its filters with them.
+///
+/// # Errors
+///
+/// The runner or the instance failed.
+pub async fn selectable_columns(
+    runner: &dyn QueryRunner,
+    target: &PgTarget,
+    table: &str,
+) -> Result<Option<Vec<String>>, String> {
+    let mut facts = HashMap::new();
+    let names = BTreeSet::from([table.to_owned()]);
+    load_facts((runner, target), &Limits::default(), &names, &mut facts).await?;
+    Ok(facts
+        .remove(table)
+        .map(|f| f.columns.into_iter().map(|(c, _)| c).collect()))
+}
+
 /// Who decides what of a realtime table a subscriber reads.
 #[derive(Debug, Clone, Copy)]
 enum Decider<'a> {

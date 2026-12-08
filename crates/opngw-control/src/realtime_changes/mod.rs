@@ -1,13 +1,19 @@
 //! Realtime database changes with row-level security per subscriber (ADR-0170), the control
-//! plane's engine without the WebSocket protocol: a tail per stream with realtime on reads the
-//! stream after its own cursor under a lease ([`tail`]), the checks decide per subscriber what
-//! it may read ([`check`]), and the subscribers of this process wait for their frames in a
-//! bounded queue ([`subscribers`]). Bindings and filters are Supabase's ([`filter`]).
+//! plane's part: a tail per stream with realtime on reads the stream after its own cursor under
+//! a lease ([`tail`]), the checks decide per subscriber what it may read ([`check`]), and the
+//! subscribers of this process wait for their frames in a bounded queue ([`subscribers`]).
+//! Bindings and filters are Supabase's ([`filter`]). Browsers connect over Phoenix channels as
+//! `@supabase/realtime-js` speaks them ([`protocol`], [`socket`]) with a directory access token
+//! or a changes token ([`auth`]).
 //!
-//! The limits of ADR-0170 §3 that belong to the checks and the queues are the constants below.
+//! The limits of ADR-0170 §3 are the constants below; the connections per environment and
+//! tenant come from `[realtime.changes]`.
 
+pub mod auth;
 pub mod check;
 pub mod filter;
+pub mod protocol;
+pub mod socket;
 pub mod subscribers;
 pub mod tail;
 
@@ -15,6 +21,7 @@ use std::time::Duration;
 
 pub use check::{Checker, FanOut, HubRunner, Limits, PgTarget, QueryRunner, fan_out};
 pub use filter::{Binding, EventKind, Filter, Op};
+pub use socket::{ConnectionView, Replayed, Replayer, Sockets};
 pub use subscribers::{
     Claims, Clock, CloseReason, Delivery, Hub, Outgoing, RateLimit, Snapshot, StreamKey,
     Subscription,
@@ -48,3 +55,23 @@ pub const CHECK_CHUNK: usize = 100;
 /// How far a tail may fall behind the stream's head for lack of check budget before its
 /// subscribers are closed with `checks_behind` (§3: 10 s).
 pub const CHECK_LAG_MS: i64 = 10_000;
+/// Open connections per environment (§3), unless `[realtime.changes]` says otherwise.
+pub const CONNECTIONS_PER_ENVIRONMENT: usize = 500;
+/// Open connections per tenant (§3), unless `[realtime.changes]` says otherwise.
+pub const CONNECTIONS_PER_TENANT: usize = 2_000;
+/// Channels per connection (§3).
+pub const CHANNELS_PER_CONNECTION: usize = 100;
+/// `postgres_changes` bindings per channel (§3).
+pub const BINDINGS_PER_CHANNEL: usize = 20;
+/// Joins per connection and second (§3).
+pub const JOINS_PER_SECOND: usize = 10;
+/// How long a connection may go without `phoenix heartbeat` (§3).
+pub const HEARTBEAT_MS: i64 = 60_000;
+/// How long a socket without a token may stay without a join (§1).
+pub const JOIN_WAIT_MS: i64 = 10_000;
+/// How often the tokens of a connection are checked again: revoked sessions, disabled users,
+/// revoked changes tokens and a rotated public key (§2).
+pub const RECHECK_MS: i64 = 60_000;
+/// Events one `config.opngw.after` replays at most (§4); more means `refetch {reason:
+/// cursor_expired}`.
+pub const REPLAY_EVENTS: usize = 1_000;

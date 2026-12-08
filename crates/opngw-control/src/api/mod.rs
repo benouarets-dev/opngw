@@ -82,7 +82,7 @@ mod realm_orgs;
 mod realm_scim;
 mod realm_sso;
 pub(crate) mod realms;
-mod realtime;
+pub(crate) mod realtime;
 pub mod realtime_bindings;
 mod realtime_kit;
 mod realtime_sfu;
@@ -1641,13 +1641,15 @@ pub fn challenges_host_router(state: AppStateRef) -> Option<Router> {
 }
 
 /// The public realtime API's own listener (`[realtime] listen`, ADR-0155 addendum 2026-12-06): the
-/// TURN credentials API, the SFU API and the meeting join WebSocket under `/realtime/v1`, each with
-/// its own credential, and nothing else of the management API.
+/// TURN credentials API, the SFU API, the meeting join WebSocket and the WebSocket of realtime
+/// database changes (ADR-0170) under `/realtime/v1`, each with its own credential, and nothing
+/// else of the management API.
 pub fn realtime_host_router(state: AppStateRef) -> Router {
     Router::new()
         .merge(realtime::public_router())
         .merge(realtime_sfu::public_router())
         .merge(realtime_kit::public_router())
+        .merge(crate::realtime_changes::socket::public_router())
         .route("/readyz", get(updates::ready))
         .layer(DefaultBodyLimit::max(1 << 20))
         .with_state(state)

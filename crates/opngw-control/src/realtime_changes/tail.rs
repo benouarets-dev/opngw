@@ -126,7 +126,7 @@ pub enum Outcome {
 
 /// Whether a SQLite reader at `cursor` lost events: the log's oldest event is more than one
 /// after it (a trim went past it), or its newest is before it (the log was recreated).
-fn sqlite_lost(cursor: &str, batch: &Batch) -> bool {
+pub(crate) fn sqlite_lost(cursor: &str, batch: &Batch) -> bool {
     use crate::changes::sqlite::parse_cursor;
     let Some(at) = parse_cursor(cursor) else {
         return true;

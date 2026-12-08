@@ -22,6 +22,38 @@ pub struct RealtimeConfig {
     /// `host:port` of `listen` as the gateways reach it, e.g. `control:8090`.
     #[serde(default)]
     pub upstream: Vec<String>,
+    /// Realtime database changes (ADR-0170 §3).
+    #[serde(default)]
+    pub changes: RealtimeChangesConfig,
+}
+
+/// `[realtime.changes]`: the connection limits of realtime database changes.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RealtimeChangesConfig {
+    /// Open WebSocket connections per application environment (default 500).
+    #[serde(default = "default_per_environment")]
+    pub connections_per_environment: usize,
+    /// Open WebSocket connections per tenant (default 2,000).
+    #[serde(default = "default_per_tenant")]
+    pub connections_per_tenant: usize,
+}
+
+const fn default_per_environment() -> usize {
+    crate::realtime_changes::CONNECTIONS_PER_ENVIRONMENT
+}
+
+const fn default_per_tenant() -> usize {
+    crate::realtime_changes::CONNECTIONS_PER_TENANT
+}
+
+impl Default for RealtimeChangesConfig {
+    fn default() -> Self {
+        Self {
+            connections_per_environment: default_per_environment(),
+            connections_per_tenant: default_per_tenant(),
+        }
+    }
 }
 
 /// The path below which the public realtime API lives.
@@ -100,16 +132,32 @@ pub struct Realtime {
     pub rooms: crate::kit::SharedRooms,
     /// Subscribers of realtime database changes (ADR-0170).
     pub changes: std::sync::Arc<crate::realtime_changes::Hub>,
+    /// Their WebSocket connections (ADR-0170 §1, §3, §7).
+    pub sockets: std::sync::Arc<crate::realtime_changes::Sockets>,
 }
 
 impl Realtime {
     #[must_use]
     pub fn new(config: RealtimeConfig) -> Self {
+        Self::with_hub(config, std::sync::Arc::default())
+    }
+
+    /// With the hub of realtime changes given (tests control its clock).
+    #[must_use]
+    pub fn with_hub(
+        config: RealtimeConfig,
+        changes: std::sync::Arc<crate::realtime_changes::Hub>,
+    ) -> Self {
+        let sockets = crate::realtime_changes::Sockets::new(
+            config.changes.connections_per_environment,
+            config.changes.connections_per_tenant,
+        );
         Self {
             config,
             media: std::sync::Arc::default(),
             rooms: std::sync::Arc::default(),
-            changes: std::sync::Arc::default(),
+            changes,
+            sockets: std::sync::Arc::new(sockets),
         }
     }
 }

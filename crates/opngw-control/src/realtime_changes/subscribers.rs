@@ -80,6 +80,16 @@ impl Claims {
         }
     }
 
+    /// Claims of an accepted token whose expiry is kept outside the JSON: the checks of two
+    /// tokens of one identity that differ only in `exp` share a step (§2: many tabs of one user
+    /// share a step), while delivery still stops at `exp`.
+    #[must_use]
+    pub fn with_exp(claims: &Map<String, Value>, exp: Option<i64>) -> Self {
+        let mut out = Self::new(claims);
+        out.exp = exp;
+        out
+    }
+
     /// No token: claims `{}` (`auth.role()` = `anon`).
     #[must_use]
     pub fn anon() -> Self {
@@ -115,7 +125,8 @@ impl Claims {
     }
 
     /// The identity a refresh may not change (§1: another `sub` or issuer closes the channels).
-    fn identity(&self) -> (Option<&str>, Option<&str>) {
+    #[must_use]
+    pub fn identity(&self) -> (Option<&str>, Option<&str>) {
         (self.sub.as_deref(), self.iss.as_deref())
     }
 }
@@ -293,6 +304,8 @@ struct Entry {
 
 #[derive(Debug, Default)]
 struct Inner {
+    /// Bytes a subscriber's queue holds.
+    bytes: usize,
     next: u64,
     entries: HashMap<u64, Entry>,
     streams: HashMap<StreamKey, BTreeSet<u64>>,
@@ -302,6 +315,10 @@ struct Inner {
 pub struct Hub {
     inner: Mutex<Inner>,
     clock: Clock,
+    /// Frames a subscriber's queue holds.
+    frames: usize,
+    /// Whether the connections' rate limit applies (§3); a replay's own hub has none.
+    metered: bool,
 }
 
 impl std::fmt::Debug for Hub {
@@ -320,8 +337,30 @@ impl Hub {
     #[must_use]
     pub fn new(clock: Clock) -> Self {
         Self {
-            inner: Mutex::default(),
+            inner: Mutex::new(Inner {
+                bytes: QUEUE_BYTES,
+                ..Inner::default()
+            }),
             clock,
+            frames: QUEUE_FRAMES,
+            metered: true,
+        }
+    }
+
+    /// The hub of one replay (§4): its single subscriber's queue holds what one chunk of at
+    /// most [`super::CHECK_CHUNK`] events of [`crate::changes::MAX_EVENT`] each yields, and no
+    /// rate applies (the frames go out through [`Hub::admit_replay`] of the connection's hub,
+    /// which applies the claims and expiry checks).
+    #[must_use]
+    pub fn replay(clock: Clock) -> Self {
+        Self {
+            inner: Mutex::new(Inner {
+                bytes: 2 * super::CHECK_CHUNK * (crate::changes::MAX_EVENT + 1024),
+                ..Inner::default()
+            }),
+            clock,
+            frames: 4 * super::CHECK_CHUNK,
+            metered: false,
         }
     }
 
@@ -344,7 +383,7 @@ impl Hub {
         bindings: Vec<Binding>,
         rate: Option<Arc<RateLimit>>,
     ) -> Subscription {
-        let (sender, frames) = mpsc::channel(QUEUE_FRAMES);
+        let (sender, frames) = mpsc::channel(self.frames);
         let shared = Arc::new(Shared::default());
         let mut inner = self.inner();
         inner.next += 1;
@@ -484,8 +523,24 @@ impl Hub {
     /// send, §1), the connection is within its rate and the queue within its bounds; a full
     /// queue closes the subscriber (`slow_consumer`, §3).
     pub fn deliver(&self, id: u64, generation: u64, frame: Outgoing) -> Delivery {
-        let now = self.now_ms();
         let mut inner = self.inner();
+        match self.admit(&mut inner, id, generation, self.metered) {
+            Delivery::Sent if push(&mut inner, id, frame) => Delivery::Sent,
+            Delivery::Sent => Delivery::Closed,
+            other => other,
+        }
+    }
+
+    /// Whether a replayed change (§4), checked under the claims of `generation`, may go to a
+    /// subscriber now: the claims and expiry checks of [`Hub::deliver`] without the rate (a
+    /// replay is bounded and asked for) and without queueing (the connection writes it).
+    pub fn admit_replay(&self, id: u64, generation: u64) -> Delivery {
+        let mut inner = self.inner();
+        self.admit(&mut inner, id, generation, false)
+    }
+
+    fn admit(&self, inner: &mut Inner, id: u64, generation: u64, metered: bool) -> Delivery {
+        let now = self.now_ms();
         let Some(entry) = inner.entries.get_mut(&id) else {
             return Delivery::Closed;
         };
@@ -498,10 +553,10 @@ impl Hub {
             let notice = !entry.expiry_noticed;
             entry.expiry_noticed = true;
             if now >= exp.saturating_mul(1000).saturating_add(EXPIRY_GRACE_MS) {
-                close(&mut inner, id, CloseReason::TokenExpired);
+                close(inner, id, CloseReason::TokenExpired);
             } else if notice {
                 push(
-                    &mut inner,
+                    inner,
                     id,
                     Outgoing::Notice {
                         code: "token_expired",
@@ -511,10 +566,13 @@ impl Hub {
             }
             return Delivery::Expired;
         }
+        if !metered {
+            return Delivery::Sent;
+        }
         let (allowed, dropped) = entry.rate.take(now);
         if let Some(dropped) = dropped {
             push(
-                &mut inner,
+                inner,
                 id,
                 Outgoing::Notice {
                     code: "rate_limited",
@@ -522,23 +580,25 @@ impl Hub {
                 },
             );
         }
-        if !allowed {
-            return Delivery::Dropped;
-        }
-        if push(&mut inner, id, frame) {
+        if allowed {
             Delivery::Sent
         } else {
-            Delivery::Closed
+            Delivery::Dropped
         }
     }
 
     /// Time-driven work: `token_expired` at `exp` and the close after the grace for subscribers
     /// that get no events; the `rate_limited` notice of a second with drops.
     pub fn sweep(&self) {
+        let ids: Vec<u64> = self.inner().entries.keys().copied().collect();
+        self.sweep_some(&ids);
+    }
+
+    /// [`Hub::sweep`] for some subscribers (a connection's own, every tick).
+    pub fn sweep_some(&self, ids: &[u64]) {
         let now = self.now_ms();
         let mut inner = self.inner();
-        let ids: Vec<u64> = inner.entries.keys().copied().collect();
-        for id in ids {
+        for &id in ids {
             let Some(entry) = inner.entries.get_mut(&id) else {
                 continue;
             };
@@ -614,7 +674,7 @@ fn push(inner: &mut Inner, id: u64, frame: Outgoing) -> bool {
     };
     let size = frame.size();
     let queued = entry.shared.queued.load(Ordering::Relaxed);
-    if queued.saturating_add(size) > QUEUE_BYTES {
+    if queued.saturating_add(size) > inner.bytes {
         close(inner, id, CloseReason::SlowConsumer);
         return false;
     }
