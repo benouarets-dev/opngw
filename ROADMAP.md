@@ -1485,9 +1485,10 @@ Owners and admins of an organization set its sign-in and security rules themselv
 instead of relying only on the installation-wide `[mfa] required_for_admins` (requested
 2026-12-07; target: 0.2.1, not 0.2.0). Builds on the operator MFA of ADR-0163 (app approval by
 number, Authenticator, recovery codes). An organization's policy can only tighten what the
-installation requires, never relax it.
+installation requires, never relax it. Design: ADR-0172 (accepted 2026-12-08; implemented in
+v0.2.1, after the open v0.2.0 items).
 
-- [ ] Organization security policy (ADR): stored per organization, versioned, exported and applied
+- [ ] Organization security policy (ADR-0172): stored per organization, versioned, exported and applied
   declaratively like the other settings (ADR-0071); only owners and admins change it, every change
   is audited with old and new value; management tokens cannot weaken it
 - [ ] MFA requirement per organization: off, for owners and admins, or for all members; allowed

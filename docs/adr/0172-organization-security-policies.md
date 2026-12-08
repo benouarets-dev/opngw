@@ -1,7 +1,7 @@
 # ADR-0172: Organization security policies
 
-- **Status:** proposed
-- **Date:** 2026-12-08
+- **Status:** accepted
+- **Date:** 2026-12-08 (implementation in v0.2.1, after the open v0.2.0 items)
 - **Context:** M34 (v0.2.1). Owners and admins of an organization want to set its sign-in and
   session rules themselves instead of relying only on the installation's
   `[mfa] required_for_admins`. Today the second factor of operators is the app approval of
@@ -49,7 +49,8 @@ One policy per organization, a JSON document with a version number:
 
 - `mfa.required_for`: `none` (default), `admins` (owners and admins) or `all` (every member,
   `compliance` and `member` included).
-- `mfa.methods`: which second factors count for this organization (§3); at least one; default all.
+- `mfa.methods`: which second factors count for this organization (§3): `app`, `authenticator`,
+  `passkey`; at least one; default all three.
 - `mfa.recovery_codes_required`: enrollment counts only once the person has stored recovery codes
   (`false` by default).
 - `mfa.grace_days`: 0–30 (default 7), §4.
@@ -68,6 +69,10 @@ implementation):
   version, kept with the organization; `via` is `console`, `cli` or `api`.
 - `org_policy_grace (org_id, user_id, deadline)`: the grace deadline of members who did not meet
   the policy when it was tightened or when they joined (§4).
+- `org_excluded_devices (org_id, device_id, excluded_by, excluded_at)`: app devices that no longer
+  count for this organization (§6).
+- `org_blocked_tokens (org_id, token_id, blocked_at)`: management tokens of blocked members that
+  stopped working for this organization (§4).
 - `sessions.mfa_method`, `sessions.mfa_at`: how and when the session got its second factor
   (`app`, `authenticator`, `passkey`, `recovery`, or null), set at sign-in, at approval and at
   step-up; app sessions and CLI logins carry the method of the browser session that approved them.
@@ -97,7 +102,6 @@ many members are not compliant before saving.
 | `app` | approval in the opngw app (number match or same-device handoff, ADR-0163) | yes |
 | `authenticator` | approval in the opngw Authenticator app | yes |
 | `passkey` | the session was signed in with a passkey with user verification (ADR-0009), not SSO or a recovery code | yes |
-| `totp` | a TOTP code from any authenticator app | no: needs operator TOTP (open decision 1) |
 
 A session satisfies the organization's MFA when its `mfa_method` is in the policy's methods (and
 the installation's requirement is met as before). `recovery` satisfies it only within the same
@@ -107,7 +111,8 @@ break-glass path, not a method one can choose.
 ### 4. Enforcement
 
 **Compliance** of a member is computed, not stored: enrolled with an allowed method (an unexpired
-app or Authenticator session registered for `mfa_challenge`, a passkey, or TOTP), and recovery
+app or Authenticator session registered for `mfa_challenge` and not excluded for this
+organization (§6), or a passkey), and recovery
 codes stored if required.
 
 - **When.** Checked on every request that reaches the organization: `/api/v1/organizations/{org}/…`
@@ -120,7 +125,7 @@ codes stored if required.
 - **Not compliant, grace over.** 403 `org_policy_unmet` with
   `{organization, reason: "enroll" | "method" | "recovery_codes", grace_ended_at}`. The console
   opens the forced enrollment of ADR-0163 §5 for this organization: connect an app (or register a
-  passkey, set up TOTP, store recovery codes, whatever is missing), then one approval upgrades the
+  passkey, store recovery codes, whatever is missing), then one approval upgrades the
   current session (`POST /api/v1/auth/mfa/challenge` with `{organization}`); no new sign-in.
   Other organizations and the account pages keep working.
 - **Compliant member, session without the factor** (e.g. signed in with SSO while the policy
@@ -129,15 +134,23 @@ codes stored if required.
 - **CLI logins and app sessions** of a member who is not compliant get the same 403 for this
   organization; the CLI prints the console link to enroll. An app session is itself the `app`
   factor of its person, so an app session is refused only for `method` or `recovery_codes`.
-- **Management tokens** (`opngw_pat_`) are not checked against the policy (pipelines have no
-  person at hand); the compliance view lists them per owner (§6).
+- **Management tokens** (`opngw_pat_`) are not checked on each request (pipelines have no person
+  at hand), but they follow their owner: when a member's grace ends while they are not compliant,
+  every management token of theirs for the organization's tenants stops working for this
+  organization (401 `token_owner_blocked`; recorded in `org_blocked_tokens`, audit
+  `organization.policy.tokens_blocked` with the token ids, an e-mail to the member). Once the
+  member complies again, the tokens work again by themselves (audit
+  `organization.policy.tokens_unblocked`). Tokens without a member as owner (service or CI
+  tokens of the organization, where they exist) are not affected. The compliance view lists
+  whose tokens would be blocked at the end of the grace period (§6).
 - **Grace.** Tightening the policy writes a deadline (`now + grace_days`) for every member who
   does not comply then; a member who joins later gets one from the join. A deadline is removed
   once the member complies; it is not reset by loosening and tightening again. `grace_days: 0`
   blocks at once (the lockout guard of §2 still protects the person saving).
 - **Notifications.** On tightening, members without compliance get an e-mail and, if they have an
-  app, a push ("<org> requires a second factor from <date>"); a reminder three days and one day
-  before the deadline.
+  app, a push ("<org> requires a second factor from <date>"); reminder e-mails three days and one
+  day before the deadline; the console shows a banner for the organization during the whole grace
+  period.
 
 ### 5. Session rules
 
@@ -170,8 +183,10 @@ the `compliance` role (read-only):
     "state": "compliant" | "grace" | "blocked",
     "methods": ["app", "passkey"], "recovery_codes": true,
     "grace_until": null,
-    "devices": [{"id": "…", "client": "app", "name": "iPhone", "last_used_at": "…"}],
-    "tokens": 2
+    "devices": [{"id": "…", "client": "app", "name": "iPhone", "last_used_at": "…",
+                 "excluded": false}],
+    "tokens": 2,
+    "tokens_blocked_at_deadline": 2
   }],
   "summary": {"compliant": 12, "grace": 3, "blocked": 1},
   "next_page": null
@@ -180,9 +195,14 @@ the `compliance` role (read-only):
 
 - `POST …/compliance/{user}/remind`: an e-mail and a push, at most once a day per member (429),
   audit `organization.policy.remind`.
-- `DELETE …/members/{user}/app-devices/{id}`: owners and admins remove a lost device of another
-  member, never their own (403 `own_device`, as in the ADR-0163 addendum). Scope: open decision 4.
-  Audit `app.device.remove` with the organization.
+- `tokens_blocked_at_deadline`: how many of the member's management tokens stop working for the
+  organization when the grace period ends without compliance (0 for compliant members).
+- `POST …/members/{user}/app-devices/{id}/exclude` (and `DELETE` of the same path to undo): owners
+  and admins take a lost device of another member out of this organization's count, never their
+  own (403 `own_device`, as in the ADR-0163 addendum). Nothing is deleted: the device keeps
+  working for the account, other organizations and the platform; only this organization no longer
+  counts it as a factor, and its approvals no longer satisfy this organization's policy. Audit
+  `organization.device.exclude` / `organization.device.include`, and an e-mail to the member.
 
 ### 7. Interactions
 
@@ -192,10 +212,11 @@ the `compliance` role (read-only):
 - **Platform admins.** The platform surface follows the installation only. A platform admin who is
   also a member is held to the policy on the tenant surface like anyone else. Platform-surface
   actions on the organization (ADR-0164 deletion, support) are not blocked by it.
-- **CLI and API tokens.** §4: interactive CLI logins are checked, management tokens are listed,
-  not checked. Shortening the session lifetime does not shorten existing tokens.
-- **Self-service organizations** (ADR-0165): a new organization starts with the default policy
-  (open decision 5).
+- **CLI and API tokens.** §4: interactive CLI logins are checked; management tokens of blocked
+  members stop working for the organization after the grace period and work again once they
+  comply. Shortening the session lifetime does not shorten existing tokens.
+- **Self-service organizations** (ADR-0165): every new organization starts with the default
+  policy (`required_for: none`), on both surfaces.
 - **Leaving and removal.** Grace rows and session access rows of the member go with the
   membership.
 - **Deleting the organization** (ADR-0164): the policy and its versions go with it (cascade); the
@@ -208,33 +229,32 @@ Console: Settings → Security policy (form, history, compliance view, server co
 actions). API as above; CLI `opngw org policy get|set|compliance|remind`; SDKs in every language
 (`organizations.securityPolicy.get/set/compliance`); docs and skills with the code.
 
-## Open decisions
+## Decisions taken (2026-12-08)
 
-1. **Operator TOTP.** Operators have no TOTP today (only directory users do, ADR-0049). Add it in
-   v0.2.1 (secret per account, enrollment in the account page, a TOTP step after sign-in, counts as
-   `totp`), or ship M34 with `app`, `authenticator` and `passkey` and add `totp` later.
-2. **Does `passkey` count as MFA?** A passkey with user verification is phishing-resistant MFA on
-   its own (ADR-0009 said so). Counting it lets members without a phone comply; not counting it
-   means every enforced member needs the app.
-3. **Lifetime check: per organization or the whole session?** Proposed per organization
-   (§5); the alternative is ending the whole session at the strictest limit of the person's
-   organizations, which is simpler but lets one organization end sessions for all others.
-4. **Removing another member's device.** Devices belong to the account, not the organization: an
-   admin of organization A removing the phone of a person who is also in B takes it away in B and
-   on the platform. Options: (a) only for members who belong to no other organization, otherwise
-   a platform admin does it; (b) always, audited to everyone affected; (c) the device stops
-   counting for A only. Proposed (a).
-5. **Default policy of new organizations.** `none` (proposed), or an installation-wide
-   `[organizations] default_policy` that self-service organizations start with.
-6. **Management tokens of non-compliant members.** Proposed: listed only. Alternative: after the
-   grace period, tokens whose owner is blocked stop working for the organization.
-7. **`compliance` role in `admins`.** Proposed: `required_for: admins` means owner and admin only.
-8. **Grace default.** 7 days proposed; 0 would be stricter, 14 kinder to large organizations.
+1. Operator TOTP is not part of v0.2.1; the methods are `app`, `authenticator` and `passkey`.
+2. A passkey with user verification counts as MFA on its own.
+3. Session limits apply per organization (§5), not to the whole session.
+4. A lost device of another member is excluded for this organization only (§6); nothing is
+   deleted, owners and admins may do it, with audit and an e-mail to the member.
+5. New organizations start with `required_for: none`.
+6. Management tokens of members blocked after their grace period stop working for the
+   organization and work again once the member complies (§4); tokens without a member owner are
+   not affected.
+7. The `compliance` role does not count as `admins`.
+8. The default grace period is 7 days, with reminder e-mails three days and one day before its
+   end and a console banner.
+
+## Later
+
+- **Operator TOTP** (`totp` method): a secret per account, enrollment on the account page, a TOTP
+  step after sign-in, then selectable in `mfa.methods`.
 
 ## Consequences
 
 - Organizations get MFA for every member without the installation forcing it on all others.
 - One more check on every organization request (cached with the membership), and two small
   writes per session and organization at most once a minute.
+- A member who ignores the policy also loses their pipelines' access to the organization after
+  the grace period; the compliance view shows this in advance.
 - Operators who need a stricter floor for everyone still use `control.toml`; the policy never
   relaxes it.
