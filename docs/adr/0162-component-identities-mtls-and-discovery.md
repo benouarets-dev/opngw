@@ -297,6 +297,9 @@ without `OPNGW_CALLERS` (an older control plane) it refuses every token.
 - `te: trailers` is kept for HTTP/2 (the only value RFC 9113 allows, needed by gRPC), the
   component is the `:authority`, and trailers flow both ways; hop-by-hop headers are still
   dropped and `x-opngw-caller`/`x-opngw-entrypoint` set as for HTTP/1.1.
-- Each request still gets its own connection through the gateways; a gRPC stream is one
-  request, so streaming works; pooling HTTP/2 connections per binding is left for later.
+- HTTP/2 connections through the gateways are reused per binding (opngw-agent, 2026-12-08):
+  the least busy one takes the next call, another opens past 100 calls in flight, at most 8 per
+  binding, dropped after 60 s unused or when closed; a call a closing connection did not take
+  goes on a new one. Each gateway connection reaches one instance, so a busy binding spreads
+  over up to 8. HTTP/1.1 calls keep their own connection each.
 
