@@ -102,7 +102,8 @@ pub use change_webhooks::{
     WebhookState, WebhookStore,
 };
 pub use changes::{
-    ChangeStore, ChangeStreamState, RealtimeTailState, StreamKey as ChangeStreamKey,
+    ChangeStore, ChangeStreamState, RealtimeChangeKey, RealtimeTailState,
+    StreamKey as ChangeStreamKey,
 };
 pub use databases::{
     AppDatabase, DatabaseNode, DatabaseState, DatabaseStore, DatabaseToken, HostedDatabase,

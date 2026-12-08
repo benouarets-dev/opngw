@@ -367,6 +367,16 @@ pub trait RealmStore: Send + Sync + std::fmt::Debug {
     async fn end_realm_session(&self, user: Uuid, id: Uuid) -> StoreResult<()>;
     /// Ends all sessions and grants of a person, and their Zero Trust sessions (ADR-0112).
     async fn end_realm_sessions(&self, user: Uuid, audit: Option<AuditEntry>) -> StoreResult<()>;
+    /// Whether an access token of a person issued at `iat` (Unix seconds) for session `sid` is
+    /// still good (ADR-0170 §2): the person exists and is not disabled, no revocation of the
+    /// person came at or after `iat`, and the session or a refresh family that came from it
+    /// lives.
+    async fn realm_token_active(
+        &self,
+        (realm, user): (Uuid, Uuid),
+        (sid, iat): (&str, i64),
+        now: OffsetDateTime,
+    ) -> StoreResult<bool>;
 
     /// Stores a pending authorization request.
     async fn create_realm_request(&self, request: &AuthRequest) -> StoreResult<()>;
@@ -1526,6 +1536,39 @@ impl RealmStore for SqliteStore {
         }
         tx.commit().await?;
         Ok(())
+    }
+
+    async fn realm_token_active(
+        &self,
+        (realm, user): (Uuid, Uuid),
+        (sid, iat): (&str, i64),
+        now: OffsetDateTime,
+    ) -> StoreResult<bool> {
+        let (realm, user, now) = (realm.to_string(), user.to_string(), clock::format(now));
+        let active: i64 = sqlx::query_scalar(
+            "SELECT CASE WHEN EXISTS (SELECT 1 FROM realm_users u WHERE u.id = ? \
+               AND u.realm_id = ? AND u.disabled_at IS NULL) \
+             AND NOT EXISTS (SELECT 1 FROM realm_revocations r WHERE r.realm_id = ? \
+               AND r.user_id = ? AND r.revoked_at >= ?) \
+             AND (EXISTS (SELECT 1 FROM realm_sessions s WHERE s.id = ? AND s.user_id = ? \
+               AND s.expires_at > ?) \
+             OR EXISTS (SELECT 1 FROM realm_grants g WHERE g.session_id = ? AND g.user_id = ? \
+               AND g.kind = 'refresh' AND g.family_expires_at > ?)) THEN 1 ELSE 0 END",
+        )
+        .bind(&user)
+        .bind(&realm)
+        .bind(&realm)
+        .bind(&user)
+        .bind(iat)
+        .bind(sid)
+        .bind(&user)
+        .bind(&now)
+        .bind(sid)
+        .bind(&user)
+        .bind(&now)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(active == 1)
     }
 
     async fn realm_session(

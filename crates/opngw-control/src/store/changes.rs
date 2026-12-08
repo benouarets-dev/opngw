@@ -43,8 +43,52 @@ pub struct RealtimeTailState {
     pub updated_at: OffsetDateTime,
 }
 
+/// The public key that names an environment to realtime clients and the version below which
+/// its changes tokens are revoked (ADR-0170 §1, §7).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RealtimeChangeKey {
+    pub tenant_id: Uuid,
+    pub application_id: Uuid,
+    pub environment: String,
+    /// `rtpk_…`: not a secret, it grants nothing.
+    pub public_key: String,
+    pub token_version: i64,
+    pub created_at: OffsetDateTime,
+    pub rotated_at: Option<OffsetDateTime>,
+}
+
 #[async_trait]
 pub trait ChangeStore: Send + Sync + std::fmt::Debug {
+    /// The realtime public key of an environment.
+    async fn realtime_change_key(
+        &self,
+        application: Uuid,
+        environment: &str,
+    ) -> StoreResult<Option<RealtimeChangeKey>>;
+    /// The environment a realtime public key names.
+    async fn realtime_change_key_by_public(
+        &self,
+        public_key: &str,
+    ) -> StoreResult<Option<RealtimeChangeKey>>;
+    /// Stores `key` unless the environment has one; the environment's key either way.
+    async fn ensure_realtime_change_key(
+        &self,
+        key: &RealtimeChangeKey,
+    ) -> StoreResult<RealtimeChangeKey>;
+    /// Replaces the public key of an environment; none when it has none.
+    async fn rotate_realtime_change_key(
+        &self,
+        application: Uuid,
+        environment: &str,
+        public_key: &str,
+    ) -> StoreResult<Option<RealtimeChangeKey>>;
+    /// Raises the token version of an environment: every changes token issued before is
+    /// revoked. None when it has no key.
+    async fn revoke_realtime_change_tokens(
+        &self,
+        application: Uuid,
+        environment: &str,
+    ) -> StoreResult<Option<RealtimeChangeKey>>;
     /// The realtime tails of an environment (ADR-0170 §5), by resource.
     async fn realtime_tails(
         &self,
@@ -126,8 +170,122 @@ fn optional_ts(value: Option<&str>) -> StoreResult<Option<OffsetDateTime>> {
     value.map(ts).transpose()
 }
 
+type KeyRow = (String, String, String, String, i64, String, Option<String>);
+
+const KEY_COLUMNS: &str = "SELECT tenant_id, application_id, environment, public_key, \
+     token_version, created_at, rotated_at FROM realtime_change_keys";
+
+fn key_of(
+    (tenant, application, environment, public_key, token_version, created, rotated): KeyRow,
+) -> StoreResult<RealtimeChangeKey> {
+    Ok(RealtimeChangeKey {
+        tenant_id: super::sqlite::uuid(&tenant)?,
+        application_id: super::sqlite::uuid(&application)?,
+        environment,
+        public_key,
+        token_version,
+        created_at: ts(&created)?,
+        rotated_at: optional_ts(rotated.as_deref())?,
+    })
+}
+
+impl SqliteStore {
+    async fn change_key_of(
+        &self,
+        application: Uuid,
+        environment: &str,
+    ) -> StoreResult<Option<RealtimeChangeKey>> {
+        let row: Option<KeyRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "{KEY_COLUMNS} WHERE application_id = ? AND environment = ?"
+        )))
+        .bind(application.to_string())
+        .bind(environment)
+        .fetch_optional(&self.pool)
+        .await?;
+        row.map(key_of).transpose()
+    }
+}
+
 #[async_trait]
 impl ChangeStore for SqliteStore {
+    async fn realtime_change_key(
+        &self,
+        application: Uuid,
+        environment: &str,
+    ) -> StoreResult<Option<RealtimeChangeKey>> {
+        self.change_key_of(application, environment).await
+    }
+
+    async fn realtime_change_key_by_public(
+        &self,
+        public_key: &str,
+    ) -> StoreResult<Option<RealtimeChangeKey>> {
+        let row: Option<KeyRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "{KEY_COLUMNS} WHERE public_key = ?"
+        )))
+        .bind(public_key)
+        .fetch_optional(&self.pool)
+        .await?;
+        row.map(key_of).transpose()
+    }
+
+    async fn ensure_realtime_change_key(
+        &self,
+        key: &RealtimeChangeKey,
+    ) -> StoreResult<RealtimeChangeKey> {
+        sqlx::query(
+            "INSERT INTO realtime_change_keys (tenant_id, application_id, environment, \
+             public_key, token_version, created_at) VALUES (?, ?, ?, ?, ?, ?) \
+             ON CONFLICT (application_id, environment) DO NOTHING",
+        )
+        .bind(key.tenant_id.to_string())
+        .bind(key.application_id.to_string())
+        .bind(&key.environment)
+        .bind(&key.public_key)
+        .bind(key.token_version)
+        .bind(clock::format(key.created_at))
+        .execute(&self.pool)
+        .await?;
+        self.change_key_of(key.application_id, &key.environment)
+            .await?
+            .ok_or(super::StoreError::NotFound)
+    }
+
+    async fn rotate_realtime_change_key(
+        &self,
+        application: Uuid,
+        environment: &str,
+        public_key: &str,
+    ) -> StoreResult<Option<RealtimeChangeKey>> {
+        sqlx::query(
+            "UPDATE realtime_change_keys SET public_key = ?, rotated_at = ? \
+             WHERE application_id = ? AND environment = ?",
+        )
+        .bind(public_key)
+        .bind(clock::format(clock::now()))
+        .bind(application.to_string())
+        .bind(environment)
+        .execute(&self.pool)
+        .await?;
+        self.change_key_of(application, environment).await
+    }
+
+    async fn revoke_realtime_change_tokens(
+        &self,
+        application: Uuid,
+        environment: &str,
+    ) -> StoreResult<Option<RealtimeChangeKey>> {
+        sqlx::query(
+            "UPDATE realtime_change_keys SET token_version = token_version + 1 \
+             WHERE application_id = ? AND environment = ?",
+        )
+        .bind(application.to_string())
+        .bind(environment)
+        .execute(&self.pool)
+        .await?;
+        self.change_key_of(application, environment).await
+    }
+
     async fn realtime_tails(
         &self,
         application: Uuid,
