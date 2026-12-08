@@ -14,11 +14,10 @@ use utoipa::ToSchema;
 use uuid::Uuid;
 
 use super::config::{audit, tenant_scope};
-use super::realms::PageQuery;
 use super::{ApiError, ApiResult, AppStateRef, Authed};
 use crate::audit::AuditEntry;
 use crate::domain::Permission;
-use crate::store::{AppDeployment, Application, DeploymentStatus};
+use crate::store::{AppDeployment, Application, DeploymentFilter, DeploymentStatus};
 
 /// Longest secret value.
 const MAX_SECRET_BYTES: usize = 64 * 1024;
@@ -998,20 +997,79 @@ pub async fn delete_secret(
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// Deployments of an application, newest first.
+/// Which deployments of an application to list, and the page.
+#[derive(Debug, Default, Deserialize, utoipa::IntoParams)]
+#[serde(default)]
+pub struct DeploymentQuery {
+    /// Only deployments of this environment (one of the manifest's, or one with deployments).
+    pub environment: Option<String>,
+    /// Only deployments in this status: `building`, `pending`, `releasing`, `rolling_out`,
+    /// `succeeded`, `failed` or `superseded`.
+    pub status: Option<String>,
+    /// Entries to skip.
+    pub offset: i64,
+    /// At most this many (default 50, at most 200).
+    pub limit: Option<i64>,
+}
+
+/// Deployments of an application, newest first, optionally of one environment and in one
+/// status; `total` counts the matching ones. An unknown status answers 422 `invalid_status`, an
+/// environment that is neither in the manifest nor has deployments 422 `unknown_environment`.
 #[utoipa::path(get, path = "/api/v1/tenants/{tenant}/applications/{id}/deployments",
-    tag = "applications", params(("tenant" = Uuid, Path), ("id" = Uuid, Path), PageQuery),
+    tag = "applications", params(("tenant" = Uuid, Path), ("id" = Uuid, Path), DeploymentQuery),
     responses((status = 200, body = DeploymentPage)))]
 pub async fn deployments(
     State(state): State<AppStateRef>,
     authed: Authed,
     Path((tenant, id)): Path<(Uuid, Uuid)>,
-    Query(query): Query<PageQuery>,
+    Query(query): Query<DeploymentQuery>,
 ) -> ApiResult<Json<DeploymentPage>> {
     tenant_scope(&state, &authed, tenant).await?;
-    application(&state, tenant, id).await?;
-    let (offset, limit) = query.range();
-    let (list, total) = state.hosting.app_deployments(id, offset, limit).await?;
+    let app = application(&state, tenant, id).await?;
+    let status = match query.status.as_deref() {
+        None => None,
+        Some(text) => Some(DeploymentStatus::named(text).ok_or_else(|| {
+            let known: Vec<&str> = DeploymentStatus::ALL.iter().map(|s| s.as_str()).collect();
+            ApiError::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "invalid_status",
+                format!("status must be one of {}", known.join(", ")),
+            )
+        })?),
+    };
+    let filter = DeploymentFilter {
+        environment: query.environment.clone(),
+        status,
+    };
+    let (offset, limit) = (query.offset.max(0), query.limit.unwrap_or(50).clamp(1, 200));
+    let (list, total) = state
+        .hosting
+        .filtered_app_deployments(id, &filter, offset, limit)
+        .await?;
+    if let Some(environment) = &filter.environment
+        && total == 0
+        && !environments(&app).contains(environment)
+    {
+        let (_, any) = state
+            .hosting
+            .filtered_app_deployments(
+                id,
+                &DeploymentFilter {
+                    environment: Some(environment.clone()),
+                    status: None,
+                },
+                0,
+                1,
+            )
+            .await?;
+        if any == 0 {
+            return Err(ApiError::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "unknown_environment",
+                format!("the application has no environment {environment}"),
+            ));
+        }
+    }
     let directories = known_directories(&state, tenant).await?;
     let schema = schema_warnings(&state, id).await?;
     Ok(Json(DeploymentPage {

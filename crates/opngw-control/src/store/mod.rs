@@ -204,8 +204,8 @@ pub use config::{ConfigStore, SnapshotBuilder};
 pub use deletions::DeletionSchedule;
 pub use github::{GitHubApp, GitHubInstallation, GitHubStore, InstallationOwner};
 pub use hosting::{
-    AppBuild, AppDeployment, AppPreview, AppSecret, AppSource, BuildSpec, DeploymentStatus,
-    HostingStore,
+    AppBuild, AppDeployment, AppPreview, AppSecret, AppSource, BuildSpec, DeploymentFilter,
+    DeploymentStatus, HostingStore,
 };
 pub use infrastructure::InfrastructureStore;
 pub use instances::{ClusterStore, ClusterView, ControlInstance, RolloutCandidate};

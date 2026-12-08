@@ -22,6 +22,13 @@ pub struct AppSecret {
     pub updated_at: OffsetDateTime,
 }
 
+/// Which of an application's deployments to list; `None` matches every one.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DeploymentFilter {
+    pub environment: Option<String>,
+    pub status: Option<DeploymentStatus>,
+}
+
 /// Where a deployment stands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DeploymentStatus {
@@ -53,6 +60,23 @@ impl DeploymentStatus {
             Self::Failed => "failed",
             Self::Superseded => "superseded",
         }
+    }
+
+    /// Every status, in the order a deployment passes through them.
+    pub const ALL: [Self; 7] = [
+        Self::Building,
+        Self::Pending,
+        Self::Releasing,
+        Self::RollingOut,
+        Self::Succeeded,
+        Self::Failed,
+        Self::Superseded,
+    ];
+
+    /// The status named `text` ([`Self::as_str`]).
+    #[must_use]
+    pub fn named(text: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|s| s.as_str() == text)
     }
 
     fn parse(text: &str) -> StoreResult<Self> {
@@ -321,6 +345,18 @@ pub trait HostingStore:
     async fn app_deployments(
         &self,
         application: Uuid,
+        offset: i64,
+        limit: i64,
+    ) -> StoreResult<(Vec<AppDeployment>, i64)> {
+        self.filtered_app_deployments(application, &DeploymentFilter::default(), offset, limit)
+            .await
+    }
+    /// A page of an application's deployments matching `filter`, newest first, and how many
+    /// match in all.
+    async fn filtered_app_deployments(
+        &self,
+        application: Uuid,
+        filter: &DeploymentFilter,
         offset: i64,
         limit: i64,
     ) -> StoreResult<(Vec<AppDeployment>, i64)>;
@@ -982,29 +1018,45 @@ impl HostingStore for SqliteStore {
         Ok(())
     }
 
-    async fn app_deployments(
+    async fn filtered_app_deployments(
         &self,
         application: Uuid,
+        filter: &DeploymentFilter,
         offset: i64,
         limit: i64,
     ) -> StoreResult<(Vec<AppDeployment>, i64)> {
-        let total: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM application_deployments WHERE application_id = ?",
-        )
-        .bind(application.to_string())
-        .fetch_one(&self.pool)
-        .await?;
-        let rows: Vec<DeploymentRow> = sqlx::query_as(concat!(
-            "SELECT ",
-            deployment_columns!(),
-            " FROM application_deployments WHERE application_id = ? \
-             ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?"
-        ))
-        .bind(application.to_string())
-        .bind(limit)
-        .bind(offset)
-        .fetch_all(&self.pool)
-        .await?;
+        // Conditions only for the filters given: no untyped `? IS NULL` (portable SQL, ADR-0150).
+        let mut condition = String::from("application_id = ?");
+        if filter.environment.is_some() {
+            condition.push_str(" AND environment = ?");
+        }
+        if filter.status.is_some() {
+            condition.push_str(" AND status = ?");
+        }
+        let count = format!("SELECT COUNT(*) FROM application_deployments WHERE {condition}");
+        let mut total =
+            sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(count)).bind(application.to_string());
+        if let Some(environment) = &filter.environment {
+            total = total.bind(environment.as_str());
+        }
+        if let Some(status) = filter.status {
+            total = total.bind(status.as_str());
+        }
+        let total = total.fetch_one(&self.pool).await?;
+        let select = format!(
+            "SELECT {} FROM application_deployments WHERE {condition} \
+             ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?",
+            deployment_columns!()
+        );
+        let mut rows = sqlx::query_as::<_, DeploymentRow>(sqlx::AssertSqlSafe(select))
+            .bind(application.to_string());
+        if let Some(environment) = &filter.environment {
+            rows = rows.bind(environment.as_str());
+        }
+        if let Some(status) = filter.status {
+            rows = rows.bind(status.as_str());
+        }
+        let rows = rows.bind(limit).bind(offset).fetch_all(&self.pool).await?;
         Ok((deployments(rows)?, total))
     }
 

@@ -31,6 +31,7 @@ mod app_apis;
 mod apps;
 mod cli;
 mod deletions;
+mod deployment_filters;
 mod editor;
 mod memory_placement;
 mod org_create;
