@@ -58,7 +58,9 @@ impl RequestGuard {
 
     /// The response is ready; the regular access line takes over.
     pub(crate) fn finish(mut self) -> AccessLine {
-        self.line.take().unwrap_or_else(|| unreachable!("finished once"))
+        self.line
+            .take()
+            .unwrap_or_else(|| unreachable!("finished once"))
     }
 }
 

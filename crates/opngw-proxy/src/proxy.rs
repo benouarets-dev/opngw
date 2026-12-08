@@ -3625,7 +3625,10 @@ mod tests {
             let h = r.headers_mut();
             h.insert(header::CONNECTION, HeaderValue::from_static("keep-alive"));
             h.insert("keep-alive", HeaderValue::from_static("timeout=5"));
-            h.insert(header::TRANSFER_ENCODING, HeaderValue::from_static("chunked"));
+            h.insert(
+                header::TRANSFER_ENCODING,
+                HeaderValue::from_static("chunked"),
+            );
             h.insert(header::UPGRADE, HeaderValue::from_static("h2c"));
             h.insert(header::CONTENT_LENGTH, HeaderValue::from_static("5"));
             h.insert(header::CONTENT_TYPE, HeaderValue::from_static("text/plain"));
@@ -3648,13 +3651,20 @@ mod tests {
         for version in [http::Version::HTTP_11, http::Version::HTTP_2] {
             let mut r = response(StatusCode::NO_CONTENT);
             finish_response(version, &mut r);
-            assert!(!r.headers().contains_key(header::CONTENT_LENGTH), "{version:?}");
+            assert!(
+                !r.headers().contains_key(header::CONTENT_LENGTH),
+                "{version:?}"
+            );
             assert!(r.body().is_end_stream());
             assert!(r.into_body().collect().await.unwrap().to_bytes().is_empty());
         }
         let mut r = response(StatusCode::NOT_MODIFIED);
         finish_response(http::Version::HTTP_2, &mut r);
-        assert_eq!(r.headers()[header::CONTENT_LENGTH], "5", "a 304 names the stored length");
+        assert_eq!(
+            r.headers()[header::CONTENT_LENGTH],
+            "5",
+            "a 304 names the stored length"
+        );
         assert!(r.into_body().collect().await.unwrap().to_bytes().is_empty());
     }
 
