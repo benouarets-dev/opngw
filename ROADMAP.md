@@ -39,7 +39,7 @@
 | [M28 – Browser Run](#m28--browser-run) | 🟢 done (4/4) |
 | [M29 – Global network (v0.2.2)](#m29--global-network-v022) | ⚪ not started (0/8) |
 | [M30 – More platform products](#m30--more-platform-products) | 🟡 in progress (2/3) |
-| [M31 – Database platform (Supabase-style)](#m31--database-platform-supabase-style) | 🟡 in progress (12/13; every item done, realtime changes in v0.2.1) |
+| [M31 – Database platform (Supabase-style)](#m31--database-platform-supabase-style) | 🟢 done (13/13) |
 | [M32 – Vulnerability scanning & SBOM monitoring (v0.2.1)](#m32--vulnerability-scanning--sbom-monitoring-v021) | ⚪ not started (0/9) |
 | [M33 – Consoles, design system & developer sites](#m33--consoles-design-system--developer-sites) | 🟡 in progress (8/11) |
 | [M34 – Organization security policies (v0.2.1)](#m34--organization-security-policies-v021) | ⚪ not started (0/7) |
@@ -1417,7 +1417,7 @@ pg_graphql are not adopted.
   `…/advisors`; `pg_stat_statements` loaded in every instance, live at `…/query-stats`, sampled
   every five minutes into a slow-query log (mean ≥ 100 ms per window, 7 days) at `…/query-logs`;
   `opngw db advisors|query-stats|query-logs` (ADR-0126 addendum, migration 0157)
-- [ ] **Outcome:** the database experience of Supabase on opngw's own infrastructure
+- [x] **Outcome:** the database experience of Supabase on opngw's own infrastructure
 
 ## M32 – Vulnerability scanning & SBOM monitoring (v0.2.1)
 
