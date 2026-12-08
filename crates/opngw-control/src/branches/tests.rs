@@ -87,6 +87,7 @@ fn healthy_instances_are_looked_for_on_the_node() {
         message: None,
         restart: None,
         isolate_host: None,
+        heap: None,
         updated_at: crate::clock::now(),
     };
     assert!(healthy(&[container("healthy")], "w", Some(node)));

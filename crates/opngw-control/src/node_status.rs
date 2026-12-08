@@ -154,7 +154,8 @@ pub struct IsolateRestartView {
     pub tenant: Uuid,
     /// RFC 3339 time of the latest restart.
     pub at: String,
-    /// `memory` (killed for its memory limit), `crashed` or `stalled` (stopped answering).
+    /// `memory` (killed for its memory limit), `heap` (an isolate reached its V8 heap limit),
+    /// `pids_limit`, `crashed` or `stalled` (stopped answering).
     pub reason: String,
     /// Restarts of the host's current generation.
     pub count: u32,
@@ -539,6 +540,7 @@ mod tests {
                 at: now(),
                 reason: "memory".into(),
                 count: 2,
+                exit_code: None,
             },
         };
         let restarts = [restart(view.node.id), restart(Uuid::from_u128(99))];

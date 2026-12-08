@@ -33,6 +33,8 @@ pub struct ContainerState {
     /// The isolate host on the runner an isolate runs in (ADR-0086 addendum 2026-12-08): the
     /// gateways limit the requests in flight to all isolates of one host together.
     pub isolate_host: Option<String>,
+    /// An isolate's V8 heap, when the runner can tell.
+    pub heap: Option<Heap>,
     pub updated_at: OffsetDateTime,
 }
 
@@ -48,9 +50,19 @@ pub struct IsolateRestart {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Restart {
     pub at: OffsetDateTime,
-    /// `memory`, `crashed` or `stalled`.
+    /// `memory`, `pids_limit`, `heap`, `crashed` or `stalled`.
     pub reason: String,
     pub count: u32,
+    /// The exit code of a `crashed` stop.
+    pub exit_code: Option<i64>,
+}
+
+/// An isolate's V8 heap as the runner samples it (ADR-0086 addendum 2026-12-08).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Heap {
+    /// The most it used in the current generation.
+    pub used_peak_bytes: u64,
+    pub limit_bytes: u64,
 }
 
 /// The container runtime a runner reported (ADR-0169 §3).
@@ -308,6 +320,9 @@ struct ContainerRow {
     restart_reason: Option<String>,
     restarts: i64,
     isolate_host: Option<String>,
+    restart_exit_code: Option<i64>,
+    heap_used_peak_bytes: Option<i64>,
+    heap_limit_bytes: Option<i64>,
     updated_at: String,
 }
 
@@ -328,13 +343,53 @@ impl ContainerRow {
                     at: ts(&at)?,
                     reason: self.restart_reason.unwrap_or_default(),
                     count: u32::try_from(self.restarts).unwrap_or(u32::MAX),
+                    exit_code: self.restart_exit_code,
                 }),
                 None => None,
             },
             isolate_host: self.isolate_host,
+            heap: match (self.heap_used_peak_bytes, self.heap_limit_bytes) {
+                (Some(used), Some(limit)) => Some(Heap {
+                    used_peak_bytes: u64::try_from(used).unwrap_or(0),
+                    limit_bytes: u64::try_from(limit).unwrap_or(0),
+                }),
+                _ => None,
+            },
             updated_at: ts(&self.updated_at)?,
         })
     }
+}
+
+/// The audit event of a container's (or an isolate host's) restart, under its tenant.
+async fn restarted_event(
+    tx: &mut super::db::Tx,
+    node: Uuid,
+    c: &ContainerState,
+    restart: &Restart,
+) -> StoreResult<()> {
+    let tenant: Option<String> = sqlx::query_scalar(
+        "SELECT tenant_id FROM runner_workloads WHERE node_id = ?1 AND id = ?2 \
+         UNION ALL SELECT tenant_id FROM postgres_instances WHERE node_id = ?1 AND workload_id = ?2",
+    )
+    .bind(node.to_string())
+    .bind(&c.workload_id)
+    .fetch_optional(&mut **tx)
+    .await?;
+    let mut entry = AuditEntry::new(
+        None,
+        "application.container.restarted",
+        format!("workload:{}", c.workload_id),
+    )
+    .after(serde_json::json!({
+        "node": node,
+        "replica": c.replica,
+        "reason": restart.reason,
+        "exit_code": restart.exit_code,
+        "count": restart.count,
+        "at": crate::clock::format(restart.at),
+    }));
+    entry.tenant_id = tenant.as_deref().and_then(|t| Uuid::parse_str(t).ok());
+    append_audit(tx, entry).await
 }
 
 fn version(value: i64) -> StoreResult<u64> {
@@ -668,22 +723,41 @@ impl RunnerStore for SqliteStore {
         .bind(node.to_string())
         .execute(&mut *tx)
         .await?;
+        // The restarts known so far: a later one is an event (ADR-0086 addendum 2026-12-08).
+        let known: Vec<(String, i64, Option<String>)> = sqlx::query_as(
+            "SELECT workload_id, replica, restarted_at FROM runner_containers WHERE node_id = ?",
+        )
+        .bind(node.to_string())
+        .fetch_all(&mut *tx)
+        .await?;
         sqlx::query("DELETE FROM runner_containers WHERE node_id = ?")
             .bind(node.to_string())
             .execute(&mut *tx)
             .await?;
         for c in containers {
+            if let Some(restart) = &c.restart {
+                let at = crate::clock::format(restart.at);
+                let seen = known.iter().any(|(w, r, k)| {
+                    *w == c.workload_id && *r == i64::from(c.replica) && k.as_deref() == Some(&at)
+                });
+                if !seen {
+                    restarted_event(&mut tx, node, c, restart).await?;
+                }
+            }
             sqlx::query(
                 "INSERT INTO runner_containers (node_id, workload_id, replica, state, \
                  fingerprint, address, exit_code, message, restarted_at, restart_reason, \
-                 restarts, isolate_host, updated_at) \
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
+                 restarts, isolate_host, restart_exit_code, heap_used_peak_bytes, \
+                 heap_limit_bytes, updated_at) \
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
                  ON CONFLICT (node_id, workload_id, replica) DO UPDATE SET state = excluded.state, \
                  fingerprint = excluded.fingerprint, address = excluded.address, \
                  exit_code = excluded.exit_code, message = excluded.message, \
                  restarted_at = excluded.restarted_at, restart_reason = excluded.restart_reason, \
                  restarts = excluded.restarts, isolate_host = excluded.isolate_host, \
-                 updated_at = excluded.updated_at",
+                 restart_exit_code = excluded.restart_exit_code, \
+                 heap_used_peak_bytes = excluded.heap_used_peak_bytes, \
+                 heap_limit_bytes = excluded.heap_limit_bytes, updated_at = excluded.updated_at",
             )
             .bind(node.to_string())
             .bind(&c.workload_id)
@@ -697,6 +771,15 @@ impl RunnerStore for SqliteStore {
             .bind(c.restart.as_ref().map(|r| r.reason.as_str()))
             .bind(c.restart.as_ref().map_or(0, |r| i64::from(r.count)))
             .bind(c.isolate_host.as_deref())
+            .bind(c.restart.as_ref().and_then(|r| r.exit_code))
+            .bind(
+                c.heap
+                    .map(|h| i64::try_from(h.used_peak_bytes).unwrap_or(i64::MAX)),
+            )
+            .bind(
+                c.heap
+                    .map(|h| i64::try_from(h.limit_bytes).unwrap_or(i64::MAX)),
+            )
             .bind(&now)
             .execute(&mut *tx)
             .await?;
@@ -709,7 +792,8 @@ impl RunnerStore for SqliteStore {
         let rows: Vec<ContainerRow> = sqlx::query_as(
             "SELECT c.node_id, c.workload_id, c.replica, c.state, c.fingerprint, c.address, \
              c.exit_code, c.message, c.restarted_at, c.restart_reason, c.restarts, \
-             c.isolate_host, c.updated_at \
+             c.isolate_host, c.restart_exit_code, c.heap_used_peak_bytes, c.heap_limit_bytes, \
+             c.updated_at \
              FROM runner_containers c \
              JOIN runner_workloads w ON w.id = c.workload_id AND w.node_id = c.node_id \
              WHERE w.application_id = ? ORDER BY c.workload_id, c.replica",
@@ -725,12 +809,14 @@ impl RunnerStore for SqliteStore {
         since: OffsetDateTime,
         limit: usize,
     ) -> StoreResult<Vec<IsolateRestart>> {
-        // Every isolate of a tenant's host carries the host's restart: one per runner and tenant.
+        // Every isolate of a tenant's host carries the host's restart: one per runner and tenant
+        // (containers report their own restarts, without an isolate host).
         let rows: Vec<(String, String, String, Option<String>, i64)> = sqlx::query_as(
             "SELECT DISTINCT c.node_id, w.tenant_id, c.restarted_at, c.restart_reason, c.restarts \
              FROM runner_containers c \
              JOIN runner_workloads w ON w.id = c.workload_id AND w.node_id = c.node_id \
              WHERE c.restarted_at IS NOT NULL AND c.restarted_at >= ? \
+             AND c.isolate_host IS NOT NULL \
              ORDER BY c.restarted_at DESC LIMIT 1000",
         )
         .bind(clock::format(since))
@@ -753,6 +839,7 @@ impl RunnerStore for SqliteStore {
                     at: ts(&at)?,
                     reason: reason.unwrap_or_default(),
                     count: u32::try_from(count).unwrap_or(u32::MAX),
+                    exit_code: None,
                 },
             });
         }
@@ -763,7 +850,8 @@ impl RunnerStore for SqliteStore {
         let rows: Vec<ContainerRow> = sqlx::query_as(
             "SELECT c.node_id, c.workload_id, c.replica, c.state, c.fingerprint, c.address, \
              c.exit_code, c.message, c.restarted_at, c.restart_reason, c.restarts, \
-             c.isolate_host, c.updated_at \
+             c.isolate_host, c.restart_exit_code, c.heap_used_peak_bytes, c.heap_limit_bytes, \
+             c.updated_at \
              FROM runner_containers c \
              JOIN postgres_instances w ON w.workload_id = c.workload_id AND w.node_id = c.node_id \
              WHERE w.tenant_id = ? ORDER BY c.workload_id, c.replica",

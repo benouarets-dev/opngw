@@ -597,6 +597,7 @@ mod tests {
             message: None,
             restart: None,
             isolate_host: None,
+            heap: None,
             updated_at: OffsetDateTime::UNIX_EPOCH,
         };
         let web = ["web".to_owned()];

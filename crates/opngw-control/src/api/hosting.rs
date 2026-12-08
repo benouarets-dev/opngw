@@ -449,22 +449,38 @@ pub struct ContainerView {
     pub current: bool,
     pub exit_code: Option<i64>,
     pub message: Option<String>,
-    /// The isolate's host stopped while serving and was started again (ADR-0086 addendum
-    /// 2026-12-08); absent while the host of the isolate's current generation never stopped.
+    /// The container (or the isolate's host) stopped while serving and was started again
+    /// (ADR-0086 addendum 2026-12-08); absent while its current generation never stopped.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub restart: Option<RestartView>,
+    /// An isolate's V8 heap as the runner samples it; absent for containers and where the
+    /// runner cannot tell (then the console shows it as not available).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub heap: Option<HeapView>,
     pub updated_at: String,
 }
 
-/// When and why an isolate's host was last started again.
+/// When and why a container or an isolate's host was last started again.
 #[derive(Debug, Serialize, ToSchema)]
 pub struct RestartView {
     /// RFC 3339 time of the latest restart.
     pub at: String,
-    /// `memory` (killed for its memory limit), `crashed` or `stalled` (stopped answering).
+    /// `memory` (killed for its memory limit), `pids_limit` (hit its process limit), `heap` (an
+    /// isolate reached its V8 heap limit), `crashed` (exited otherwise, see `exit_code`) or
+    /// `stalled` (stopped answering).
     pub reason: String,
     /// Restarts of the current generation.
     pub count: u32,
+    /// The exit code of a `crashed` stop.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i64>,
+}
+
+/// An isolate's V8 heap: the most it used in the current generation and its limit.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct HeapView {
+    pub used_peak_bytes: u64,
+    pub limit_bytes: u64,
 }
 
 /// A deployment.
@@ -631,6 +647,16 @@ pub(super) async fn warned_view(
     let schema = schema_warnings(state, d.application_id).await?;
     let mut list = warnings(&d, &directories, &schema);
     list.extend(memory_warning(state, &d).await?);
+    if !matches!(
+        d.status,
+        DeploymentStatus::Failed | DeploymentStatus::Superseded
+    ) {
+        let containers = state
+            .runners
+            .application_containers(d.application_id)
+            .await?;
+        list.extend(crate::hosting::heap_exhausted(&d, &containers));
+    }
     Ok(DeploymentView {
         warnings: list,
         ..view(d)
@@ -1054,6 +1080,11 @@ pub(super) async fn deployment_view(
                     at: crate::clock::format(r.at),
                     reason: r.reason,
                     count: r.count,
+                    exit_code: r.exit_code,
+                }),
+                heap: c.heap.map(|h| HeapView {
+                    used_peak_bytes: h.used_peak_bytes,
+                    limit_bytes: h.limit_bytes,
                 }),
                 updated_at: crate::clock::format(c.updated_at),
             })

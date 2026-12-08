@@ -1637,8 +1637,17 @@ fn container(
         address: short(c.address),
         exit_code: c.exit_code,
         message: short(c.message),
-        restart: restart(c.restarted_at, &c.restart_reason, c.restarts),
+        restart: restart(
+            c.restarted_at,
+            &c.restart_reason,
+            c.restarts,
+            c.restart_exit_code,
+        ),
         isolate_host: isolate_host(c.isolate_host),
+        heap: (c.heap_limit_bytes > 0).then(|| crate::store::Heap {
+            used_peak_bytes: c.heap_used_peak_bytes.min(c.heap_limit_bytes),
+            limit_bytes: c.heap_limit_bytes,
+        }),
         updated_at: crate::clock::now(),
     })
 }
@@ -1654,12 +1663,13 @@ fn isolate_host(host: String) -> Option<String> {
     valid.then_some(host)
 }
 
-/// Why an isolate's host stopped and was started again (ADR-0086 addendum 2026-12-08).
-const RESTART_REASONS: [&str; 3] = ["memory", "crashed", "stalled"];
+/// Why a container or an isolate's host stopped and was started again (ADR-0086 addendum
+/// 2026-12-08).
+pub const RESTART_REASONS: [&str; 5] = ["memory", "pids_limit", "heap", "crashed", "stalled"];
 
-/// A reported restart of an isolate's host: an unknown reason is kept as `crashed`, a time that
-/// is no time drops the restart.
-fn restart(at: Option<i64>, reason: &str, count: u32) -> Option<Restart> {
+/// A reported restart: an unknown reason is kept as `crashed`, a time that is no time drops the
+/// restart, and only a crash keeps its exit code.
+fn restart(at: Option<i64>, reason: &str, count: u32, exit_code: Option<i64>) -> Option<Restart> {
     let at = time::OffsetDateTime::from_unix_timestamp(at?).ok()?;
     let reason = RESTART_REASONS
         .iter()
@@ -1669,6 +1679,7 @@ fn restart(at: Option<i64>, reason: &str, count: u32) -> Option<Restart> {
         at,
         reason: (*reason).to_owned(),
         count: count.max(1),
+        exit_code: exit_code.filter(|_| *reason == "crashed"),
     })
 }
 
@@ -2904,6 +2915,9 @@ mod tests {
             restart_reason: String::new(),
             restarts: 0,
             isolate_host: String::new(),
+            restart_exit_code: None,
+            heap_used_peak_bytes: 0,
+            heap_limit_bytes: 0,
         };
         let state = container(node, ok.clone()).unwrap();
         assert_eq!(state.address.as_deref(), Some("10.0.0.2:32768"));
@@ -2930,6 +2944,49 @@ mod tests {
         let odd = restarted(1_796_700_000, "<b>gone</b>", 0).unwrap();
         assert_eq!((odd.reason.as_str(), odd.count), ("crashed", 1));
         assert_eq!(restarted(i64::MAX, "memory", 1), None);
+        for reason in RESTART_REASONS {
+            assert_eq!(restarted(1, reason, 1).unwrap().reason, reason);
+        }
+        // A crash keeps its exit code; another reason has none.
+        let with_code = |reason: &str| {
+            container(
+                node,
+                opngw_proto::runner::Container {
+                    restarted_at: Some(1_796_700_000),
+                    restart_reason: reason.into(),
+                    restarts: 1,
+                    restart_exit_code: Some(137),
+                    ..ok.clone()
+                },
+            )
+            .unwrap()
+            .restart
+            .unwrap()
+            .exit_code
+        };
+        assert_eq!(with_code("crashed"), Some(137));
+        assert_eq!(with_code("pids_limit"), None);
+        // An isolate's heap, when the runner can tell; a peak above the limit is cut.
+        let heap = |used: u64, limit: u64| {
+            container(
+                node,
+                opngw_proto::runner::Container {
+                    heap_used_peak_bytes: used,
+                    heap_limit_bytes: limit,
+                    ..ok.clone()
+                },
+            )
+            .unwrap()
+            .heap
+        };
+        assert_eq!(heap(5, 0), None);
+        assert_eq!(
+            heap(30 << 20, 20 << 20),
+            Some(crate::store::Heap {
+                used_peak_bytes: 20 << 20,
+                limit_bytes: 20 << 20
+            })
+        );
         let unknown = opngw_proto::runner::Container {
             state: "dancing".into(),
             ..ok.clone()

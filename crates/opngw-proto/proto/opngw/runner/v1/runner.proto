@@ -705,21 +705,31 @@ message Container {
   optional int64 exit_code = 6;
   // Short reason for "failed" or "unhealthy"; never container output.
   string message = 7;
-  // An isolate's host stopped while serving and the runner started it again in place or replaced
-  // it (ADR-0086 addendum 2026-12-08): unix seconds of the latest such restart. Unset while the
-  // host of the isolate's current generation never stopped; a new generation (a new spec, e.g. a
-  // deployment) starts unset again. Agents before it send none.
+  // The container (or an isolate's host) stopped while serving and the runner started it again in
+  // place or replaced it (ADR-0086 addendum 2026-12-08): unix seconds of the latest such restart.
+  // Unset while the current generation never stopped; a new generation (a new spec, e.g. a
+  // deployment) starts unset again. Agents before it send none, and before agent 0.2 only for
+  // isolate hosts.
   optional int64 restarted_at = 8;
-  // Why the host stopped at `restarted_at`: "memory" (killed for its memory limit), "crashed"
-  // (exited otherwise) or "stalled" (stopped answering and was killed). Empty when unset.
+  // Why it stopped at `restarted_at`: "memory" (killed for its memory limit), "pids_limit" (it hit
+  // its process limit), "heap" (an isolate reached its V8 heap limit and workerd aborted),
+  // "crashed" (exited otherwise, with `restart_exit_code`) or "stalled" (stopped answering and was
+  // killed). Empty when unset.
   string restart_reason = 9;
-  // How often the host of the current generation stopped and was started again.
+  // How often the current generation stopped and was started again.
   uint32 restarts = 10;
   // The isolate's host on this runner (its group, such as "<tenant>" or "<tenant>~512"): isolates
   // with the same value share one workerd process, and the gateways limit the requests in flight
   // to all of them together (ADR-0086 addendum 2026-12-08). Empty for containers and from agents
   // before it.
   string isolate_host = 11;
+  // The exit code of the stop at `restarted_at` when `restart_reason` is "crashed".
+  optional int64 restart_exit_code = 12;
+  // An isolate's V8 heap (ADR-0086 addendum 2026-12-08): the most it used in the current
+  // generation, as the runner sampled it, and its limit. 0 when the runner cannot tell (a
+  // container, an agent before it, or a sandbox without heap statistics).
+  uint64 heap_used_peak_bytes = 13;
+  uint64 heap_limit_bytes = 14;
 }
 
 message RunnerReportResponse {

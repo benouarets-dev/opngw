@@ -160,8 +160,8 @@ pub use registry::{RegistryLogin, RegistryStore};
 pub use reserved::{ClaimedHost, ReservedDomainStore};
 pub use retired::{RETIRED_DAYS, RetiredVolume, RetiredVolumeStore};
 pub use runners::{
-    ContainerState, DiskChange, FileSystemSpace, IsolateRestart, Restart, RunnerDisk, RunnerMemory,
-    RunnerRuntime, RunnerStore, VolumeUsage,
+    ContainerState, DiskChange, FileSystemSpace, Heap, IsolateRestart, Restart, RunnerDisk,
+    RunnerMemory, RunnerRuntime, RunnerStore, VolumeUsage,
 };
 pub use scale::{EnvironmentScale, ScaleConfig, ScaleState, ScaleStore};
 pub use scim::{AccountChange, GroupFilter, ScimAccount, ScimStore, ScimToken, UserFilter};

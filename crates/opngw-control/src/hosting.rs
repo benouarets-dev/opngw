@@ -1500,6 +1500,9 @@ pub struct DeploymentWarning {
     /// `isolate_memory_raised` (reason `below_minimum`): an isolate's `resources.memory` is
     /// below 128 MiB and it runs with 128 MiB (`entries`: `component:<name>`; ADR-0086 addendum
     /// 2026-12-08).
+    /// `isolate_heap_oom` (reason `heap_exhausted`): an isolate reached its V8 heap limit and its
+    /// host was started again; `message` names the memory to set (`entries`:
+    /// `component:<name>`).
     /// `directory_schema`: the deployment could not apply the roles, groups or profile fields in
     /// `entries` its manifest defines (ADR-0076 addendum "directory schema").
     pub code: &'static str,
@@ -1658,6 +1661,49 @@ pub fn raised_isolate_budgets(manifest: &Manifest, environment: &str) -> Vec<Dep
                     min >> 20
                 ),
             })
+        })
+        .collect()
+}
+
+/// Isolates of a deployment whose host workerd aborted at their V8 heap limit (restart reason
+/// `heap`, ADR-0086 addendum 2026-12-08): the warning `isolate_heap_oom` (reason
+/// `heap_exhausted`) names the next memory class to set, unlike a host killed for its memory
+/// limit (`memory`).
+#[must_use]
+pub fn heap_exhausted(d: &AppDeployment, containers: &[ContainerState]) -> Vec<DeploymentWarning> {
+    let max = *opngw_core::manifest::ISOLATE_MEMORY.end();
+    d.services
+        .iter()
+        .filter(|w| {
+            w.isolate.is_some()
+                && containers.iter().any(|c| {
+                    c.workload_id == w.id && c.restart.as_ref().is_some_and(|r| r.reason == "heap")
+                })
+        })
+        .map(|w| {
+            let budget = opngw_core::manifest::isolate_budget(w.memory_bytes);
+            let class = opngw_core::manifest::isolate_heap_class(budget);
+            let heap = opngw_core::manifest::isolate_heap_mib(class);
+            let next = class.saturating_mul(2);
+            let advice = if next <= max {
+                format!("set resources.memory: {}Mi", next >> 20)
+            } else {
+                "it already has the largest budget; reduce what it keeps in memory".to_owned()
+            };
+            DeploymentWarning {
+                code: "isolate_heap_oom",
+                reason: "heap_exhausted",
+                directory: String::new(),
+                hosts: Vec::new(),
+                routes: Vec::new(),
+                entries: vec![format!("component:{}", w.component)],
+                message: format!(
+                    "the isolate of components.{} reached its V8 heap limit ({heap} MiB with a \
+                     budget of {} MiB) and its host was started again; {advice}",
+                    w.component,
+                    budget >> 20
+                ),
+            }
         })
         .collect()
 }
@@ -2922,6 +2968,7 @@ environments:
             message: None,
             restart: None,
             isolate_host: None,
+            heap: None,
             updated_at: crate::clock::now(),
         }
     }
@@ -3003,6 +3050,7 @@ environments:
                 at: now,
                 reason: "memory".into(),
                 count: 1,
+                exit_code: None,
             }),
             ..state(web, 0, "starting")
         };
@@ -3023,6 +3071,53 @@ environments:
         assert_eq!(pool.isolate_host, None, "no host while it restarts");
         assert!(routing.routes.iter().any(|r| r.pool == pool.name));
         opngw_core::config::validate_routing(&routing.pools, &mut routing.routes).unwrap();
+    }
+
+    #[test]
+    fn isolates_out_of_heap_name_the_next_memory_class() {
+        let (mut deployment, services) = manduo_deployment();
+        let web = services.iter().find(|w| w.component == "web").unwrap();
+        let api = services.iter().find(|w| w.component == "api").unwrap();
+        let restarted = |w: &Workload, reason: &str| ContainerState {
+            restart: Some(crate::store::Restart {
+                at: crate::clock::now(),
+                reason: reason.into(),
+                count: 1,
+                exit_code: None,
+            }),
+            ..state(w, 0, "healthy")
+        };
+        // A container (web is no isolate yet), or killed for its memory limit: no heap diagnosis.
+        let none = [restarted(web, "memory"), restarted(api, "heap")];
+        assert_eq!(heap_exhausted(&deployment, &none), []);
+        let heap = [restarted(web, "heap")];
+        for (memory, advice) in [
+            (None, "set resources.memory: 256Mi"),
+            (Some(256 << 20), "set resources.memory: 512Mi"),
+            (Some(512 << 20), "it already has the largest budget"),
+        ] {
+            for w in &mut deployment.services {
+                if w.component == "web" {
+                    w.memory_bytes = memory;
+                    w.isolate = Some(opngw_core::manifest::Isolate {
+                        main: opngw_core::manifest::ISOLATE_MAIN.into(),
+                        compatibility_date: "2026-12-01".into(),
+                        compatibility_flags: Vec::new(),
+                    });
+                }
+            }
+            let list = heap_exhausted(&deployment, &heap);
+            assert_eq!(list.len(), 1);
+            assert_eq!(
+                (list[0].code, list[0].reason, list[0].entries.as_slice()),
+                (
+                    "isolate_heap_oom",
+                    "heap_exhausted",
+                    ["component:web".to_owned()].as_slice()
+                )
+            );
+            assert!(list[0].message.contains(advice), "{}", list[0].message);
+        }
     }
 
     /// A ready isolate names its host on its runner, for the gateways' limit of requests in
@@ -3125,6 +3220,7 @@ environments:
                 at: OffsetDateTime::from_unix_timestamp(at).unwrap(),
                 reason: "memory".into(),
                 count: 1,
+                exit_code: None,
             }),
             ..state(w, 0, state_)
         }

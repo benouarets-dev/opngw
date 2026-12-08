@@ -521,10 +521,15 @@ async fn standalone_databases_are_created_reached_and_removed() {
                 message: None,
                 restart: Some(Restart {
                     at: time::OffsetDateTime::from_unix_timestamp(1_796_700_000).unwrap(),
-                    reason: "memory".into(),
+                    reason: "crashed".into(),
                     count: 2,
+                    exit_code: Some(137),
                 }),
                 isolate_host: Some("t1~512".into()),
+                heap: Some(opngw_control::store::Heap {
+                    used_peak_bytes: 18 << 20,
+                    limit_bytes: 20 << 20,
+                }),
                 updated_at: clock::now(),
             }],
         )
@@ -537,11 +542,36 @@ async fn standalone_databases_are_created_reached_and_removed() {
         (
             restart.at.unix_timestamp(),
             restart.reason.as_str(),
-            restart.count
+            restart.count,
+            restart.exit_code
         ),
-        (1_796_700_000, "memory", 2)
+        (1_796_700_000, "crashed", 2, Some(137))
     );
     assert_eq!(kept[0].isolate_host.as_deref(), Some("t1~512"));
+    assert_eq!(kept[0].heap.map(|h| h.used_peak_bytes), Some(18 << 20));
+    // A new restart is an event under the tenant, once: the same report again adds none.
+    let restarted = || async {
+        h.store
+            .audit_records(
+                opngw_control::store::AuditScope::Tenant(h.tenant),
+                0,
+                100,
+                &opngw_control::store::AuditFilter {
+                    action: Some("application.container.restarted".into()),
+                    ..opngw_control::store::AuditFilter::default()
+                },
+            )
+            .await
+            .unwrap()
+    };
+    let events = restarted().await;
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].after.as_ref().unwrap()["exit_code"], 137);
+    h.store
+        .report_containers(node, version, None, &kept)
+        .await
+        .unwrap();
+    assert_eq!(restarted().await.len(), 1);
     let one = format!("{base}/{id}");
     let (_, read) = call(&h.app, "GET", &one, Some(&h.admin), None).await;
     assert_eq!(read["state"], "running", "{read}");
@@ -829,6 +859,7 @@ async fn report(h: &Harness, node: Uuid, workload: &str, state: &str, fingerprin
                 message: (state == "failed").then(|| "the server crashed".to_owned()),
                 restart: None,
                 isolate_host: None,
+                heap: None,
                 updated_at: clock::now(),
             }],
         )
@@ -1098,6 +1129,7 @@ async fn report_all(h: &Harness, node: Uuid, containers: &[(&str, &str, &str)]) 
             message: None,
             restart: None,
             isolate_host: None,
+            heap: None,
             updated_at: clock::now(),
         })
         .collect();

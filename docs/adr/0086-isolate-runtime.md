@@ -600,6 +600,21 @@ locally on a loaded machine, `--max-semi-space-size=1`):
 - On TST, opngw-web rolls out only with build b729175 or newer. The older build with the KV cache
   renders on every cache miss and is not covered by these measurements.
 
+**Restart reasons for every container.** Runners report a restart for every container, not
+only for isolate hosts (`Container.restarted_at`, `restart_reason`, `restarts`), with the reasons
+`memory` (killed for its memory limit), `pids_limit` (hit its process limit), `heap` (an
+isolate reached its V8 heap limit and workerd aborted), `crashed` (with `restart_exit_code`) and
+`stalled`; an unknown reason is kept as `crashed`. An isolate's heap, as the runner samples it,
+comes as `heap_used_peak_bytes` (its peak in the current generation) and `heap_limit_bytes`; 0
+when the runner cannot tell, and the control plane then shows none. The control plane keeps them
+with the container (`runner_containers`), serves them in `containers[].restart` (`at`, `reason`,
+`count`, `exit_code`) and `containers[].heap` (`used_peak_bytes`, `limit_bytes`) of a
+deployment, and records each new restart once as the audit event
+`application.container.restarted` under the tenant. A deployment whose isolate restarted for
+`heap` carries the warning `isolate_heap_oom` (reason `heap_exhausted`), which names the next
+class to set (`resources.memory: 256Mi` for 128 MiB), unlike `memory`, where the whole host
+outgrew its limit.
+
 **Open:**
 
 - **One isolate's heap stops its host.** workerd aborts the process at any isolate's heap limit;

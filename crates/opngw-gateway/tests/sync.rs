@@ -5063,6 +5063,9 @@ impl FakeRunner {
                 restart_reason: String::new(),
                 restarts: 0,
                 isolate_host: String::new(),
+                restart_exit_code: None,
+                heap_used_peak_bytes: 0,
+                heap_limit_bytes: 0,
             })
             .collect();
         let report = opngw_proto::runner::RunnerReport {
@@ -5098,6 +5101,9 @@ impl FakeRunner {
                     restart_reason: String::new(),
                     restarts: 0,
                     isolate_host: String::new(),
+                    restart_exit_code: None,
+                    heap_used_peak_bytes: 0,
+                    heap_limit_bytes: 0,
                 })
             })
             .collect();
@@ -12848,6 +12854,9 @@ async fn applications_report_request_metrics_per_component() {
             restart_reason: String::new(),
             restarts: 0,
             isolate_host: String::new(),
+            restart_exit_code: None,
+            heap_used_peak_bytes: 0,
+            heap_limit_bytes: 0,
         })
         .collect();
     runner
