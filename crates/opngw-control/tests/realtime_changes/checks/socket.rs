@@ -280,6 +280,7 @@ async fn deploy(h: &Harness, (app, node): (Uuid, Uuid), environment: &str, manif
         status: DeploymentStatus::Pending,
         message: None,
         created_by: None,
+        commit_sha: None,
         created_at: now,
         updated_at: now,
     };
