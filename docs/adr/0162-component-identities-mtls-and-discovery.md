@@ -139,3 +139,74 @@ HTTP/1.1 only.
   applications without shared secrets, and the control plane never holds those keys.
 - `callers` and `mtls` are application-level guarantees. The docs say plainly that the
   environment's network itself stays open between its components.
+
+## Addendum 2026-12-08: tokens are signed by the SDK, `callers` extends ADR-0087
+
+### Why not the bindings proxy
+
+§2 had the bindings proxy mint caller tokens. The proxy is a separate process (ADR-0083) that holds
+the environments' identities, not the components' keys, and it attributes a connection to an
+environment, not to a container. Minting per component would mean pushing every component's key
+into the proxy and keeping a container-address → component map current across every restart and
+address change. Binding the token to the source address adds little inside an environment network
+that is open between its components (§2, Callers).
+
+### Tokens
+
+- **Signer.** The calling component's SDK signs the token itself with its own key from §2. Only the
+  holder of that key can produce it; the key never leaves the component.
+- **Format.** A compact JWS (`typ: JWT`, `alg: ES256`) with `x5c` = the component certificate and
+  the workload CA (DER, base64), and the claims:
+  - `iss` = `sub` = the caller's SPIFFE ID;
+  - `aud` (required) = the target's SPIFFE ID `spiffe://opngw/component/<app>/<env>/<component>`;
+  - `iat`, `exp` = `iat` + at most 300 s, and `jti` (128 random bits, base64url).
+- **Verification** (`verifyCaller`):
+  - The chain must lead from `x5c` to the installation root in `ca.pem`, through an intermediate
+    named `opngw workload CA`, and the leaf must be valid now.
+  - `sub` must equal the leaf's URI SAN.
+  - `aud` must equal the receiver's own SPIFFE ID. A token for another component is refused, so
+    it cannot be passed on.
+  - `exp - iat` ≤ 300 s, and `iat`/`exp` are checked with ±60 s of clock skew.
+  - `jti` is remembered until `exp` and refused a second time (per receiving process).
+  - Finally `callers` (below) decides.
+- **Rotation.** The SDK reads `tls.key` and `tls.crt` again when their modification time changes
+  (at least on every signature after a change), and never keeps a key past its certificate's
+  `notAfter`. Verification reads `ca.pem` the same way.
+- **Transport.** `Authorization: Opngw-Identity <token>` on HTTP and gRPC metadata
+  `opngw-identity`; service bindings across applications pass the header through unchanged.
+- **Test vectors.** One fixed key, chain and clock in `sdk/testdata/identity/` (in the SDK
+  repository): every SDK verifies the vectors (valid, wrong `aud`, expired, skewed, replayed,
+  foreign chain, caller not listed), and a token signed by each SDK is verified by every other
+  in its parity test.
+
+### Isolates (workers in workerd)
+
+Isolates have no file system for `/etc/opngw-identity`. The runner generates and renews their key
+pair the same way and gives each isolate worker its identity as three workerd `text` bindings
+(`OPNGW_IDENTITY_CERT`, `OPNGW_IDENTITY_KEY`, `OPNGW_IDENTITY_CA`), visible only to that worker,
+and reloads the isolate host's configuration on renewal. The TypeScript SDK signs with WebCrypto
+from these bindings when the files do not exist. The key is as exposed to the component's own code
+as a container's key file is. It never appears in logs, deployment events, `opngw translate` output,
+the assignment's diagnostics or the console (tested).
+
+### `callers`
+
+`components.<c>.callers` already lists the applications that may reach a component through a
+service binding (ADR-0087 §5, checked when the caller's plan is made). It is extended, not
+replaced:
+
+- `<application>`: any component of that application (as before);
+- `<application>/<component>`: only that component;
+- the component's own application name (with or without `/<component>`) admits its siblings.
+
+Every pattern is limited to the receiver's own environment name: a caller in
+`preview-pr-3` never matches a receiver in `production`, so previews never reach production.
+
+The control plane resolves the names to SPIFFE ID patterns and always passes `OPNGW_CALLERS`
+(`{"version": 1, "callers": ["spiffe://opngw/component/<app id>/<env>/", "spiffe://opngw/component/<app id>/<env>/<component>"]}`;
+a pattern ending in `/` is a prefix). **Without a `callers` field** the list holds only the
+component's own application and environment: `verifyCaller` admits siblings and nobody else.
+(For service bindings, ADR-0087's plan-time check keeps its own default, every application of the
+tenant.) Applications that do not exist yet are left out until they do (the plan is made again
+when an application is created). `verifyCaller` admits a caller whose `sub` matches a pattern;
+without `OPNGW_CALLERS` (an older control plane) it refuses every token.
