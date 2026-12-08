@@ -658,7 +658,14 @@ pub(super) fn warnings(
     }
     let mut list = opngw_core::manifest::parse(&d.manifest).map_or_else(
         |_| Vec::new(),
-        |manifest| crate::hosting::withheld_routes(&manifest, &d.environment, directories),
+        |manifest| {
+            let mut list = crate::hosting::withheld_routes(&manifest, &d.environment, directories);
+            list.extend(crate::hosting::raised_isolate_budgets(
+                &manifest,
+                &d.environment,
+            ));
+            list
+        },
     );
     list.extend(schema.get(&d.environment).into_iter().flatten().cloned());
     list

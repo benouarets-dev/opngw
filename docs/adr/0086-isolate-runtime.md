@@ -492,13 +492,49 @@ explain it.
   deletion; a first start is never held. The memory is the control plane's, so after its own
   restart only reported restarts are held until the isolates were ready once.
 
+- **Heap classes and the smallest budget.** Measured on TST with
+  copies of the opngw tenant's host (same image and spec, own names, network and volume, 1 GiB
+  each; load of four parallel `curl` loops on one isolate, ~190 requests/s):
+  - An isolate under load grows until its V8 heap limit and stays there. Its peak (cgroup
+    `memory.current` of the host) above the idle host was 65, 83, 107, 160 and 389 MiB at heaps
+    of 16, 20, 24, 32 and 128 MiB, at the same throughput and without errors. The idle host with
+    four isolates takes 91–99 MiB, about 64 MiB plus 7 MiB per isolate.
+  - With 200 parallel keep-alive connections (~3000 requests/s) the host's peak was 436 MiB at a
+    heap of 16 MiB and 797 MiB at 65 MiB, settling after about 40 s: native memory grows with the
+    requests in flight, not only with the heap.
+  - A smaller young generation (`--max-semi-space-size` of 1, 4 or 16 MiB) changed the peaks by
+    less than 10 MiB and is not used.
+  - The V8 flag is the process's, so every isolate of a host gets the same heap. Until now that
+    was the largest budget: three isolates of 64 MiB and one of 128 MiB had a heap of 128 MiB each
+    under a limit of 384 MiB, and one of them under load needs 487 MiB. That was the OOM on TST.
+  - An isolate that reaches its heap limit aborts workerd (`V8 fatal error … JavaScript heap out
+    of memory`, exit code 1, not killed): the whole host stops. The runner reports it as out of
+    memory (`isolate_host_oom` with `cause = "v8_heap"`, restart reason `memory`), not as a crash.
+
+  So isolates go to hosts by **heap class**: the smallest of 128, 256, 512, 1024 MiB and on,
+  doubling, that holds the budget (`opngw_core::manifest::isolate_heap_class`). The isolates of
+  one tenant and class share a host on a runner, whose limit is 64 MiB
+  (`ISOLATE_HOST_BASE_MEMORY`) plus the budgets of its isolates, which is what placement counts
+  per occupied class host. The budgets of 128 and 512 MiB in one tenant are two hosts instead of
+  one where the small isolates get the large one's heap. The class-128 host keeps the group name
+  of the tenant, so hosts of default budgets are not replaced by the update.
+
+  The smallest budget is 128 MiB (`ISOLATE_MIN_MEMORY`, also the default). A manifest's smaller
+  `resources.memory` is raised to it, and the deployment carries the warning
+  `isolate_memory_raised` (reason `below_minimum`, `entries: ["component:<name>"]`); from v0.3 a
+  smaller value is rejected. Release notes of v0.2.0: isolates run with at least 128 MiB; a
+  manifest with less still deploys, with a warning, and needs 128Mi or more before v0.3.
+
 **Open:**
 
-- **The heap limit from the budget.** The V8 heap flag is to be derived from the budgets so that
-  every isolate at its peak fits the limit (`heap = (budget − fixed overhead) / factor`, at least
-  16 MiB), with a minimum budget in the manifest and a preflight diagnosis instead of a silent
-  raise. With the overhead above the minimum budget would be about 113 MiB; first measured
-  again with a smaller young generation (`--max-semi-space-size`) to lower it. Its own addendum.
+- **The heap and the native share of a class host.** The V8 heap per class and how much memory a
+  host needs per request in flight, with a limit of requests in flight per host (beyond it the
+  gateway answers 503 with `Retry-After` instead of the host running out of memory), follow in a
+  further addendum.
+- **One isolate's heap stops its host.** workerd aborts the process at any isolate's heap limit;
+  isolation per isolate (a host per isolate, or terminating the isolate instead of the process) is
+  ROADMAP M23 for v0.2.1.
+
 - **Placement by memory.** The control plane places environments on the runner with the fewest
   workloads; budgets do not count. Placing by the sum of budgets against the runner's capacity
   minus a reserve (409 `no_runner_capacity` otherwise) is ROADMAP M18, for v0.2.0.

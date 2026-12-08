@@ -3667,3 +3667,24 @@ fn mtls_and_acme_need_a_container_with_a_port() {
         "{found:?}"
     );
 }
+
+/// Heap classes (ADR-0086 addendum 2026-12-08).
+#[test]
+fn isolate_budgets_fall_into_heap_classes() {
+    const MIB: u64 = 1 << 20;
+    assert_eq!(isolate_budget(None), 128 * MIB);
+    assert_eq!(isolate_budget(Some(64 * MIB)), 128 * MIB, "raised");
+    assert_eq!(isolate_budget(Some(200 * MIB)), 200 * MIB);
+    for (budget, class) in [
+        (16, 128),
+        (128, 128),
+        (129, 256),
+        (256, 256),
+        (300, 512),
+        (512, 512),
+        (1000, 1024),
+        (1025, 2048),
+    ] {
+        assert_eq!(isolate_heap_class(budget * MIB), class * MIB, "{budget}");
+    }
+}

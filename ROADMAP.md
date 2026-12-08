@@ -31,7 +31,7 @@
 | [M20 – Enterprise SSO for applications](#m20--enterprise-sso-for-applications) | 🟢 done (7/7) |
 | [M21 – Usage & billing](#m21--usage--billing) | 🟡 in progress (5/7) |
 | [M22 – Managed DNS & Email Sending](#m22--managed-dns--email-sending) | 🟡 in progress (13/14) |
-| [M23 – Bindings & runtime](#m23--bindings--runtime) | 🟡 in progress (20/22) |
+| [M23 – Bindings & runtime](#m23--bindings--runtime) | 🟡 in progress (20/23) |
 | [M24 – KV & Queues](#m24--kv--queues) | 🟢 done (4/4) |
 | [M25 – Durable Objects & Workflows](#m25--durable-objects--workflows) | 🟢 done (6/6) |
 | [M26 – Email Routing](#m26--email-routing) | 🟡 in progress (5/6) |
@@ -1099,6 +1099,8 @@ through bindings, a common SDK and more load per node.
   `scripts/e2e-devhost.sh`: deploy, gateway, D1/R2-like bindings, scale to zero)
 - [ ] Two isolate generations per tenant and runner (active/warm), switch over on a crash
   (target: v0.2.1, not 0.2.0)
+- [ ] Isolation per isolate: an isolate reaching its V8 heap limit stops only itself, not its
+  host's other isolates (ADR-0086 addendum 2026-12-08; target: v0.2.1, not 0.2.0)
 - [x] Workflows and cron on demand instead of permanently running containers (ADR-0087: cron
   triggers, the durable workflow engine with retries, sleeps and events, on-demand workflow
   components, wakes of sleeping environments, service bindings between applications, SDK

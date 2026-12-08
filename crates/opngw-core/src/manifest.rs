@@ -2242,8 +2242,34 @@ pub struct Isolate {
 
 /// Default main module of an isolate.
 pub const ISOLATE_MAIN: &str = "index.js";
-/// Memory limits of an isolate (`resources.memory`).
+/// Memory limits of an isolate (`resources.memory`) a manifest may give; below
+/// [`ISOLATE_MIN_MEMORY`] it is raised to it (rejected from v0.3).
 pub const ISOLATE_MEMORY: std::ops::RangeInclusive<u64> = (16 << 20)..=(512 << 20);
+
+/// The smallest budget of an isolate (ADR-0086 addendum 2026-12-08): a manifest's smaller
+/// `resources.memory` is raised to it with the deployment warning `isolate_memory_raised`. It is
+/// also the default.
+pub const ISOLATE_MIN_MEMORY: u64 = 128 << 20;
+
+/// What an isolate host takes on top of its isolates' budgets (the workerd process).
+pub const ISOLATE_HOST_BASE_MEMORY: u64 = 64 << 20;
+
+/// The budget an isolate runs with: its `resources.memory`, at least [`ISOLATE_MIN_MEMORY`]
+/// (also without one).
+#[must_use]
+pub fn isolate_budget(memory_bytes: Option<u64>) -> u64 {
+    memory_bytes.map_or(ISOLATE_MIN_MEMORY, |m| m.max(ISOLATE_MIN_MEMORY))
+}
+
+/// The heap class of an isolate budget (ADR-0086 addendum 2026-12-08): the smallest of 128, 256,
+/// 512, 1024 MiB and on, doubling, that holds it. The isolates of one tenant and class share a
+/// host on a runner; a runner needs [`ISOLATE_HOST_BASE_MEMORY`] for each such host plus the
+/// budgets of its isolates.
+#[must_use]
+pub fn isolate_heap_class(budget: u64) -> u64 {
+    budget.max(ISOLATE_MIN_MEMORY).next_power_of_two()
+}
+
 /// Most compatibility flags of an isolate.
 const MAX_FLAGS: usize = 32;
 

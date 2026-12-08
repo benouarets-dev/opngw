@@ -628,8 +628,8 @@ fn components_description(manifest: &Manifest) -> BTreeMap<String, String> {
     out
 }
 
-/// Memory and CPU budget of an isolate without `resources` (ADR-0086).
-const ISOLATE_MEMORY: u64 = 128 << 20;
+/// CPU budget of an isolate without `resources` (ADR-0086); its memory budget is
+/// [`opngw_core::manifest::isolate_budget`].
 const ISOLATE_CPU_MILLIS: u32 = 100;
 
 /// Ready images by component, and the components that still need a build.
@@ -975,11 +975,11 @@ pub fn workloads(
             runtime_class: None,
         };
         if let Some(isolate) = &component.isolate {
-            // An isolate in the tenant's workerd host (ADR-0086): its budget is the default
-            // isolate's unless the manifest sets one.
+            // An isolate in the tenant's workerd host (ADR-0086): its budget is the manifest's,
+            // at least the smallest (raised with a warning, ADR-0086 addendum 2026-12-08).
             services.push(Workload {
                 publish: !component.routes.is_empty() || invoked,
-                memory_bytes: Some(resources.memory_bytes.unwrap_or(ISOLATE_MEMORY)),
+                memory_bytes: Some(opngw_core::manifest::isolate_budget(resources.memory_bytes)),
                 cpu_millis: Some(resources.cpu_millis.unwrap_or(ISOLATE_CPU_MILLIS)),
                 isolate: Some(isolate.clone()),
                 ..base
@@ -1484,6 +1484,9 @@ fn directory_ids(
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, utoipa::ToSchema)]
 pub struct DeploymentWarning {
     /// `routes_withheld`: the gateways do not serve the routes in `routes`.
+    /// `isolate_memory_raised` (reason `below_minimum`): an isolate's `resources.memory` is
+    /// below 128 MiB and it runs with 128 MiB (`entries`: `component:<name>`; ADR-0086 addendum
+    /// 2026-12-08).
     /// `directory_schema`: the deployment could not apply the roles, groups or profile fields in
     /// `entries` its manifest defines (ADR-0076 addendum "directory schema").
     pub code: &'static str,
@@ -1602,6 +1605,46 @@ pub fn withheld_routes(
                 entries: Vec::new(),
                 message,
             }
+        })
+        .collect()
+}
+
+/// Isolates whose `resources.memory` in `environment` is below the smallest budget: raised to it
+/// (ADR-0086 addendum 2026-12-08; rejected from v0.3).
+#[must_use]
+pub fn raised_isolate_budgets(manifest: &Manifest, environment: &str) -> Vec<DeploymentWarning> {
+    let Some(env) = manifest.environment(environment) else {
+        return Vec::new();
+    };
+    let min = opngw_core::manifest::ISOLATE_MIN_MEMORY;
+    manifest
+        .components
+        .iter()
+        .filter(|c| c.isolate.is_some())
+        .filter_map(|c| {
+            let resources = env
+                .overrides
+                .get(&c.name)
+                .and_then(|o| o.resources)
+                .unwrap_or(c.resources);
+            let memory = resources.memory_bytes.filter(|m| *m < min)?;
+            Some(DeploymentWarning {
+                code: "isolate_memory_raised",
+                reason: "below_minimum",
+                directory: String::new(),
+                hosts: Vec::new(),
+                routes: Vec::new(),
+                entries: vec![format!("component:{}", c.name)],
+                message: format!(
+                    "components.{}.resources.memory is {} MiB; an isolate runs with at least {} \
+                     MiB, so it runs with that (set {}Mi or more; from v0.3 a smaller value is \
+                     rejected)",
+                    c.name,
+                    memory >> 20,
+                    min >> 20,
+                    min >> 20
+                ),
+            })
         })
         .collect()
 }
@@ -2575,6 +2618,63 @@ environments:
 
     fn digest(c: char) -> String {
         format!("@sha256:{}", c.to_string().repeat(64))
+    }
+
+    /// A budget below 128 MiB is raised to it, with the deployment warning
+    /// `isolate_memory_raised`; rejected only from v0.3 (ADR-0086 addendum 2026-12-08).
+    #[test]
+    fn small_isolate_budgets_are_raised_with_a_warning() {
+        let text = |memory: &str| {
+            format!(
+                "
+version: 1
+name: edge
+components:
+  edge:
+    kind: isolate
+    build: {{ context: ., dockerfile: Dockerfile }}
+    isolate: {{ main: dist/index.js, compatibility_date: 2026-11-01 }}
+    resources: {{ memory: {memory} }}
+    routes:
+      - {{ host: edge.example.com, access: {{ public: true }} }}
+environments:
+  production: {{}}
+"
+            )
+        };
+        let images = BTreeMap::from([(
+            "edge".to_owned(),
+            format!("ghcr.io/acme/edge{}", digest('c')),
+        )]);
+        for (memory, runs, warned) in [
+            ("64Mi", 128, true),
+            ("128Mi", 128, false),
+            ("300Mi", 300, false),
+        ] {
+            let manifest = opngw_core::manifest::parse(&text(memory)).unwrap();
+            let (_, services) = workloads(
+                Uuid::now_v7(),
+                Uuid::now_v7(),
+                &manifest,
+                "production",
+                &images,
+                &BTreeMap::new(),
+                &BTreeMap::new(),
+            )
+            .unwrap();
+            assert_eq!(services[0].memory_bytes, Some(runs << 20), "{memory}");
+            let warnings = raised_isolate_budgets(&manifest, "production");
+            assert_eq!(!warnings.is_empty(), warned, "{memory}: {warnings:?}");
+            if warned {
+                assert_eq!(warnings[0].code, "isolate_memory_raised");
+                assert_eq!(warnings[0].entries, ["component:edge"]);
+                assert!(
+                    warnings[0].message.contains("64 MiB"),
+                    "{}",
+                    warnings[0].message
+                );
+            }
+        }
     }
 
     /// Isolates become workloads with their settings, no port and the default budget
