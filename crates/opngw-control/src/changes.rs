@@ -262,6 +262,53 @@ pub fn realtime_deletes(
         .collect()
 }
 
+/// The code of a realtime table every subscriber sees every row of (ADR-0170 §2).
+pub const NO_ROW_SECURITY: &str = "no_row_security";
+
+/// What a realtime table every subscriber sees every row of is reported with (ADR-0170 §2).
+#[must_use]
+pub fn no_row_security_message(table: &str) -> String {
+    format!("every subscriber sees every row of {table}")
+}
+
+/// The realtime tables of a stream every subscriber sees every row of (ADR-0170 §2): on
+/// PostgreSQL those `security` (as in [`realtime_deletes`]) reports without row-level security,
+/// the grant alone decides; on SQLite those whose rule is `all`. A table `security` does not know
+/// is not reported (its RLS is not known yet).
+#[must_use]
+pub fn realtime_tables_without_row_security(
+    spec: &ChangeStream,
+    engine: Engine,
+    security: Option<&[(String, bool)]>,
+) -> Vec<String> {
+    use opngw_core::manifest::RealtimeRule;
+    let Some(realtime) = &spec.realtime else {
+        return Vec::new();
+    };
+    let listed = spec.realtime_tables().unwrap_or_default();
+    let is_realtime = |table: &str| {
+        if listed.is_empty() {
+            spec.captures(table)
+        } else {
+            listed.iter().any(|t| t == table)
+        }
+    };
+    match engine {
+        Engine::Sqlite => realtime
+            .rules
+            .iter()
+            .filter(|(t, rule)| matches!(rule, RealtimeRule::All) && is_realtime(t))
+            .map(|(t, _)| t.clone())
+            .collect(),
+        Engine::Postgres => security
+            .unwrap_or_default()
+            .iter()
+            .filter(|(t, rls)| !rls && is_realtime(t))
+            .map(|(t, _)| t.clone())
+            .collect(),
+    }
+}
+
 /// Where a stream is read.
 #[derive(Debug, Clone)]
 #[allow(clippy::large_enum_variant)] // one per stream and pass, never in bulk

@@ -1513,6 +1513,10 @@ pub struct DeploymentWarning {
     /// (`entries`: `component:<name>`).
     /// `directory_schema`: the deployment could not apply the roles, groups or profile fields in
     /// `entries` its manifest defines (ADR-0076 addendum "directory schema").
+    /// `realtime_no_row_security`: every subscriber of realtime changes sees every row of the
+    /// table in `entries` (`database:<resource>`, `table:<table>`; ADR-0170 §2), reason
+    /// `no_row_security` (a PostgreSQL table without row-level security, as the realtime checks
+    /// last read it) or `rule_all` (a SQLite table whose rule is `all`).
     pub code: &'static str,
     /// Why: `directory_unverified` (the routes admit people of a user directory whose domain is
     /// not verified yet; the gateways answer them with 401 until it is) or `directory_missing`

@@ -845,7 +845,8 @@ pub struct EnvironmentView {
     pub deployment: Option<EnvironmentDeployment>,
     /// The deployment that serves traffic.
     pub live: Option<Uuid>,
-    /// Warnings of the live deployment, e.g. routes the gateways withhold (`routes_withheld`).
+    /// Warnings of the live deployment, e.g. routes the gateways withhold (`routes_withheld`)
+    /// or realtime tables every subscriber sees every row of (`realtime_no_row_security`).
     pub warnings: Vec<crate::hosting::DeploymentWarning>,
     /// The runner that holds the environment's Durable Objects (ADR-0091); recorded at its first
     /// deployment with a `durable_object` resource, none before.
@@ -1010,7 +1011,7 @@ pub async fn environments(
     let schema = super::hosting::schema_warnings(&state, id).await?;
     let warnings = |env: &str| {
         serving(env).map_or_else(Vec::new, |d| {
-            super::hosting::warnings(d, &directories, &schema)
+            super::hosting::live_warnings(&state.realtime.changes, d, &directories, &schema)
         })
     };
     let deployment = |env: &str| {

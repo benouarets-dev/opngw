@@ -4,7 +4,7 @@
 //! whether a frame may go out at all happens in [`Hub::deliver`]: the claims generation the
 //! check used, the token's expiry, the rate limit and the queue's bounds.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
@@ -309,6 +309,8 @@ struct Inner {
     next: u64,
     entries: HashMap<u64, Entry>,
     streams: HashMap<StreamKey, BTreeSet<u64>>,
+    /// Per stream, whether its tables have row-level security, as the checks last read it.
+    security: HashMap<StreamKey, BTreeMap<String, bool>>,
 }
 
 /// The subscribers of this process, by stream.
@@ -448,6 +450,30 @@ impl Hub {
         for id in ids {
             close(&mut inner, id, reason);
         }
+    }
+
+    /// Records whether tables of a stream have row-level security, as the checks read it of the
+    /// instance (ADR-0170 §2): the API warns of realtime tables without it.
+    pub fn record_row_security(
+        &self,
+        stream: &StreamKey,
+        tables: impl IntoIterator<Item = (String, bool)>,
+    ) {
+        let mut inner = self.inner();
+        let known = inner.security.entry(stream.clone()).or_default();
+        known.extend(tables);
+    }
+
+    /// The tables of a stream with whether they have row-level security, as last recorded in
+    /// this process ([`Hub::record_row_security`]); empty: none was checked yet.
+    #[must_use]
+    pub fn row_security(&self, stream: &StreamKey) -> Vec<(String, bool)> {
+        self.inner()
+            .security
+            .get(stream)
+            .map_or_else(Vec::new, |m| {
+                m.iter().map(|(t, rls)| (t.clone(), *rls)).collect()
+            })
     }
 
     /// Whether a stream has subscribers in this process.

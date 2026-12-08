@@ -759,6 +759,59 @@ pub(super) fn warnings(
     list
 }
 
+/// The warnings of an environment's live deployment: [`warnings`] and [`realtime_warnings`].
+pub(super) fn live_warnings(
+    hub: &crate::realtime_changes::Hub,
+    d: &AppDeployment,
+    directories: &[crate::hosting::KnownDirectory],
+    schema: &BTreeMap<String, Vec<crate::hosting::DeploymentWarning>>,
+) -> Vec<crate::hosting::DeploymentWarning> {
+    let mut list = warnings(d, directories, schema);
+    list.extend(realtime_warnings(hub, d));
+    list
+}
+
+/// The realtime tables of a live deployment every subscriber sees every row of (ADR-0170 §2):
+/// SQLite tables whose rule is `all` (by its manifest), PostgreSQL tables without row-level
+/// security as the checks of this process last read them (`hub`); none for a deployment that is
+/// not live.
+fn realtime_warnings(
+    hub: &crate::realtime_changes::Hub,
+    d: &AppDeployment,
+) -> Vec<crate::hosting::DeploymentWarning> {
+    if d.status != DeploymentStatus::Succeeded {
+        return Vec::new();
+    }
+    let Ok(manifest) = opngw_core::manifest::parse(&d.manifest) else {
+        return Vec::new();
+    };
+    let mut list = Vec::new();
+    for (resource, spec, engine) in crate::changes::streams_of(&manifest) {
+        if spec.realtime.is_none() {
+            continue;
+        }
+        let stream = (d.application_id, d.environment.clone(), resource.clone());
+        let known = hub.row_security(&stream);
+        for table in
+            crate::changes::realtime_tables_without_row_security(&spec, engine, Some(&known))
+        {
+            list.push(crate::hosting::DeploymentWarning {
+                code: "realtime_no_row_security",
+                reason: match engine {
+                    crate::changes::Engine::Postgres => crate::changes::NO_ROW_SECURITY,
+                    crate::changes::Engine::Sqlite => "rule_all",
+                },
+                directory: String::new(),
+                hosts: Vec::new(),
+                routes: Vec::new(),
+                entries: vec![format!("database:{resource}"), format!("table:{table}")],
+                message: crate::changes::no_row_security_message(&table),
+            });
+        }
+    }
+    list
+}
+
 /// Checks a repository URL, branch and path; no credentials in the URL.
 fn checked_source(input: &SourceInput) -> ApiResult<()> {
     let url = &input.repository;

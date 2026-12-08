@@ -109,6 +109,21 @@ pub struct RealtimeChangesView {
     /// Open WebSocket connections and their `postgres_changes` bindings on this stream.
     pub connections: u64,
     pub subscriptions: u64,
+    /// Realtime tables every subscriber sees every row of (ADR-0170 §2): PostgreSQL tables
+    /// without row-level security (as the instance or the last check reported it; none while it
+    /// is not known), SQLite tables whose rule is `all`.
+    pub warnings: Vec<RealtimeChangesWarning>,
+}
+
+/// A realtime table every subscriber sees every row of (ADR-0170 §2).
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct RealtimeChangesWarning {
+    /// As the stream names it: `schema.table` (PostgreSQL), the table (SQLite).
+    pub table: String,
+    /// `no_row_security`.
+    pub code: &'static str,
+    /// `every subscriber sees every row of <table>`.
+    pub message: String,
 }
 
 /// How browsers reach an environment's realtime changes (ADR-0170 §1, §7).
@@ -416,11 +431,18 @@ async fn realtime_view(
         listed.to_vec()
     };
     let tail = tails.iter().find(|t| t.resource == resource);
-    let (connections, subscriptions) =
-        state
-            .realtime
-            .sockets
-            .counts(&(application, environment.to_owned(), resource.to_owned()));
+    let stream = (application, environment.to_owned(), resource.to_owned());
+    let (connections, subscriptions) = state.realtime.sockets.counts(&stream);
+    // The instance's answer, else what the checks of this process last read of it.
+    let known = security.unwrap_or_else(|| state.realtime.changes.row_security(&stream));
+    let warnings = crate::changes::realtime_tables_without_row_security(spec, engine, Some(&known))
+        .into_iter()
+        .map(|table| RealtimeChangesWarning {
+            message: crate::changes::no_row_security_message(&table),
+            code: crate::changes::NO_ROW_SECURITY,
+            table,
+        })
+        .collect();
     RealtimeChangesView {
         tables,
         deletes,
@@ -431,6 +453,7 @@ async fn realtime_view(
         head: tail.and_then(|t| t.cursor.clone()),
         connections,
         subscriptions,
+        warnings,
     }
 }
 

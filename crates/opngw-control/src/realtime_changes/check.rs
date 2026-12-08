@@ -972,6 +972,10 @@ pub async fn fan_out(
         }
         out.through = through;
     }
+    if !pass.facts.is_empty() {
+        // What the instance said of the tables' RLS: tables without it are reported (§2).
+        hub.record_row_security(stream, pass.facts.iter().map(|(t, f)| (t.clone(), f.rls)));
+    }
     out.sent = pass.sent;
     out
 }
