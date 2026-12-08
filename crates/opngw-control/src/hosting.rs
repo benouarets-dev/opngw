@@ -1000,10 +1000,13 @@ pub fn workloads(
         }
         let routed = !component.routes.is_empty() && component.protocol != Protocol::Tcp;
         // The runner calls invoked components on their published port (ADR-0087); a workflow
-        // runs one instance while it has work. The gateways pass service bindings to an `api`
-        // on its published port too (ADR-0087 §5), with or without a route of its own.
+        // runs one instance while it has work. The gateways pass service bindings to the
+        // published port as well (ADR-0087 §5), so every component a binding may name (an HTTP
+        // port, not a workflow) is published, with or without a route of its own and whether or
+        // not a binding names it yet: a binding made later works at once. Published ports are
+        // bound to the runner's internal address only.
         let workflow = component.kind == ComponentKind::Workflow;
-        let bindable = component.kind == ComponentKind::Api && component.protocol != Protocol::Tcp;
+        let bindable = !workflow && component.protocol != Protocol::Tcp;
         services.push(Workload {
             command: if component.command.is_empty() {
                 component.start.as_deref().map_or_else(Vec::new, |s| {
@@ -2751,14 +2754,20 @@ environments:
     }
 
     #[test]
-    fn apis_without_a_route_are_published_for_service_bindings() {
-        let manifest = opngw_core::manifest::parse(
-            "version: 1\nname: billing\ncomponents:\n  payments:\n    kind: api\n    image: \
-             ghcr.io/acme/payments@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n    \
-             port: 8080\n    protocol: grpc\n  cache:\n    kind: worker\n    image: \
-             ghcr.io/acme/cache@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\n    \
-             port: 6379\nenvironments:\n  production: {}\n",
-        )
+    fn components_a_binding_may_name_are_published_without_a_route() {
+        let image = |c: char| format!("ghcr.io/acme/x@sha256:{}", c.to_string().repeat(64));
+        let manifest = opngw_core::manifest::parse(&format!(
+            "version: 1\nname: billing\ncomponents:\n  payments:\n    kind: api\n    image: {}\n    \
+             port: 8080\n    protocol: grpc\n  cache:\n    kind: worker\n    image: {}\n    \
+             port: 6379\n    protocol: tcp\n  admin:\n    kind: application\n    image: {}\n    \
+             port: 3000\n  hooks:\n    kind: worker\n    image: {}\n    port: 9000\n  queue:\n    \
+             kind: worker\n    image: {}\nenvironments:\n  production: {{}}\n",
+            image('a'),
+            image('b'),
+            image('c'),
+            image('d'),
+            image('e')
+        ))
         .unwrap();
         let images = images(&manifest, &BTreeMap::new()).unwrap();
         let (_, services) = workloads(
@@ -2772,8 +2781,14 @@ environments:
         )
         .unwrap();
         let by = |name: &str| services.iter().find(|w| w.component == name).unwrap();
-        assert!(by("payments").publish);
-        assert!(!by("cache").publish);
+        // HTTP ports without a route: an api, an application, an HTTP worker.
+        for published in ["payments", "admin", "hooks"] {
+            assert!(by(published).publish, "{published}");
+        }
+        // TCP ports (a database) and workers without a port stay unpublished.
+        for unpublished in ["cache", "queue"] {
+            assert!(!by(unpublished).publish, "{unpublished}");
+        }
     }
 
     #[test]

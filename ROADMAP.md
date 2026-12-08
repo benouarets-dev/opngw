@@ -1521,3 +1521,7 @@ v0.2.1, after the open v0.2.0 items).
 - [ ] Enforced per-volume quotas on containerd runners (`--volume-quota`: a loop-mounted file per
   volume, or XFS project quotas); until then a separate file system or a ZFS quota per volume path
   (ADR-0169 notes B2b)
+- [ ] Skip unchanged builds in a push deployment: a component whose build context and
+  Dockerfile did not change since the environment's last deployment reuses its image, and the
+  deployment shows per component whether it was rebuilt or reused (today every push builds every
+  component; unchanged ones get the same digest; found by the M18 monorepo e2e, check 7)
