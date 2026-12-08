@@ -394,7 +394,7 @@ fn plan_publishes_owned_hosts_in_the_zone_only() {
         &both,
         &|_| Ok(()),
     );
-    assert!(others.is_empty());
+    assert_eq!(others, Vec::new());
     let kinds: Vec<(&str, &str)> = wanted.iter().map(|w| (w.name.as_str(), w.kind)).collect();
     assert_eq!(
         kinds,
@@ -477,7 +477,7 @@ async fn removed_hosts_lose_only_the_records_opngw_owns() {
         ]
     );
     assert_eq!(mock.writes(), 3);
-    assert!(mock.at("api.example.com").is_empty());
+    assert_eq!(mock.at("api.example.com"), Vec::new());
     assert_eq!(mock.at("manual.example.com").len(), 1);
     assert_eq!(audit_actions(&f, "dns.record.delete").await.len(), 1);
 
@@ -653,11 +653,8 @@ async fn bindings_are_stored_per_environment_and_audited_on_change() {
             .await
             .unwrap()
     );
-    assert!(
-        f.store
-            .dns_bindings(f.application)
-            .await
-            .unwrap()
-            .is_empty()
+    assert_eq!(
+        f.store.dns_bindings(f.application).await.unwrap(),
+        Vec::new()
     );
 }

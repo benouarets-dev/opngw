@@ -6560,28 +6560,24 @@ impl Check {
                 None
             }
         };
-        let zone = match raw.zone {
-            Some(z) => {
-                let value = z.value.trim().trim_end_matches('.');
-                let zone =
-                    normalize_host(value).filter(|h| !h.starts_with("*.") && h.contains('.'));
-                if zone.is_none() {
-                    self.at(
-                        &z.referenced,
-                        format!("{at}.zone"),
-                        "the zone must be a domain like example.com (no wildcard)",
-                    );
-                }
-                zone
-            }
-            None => {
+        let zone = if let Some(z) = raw.zone {
+            let value = z.value.trim().trim_end_matches('.');
+            let zone = normalize_host(value).filter(|h| !h.starts_with("*.") && h.contains('.'));
+            if zone.is_none() {
                 self.at(
-                    &location,
+                    &z.referenced,
                     format!("{at}.zone"),
-                    "required: the zone the environment's hosts lie in, e.g. example.com",
+                    "the zone must be a domain like example.com (no wildcard)",
                 );
-                None
             }
+            zone
+        } else {
+            self.at(
+                &location,
+                format!("{at}.zone"),
+                "required: the zone the environment's hosts lie in, e.g. example.com",
+            );
+            None
         };
         Some(EnvironmentDns {
             provider: provider?,

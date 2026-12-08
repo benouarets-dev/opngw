@@ -291,7 +291,7 @@ pub(crate) async fn reconcile(
             && wanted.iter().any(|w| w.name == r.name && w.kind == r.kind)
     };
     let mut out = Vec::new();
-    for record in mine.iter().copied().filter(|r| !wanted_key(*r)) {
+    for record in mine.iter().copied().filter(|r| !wanted_key(r)) {
         out.push(remove(ctx, providers, record).await?);
     }
     let Some(bound) = bound else {
@@ -392,7 +392,7 @@ async fn publish(
             "conflict",
             Some(if owned.is_some() {
                 DRIFTED
-            } else if live.iter().any(|r| is_marked(r)) {
+            } else if live.iter().any(is_marked) {
                 "a record opngw manages for another purpose is in the way"
             } else {
                 "a record opngw does not own is in the way; it is never changed"
@@ -534,19 +534,16 @@ async fn mutate(
             ManagedMutationError::Unavailable => ("error", UNREACHABLE),
         }));
     }
-    let finished = match desired {
-        Some(content) => {
-            let audit = ctx.audit("dns.record.write", provider, &record.name, &record.kind);
-            ctx.acme
-                .finish_managed_dns_update(ctx.tenant, record.id, content, audit)
-                .await
-        }
-        None => {
-            let audit = ctx.audit("dns.record.delete", provider, &record.name, &record.kind);
-            ctx.acme
-                .finish_managed_dns_delete(ctx.tenant, record.id, audit)
-                .await
-        }
+    let finished = if let Some(content) = desired {
+        let audit = ctx.audit("dns.record.write", provider, &record.name, &record.kind);
+        ctx.acme
+            .finish_managed_dns_update(ctx.tenant, record.id, content, audit)
+            .await
+    } else {
+        let audit = ctx.audit("dns.record.delete", provider, &record.name, &record.kind);
+        ctx.acme
+            .finish_managed_dns_delete(ctx.tenant, record.id, audit)
+            .await
     };
     match finished {
         Ok(()) => Ok(Ok(())),
@@ -775,56 +772,53 @@ async fn apply_declared(
             .tenant(tenant)
             .after(details)
     };
-    match declared {
-        Some(declared) => {
-            let provider = state
-                .acme
-                .dns_providers(tenant)
-                .await?
-                .into_iter()
-                .find(|p| p.name == declared.provider);
-            let Some(provider) = provider else {
-                records.push(status(
-                    "",
-                    "",
-                    "conflict",
-                    Some(format!(
-                        "environments.{env}.dns.provider: this tenant has no DNS provider named {}",
-                        declared.provider
-                    )),
-                ));
-                return Ok(());
-            };
+    if let Some(declared) = declared {
+        let provider = state
+            .acme
+            .dns_providers(tenant)
+            .await?
+            .into_iter()
+            .find(|p| p.name == declared.provider);
+        let Some(provider) = provider else {
+            records.push(status(
+                "",
+                "",
+                "conflict",
+                Some(format!(
+                    "environments.{env}.dns.provider: this tenant has no DNS provider named {}",
+                    declared.provider
+                )),
+            ));
+            return Ok(());
+        };
+        state
+            .hosting
+            .set_dns_binding(
+                app,
+                env,
+                Some((provider.id, declared.zone.as_str(), "manifest")),
+                entry(
+                    "application.dns_binding.set",
+                    serde_json::json!({"environment": env, "provider_id": provider.id,
+                            "zone": declared.zone, "source": "manifest"}),
+                ),
+            )
+            .await?;
+    } else {
+        let current = state.hosting.dns_binding(app, env).await?;
+        if current.is_some_and(|b| b.source == "manifest") {
             state
                 .hosting
                 .set_dns_binding(
                     app,
                     env,
-                    Some((provider.id, declared.zone.as_str(), "manifest")),
+                    None,
                     entry(
-                        "application.dns_binding.set",
-                        serde_json::json!({"environment": env, "provider_id": provider.id,
-                            "zone": declared.zone, "source": "manifest"}),
+                        "application.dns_binding.delete",
+                        serde_json::json!({"environment": env, "source": "manifest"}),
                     ),
                 )
                 .await?;
-        }
-        None => {
-            let current = state.hosting.dns_binding(app, env).await?;
-            if current.is_some_and(|b| b.source == "manifest") {
-                state
-                    .hosting
-                    .set_dns_binding(
-                        app,
-                        env,
-                        None,
-                        entry(
-                            "application.dns_binding.delete",
-                            serde_json::json!({"environment": env, "source": "manifest"}),
-                        ),
-                    )
-                    .await?;
-            }
         }
     }
     Ok(())
@@ -1185,75 +1179,72 @@ pub async fn update_environment(
                 ),
             ));
         }
-        let changed = match dns {
-            Some(binding) => {
-                let unprocessable = |message: &str| {
-                    ApiError::new(
-                        StatusCode::UNPROCESSABLE_ENTITY,
-                        "invalid_dns_binding",
-                        message,
-                    )
-                };
-                if env.pull_requests {
-                    return Err(unprocessable(
-                        "pull request previews are not published in DNS; bind another environment",
-                    ));
-                }
-                if Target::of(state.hosting_config.as_ref()).is_none() {
-                    return Err(ApiError::new(
-                        StatusCode::UNPROCESSABLE_ENTITY,
-                        "dns_target_missing",
-                        "the operator has set no [hosting] dns_target or dns_addresses, so there \
+        let changed = if let Some(binding) = dns {
+            let unprocessable = |message: &str| {
+                ApiError::new(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "invalid_dns_binding",
+                    message,
+                )
+            };
+            if env.pull_requests {
+                return Err(unprocessable(
+                    "pull request previews are not published in DNS; bind another environment",
+                ));
+            }
+            if Target::of(state.hosting_config.as_ref()).is_none() {
+                return Err(ApiError::new(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "dns_target_missing",
+                    "the operator has set no [hosting] dns_target or dns_addresses, so there \
                          is nothing to publish",
-                    ));
-                }
-                // Only the tenant's own providers: another tenant's is not found (404).
-                let wanted = binding.provider.trim();
-                let provider = state
-                    .acme
-                    .dns_providers(tenant)
-                    .await?
-                    .into_iter()
-                    .find(|p| p.name == wanted || p.id.to_string() == wanted)
-                    .ok_or_else(ApiError::not_found)?;
-                if !dns::manages_records(&provider.kind) {
-                    return Err(unprocessable("this DNS provider cannot manage records"));
-                }
-                let zone = crate::domains::normalize(&binding.zone)
-                    .ok_or_else(|| unprocessable("the zone must be a domain like example.com"))?;
-                let entry = audit(
-                    &authed,
-                    org,
-                    tenant,
-                    "application.dns_binding.set",
-                    format!("application:{id}"),
-                )
-                .after(serde_json::json!({"environment": environment,
+                ));
+            }
+            // Only the tenant's own providers: another tenant's is not found (404).
+            let wanted = binding.provider.trim();
+            let provider = state
+                .acme
+                .dns_providers(tenant)
+                .await?
+                .into_iter()
+                .find(|p| p.name == wanted || p.id.to_string() == wanted)
+                .ok_or_else(ApiError::not_found)?;
+            if !dns::manages_records(&provider.kind) {
+                return Err(unprocessable("this DNS provider cannot manage records"));
+            }
+            let zone = crate::domains::normalize(&binding.zone)
+                .ok_or_else(|| unprocessable("the zone must be a domain like example.com"))?;
+            let entry = audit(
+                &authed,
+                org,
+                tenant,
+                "application.dns_binding.set",
+                format!("application:{id}"),
+            )
+            .after(serde_json::json!({"environment": environment,
                     "provider_id": provider.id, "zone": zone, "source": "api"}));
-                state
-                    .hosting
-                    .set_dns_binding(
-                        id,
-                        &environment,
-                        Some((provider.id, zone.as_str(), "api")),
-                        entry,
-                    )
-                    .await?
-            }
-            None => {
-                let entry = audit(
-                    &authed,
-                    org,
-                    tenant,
-                    "application.dns_binding.delete",
-                    format!("application:{id}"),
+            state
+                .hosting
+                .set_dns_binding(
+                    id,
+                    &environment,
+                    Some((provider.id, zone.as_str(), "api")),
+                    entry,
                 )
-                .before(serde_json::json!({"environment": environment}));
-                state
-                    .hosting
-                    .set_dns_binding(id, &environment, None, entry)
-                    .await?
-            }
+                .await?
+        } else {
+            let entry = audit(
+                &authed,
+                org,
+                tenant,
+                "application.dns_binding.delete",
+                format!("application:{id}"),
+            )
+            .before(serde_json::json!({"environment": environment}));
+            state
+                .hosting
+                .set_dns_binding(id, &environment, None, entry)
+                .await?
         };
         if changed {
             spawn_environment_sync(

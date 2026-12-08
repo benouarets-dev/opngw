@@ -1730,7 +1730,7 @@ environments:
 
 #[test]
 fn environments_bind_a_dns_provider_and_zone() {
-    let yaml = r#"version: 1
+    let yaml = r"version: 1
 name: shop
 components:
   web:
@@ -1745,7 +1745,7 @@ environments:
     dns: { provider: cloudflare, zone: Example.COM. }
   preview:
     pull_requests: true
-"#;
+";
     let manifest = parse(yaml).unwrap_or_else(|e| panic!("{e:?}"));
     assert_eq!(
         manifest.environment("production").unwrap().dns,
