@@ -3415,7 +3415,7 @@ fn prepare_request_headers(
 }
 
 /// Headers that HTTP/2 and HTTP/3 forbid in a response (RFC 9113 §8.2.2, RFC 9114 §4.2): a
-/// client resets the stream with PROTOCOL_ERROR when one arrives.
+/// client resets the stream with `PROTOCOL_ERROR` when one arrives.
 const CONNECTION_SPECIFIC: [HeaderName; 6] = [
     header::CONNECTION,
     HeaderName::from_static("keep-alive"),
