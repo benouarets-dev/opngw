@@ -566,8 +566,39 @@ explain it.
   pool as `<runner>/<host>` (`PoolConfig.isolate_host`), so the pools of one host share the
   limit. Known limit: a request counts until its response head is back; a long response body
   (server-sent events, a large download) and an upgraded WebSocket connection (its handshake
-  counts) go on without counting, which the young generation of 1 MiB keeps affordable. Before a rollout: a
-  measurement with a working bindings socket and one with several loaded isolates in one host.
+  counts) go on without counting, which the young generation of 1 MiB keeps affordable. Before a
+  rollout: a measurement with a working bindings socket and one with several loaded isolates in
+  one host; both follow.
+
+**Several loaded isolates in one host** (copies on TST from the live images, `--cpus 0.4` as live,
+`--max-semi-space-size=1`, keep-alive load for 150 s on every loaded isolate at once):
+
+| Run | Class | Isolates (loaded) | Heap each | Host limit | Idle | Peak | req/s | Errors |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| r13 | 128 MiB | 4 (3) | 20 MiB | 608 MiB | 102 MiB | 338 MiB | 1590 | 0 |
+| r14 | 256 MiB | 2 (2) | 41 MiB | 608 MiB | 101 MiB | 422 MiB | 1433 | 0 |
+
+Loaded isolates add up, and the host stays well inside its limit (44 % and 31 % headroom); no
+abort, no OOM kill.
+
+**With a working bindings socket** (opngw-web, build b729175 with its asset cache, measured
+locally on a loaded machine, `--max-semi-space-size=1`):
+
+| Heap | Offered load | Peak | Result |
+| --- | --- | --- | --- |
+| 20 MiB | 300 req/s | 185 MiB | 0 errors, no abort |
+| 20 MiB | 650 req/s (380–480 served, up to 512 in flight) | 298 MiB | no abort |
+| 41 MiB | 650 req/s | 391 MiB | no abort |
+| 128 MiB, without the flag | | 756 MiB | |
+| 128 MiB, with the flag | | 491 MiB (−35 %, more throughput) | |
+
+**Decided (2026-12-08):**
+
+- The default budget stays 128 MiB; overload is caught by the limit of requests in flight per
+  isolate host (256, see above), not by a larger default.
+- opngw-web's native share is above 32 MiB, so it runs with `resources.memory: 256Mi` as a buffer.
+- On TST, opngw-web rolls out only with build b729175 or newer. The older build with the KV cache
+  renders on every cache miss and is not covered by these measurements.
 
 **Open:**
 
