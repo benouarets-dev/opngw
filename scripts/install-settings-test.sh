@@ -177,19 +177,26 @@ lacks agent "^Exec[A-Za-z]*=-?[^ ]*containerd|^Exec[A-Za-z]*=.*/containerd( |$)"
 lacks agent "^Exec(Start|Stop)(Pre|Post)?=.*systemctl" "systemctl call"
 
 # Its pins and opngw-runsc are copies of opngw-agent's (scripts/containerd-pins.sh,
-# scripts/opngw-runsc); compared when that checkout is next to this one.
+# scripts/opngw-runsc), compared with opngw-agent's origin/main (fetched first), never with that
+# checkout's working tree, so the result does not depend on the state of another worktree.
+# A pin bump therefore merges in opngw-agent first, then here in opngw.
 AGENT_DIR="$ROOT/../opngw-agent"
-if [[ -f "$AGENT_DIR/scripts/containerd-pins.sh" ]]; then
+agent_file() { git -C "$AGENT_DIR" show "origin/main:scripts/$1" 2>/dev/null; }
+if git -C "$AGENT_DIR" rev-parse --git-dir >/dev/null 2>&1; then
+  git -C "$AGENT_DIR" fetch -q origin main 2>/dev/null || true
+fi
+if agent_pins="$(agent_file containerd-pins.sh)" && [[ -n "$agent_pins" ]] &&
+  agent_runsc="$(agent_file opngw-runsc)"; then
+  pinned() { sed -n "s/^$1=\"\([^\"]*\)\".*/\1/p" | head -n 1; }
   for name in CONTAINERD_VERSION CONTAINERD_SHA256_AMD64 CONTAINERD_SHA256_ARM64 RUNC_VERSION \
     RUNC_SHA256_AMD64 RUNC_SHA256_ARM64 CNI_PLUGINS_VERSION CNI_PLUGINS_SHA256_AMD64 \
     CNI_PLUGINS_SHA256_ARM64 TINI_VERSION TINI_SHA256_AMD64 TINI_SHA256_ARM64 GVISOR_RELEASE \
     GVISOR_SHA256_AMD64 GVISOR_SHA256_ARM64; do
-    pinned() { sed -n "s/^$name=\"\([^\"]*\)\".*/\1/p" "$1" | head -n 1; }
-    expect "runner pin $name matches opngw-agent" "$(pinned "$AGENT_DIR/scripts/containerd-pins.sh")" \
-      "$(pinned "$ROOT/deploy/host/install-runner.sh")"
+    expect "runner pin $name matches opngw-agent origin/main" "$(pinned "$name" <<<"$agent_pins")" \
+      "$(pinned "$name" <"$ROOT/deploy/host/install-runner.sh")"
   done
   embedded="$(sed -n "/^  cat <<'RUNSC'$/,/^RUNSC$/p" "$ROOT/deploy/host/install-runner.sh" | sed '1d;$d')"
-  expect "runner: opngw-runsc matches opngw-agent" "$(cat "$AGENT_DIR/scripts/opngw-runsc")" "$embedded"
+  expect "runner: opngw-runsc matches opngw-agent origin/main" "$agent_runsc" "$embedded"
 else
-  echo "skip: no opngw-agent checkout next to this one; pins not compared"
+  echo "skip: no opngw-agent git checkout with origin/main next to this one; pins not compared"
 fi
