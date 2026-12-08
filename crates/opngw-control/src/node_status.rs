@@ -104,6 +104,10 @@ pub struct NodeView {
     /// Optional features a runner reported, e.g. `query-claims` (ADR-0170 §6); empty for other
     /// roles and for agents before them.
     pub capabilities: Vec<String>,
+    /// Runners: their memory budget (M18 placement by memory budget): what they reported, the
+    /// reserve, and what their assigned workloads take. Absent for other roles.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub memory: Option<crate::memory_budget::MemoryView>,
 }
 
 /// A runner's disk.
@@ -174,7 +178,17 @@ impl NodeView {
             isolate_restarts: None,
             disk: None,
             capabilities: Vec::new(),
+            memory: None,
         }
+    }
+
+    /// A runner's memory budget.
+    #[must_use]
+    pub fn with_memory(mut self, memory: Option<crate::memory_budget::MemoryView>) -> Self {
+        if self.node.role == NodeRole::Runner {
+            self.memory = memory;
+        }
+        self
     }
 
     /// A runner's entry of `disks` (every runner's).

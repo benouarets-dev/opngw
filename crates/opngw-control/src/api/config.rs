@@ -1064,21 +1064,36 @@ pub async fn nodes(
         )
         .await?;
     let disks = state.runners.runner_disks().await?;
-    Ok(Json(
-        nodes
-            .into_iter()
-            .map(|node| {
-                let id = node.id;
-                let mut view = NodeView::new(node, &targets, now)
-                    .with_restarts(&restarts)
-                    .with_disk(&disks);
-                if let Some((_, c)) = capabilities.iter().find(|(n, _)| *n == id) {
-                    view.capabilities.clone_from(c);
-                }
-                view
-            })
-            .collect(),
-    ))
+    let reported = state.runners.runner_memory().await?;
+    let reserve = state
+        .hosting_config
+        .as_ref()
+        .and_then(|h| h.memory_reserve_bytes);
+    let mut views = Vec::with_capacity(nodes.len());
+    for node in nodes {
+        let id = node.id;
+        let memory = if node.role == NodeRole::Runner {
+            let (_, assigned) =
+                super::hosting::planned_workloads(&state, node.id, None, None).await?;
+            Some(crate::memory_budget::view(
+                &assigned,
+                reported.iter().find(|m| m.node_id == node.id),
+                reserve,
+                now,
+            ))
+        } else {
+            None
+        };
+        let mut view = NodeView::new(node, &targets, now)
+            .with_restarts(&restarts)
+            .with_disk(&disks)
+            .with_memory(memory);
+        if let Some((_, c)) = capabilities.iter().find(|(n, _)| *n == id) {
+            view.capabilities.clone_from(c);
+        }
+        views.push(view);
+    }
+    Ok(Json(views))
 }
 
 /// Registers a node and returns its token once (nodes can also join with a setup key).

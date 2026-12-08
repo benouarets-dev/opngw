@@ -473,6 +473,10 @@ pub struct HostingConfig {
     /// the default runtime with a warning while no runner has a verified sandbox.
     #[serde(default)]
     pub sandbox: SandboxPolicy,
+    /// Memory each runner keeps free of workload budgets (M18 placement by memory budget), in
+    /// bytes; default the larger of 512 MiB and a tenth of the runner's memory.
+    #[serde(default)]
+    pub memory_reserve_bytes: Option<u64>,
     /// Stream (ADR-0131 §4–§6): the playback host, transcoder containers and their image.
     /// Without it Stream works with the defaults (playback below the console origin, videos wait
     /// in `queued` until a transcoder image is set).

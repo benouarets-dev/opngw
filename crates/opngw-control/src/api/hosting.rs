@@ -626,10 +626,63 @@ pub(super) async fn warned_view(
 ) -> ApiResult<DeploymentView> {
     let directories = known_directories(state, d.tenant_id).await?;
     let schema = schema_warnings(state, d.application_id).await?;
+    let mut list = warnings(&d, &directories, &schema);
+    list.extend(memory_warning(state, &d).await?);
     Ok(DeploymentView {
-        warnings: warnings(&d, &directories, &schema),
+        warnings: list,
         ..view(d)
     })
+}
+
+/// The memory budget of the deployment's runner (M18): unknown, over it, or (before the
+/// deployment is live) over it while the rollout runs old and new side by side.
+async fn memory_warning(
+    state: &super::AppState,
+    d: &AppDeployment,
+) -> ApiResult<Option<crate::hosting::DeploymentWarning>> {
+    if matches!(
+        d.status,
+        DeploymentStatus::Failed | DeploymentStatus::Superseded
+    ) {
+        return Ok(None);
+    }
+    let Ok(manifest) = opngw_core::manifest::parse(&d.manifest) else {
+        return Ok(None);
+    };
+    let Some(node) = state
+        .config
+        .nodes()
+        .await?
+        .into_iter()
+        .find(|n| n.id == d.node_id)
+    else {
+        return Ok(None);
+    };
+    let mut workloads = crate::memory_budget::manifest_workloads(
+        d.tenant_id,
+        d.application_id,
+        &manifest,
+        &d.environment,
+    );
+    crate::hosting::apply_replicas(state, d.application_id, &d.environment, &mut workloads)
+        .await
+        .map_err(|e| ApiError::internal(&e))?;
+    let need = Need {
+        isolates: false,
+        sandboxed: None,
+        memory: Some(MemoryNeed {
+            application: d.application_id,
+            environment: d.environment.clone(),
+            workloads,
+            deployment: Some(d.id),
+        }),
+    };
+    let Some(fit) = memory_fit(state, &node, &need).await? else {
+        return Ok(None);
+    };
+    let warning = fit.warning();
+    // A live deployment's own rollout is over.
+    Ok(warning.filter(|w| w.reason != "rollout_peak" || d.status != DeploymentStatus::Succeeded))
 }
 
 /// What the last deployment of each environment of an application could not apply of its
@@ -1068,6 +1121,7 @@ async fn runner(
     (tenant, app): (Uuid, Uuid),
     environment: &str,
     (isolates, objects, sandboxed): (bool, bool, bool),
+    workloads: Vec<opngw_core::workload::Workload>,
 ) -> ApiResult<Uuid> {
     let need = Need {
         isolates,
@@ -1076,6 +1130,12 @@ async fn runner(
         } else {
             None
         },
+        memory: Some(MemoryNeed {
+            application: app,
+            environment: environment.to_owned(),
+            workloads,
+            deployment: None,
+        }),
     };
     if !objects {
         return choose_runner(state, app, environment, &need).await;
@@ -1098,7 +1158,10 @@ async fn runner(
             Some(n) if !need.sandbox_ok(n.id) => Err(no_sandboxed_runner(
                 "the runner that holds the environment's Durable Objects",
             )),
-            Some(_) => Ok(node),
+            Some(n) => {
+                check_memory(state, &n, &need).await?;
+                Ok(node)
+            }
             None => Err(ApiError::new(
                 StatusCode::CONFLICT,
                 "object_storage_unavailable",
@@ -1125,6 +1188,18 @@ struct Need {
     isolates: bool,
     /// Sandboxed components (ADR-0169): the runners with a verified gVisor sandbox.
     sandboxed: Option<std::collections::BTreeSet<Uuid>>,
+    /// The environment's workloads, for placement by memory budget (M18); none: not checked.
+    memory: Option<MemoryNeed>,
+}
+
+/// What an environment's deployment asks of a runner's memory.
+struct MemoryNeed {
+    application: Uuid,
+    environment: String,
+    workloads: Vec<opngw_core::workload::Workload>,
+    /// The deployment these workloads are of, once stored: it is not the environment's old
+    /// version.
+    deployment: Option<Uuid>,
 }
 
 impl Need {
@@ -1132,6 +1207,7 @@ impl Need {
     const ISOLATE_HOST: Self = Self {
         isolates: true,
         sandboxed: None,
+        memory: None,
     };
 
     fn sandbox_ok(&self, node: Uuid) -> bool {
@@ -1183,14 +1259,227 @@ async fn choose_runner(
         if !need.sandbox_ok(live.node_id) {
             return Err(no_sandboxed_runner("the runner of the live deployment"));
         }
+        if let Some(node) = state
+            .config
+            .nodes()
+            .await?
+            .into_iter()
+            .find(|n| n.id == live.node_id)
+        {
+            check_memory(state, &node, need).await?;
+        }
         return Ok(live.node_id);
     }
     least_loaded_runner(state, need).await
 }
 
-/// The approved runner with the fewest workloads that has what the deployment needs.
+/// How the environment of `need` fits the memory budget of `node` (M18); none when `need` asks
+/// for no check.
+async fn memory_fit(
+    state: &super::AppState,
+    node: &crate::gateway::Node,
+    need: &Need,
+) -> ApiResult<Option<crate::memory_budget::Fit>> {
+    let Some(memory) = &need.memory else {
+        return Ok(None);
+    };
+    let (own, others) = planned_workloads(
+        state,
+        node.id,
+        Some((memory.application, &memory.environment)),
+        memory.deployment,
+    )
+    .await?;
+    let (old, others) = (
+        crate::memory_budget::demand(&own),
+        crate::memory_budget::demand(&others),
+    );
+    let reported = state.runners.runner_memory().await?;
+    let capacity = crate::memory_budget::capacity(
+        reported.iter().find(|m| m.node_id == node.id),
+        memory_reserve(state),
+        crate::clock::now(),
+    );
+    Ok(Some(crate::memory_budget::Fit {
+        node: node.id,
+        name: node.name.clone(),
+        capacity,
+        others,
+        old,
+        new: crate::memory_budget::demand(&memory.workloads),
+    }))
+}
+
+/// The workloads a runner has or is about to get: its assignment, with the environments that
+/// have a deployment in progress on it counted as that deployment asks (its manifest and replica
+/// overrides). Split into `environment`'s own (as assigned now) and everybody else's.
+pub(super) async fn planned_workloads(
+    state: &super::AppState,
+    node: Uuid,
+    environment: Option<(Uuid, &str)>,
+    skip: Option<Uuid>,
+) -> ApiResult<(
+    Vec<opngw_core::workload::Workload>,
+    Vec<opngw_core::workload::Workload>,
+)> {
+    let (_, assigned) = state.runners.assignment(node).await?;
+    let is_own = |a: Uuid, e: &str| environment.is_some_and(|(app, env)| app == a && env == e);
+    let mut planned = Vec::new();
+    let mut own_planned = None;
+    let mut in_progress = std::collections::BTreeSet::new();
+    // Newest first: the newest deployment in progress of an environment counts.
+    let mut active = state.hosting.active_app_deployments().await?;
+    active.reverse();
+    for d in active {
+        let key = (d.application_id.to_string(), d.environment.clone());
+        let own = is_own(d.application_id, &d.environment);
+        if d.node_id != node
+            || Some(d.id) == skip
+            || in_progress.contains(&key)
+            || (own && own_planned.is_some())
+        {
+            continue;
+        }
+        let workloads = deployment_workloads(state, &d).await?;
+        if own {
+            own_planned = Some(workloads);
+        } else {
+            planned.extend(workloads);
+            in_progress.insert(key);
+        }
+    }
+    let mut own = Vec::new();
+    for w in assigned {
+        let app = Uuid::parse_str(&w.application).unwrap_or_default();
+        if is_own(app, &w.environment) {
+            own.push(w);
+        } else if !in_progress.contains(&(w.application.clone(), w.environment.clone())) {
+            planned.push(w);
+        }
+    }
+    // Not running yet: the environment takes what its deployment in progress asks for, else its
+    // live deployment's.
+    if own.is_empty()
+        && let Some((application, env)) = environment
+    {
+        if let Some(workloads) = own_planned {
+            own = workloads;
+        } else if let Some(live) = state.hosting.live_app_deployment(application, env).await?
+            && live.node_id == node
+        {
+            own = deployment_workloads(state, &live).await?;
+        }
+    }
+    Ok((own, planned))
+}
+
+/// A deployment's workloads as far as memory goes: its manifest and the replica overrides.
+async fn deployment_workloads(
+    state: &super::AppState,
+    d: &AppDeployment,
+) -> ApiResult<Vec<opngw_core::workload::Workload>> {
+    let Ok(manifest) = opngw_core::manifest::parse(&d.manifest) else {
+        return Ok(Vec::new());
+    };
+    let mut workloads = crate::memory_budget::manifest_workloads(
+        d.tenant_id,
+        d.application_id,
+        &manifest,
+        &d.environment,
+    );
+    crate::hosting::apply_replicas(state, d.application_id, &d.environment, &mut workloads)
+        .await
+        .map_err(|e| ApiError::internal(&e))?;
+    Ok(workloads)
+}
+
+/// Refuses with `409 no_runner_capacity` when the environment needs more than `node` has left
+/// (and more than it takes now: a redeploy that needs no more is only warned about).
+async fn check_memory(
+    state: &super::AppState,
+    node: &crate::gateway::Node,
+    need: &Need,
+) -> ApiResult<()> {
+    match memory_fit(state, node, need).await? {
+        Some(fit) if fit.verdict() == crate::memory_budget::Verdict::Over => Err(fit.refusal()),
+        _ => Ok(()),
+    }
+}
+
+/// Refuses replicas of a live environment's component that would take its runner over the memory
+/// budget (M18); fewer never are.
+pub(super) async fn check_replicas(
+    state: &super::AppState,
+    application: Uuid,
+    environment: &str,
+    component: &str,
+    replicas: u32,
+) -> ApiResult<()> {
+    // The runner of the environment: its live deployment's, else the one in progress.
+    let node_id = match state
+        .hosting
+        .live_app_deployment(application, environment)
+        .await?
+    {
+        Some(live) => Some(live.node_id),
+        None => state
+            .hosting
+            .active_app_deployments()
+            .await?
+            .into_iter()
+            .rev()
+            .find(|d| d.application_id == application && d.environment == environment)
+            .map(|d| d.node_id),
+    };
+    let Some(node) = (match node_id {
+        Some(id) => state.config.nodes().await?.into_iter().find(|n| n.id == id),
+        None => None,
+    }) else {
+        return Ok(());
+    };
+    let (own, _) =
+        planned_workloads(state, node.id, Some((application, environment)), None).await?;
+    let workloads = own
+        .into_iter()
+        .map(|mut w| {
+            if w.component == component && w.isolate.is_none() {
+                w.replicas = replicas;
+            }
+            w
+        })
+        .collect();
+    let need = Need {
+        isolates: false,
+        sandboxed: None,
+        memory: Some(MemoryNeed {
+            application,
+            environment: environment.to_owned(),
+            workloads,
+            deployment: None,
+        }),
+    };
+    check_memory(state, &node, &need).await
+}
+
+/// `[hosting] memory_reserve_bytes`.
+fn memory_reserve(state: &super::AppState) -> Option<u64> {
+    state
+        .hosting_config
+        .as_ref()
+        .and_then(|h| h.memory_reserve_bytes)
+}
+
+/// The approved runner that has what the deployment needs: of those whose memory budget it fits,
+/// the one with the most left (spread); else one that has not reported its memory, with the
+/// fewest workloads; else `409 no_runner_capacity` for the runner with the most left.
 async fn least_loaded_runner(state: &AppStateRef, need: &Need) -> ApiResult<Uuid> {
+    use crate::memory_budget::Verdict;
     let mut best: Option<(usize, Uuid)> = None;
+    let mut roomiest: Option<(u64, Uuid)> = None;
+    let mut closest: Option<crate::memory_budget::Fit> = None;
+    // A runner the environment is on already (a deployment in progress): it stays there when it
+    // needs no more than it takes.
+    let mut stays: Option<Uuid> = None;
     let (mut without_isolate_host, mut without_sandbox) = (false, false);
     for node in state.config.nodes().await? {
         if node.role != NodeRole::Runner || !node.approved {
@@ -1204,10 +1493,42 @@ async fn least_loaded_runner(state: &AppStateRef, need: &Need) -> ApiResult<Uuid
             without_sandbox = true;
             continue;
         }
+        match memory_fit(state, &node, need).await? {
+            Some(fit) if fit.verdict() == Verdict::Fits => {
+                if !fit.old.components.is_empty() {
+                    stays = Some(node.id);
+                }
+                let left = fit.free().unwrap_or(0).saturating_sub(fit.needed());
+                if roomiest.is_none_or(|(most, _)| left > most) {
+                    roomiest = Some((left, node.id));
+                }
+                continue;
+            }
+            Some(fit) if fit.verdict() == Verdict::OverAsBefore => {
+                stays = Some(node.id);
+                continue;
+            }
+            Some(fit) if fit.verdict() != Verdict::Unknown => {
+                if closest
+                    .as_ref()
+                    .is_none_or(|c| fit.free().unwrap_or(0) > c.free().unwrap_or(0))
+                {
+                    closest = Some(fit);
+                }
+                continue;
+            }
+            _ => {}
+        }
         let load = state.runners.assignment(node.id).await?.1.len();
         if best.is_none_or(|(least, _)| load < least) {
             best = Some((load, node.id));
         }
+    }
+    if let Some(id) = stays.or(roomiest.map(|(_, id)| id)) {
+        return Ok(id);
+    }
+    if let (None, Some(fit)) = (best, closest) {
+        return Err(fit.refusal());
     }
     best.map(|(_, id)| id).ok_or_else(|| {
         if without_sandbox {
@@ -1670,11 +1991,23 @@ async fn start_from(
         .is_empty()
         && (sandbox_policy(state) != crate::config::SandboxPolicy::Preferred
             || any_verified_runner(state).await?);
+    // Placement by memory budget (M18): the environment's workloads as the manifest and the
+    // replica overrides ask for them.
+    let mut demand = crate::memory_budget::manifest_workloads(
+        app.tenant_id,
+        app.id,
+        &manifest,
+        &input.environment,
+    );
+    crate::hosting::apply_replicas(state, app.id, &input.environment, &mut demand)
+        .await
+        .map_err(|e| ApiError::internal(&e))?;
     let node_id = runner(
         state,
         (app.tenant_id, app.id),
         &input.environment,
         (isolates, objects, sandboxed),
+        demand,
     )
     .await?;
     // Realtime changes are checked per subscriber by the runner (ADR-0170 §6): never delivered

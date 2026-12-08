@@ -340,7 +340,8 @@ pub async fn replicas(
 #[utoipa::path(put, path = "/api/v1/tenants/{tenant}/applications/{id}/replicas",
     tag = "applications", request_body = ReplicasInput,
     params(("tenant" = Uuid, Path), ("id" = Uuid, Path)),
-    responses((status = 200, body = [ReplicasView])))]
+    responses((status = 200, body = [ReplicasView]),
+        (status = 409, description = "no_runner_capacity: more replicas than the runner's memory budget leaves room for", body = super::ErrorBody)))]
 pub async fn set_replicas(
     State(state): State<AppStateRef>,
     authed: Authed,
@@ -367,6 +368,14 @@ pub async fn set_replicas(
             opngw_core::manifest::MAX_REPLICAS
         )));
     }
+    super::hosting::check_replicas(
+        &state,
+        id,
+        &input.environment,
+        &input.component,
+        input.replicas.unwrap_or(base),
+    )
+    .await?;
     let entry = audit(
         &authed,
         org,

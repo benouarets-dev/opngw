@@ -230,6 +230,7 @@ async fn control_full(
             github_oidc: github_api.into(),
             internal_dns: opngw_control::internal_dns::InternalDnsConfig::default(),
             sandbox: opngw_control::config::SandboxPolicy::default(),
+            memory_reserve_bytes: None,
             dns_target: None,
             dns_addresses: Vec::new(),
         }),

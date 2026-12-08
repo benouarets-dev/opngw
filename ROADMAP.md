@@ -771,8 +771,11 @@ DNS).
   the token `opngw_mgmt_…` belongs to the environment (issued, rotated at 90 days or on request
   with a redeploy, revoked with resource, environment or application), every write is audited
   under the application
-- [ ] Placement by memory budget: the sum of budgets ≤ the runner's reported capacity minus a
-  reserve, otherwise 409 no_runner_capacity and a preflight diagnosis
+- [x] Placement by memory budget: the sum of budgets ≤ the runner's reported capacity minus a
+  reserve, otherwise 409 no_runner_capacity and a preflight diagnosis — done (ADR-0171): runners
+  report their memory (opngw-proto 0.2.0-dev.11), new environments spread to the runner with the
+  most room, a redeploy that needs no more is only warned about, `GET /api/v1/nodes` shows each
+  runner's budget
 - [ ] **Outcome:** a push to a connected monorepo with a UI, API and workflow deploys them as one
   application; server-side components call each other by internal name over HTTP or gRPC
 

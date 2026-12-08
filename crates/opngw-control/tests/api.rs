@@ -32,6 +32,7 @@ mod apps;
 mod cli;
 mod deletions;
 mod editor;
+mod memory_placement;
 mod org_create;
 mod org_delete;
 mod pipelines;
@@ -326,6 +327,7 @@ async fn harness_inner(
                     challenges: None,
                     internal_dns: opngw_control::internal_dns::InternalDnsConfig::default(),
                     sandbox: opngw_control::config::SandboxPolicy::default(),
+                    memory_reserve_bytes: None,
                     // Application environments may bind DNS (ADR-0168 §3).
                     dns_target: Some("gateways.example.net".into()),
                     dns_addresses: Vec::new(),
