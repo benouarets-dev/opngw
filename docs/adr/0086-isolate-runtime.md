@@ -480,6 +480,17 @@ explain it.
   not back within 60 s (the control plane's clock) is logged once as `isolate_host_not_back` and
   routed as before (left out). Gateways older than the `restarting` field reject a configuration
   that has one, so gateways are updated before the control plane.
+- **Routes stay until the host is back.** The third live run on TST (same OOM) was down 1.0 s
+  instead of 12.8 s but still answered 404 for 0.55 s: the kernel kills the host about 0.4 s
+  before Docker reports `die`, and in between the runner reported the isolates not ready, without
+  a restart yet. So the control plane now keeps the routes of every isolate that had a ready
+  container at an earlier pass and has none now, whatever the runner reports (unhealthy, exited,
+  stalled, starting), for the same 60 s from the first pass without one; a reported restart keeps
+  the routes of any component as before. Its routes go away at once when the deployment is no
+  longer live (undeployed, the application or the tenant deleted), when its environment sleeps
+  (the wake path of ADR-0085 is unchanged) and when its tenant is suspended or waits for its
+  deletion; a first start is never held. The memory is the control plane's, so after its own
+  restart only reported restarts are held until the isolates were ready once.
 
 **Open:**
 

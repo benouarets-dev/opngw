@@ -1229,6 +1229,16 @@ fn last_problem(workloads: &[Workload], containers: &[ContainerState]) -> Option
     })
 }
 
+/// Whether a container of `workload` takes requests: healthy, or running without a health check.
+fn ready(c: &ContainerState, workload: &Workload) -> bool {
+    c.workload_id == workload.id
+        && match c.state.as_str() {
+            "healthy" => true,
+            "running" => workload.health.is_none(),
+            _ => false,
+        }
+}
+
 /// Pools and routes of a live deployment: one pool per routed component with the published
 /// addresses of its ready containers (of any version, so the gateway keeps reaching old
 /// containers while new ones take over), and the manifest's routes in the normal route model.
@@ -1254,12 +1264,7 @@ fn routing(
         };
         let mut targets: Vec<String> = containers
             .iter()
-            .filter(|c| c.node_id == d.node_id && c.workload_id == workload.id)
-            .filter(|c| match c.state.as_str() {
-                "healthy" => true,
-                "running" => workload.health.is_none(),
-                _ => false,
-            })
+            .filter(|c| c.node_id == d.node_id && ready(c, workload))
             .filter_map(|c| c.address.clone())
             .collect();
         targets.sort();
@@ -1275,9 +1280,9 @@ fn routing(
         }) {
             targets.clear();
         }
-        // An isolate whose host is starting again keeps its routes, without targets: the gateway
+        // An isolate that served and lost its host keeps its routes, without targets: the gateway
         // answers 503 with Retry-After, never 404 for a component that exists (ADR-0086
-        // addendum 2026-12-08).
+        // addendum 2026-12-08; which ones, [`RestartGrace::held`]).
         let restarts = targets.is_empty() && sleeps.is_none() && restarting.contains(&workload.id);
         if targets.is_empty() && sleeps.is_none() && !restarts {
             continue;
@@ -1603,39 +1608,99 @@ pub fn withheld_routes(
 
 /// Rebuilds the routing of all live deployments and publishes a new snapshot when it changed
 /// (also when an application was deleted with its routing).
-/// How long the routes of an isolate whose host is starting again stay (answered with 503).
+/// How long the routes of an isolate whose host is gone stay (answered with 503).
 pub const RESTART_GRACE: Duration = Duration::from_secs(60);
 
-/// Isolates whose host stopped while serving and is starting again (ADR-0086 addendum
-/// 2026-12-08), since when by this control plane's clock.
+/// A routed component of a live deployment, as [`RestartGrace::held`] needs it.
+#[derive(Debug)]
+pub struct Routed<'a> {
+    /// The component's workload.
+    pub workload: &'a str,
+    /// Served by a workerd isolate host (ADR-0086).
+    pub isolate: bool,
+    /// It has a ready container now.
+    pub ready: bool,
+    /// The restart its starting container reports (the runner restarts a host in place).
+    pub restart: Option<&'a crate::store::Restart>,
+    /// Its routes go away at once: its environment sleeps (the wake path, ADR-0085) or its
+    /// tenant is suspended or waits for its deletion.
+    pub paused: bool,
+}
+
+/// Since when an isolate lost its host.
+#[derive(Debug)]
+struct Lost {
+    since: tokio::time::Instant,
+    /// The restart reported while it was gone (a later one counts anew).
+    restart: Option<i64>,
+    /// Logged as `isolate_host_not_back`; routed as usual since.
+    expired: bool,
+}
+
+/// Isolates whose host went away while they served (ADR-0086 addendum 2026-12-08), by
+/// deployment and workload, on this control plane's clock.
 #[derive(Debug, Default)]
 pub struct RestartGrace {
-    since: BTreeMap<(String, i64), tokio::time::Instant>,
-    expired: BTreeSet<(String, i64)>,
-    seen: BTreeSet<(String, i64)>,
+    /// Isolates with a ready container at their last pass.
+    ready: BTreeSet<(Uuid, String)>,
+    lost: BTreeMap<(Uuid, String), Lost>,
+    seen: BTreeSet<(Uuid, String)>,
 }
 
 impl RestartGrace {
-    /// The workloads among `containers` whose routes stay: reported starting with a restart, for
-    /// at most [`RESTART_GRACE`]. One that is not back by then is logged once
-    /// (`isolate_host_not_back`) and routed as usual: left out until it answers.
-    pub fn held(&mut self, containers: &[ContainerState]) -> BTreeSet<String> {
+    /// The workloads of `deployment` whose routes stay without a ready container, for at most
+    /// [`RESTART_GRACE`]: an isolate that had a ready container at an earlier pass (its host was
+    /// killed, stalled or is starting again; the runner reports it before and after the restart),
+    /// and any component the runner reports starting with a restart. Never a first start, a
+    /// sleeping environment or a suspended tenant; an undeployed or deleted deployment is not
+    /// routed at all. One not back in time is logged once (`isolate_host_not_back`) and routed as
+    /// usual: left out until it answers.
+    pub fn held(&mut self, deployment: Uuid, routed: &[Routed<'_>]) -> BTreeSet<String> {
         let now = tokio::time::Instant::now();
         let mut held = BTreeSet::new();
-        for c in containers.iter().filter(|c| c.state == "starting") {
-            let Some(restart) = &c.restart else {
-                continue;
-            };
-            let key = (c.workload_id.clone(), restart.at.unix_timestamp());
-            let since = *self.since.entry(key.clone()).or_insert(now);
+        for r in routed {
+            let key = (deployment, r.workload.to_owned());
             self.seen.insert(key.clone());
-            if now.duration_since(since) < RESTART_GRACE {
-                held.insert(c.workload_id.clone());
-            } else if self.expired.insert(key) {
+            if r.paused {
+                self.ready.remove(&key);
+                self.lost.remove(&key);
+                continue;
+            }
+            if r.ready {
+                if r.isolate {
+                    self.ready.insert(key.clone());
+                }
+                self.lost.remove(&key);
+                continue;
+            }
+            let restart = r.restart.map(|x| x.at.unix_timestamp());
+            if !self.ready.contains(&key) && restart.is_none() && !self.lost.contains_key(&key) {
+                // A first start: nothing to keep.
+                continue;
+            }
+            let lost = self.lost.entry(key.clone()).or_insert(Lost {
+                since: now,
+                restart,
+                expired: false,
+            });
+            if restart.is_some() && lost.restart != restart {
+                // Another restart: it counts anew.
+                *lost = Lost {
+                    since: now,
+                    restart,
+                    expired: false,
+                };
+            }
+            if now.duration_since(lost.since) < RESTART_GRACE {
+                held.insert(r.workload.to_owned());
+            } else if !lost.expired {
+                lost.expired = true;
+                self.ready.remove(&key);
                 tracing::warn!(
                     event = "isolate_host_not_back",
-                    workload = %c.workload_id,
-                    reason = %restart.reason,
+                    deployment = %deployment,
+                    workload = %r.workload,
+                    reason = r.restart.map_or("gone", |x| x.reason.as_str()),
                     "isolate host not back within 60 s; its routes are removed"
                 );
             }
@@ -1643,12 +1708,47 @@ impl RestartGrace {
         held
     }
 
-    /// Forgets restarts no pass saw since the last call.
+    /// Forgets deployments and workloads no pass saw since the last call (undeployed, deleted).
     pub fn finish(&mut self) {
         let seen = std::mem::take(&mut self.seen);
-        self.since.retain(|key, _| seen.contains(key));
-        self.expired.retain(|key| seen.contains(key));
+        self.ready.retain(|key| seen.contains(key));
+        self.lost.retain(|key, _| seen.contains(key));
     }
+}
+
+/// The routed components of a live deployment for [`RestartGrace::held`].
+fn routed<'a>(
+    d: &'a AppDeployment,
+    containers: &'a [ContainerState],
+    scale: Option<&crate::store::EnvironmentScale>,
+    suspended: bool,
+) -> Vec<Routed<'a>> {
+    let Ok(manifest) = opngw_core::manifest::parse(&d.manifest) else {
+        return Vec::new();
+    };
+    manifest
+        .components
+        .iter()
+        .filter(|c| !c.routes.is_empty() && c.protocol != Protocol::Tcp)
+        .filter_map(|component| {
+            let workload = d.services.iter().find(|w| w.component == component.name)?;
+            let mine = || {
+                containers
+                    .iter()
+                    .filter(|c| c.node_id == d.node_id && c.workload_id == workload.id)
+            };
+            Some(Routed {
+                workload: &workload.id,
+                isolate: component.kind == ComponentKind::Isolate,
+                ready: mine().any(|c| ready(c, workload)),
+                restart: mine()
+                    .filter(|c| c.state == "starting")
+                    .find_map(|c| c.restart.as_ref()),
+                paused: suspended
+                    || scale.is_some_and(|s| s.config.participants.contains(&component.name)),
+            })
+        })
+        .collect()
 }
 
 async fn sync_routing(
@@ -1657,6 +1757,11 @@ async fn sync_routing(
     grace: &mut RestartGrace,
 ) -> Result<(), String> {
     let mut rows = Vec::new();
+    let suspended = state
+        .hosting
+        .suspended_tenants()
+        .await
+        .map_err(|e| e.to_string())?;
     let scaled = state
         .runners
         .scaled_environments()
@@ -1684,7 +1789,10 @@ async fn sync_routing(
             .deployment_openapi(d.id)
             .await
             .map_err(|e| e.to_string())?;
-        let restarting = grace.held(&containers);
+        let restarting = grace.held(
+            d.id,
+            &routed(&d, &containers, scale, suspended.contains(&d.tenant_id)),
+        );
         if let Some(mut routing) = routing(&d, &containers, &directories, scale, &restarting)
             .filter(|r| !r.routes.is_empty())
         {
@@ -2739,7 +2847,10 @@ environments:
         };
         let containers = [at(0, "healthy", 32768), restarted];
         let mut grace = RestartGrace::default();
-        let held = grace.held(&containers);
+        let held = grace.held(
+            deployment.id,
+            &super::routed(&deployment, &containers, None, false),
+        );
         assert_eq!(held, BTreeSet::from([web.id.clone()]));
         let mut routing = super::routing(&deployment, &containers, &[], None, &held).unwrap();
         let pool = routing
@@ -2752,41 +2863,251 @@ environments:
         opngw_core::config::validate_routing(&routing.pools, &mut routing.routes).unwrap();
     }
 
-    /// A host that is starting again keeps its routes for 60 s; one not back by then is routed
-    /// as usual (left out), and a later restart is held again.
-    #[tokio::test(start_paused = true)]
-    async fn restarting_isolates_keep_their_routes_for_a_minute() {
-        let w = Workload {
-            id: "w-web".into(),
-            ..Workload::default()
+    const EDGE: &str = r"
+version: 1
+name: edge
+components:
+  edge:
+    kind: isolate
+    build: { context: ., dockerfile: Dockerfile }
+    isolate: { main: dist/index.js, compatibility_date: 2026-11-01 }
+    routes:
+      - { host: edge.example.com, access: { public: true } }
+environments:
+  production: {}
+";
+
+    /// A live deployment of [`EDGE`] and its isolate's workload.
+    fn edge() -> (AppDeployment, Workload) {
+        let manifest = opngw_core::manifest::parse(EDGE).unwrap();
+        let images = BTreeMap::from([(
+            "edge".to_owned(),
+            format!("ghcr.io/acme/edge{}", digest('c')),
+        )]);
+        let (tenant, app) = (Uuid::now_v7(), Uuid::now_v7());
+        let (releases, services) = workloads(
+            tenant,
+            app,
+            &manifest,
+            "production",
+            &images,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        let now = crate::clock::now();
+        let deployment = AppDeployment {
+            id: Uuid::now_v7(),
+            tenant_id: tenant,
+            application_id: app,
+            environment: "production".into(),
+            manifest: EDGE.into(),
+            images,
+            releases,
+            services: services.clone(),
+            node_id: Uuid::nil(),
+            status: DeploymentStatus::Succeeded,
+            message: None,
+            created_by: None,
+            created_at: now,
+            updated_at: now,
         };
-        let restarted = |at: i64, s: &str| ContainerState {
-            restart: Some(crate::store::Restart {
+        (deployment, services[0].clone())
+    }
+
+    /// The edge isolate's container in `state`, with a restart at `restart` when given.
+    fn edge_at(w: &Workload, state_: &str, restart: Option<i64>) -> ContainerState {
+        ContainerState {
+            address: (state_ == "healthy").then(|| "10.0.0.5:32768".to_owned()),
+            restart: restart.map(|at| crate::store::Restart {
                 at: OffsetDateTime::from_unix_timestamp(at).unwrap(),
                 reason: "memory".into(),
                 count: 1,
             }),
-            ..state(&w, 0, s)
+            ..state(w, 0, state_)
+        }
+    }
+
+    /// One routing pass of `d` as `sync_routing` does it: whether its routes are published.
+    fn published(
+        grace: &mut RestartGrace,
+        d: &AppDeployment,
+        containers: &[ContainerState],
+        scale: Option<&crate::store::EnvironmentScale>,
+        suspended: bool,
+    ) -> bool {
+        let held = grace.held(d.id, &super::routed(d, containers, scale, suspended));
+        grace.finish();
+        routing(d, containers, &[], scale, &held).is_some_and(|r| !r.routes.is_empty())
+    }
+
+    /// An isolate that served keeps its routes from the moment its host is not ready, before the
+    /// runner reports a restart (the kernel's OOM kill comes before docker's `die`): live run 3
+    /// on TST answered 404 in that window (ADR-0086 addendum 2026-12-08).
+    #[tokio::test(start_paused = true)]
+    async fn no_404_between_the_oom_kill_and_the_restart() {
+        let (d, w) = edge();
+        let mut grace = RestartGrace::default();
+        assert!(published(
+            &mut grace,
+            &d,
+            &[edge_at(&w, "healthy", None)],
+            None,
+            false
+        ));
+        // oom: the host still runs, its check fails; then die; then started again; then back.
+        for (after_ms, state_, restart) in [
+            (50, "unhealthy", None),
+            (330, "exited", None),
+            (220, "starting", Some(100)),
+            (400, "healthy", Some(100)),
+        ] {
+            tokio::time::advance(Duration::from_millis(after_ms)).await;
+            let containers = [edge_at(&w, state_, restart)];
+            assert!(
+                published(&mut grace, &d, &containers, None, false),
+                "routes gone while {state_}"
+            );
+        }
+    }
+
+    /// A host gone for good is routed as usual after 60 s (left out: 404), logged once; a later
+    /// restart is held anew. Never held: a first start.
+    #[tokio::test(start_paused = true)]
+    async fn a_lost_isolate_keeps_its_routes_for_a_minute() {
+        let (d, w) = edge();
+        let mut grace = RestartGrace::default();
+        // First start: nothing to keep.
+        assert!(!published(
+            &mut grace,
+            &d,
+            &[edge_at(&w, "starting", None)],
+            None,
+            false
+        ));
+        assert!(published(
+            &mut grace,
+            &d,
+            &[edge_at(&w, "healthy", None)],
+            None,
+            false
+        ));
+        let gone = [edge_at(&w, "exited", None)];
+        assert!(published(&mut grace, &d, &gone, None, false));
+        tokio::time::advance(Duration::from_secs(59)).await;
+        assert!(published(&mut grace, &d, &gone, None, false));
+        tokio::time::advance(Duration::from_secs(2)).await;
+        assert!(!published(&mut grace, &d, &gone, None, false));
+        assert!(!published(&mut grace, &d, &gone, None, false));
+        // The runner starts it again: a restart counts anew.
+        let again = [edge_at(&w, "starting", Some(200))];
+        assert!(published(&mut grace, &d, &again, None, false));
+        tokio::time::advance(Duration::from_secs(61)).await;
+        assert!(!published(&mut grace, &d, &again, None, false));
+        // Back: ready again, nothing remembered as lost.
+        assert!(published(
+            &mut grace,
+            &d,
+            &[edge_at(&w, "healthy", Some(200))],
+            None,
+            false
+        ));
+        assert!(grace.lost.is_empty());
+    }
+
+    /// Undeployed or deleted (also with its tenant): the deployment is no longer live, so it is
+    /// not routed and forgotten; deployed again, its isolate starts first.
+    #[tokio::test(start_paused = true)]
+    async fn an_undeployed_isolate_is_forgotten_at_once() {
+        let (d, w) = edge();
+        let mut grace = RestartGrace::default();
+        assert!(published(
+            &mut grace,
+            &d,
+            &[edge_at(&w, "healthy", None)],
+            None,
+            false
+        ));
+        // A pass without the deployment (undeployed, application or tenant deleted).
+        grace.finish();
+        assert!(grace.ready.is_empty() && grace.lost.is_empty());
+        assert!(!published(
+            &mut grace,
+            &d,
+            &[edge_at(&w, "starting", None)],
+            None,
+            false
+        ));
+    }
+
+    /// A suspended tenant (billing, or waiting for its deletion) loses its routes at once.
+    #[tokio::test(start_paused = true)]
+    async fn a_suspended_tenant_loses_its_routes_at_once() {
+        let (d, w) = edge();
+        let mut grace = RestartGrace::default();
+        assert!(published(
+            &mut grace,
+            &d,
+            &[edge_at(&w, "healthy", None)],
+            None,
+            false
+        ));
+        assert!(!published(
+            &mut grace,
+            &d,
+            &[edge_at(&w, "exited", None)],
+            None,
+            true
+        ));
+        // Also with a restart reported.
+        assert!(!published(
+            &mut grace,
+            &d,
+            &[edge_at(&w, "starting", Some(1))],
+            None,
+            true
+        ));
+        assert!(grace.lost.is_empty());
+    }
+
+    /// A sleeping environment keeps the wake path (ADR-0085): an empty pool marked wake, never
+    /// restarting, and nothing remembered as lost.
+    #[tokio::test(start_paused = true)]
+    async fn a_sleeping_environment_keeps_the_wake_path() {
+        let (d, w) = edge();
+        let scale = crate::store::EnvironmentScale {
+            config: crate::store::ScaleConfig {
+                application: d.application_id,
+                environment: d.environment.clone(),
+                tenant: d.tenant_id,
+                node: d.node_id,
+                participants: vec!["edge".into()],
+                idle_seconds: 300,
+            },
+            state: crate::store::ScaleState::Idle,
+            last_activity_at: None,
+            changed_at: crate::clock::now(),
+            woken_at: None,
+            cold_starts: 0,
+            last_cold_start_ms: None,
+            woken_for: None,
+            invocations: 0,
+            invoked_at: None,
         };
         let mut grace = RestartGrace::default();
-        let pass = |grace: &mut RestartGrace, containers: &[ContainerState]| {
-            let held = grace.held(containers);
-            grace.finish();
-            held
-        };
-        assert_eq!(pass(&mut grace, &[restarted(100, "starting")]).len(), 1);
-        tokio::time::advance(Duration::from_secs(59)).await;
-        assert_eq!(pass(&mut grace, &[restarted(100, "starting")]).len(), 1);
-        tokio::time::advance(Duration::from_secs(2)).await;
-        assert!(pass(&mut grace, &[restarted(100, "starting")]).is_empty());
-        assert!(pass(&mut grace, &[restarted(100, "starting")]).is_empty());
-        // Back and healthy: nothing held, the restart is forgotten.
-        assert!(pass(&mut grace, &[restarted(100, "healthy")]).is_empty());
-        assert!(grace.since.is_empty());
-        // A later restart counts anew.
-        assert_eq!(pass(&mut grace, &[restarted(200, "starting")]).len(), 1);
-        // Without a restart (a first start), nothing is held.
-        assert!(pass(&mut grace, &[state(&w, 0, "starting")]).is_empty());
+        assert!(published(
+            &mut grace,
+            &d,
+            &[edge_at(&w, "healthy", None)],
+            None,
+            false
+        ));
+        let asleep: [ContainerState; 0] = [];
+        let held = grace.held(d.id, &super::routed(&d, &asleep, Some(&scale), false));
+        grace.finish();
+        assert!(held.is_empty() && grace.lost.is_empty());
+        let routing = routing(&d, &asleep, &[], Some(&scale), &held).unwrap();
+        assert!(routing.pools[0].wake && !routing.pools[0].restarting);
     }
 
     #[test]

@@ -351,6 +351,8 @@ pub trait HostingStore:
     /// Stored routing of live application environments: application, environment, tenant and
     /// the JSON of `gateway::TenantRouting`.
     async fn application_routing(&self) -> StoreResult<Vec<(Uuid, String, Uuid, String)>>;
+    /// Tenants left out of the snapshot: suspended by billing or waiting for their deletion.
+    async fn suspended_tenants(&self) -> StoreResult<std::collections::BTreeSet<Uuid>>;
     /// Replaces all stored application routing.
     async fn replace_application_routing(
         &self,
@@ -1107,6 +1109,15 @@ impl HostingStore for SqliteStore {
         rows.into_iter()
             .map(|(app, env, tenant, routing)| Ok((uuid(&app)?, env, uuid(&tenant)?, routing)))
             .collect()
+    }
+
+    async fn suspended_tenants(&self) -> StoreResult<std::collections::BTreeSet<Uuid>> {
+        let ids: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(
+            super::billing::SUSPENDED_TENANTS.to_owned(),
+        ))
+        .fetch_all(&self.pool)
+        .await?;
+        ids.iter().map(|id| uuid(id)).collect()
     }
 
     async fn replace_application_routing(
