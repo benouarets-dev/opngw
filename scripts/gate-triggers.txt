@@ -31,3 +31,8 @@ crates/opngw-proto/
 crates/opngw-identity/
 Cargo.lock
 Cargo.toml
+
+[install-runner]
+deploy/host/install-runner.sh
+deploy/host/opngw-firewall.sh
+scripts/e2e-install-runner.sh

@@ -148,6 +148,34 @@ for bad in "" "--engine docker" "--engine podman" "--engine containerd --sandbox
 done
 echo "ok: install-runner.sh refuses invalid settings"
 
+# Its units: a restart of the agent leaves containerd, the shims and the workloads running.
+units="$(OPNGW_RUNNER_ETC_DIR="$work/etc" OPNGW_INSTALL_PRINT_UNITS=1 \
+  bash "$ROOT/deploy/host/install-runner.sh" --engine containerd)"
+unit() { printf '%s\n' "$units" | sed -n "/^### $1\$/,/^### /p" | sed '/^### /d'; }
+has() { # unit line
+  if ! grep -qx "$2" <<<"$(unit "$1")"; then
+    echo "FAIL: the $1 unit lacks '$2'" >&2
+    exit 1
+  fi
+  echo "ok: the $1 unit has $2"
+}
+lacks() { # unit pattern description
+  if grep -Eq "$2" <<<"$(unit "$1")"; then
+    echo "FAIL: the $1 unit has $3" >&2
+    exit 1
+  fi
+  echo "ok: the $1 unit has no $3"
+}
+has containerd "KillMode=process"
+has containerd "Delegate=yes"
+has containerd "ExecStart=/usr/local/bin/containerd"
+lacks containerd "^(PartOf|BindsTo)=" "PartOf= or BindsTo="
+has agent "KillMode=control-group"
+has agent "ExecStart=/usr/local/bin/opngw-agent run --engine containerd"
+lacks agent "^(PartOf|BindsTo)=" "PartOf= or BindsTo="
+lacks agent "^Exec[A-Za-z]*=-?[^ ]*containerd|^Exec[A-Za-z]*=.*/containerd( |$)" "command that starts containerd"
+lacks agent "^Exec(Start|Stop)(Pre|Post)?=.*systemctl" "systemctl call"
+
 # Its pins and opngw-runsc are copies of opngw-agent's (scripts/containerd-pins.sh,
 # scripts/opngw-runsc); compared when that checkout is next to this one.
 AGENT_DIR="$ROOT/../opngw-agent"

@@ -127,7 +127,15 @@ step "install.sh: kept settings"
 scripts/install-settings-test.sh >/dev/null
 
 step "Host scripts: shellcheck"
-shellcheck -x deploy/host/install-runner.sh deploy/host/opngw-firewall.sh scripts/install-settings-test.sh
+shellcheck -x deploy/host/install-runner.sh deploy/host/opngw-firewall.sh scripts/install-settings-test.sh \
+  scripts/e2e-install-runner.sh
+
+step "install-runner.sh: end to end in a systemd container"
+if ! triggered install-runner; then
+  echo "skipped: fast gate, no path of [install-runner] in scripts/gate-triggers.txt changed (runs nightly)"
+else
+  scripts/e2e-install-runner.sh
+fi
 
 step "Release images: a state directory for every volume mount"
 # A named volume takes its owner from the image only for directories the image has (65532);

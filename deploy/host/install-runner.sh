@@ -181,6 +181,88 @@ if [[ "$MODE" == install ]]; then
   [[ "$STATE_DIR" == /* ]] || die "--state-dir must be an absolute path"
 fi
 
+# containerd's unit, as upstream's: its shims and their tasks stay when containerd (or the agent)
+# restarts (KillMode=process), and it delegates cgroups to them.
+containerd_unit() {
+  cat <<'UNIT'
+[Unit]
+Description=containerd container runtime (opngw runner)
+Documentation=https://containerd.io
+After=network.target local-fs.target
+
+[Service]
+ExecStartPre=-/sbin/modprobe overlay
+ExecStart=/usr/local/bin/containerd
+Type=notify
+Delegate=yes
+KillMode=process
+Restart=always
+RestartSec=5
+LimitNPROC=infinity
+LimitCORE=infinity
+TasksMax=infinity
+OOMScoreAdjust=-999
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+}
+
+# The host firewall of application networks on the FORWARD hook (no Docker here).
+firewall_unit() {
+  cat <<UNIT
+[Unit]
+Description=opngw network isolation of hosted applications (containerd runner)
+Documentation=https://developers.opngw.com/self-hosting/runners
+After=network-online.target containerd.service
+Before=opngw-agent.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+EnvironmentFile=${ETC_DIR}/runner-firewall.env
+ExecStart=/usr/local/sbin/opngw-firewall
+ExecStop=/usr/local/sbin/opngw-firewall --remove
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+}
+
+# The agent's unit: root (CNI and network namespaces), its own control group stopped together.
+# It needs containerd but neither starts it nor is bound to it (no PartOf=, no BindsTo=), so a
+# restart of the agent leaves containerd, the shims and the workloads running.
+agent_unit() {
+  cat <<UNIT
+[Unit]
+Description=opngw runner agent (containerd engine)
+Documentation=https://developers.opngw.com/self-hosting/runners
+Requires=containerd.service
+After=network-online.target containerd.service opngw-runner-firewall.service
+Wants=network-online.target opngw-runner-firewall.service
+
+[Service]
+User=root
+EnvironmentFile=${SETTINGS_FILE}
+ExecStart=/usr/local/bin/opngw-agent run --engine containerd
+KillMode=control-group
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+}
+
+# Tests: print the units this run would write and stop before anything is touched.
+if [[ -n "${OPNGW_INSTALL_PRINT_UNITS:-}" ]]; then
+  for unit in containerd firewall agent; do
+    echo "### ${unit}"
+    "${unit}_unit"
+  done
+  exit 0
+fi
+
 # Tests: print the resolved settings and stop before anything is touched.
 if [[ -n "${OPNGW_INSTALL_PRINT_SETTINGS:-}" ]]; then
   printf 'ENGINE=%s\nENDPOINT=%s\nNODE_NAME=%s\nPUBLISH_ADDRESS=%s\nALLOW_REGISTRIES=%s\n' \
@@ -296,28 +378,7 @@ for file in "${WORK}"/containerd/bin/*; do
   install -m 755 "$file" "/usr/local/bin/$(basename "$file")"
   installed "/usr/local/bin/$(basename "$file")"
 done
-cat >"${UNIT_DIR}/containerd.service" <<'UNIT'
-[Unit]
-Description=containerd container runtime (opngw runner)
-Documentation=https://containerd.io
-After=network.target local-fs.target
-
-[Service]
-ExecStartPre=-/sbin/modprobe overlay
-ExecStart=/usr/local/bin/containerd
-Type=notify
-Delegate=yes
-KillMode=process
-Restart=always
-RestartSec=5
-LimitNPROC=infinity
-LimitCORE=infinity
-TasksMax=infinity
-OOMScoreAdjust=-999
-
-[Install]
-WantedBy=multi-user.target
-UNIT
+containerd_unit >"${UNIT_DIR}/containerd.service"
 installed "${UNIT_DIR}/containerd.service"
 
 # CNI plugins.
@@ -396,45 +457,11 @@ install -m 755 "${SCRIPT_DIR}/opngw-firewall.sh" /usr/local/sbin/opngw-firewall
 installed /usr/local/sbin/opngw-firewall
 printf 'OPNGW_TENANT_SUBNETS=%s\nOPNGW_FIREWALL_HOOK=FORWARD\n' "$TENANT_SUBNETS" >"${ETC_DIR}/runner-firewall.env"
 installed "${ETC_DIR}/runner-firewall.env"
-cat >"${UNIT_DIR}/opngw-runner-firewall.service" <<UNIT
-[Unit]
-Description=opngw network isolation of hosted applications (containerd runner)
-Documentation=https://developers.opngw.com/self-hosting/runners
-After=network-online.target containerd.service
-Before=opngw-agent.service
-
-[Service]
-Type=oneshot
-RemainAfterExit=yes
-EnvironmentFile=${ETC_DIR}/runner-firewall.env
-ExecStart=/usr/local/sbin/opngw-firewall
-ExecStop=/usr/local/sbin/opngw-firewall --remove
-
-[Install]
-WantedBy=multi-user.target
-UNIT
+firewall_unit >"${UNIT_DIR}/opngw-runner-firewall.service"
 installed "${UNIT_DIR}/opngw-runner-firewall.service"
 
 # The agent's unit: root (CNI and network namespaces), its whole control group stopped together.
-cat >"${UNIT_DIR}/opngw-agent.service" <<UNIT
-[Unit]
-Description=opngw runner agent (containerd engine)
-Documentation=https://developers.opngw.com/self-hosting/runners
-Requires=containerd.service
-After=network-online.target containerd.service opngw-runner-firewall.service
-Wants=network-online.target opngw-runner-firewall.service
-
-[Service]
-User=root
-EnvironmentFile=${SETTINGS_FILE}
-ExecStart=/usr/local/bin/opngw-agent run --engine containerd
-KillMode=control-group
-Restart=always
-RestartSec=5
-
-[Install]
-WantedBy=multi-user.target
-UNIT
+agent_unit >"${UNIT_DIR}/opngw-agent.service"
 installed "${UNIT_DIR}/opngw-agent.service"
 
 systemctl daemon-reload
