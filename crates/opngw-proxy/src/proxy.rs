@@ -1222,6 +1222,14 @@ impl Gateway {
             .and_then(|v| v.parse::<u64>().ok())
             .unwrap_or(0);
         let mut trace = Trace::default();
+        // Logs the request if the client goes away before the response is ready.
+        let unfinished = crate::unfinished::RequestGuard::new(crate::unfinished::AccessLine {
+            request_id: request_id.clone(),
+            method: method.clone(),
+            version,
+            client: crate::connlimit::pseudonym(peer.ip()),
+            start,
+        });
 
         let mut response = match self.forward(request, peer, &request_id, &mut trace).await {
             Ok(response) => response,
@@ -1294,7 +1302,8 @@ impl Gateway {
             duration_us,
         );
         finish_response(version, &mut response);
-        response
+        let line = unfinished.finish();
+        response.map(|body| crate::unfinished::LoggedBody::wrap(body, line, route, status))
     }
 
     /// Records a handled request for the control plane: requests per API version, security events

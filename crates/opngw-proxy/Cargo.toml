@@ -60,6 +60,7 @@ wasmi.workspace = true
 webpki-roots.workspace = true
 
 [dev-dependencies]
+tracing-subscriber.workspace = true
 opngw-identity = { workspace = true, features = ["test-util"] }
 opngw-storage.workspace = true
 wat = "1"

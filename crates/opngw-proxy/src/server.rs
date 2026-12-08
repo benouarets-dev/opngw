@@ -459,8 +459,16 @@ async fn serve_public_connection(
     let connection = ctx
         .builder
         .serve_connection_with_upgrades(TokioIo::new(tls), TowerToHyperService::new(service));
+    // A connection that fails below the requests (a protocol error, a reset, a timeout) is
+    // logged with the client network, so a request that never reached the handler is visible.
     if let Err(err) = ctx.watcher.watch(connection).await {
-        tracing::debug!(error = %err, "connection closed with error");
+        tracing::info!(
+            target: "opngw::access",
+            outcome = "connection_error",
+            client = %crate::connlimit::pseudonym(peer.ip()),
+            error = %err,
+            "connection closed with error"
+        );
     }
     ctx.metrics.connection_closed();
 }
