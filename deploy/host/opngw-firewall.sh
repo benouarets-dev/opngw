@@ -6,25 +6,34 @@
 #
 # Installed by install.sh as /usr/local/sbin/opngw-firewall and run by opngw-firewall.service after
 # every start of Docker (which keeps the DOCKER-USER chain for rules like these). Idempotent.
+#
+# OPNGW_FIREWALL_HOOK selects where the rules hang: DOCKER-USER (default, the Docker engine) or
+# FORWARD (a runner with the containerd engine, opngw ADR-0169 addendum, which has no Docker
+# chains). The rules themselves are the same for both, so both engines isolate alike.
 set -euo pipefail
 
 POOL="${OPNGW_TENANT_SUBNETS:-10.234.0.0/16}"
 CHAIN=OPNGW-TENANT
+HOOK="${OPNGW_FIREWALL_HOOK:-DOCKER-USER}"
+case "$HOOK" in
+  DOCKER-USER | FORWARD) ;;
+  *) echo "opngw-firewall: OPNGW_FIREWALL_HOOK must be DOCKER-USER or FORWARD" >&2; exit 2 ;;
+esac
 # Destinations no tenant container may open connections to. The original destination counts:
 # a connection to the host's public address that Docker forwards to the gateway stays allowed.
 PRIVATE=(10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 100.64.0.0/10 169.254.0.0/16 127.0.0.0/8)
 
 if [[ "${1:-}" == "--remove" ]]; then
   iptables -D INPUT -s "$POOL" -m conntrack --ctstate NEW -j DROP 2>/dev/null || true
-  iptables -D DOCKER-USER -s "$POOL" -j "$CHAIN" 2>/dev/null || true
+  iptables -D "$HOOK" -s "$POOL" -j "$CHAIN" 2>/dev/null || true
   iptables -F "$CHAIN" 2>/dev/null || true
   iptables -X "$CHAIN" 2>/dev/null || true
   exit 0
 fi
 
-# Docker creates DOCKER-USER; it may not exist yet right after the daemon started.
+# Docker creates DOCKER-USER when it starts; FORWARD always exists.
 for _ in $(seq 1 30); do
-  iptables -nL DOCKER-USER >/dev/null 2>&1 && break
+  iptables -nL "$HOOK" >/dev/null 2>&1 && break
   sleep 1
 done
 # Bridged traffic must pass iptables for the rules to see it (Docker loads this as well).
@@ -44,8 +53,8 @@ done
 for net in "${PRIVATE[@]}"; do
   iptables -A "$CHAIN" -m conntrack --ctorigdst "$net" -j DROP
 done
-iptables -C DOCKER-USER -s "$POOL" -j "$CHAIN" 2>/dev/null ||
-  iptables -I DOCKER-USER -s "$POOL" -j "$CHAIN"
+iptables -C "$HOOK" -s "$POOL" -j "$CHAIN" 2>/dev/null ||
+  iptables -I "$HOOK" -s "$POOL" -j "$CHAIN"
 # The host's own services (SSH, published ports bound to host addresses).
 iptables -C INPUT -s "$POOL" -m conntrack --ctstate NEW -j DROP 2>/dev/null ||
   iptables -I INPUT -s "$POOL" -m conntrack --ctstate NEW -j DROP
