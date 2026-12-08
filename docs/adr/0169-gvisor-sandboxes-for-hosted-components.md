@@ -173,7 +173,8 @@ agent's M15 commands). Everything lives in the namespace `opngw`.
 
   The runtime comes from the runtime class:
   - `io.containerd.runc.v2`;
-  - `io.containerd.runsc.v1` for `runsc` (stage A's workloads);
+  - `io.containerd.runc.v2` with `runsc` as its binary for `runsc` (stage A's workloads; see
+    B2b, gVisor's own shim is not used);
   - later `io.containerd.wasmtime.v1` (stage C).
 - **Networks**: CNI `bridge` and `host-local` per environment network, from the same subnet pool
   (`--tenant-subnets`), plus `portmap` for ports published on the private address and `firewall`.
@@ -185,8 +186,8 @@ agent's M15 commands). Everything lives in the namespace `opngw`.
 - **Logs**: the task's stdio goes to files under the state directory, read like Docker's logs.
 - The containerd agent runs as a **systemd service on the host** (root, for CNI and namespaces).
   It does not run as a container next to Docker. A new `deploy/host/install-runner.sh --engine containerd` installs
-  containerd, the CNI plugins and, with `--sandbox gvisor`, `containerd-shim-runsc-v1`, all
-  pinned and with checked hashes.
+  containerd, the CNI plugins and, with `--sandbox gvisor`, `runsc` with opngw's wrapper
+  `opngw-runsc` (B2b), all pinned and with checked hashes.
 
 Order of the merges:
 
@@ -281,6 +282,28 @@ What the containerd engine does where B2 and B2a left a choice, as merged in the
   its snapshot mounted when it has none, and open every path with `openat2(RESOLVE_IN_ROOT |
   RESOLVE_NO_MAGICLINKS)`, so a link the container made resolves inside the container and never
   on the host.
+- **gVisor behind runc's shim**, as the Docker Engine runs it (stage A), not behind gVisor's own
+  shim. `containerd-shim-runsc-v1` of gVisor `20261130.0` closes its end of a task's output
+  pipes: under containerd 2.x every write of the task fails with `EPIPE` (seen with `runsc
+  --strace`), with the agent's log driver, with containerd's own FIFOs (`ctr run`) and with a
+  plain file alike, and it takes no `binary://` URI. With `io.containerd.runc.v2` and the runc
+  option `BinaryName` the output, exec, the cgroup and the exit reason work as under runc, and
+  the agent's log driver stays the shim's. The binary is `/usr/local/bin/opngw-runsc`
+  (`scripts/opngw-runsc`), next to the pinned `runsc`; it sets stage A's flags explicitly
+  (`--platform=systrap --network=sandbox --overlay2=root:self`, runsc's defaults in stage A), so
+  a new gVisor release cannot change them unnoticed. install.sh (stage A) registers `runsc`
+  with the Docker Engine, which also runs it behind runc's shim; it does not need gVisor's shim
+  either.
+- **Under gVisor** the limits bind the sandbox: gVisor's kernel runs in the container's cgroup
+  `/opngw/<id>`, so `memory.max`, `cpu.max` and `pids.max` apply to it and a memory kill shows
+  in the cgroup's `memory.events` (the exit reason `memory`). Its own threads count against
+  `pids.max` (Go's threads and systrap's stub threads, per CPU): the probe runs with 256
+  instead of 32 (32 failed on a host with 20 CPUs).
+  The probe and the e2e cases set no swap (`MemorySwap` = `Memory`), as the runner's builders
+  do: with swap a sandbox at its limit pages out instead of being killed. Archives reach a
+  running gVisor container through the task's bundle root and its volumes' sources, since the
+  task's process is the sandbox; gVisor revalidates its root (`cache=remote_revalidating`), so a
+  renewed component identity in `/etc/opngw-identity` is read anew (an e2e case).
 - **`--volume-quota`** stays optional, containerd only: a loop-mounted file per volume (sparse,
   `nodev,nosuid,noexec`, loop devices from `/dev/loop-control`, `e2fsck -p` before mounting,
   unmounted and deleted with the volume, grown only while its containers are stopped), or XFS
@@ -332,8 +355,8 @@ free number, which is re-checked at merge time.
   test harness, and it checks the following:
   - an application deploys, answers through its published port and is isolated from another
     environment;
-  - a sandboxed component runs under gVisor: the probe passes under containerd with
-    `io.containerd.runsc.v1`;
+  - a sandboxed component runs under gVisor: the probe passes under containerd with runc's shim
+    and `runsc` as its binary;
   - a WASI component answers.
 
   The same script without `runsc` checks that the probe fails and that sandboxed placement is
