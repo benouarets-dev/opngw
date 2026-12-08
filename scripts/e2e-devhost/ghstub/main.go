@@ -69,13 +69,13 @@ func main() {
 	}
 	s := &stub{
 		webhookSecret: strings.TrimSpace(string(secret)),
-		clientSecret:  token("ghcs_"),
 		userTokens:    map[string]bool{},
 		installTokens: map[string]bool{},
 		counts:        map[string]int{},
 		account:       envOr("GHSTUB_ACCOUNT", "e2e"),
 	}
-	if s.key, err = rsa.GenerateKey(rand.Reader, 2048); err != nil {
+	// The app's key and client secret outlive a restart (the control plane keeps them).
+	if s.key, s.clientSecret, err = appCredentials(filepath.Join(gitRoot, ".ghstub")); err != nil {
 		log.Fatal(err)
 	}
 	for _, repo := range strings.Fields(envOr("GHSTUB_REPOSITORIES", "e2e/monorepo")) {
@@ -107,6 +107,32 @@ func main() {
 	srv := &http.Server{Addr: ":8080", Handler: s.logged(api), ReadHeaderTimeout: 10 * time.Second}
 	log.Print("ghstub: API, web and Git on :8080")
 	log.Fatal(srv.ListenAndServe())
+}
+
+// appCredentials loads the app's RSA key and client secret from dir, or makes and stores them.
+func appCredentials(dir string) (*rsa.PrivateKey, string, error) {
+	keyFile, secretFile := filepath.Join(dir, "app.pem"), filepath.Join(dir, "client-secret")
+	if pemBytes, err := os.ReadFile(keyFile); err == nil {
+		block, _ := pem.Decode(pemBytes)
+		secret, err2 := os.ReadFile(secretFile)
+		if block != nil && err2 == nil {
+			key, err := x509.ParsePKCS1PrivateKey(block.Bytes)
+			return key, strings.TrimSpace(string(secret)), err
+		}
+	}
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		return nil, "", err
+	}
+	secret := token("ghcs_")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return nil, "", err
+	}
+	der := pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(key)})
+	if err := os.WriteFile(keyFile, der, 0o600); err != nil {
+		return nil, "", err
+	}
+	return key, secret, os.WriteFile(secretFile, []byte(secret), 0o600)
 }
 
 // initRepository creates the bare repository owner/name.git once.

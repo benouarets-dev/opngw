@@ -48,9 +48,8 @@ def setup():
     state = d.load_state()
     tenant = state["tenant"]
     cookie = d.platform_session(state)
-    view = d.platform_api(cookie, "GET", "/platform/github")
-    if not view.get("configured"):
-        view = d.platform_api(cookie, "POST", "/platform/github/conversion", body={"code": "e2emanifestcode"})
+    # Converted on every run: the stand-in's app key is new when its volume is.
+    view = d.platform_api(cookie, "POST", "/platform/github/conversion", body={"code": "e2emanifestcode"})
     me = d.tenant_api(state, "GET", "/me")
     org = me["organizations"][0]["organization"]["id"]
     status, _, bound = d.call("POST", f"http://127.0.0.1:8080/api/v1/organizations/{org}/github/installations",

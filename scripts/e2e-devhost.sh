@@ -258,7 +258,8 @@ step_build() {
   # Locally the binaries of the same commits (and settings) are not built again.
   local refs=""
   if [[ $host == local ]]; then
-    refs="$(git -C "$ROOT" rev-parse "${E2E_OPNGW_REF:-HEAD}") $(git -C "$agent_repo" rev-parse "${E2E_AGENT_REF:-HEAD}") ${OPNGW_DATABASE_DIR:+$(git -C "$OPNGW_DATABASE_DIR" rev-parse "${E2E_DATABASE_REF:-HEAD}")} ${E2E_AGENT_VERSION:-}"
+    # (opngw: the last commit that changed more than scripts and documentation.)
+    refs="$(git -C "$ROOT" log -1 --format=%H "${E2E_OPNGW_REF:-HEAD}" -- . ':!scripts' ':!docs' ':!*.md') $(git -C "$agent_repo" rev-parse "${E2E_AGENT_REF:-HEAD}") ${OPNGW_DATABASE_DIR:+$(git -C "$OPNGW_DATABASE_DIR" rev-parse "${E2E_DATABASE_REF:-HEAD}")} ${E2E_AGENT_VERSION:-}"
     if [[ -f "$src/bin/.refs" && "$(cat "$src/bin/.refs")" == "$refs" ]]; then
       say "binaries of these commits are in $src/bin already"
       script='set -e'
