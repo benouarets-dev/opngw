@@ -95,12 +95,13 @@ async fn tls_echo(pki: &Pki) -> String {
     )
     .build()
     .unwrap_or_else(|e| panic!("{e}"));
-    let config = rustls::ServerConfig::builder_with_provider(provider)
+    let mut config = rustls::ServerConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13])
         .unwrap_or_else(|e| panic!("{e}"))
         .with_client_cert_verifier(verifier)
         .with_single_cert(chain, key)
         .unwrap_or_else(|e| panic!("{e}"));
+    config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
     let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
@@ -116,12 +117,17 @@ async fn tls_echo(pki: &Pki) -> String {
                 let Ok(mut stream) = acceptor.accept(stream).await else {
                     return;
                 };
+                // The negotiated protocol, if any, after a `+`.
+                let prefix = match stream.get_ref().1.alpn_protocol() {
+                    Some(protocol) => format!("tls-echo+{}:", String::from_utf8_lossy(protocol)),
+                    None => "tls-echo:".to_owned(),
+                };
                 let mut buffer = [0u8; 1024];
                 while let Ok(n) = stream.read(&mut buffer).await {
                     if n == 0 {
                         break;
                     }
-                    let mut out = b"tls-echo:".to_vec();
+                    let mut out = prefix.as_bytes().to_vec();
                     out.extend_from_slice(&buffer[..n]);
                     if stream.write_all(&out).await.is_err() {
                         break;
@@ -175,7 +181,12 @@ async fn services_with_mtls_are_reached_over_tls_by_name() {
     );
     // Without `tls_name` the bytes pass unchanged, and the TLS target answers with an alert.
     let plain = talk(&pki, address, Some(&own), "plain").await;
-    assert!(plain.is_ok_and(|answer| !answer.starts_with(b"tls-echo:")));
+    assert!(plain.is_ok_and(|answer| !answer.starts_with(b"tls-echo")));
+    // HTTP/2 (ADR-0162 §4): the client's `h2` is asked of the component as well.
+    assert_eq!(
+        talk_with(&pki, address, Some(&own), "api", Some(b"h2")).await,
+        Ok(b"tls-echo+h2:ping".to_vec())
+    );
 }
 
 /// An upstream that answers every chunk with `echo:` and the chunk.
@@ -252,6 +263,17 @@ async fn talk(
     identity: Option<&str>,
     binding: &str,
 ) -> Result<Vec<u8>, String> {
+    talk_with(pki, address, identity, binding, None).await
+}
+
+/// [`talk`] offering the application protocol `alpn`.
+async fn talk_with(
+    pki: &Pki,
+    address: SocketAddr,
+    identity: Option<&str>,
+    binding: &str,
+    alpn: Option<&[u8]>,
+) -> Result<Vec<u8>, String> {
     let mut roots = rustls::RootCertStore::empty();
     for cert in rustls_pki_types::pem::PemObject::pem_slice_iter(pki.ca_pem.as_bytes()) {
         roots
@@ -264,7 +286,7 @@ async fn talk(
     .with_protocol_versions(&[&rustls::version::TLS13])
     .unwrap_or_else(|e| panic!("{e}"))
     .with_root_certificates(roots);
-    let config = match identity {
+    let mut config = match identity {
         Some(uri) => {
             let (cert, key) = pki.leaf(uri);
             builder
@@ -273,6 +295,9 @@ async fn talk(
         }
         None => builder.with_no_client_auth(),
     };
+    if let Some(protocol) = alpn {
+        config.alpn_protocols = vec![protocol.to_vec()];
+    }
     let stream = TcpStream::connect(address)
         .await
         .map_err(|e| e.to_string())?;

@@ -5,7 +5,8 @@
 //! infrastructure CA (`spiffe://opngw/environment/<application>/<environment>`) and names the
 //! binding by SNI (`<binding>.binding.opngw`). A connection whose environment does not have that
 //! binding in the snapshot is closed after the handshake; otherwise its bytes are passed on to
-//! the binding's target.
+//! the binding's target. A component with `mtls` gets TLS from the gateway instead, offering the
+//! application protocol the client negotiated (`h2` for HTTP/2 and gRPC, ADR-0162 §4).
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -95,8 +96,9 @@ async fn serve(
         .await
         .map_err(|_| "handshake timed out".to_owned())?
         .map_err(|e| e.to_string())?;
-    let (environment, name) = {
+    let (environment, name, alpn) = {
         let (_, connection) = client.get_ref();
+        let alpn = connection.alpn_protocol().map(<[u8]>::to_vec);
         let environment = connection
             .peer_certificates()
             .and_then(|certs| certs.first())
@@ -108,7 +110,7 @@ async fn serve(
             .filter(|name| !name.is_empty() && !name.contains('.'))
             .ok_or("no binding named by SNI")?
             .to_owned();
-        (environment, name)
+        (environment, name, alpn)
     };
     let route = routes
         .get(&environment, &name)
@@ -119,9 +121,15 @@ async fn serve(
         // A component with `mtls` (ADR-0162 §3): TLS with the gateway's target client
         // certificate, the component's name checked in its certificate.
         Some(name) => {
-            let config = upstream
+            let mut config = upstream
                 .tls_config()
                 .ok_or("no TLS configuration for targets")?;
+            // HTTP/2 needs ALPN `h2` over TLS: ask the component for what the client asked.
+            if let Some(protocol) = alpn {
+                let mut with = (*config).clone();
+                with.alpn_protocols = vec![protocol];
+                config = Arc::new(with);
+            }
             let server_name =
                 rustls_pki_types::ServerName::try_from(name.clone()).map_err(|e| e.to_string())?;
             let mut target = tokio::time::timeout(

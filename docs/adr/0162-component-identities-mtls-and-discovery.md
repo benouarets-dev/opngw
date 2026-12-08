@@ -1,6 +1,6 @@
 # ADR-0162: Component identities, internal mTLS and component discovery
 
-- **Status:** accepted (§1, §2 with the 2026-12-08 addendum and §3 implemented; §4 decided)
+- **Status:** accepted, implemented (§1–§4)
 - **Date:** 2026-12-07
 - **Context:** v0.2.0, ROADMAP M18 ("Private network per application and environment …":
   "Scoped service identities per component, optional mTLS from the internal ACME server, stable
@@ -282,4 +282,21 @@ without `OPNGW_CALLERS` (an older control plane) it refuses every token.
   including a rotation case (new handshakes see the renewed certificate, established connections
   stay open). Node.js and Python close a connection with a client certificate of neither kind
   right after the handshake, before any data, as their TLS stacks have no verification hook.
+
+## Delivered 2026-12-08: §4 HTTP/2 and gRPC over service bindings
+
+- The runner's bindings proxy serves HTTP/2 with prior knowledge on the environment's bindings
+  address: a request whose authority is a service binding's name (`http://payments`, a gRPC
+  channel to `payments:80`) goes on as HTTP/2; the SDK endpoint (`opngw-bindings`) keeps its
+  bindings RPC. HTTP/1.1 requests and the bindings RPC's `/v1/service/` (isolates) stay
+  HTTP/1.1 to the target, as before.
+- The proxy offers ALPN `h2` to the gateways' bindings listener, which now advertises `h2` and
+  `http/1.1`; data bindings offer nothing and are unchanged. To a component with `mtls` the
+  gateway offers the protocol the client negotiated, so the component's TLS server speaks
+  HTTP/2; to other components the bytes pass unchanged (HTTP/2 with prior knowledge).
+- `te: trailers` is kept for HTTP/2 (the only value RFC 9113 allows, needed by gRPC), the
+  component is the `:authority`, and trailers flow both ways; hop-by-hop headers are still
+  dropped and `x-opngw-caller`/`x-opngw-entrypoint` set as for HTTP/1.1.
+- Each request still gets its own connection through the gateways; a gRPC stream is one
+  request, so streaming works; pooling HTTP/2 connections per binding is left for later.
 

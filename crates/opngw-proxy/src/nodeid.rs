@@ -420,9 +420,11 @@ pub fn bindings_listener_config(
         // Not reachable with the ring provider.
         Err(_) => rustls::ServerConfig::builder(),
     };
-    Arc::new(
-        builder
-            .with_client_cert_verifier(Arc::new(EnvironmentClients(peers)))
-            .with_cert_resolver(identity),
-    )
+    let mut config = builder
+        .with_client_cert_verifier(Arc::new(EnvironmentClients(peers)))
+        .with_cert_resolver(identity);
+    // A runner's proxy asks for `h2` when HTTP/2 follows (ADR-0162 §4); data bindings ask for
+    // nothing and get nothing.
+    config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    Arc::new(config)
 }

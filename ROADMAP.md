@@ -26,7 +26,7 @@
 | [M15 – Infrastructure providers & internal DNS](#m15--infrastructure-providers--internal-dns) | 🟡 in progress (12/15) |
 | ~~[M16 – Kubernetes](#m16--kubernetes)~~ | struck (user decision 2026-12-05) |
 | [M17 – User directory](#m17--user-directory) | 🟢 done (20/20) |
-| [M18 – Application hosting](#m18--application-hosting) | 🟡 in progress (20/26) |
+| [M18 – Application hosting](#m18--application-hosting) | 🟡 in progress (21/26) |
 | [M19 – Data services](#m19--data-services) | 🟡 in progress (11/12) |
 | [M20 – Enterprise SSO for applications](#m20--enterprise-sso-for-applications) | 🟢 done (7/7) |
 | [M21 – Usage & billing](#m21--usage--billing) | 🟡 in progress (5/7) |
@@ -697,7 +697,7 @@ DNS).
   automatically
 - [ ] ~~Kubernetes runtime: namespace per tenant and environment, NetworkPolicies, quotas, rolling updates
   (needs: Kubernetes cluster)~~ (struck: no Kubernetes, user decision 2026-12-05)
-- [ ] Private network per application and environment; APIs, application servers and workflows
+- [x] Private network per application and environment; APIs, application servers and workflows
   reach each other via internal DNS over HTTP/HTTP2 or gRPC (Worker-style service bindings),
   without the public gateway. Issue scoped service identities, optional mTLS from the internal
   ACME server, and stable service discovery/configuration for SDKs. Browser code uses a public
@@ -705,10 +705,11 @@ DNS).
   - [x] One private network per application environment; components reach each other by
     component name (ADR-0053), data services only through bindings with an environment
     identity (ADR-0083)
-  - [ ] Scoped service identities per component, optional mTLS from the internal ACME server,
+  - [x] Scoped service identities per component, optional mTLS from the internal ACME server,
     stable service discovery/configuration for SDKs (ADR-0162: discovery through
-    `OPNGW_COMPONENTS` in every SDK done; identities by CSR from the runner, mTLS, ACME for
-    `.internal` names and h2/gRPC over service bindings follow)
+    `OPNGW_COMPONENTS`, identities by CSR from the runner with SDK-signed caller tokens and
+    `callers`, `mtls` and environment-bound ACME keys for `.internal` names, h2/gRPC over
+    service bindings)
 - [x] Secrets per application and environment (sealed in the control plane, injected at deploy time)
   - [x] Generated secrets, computed templates and asked inputs/variables in `opngw.yaml`
     (ADR-0055), built-in `${OPNGW_IDENTITY_AUDIENCE}`
