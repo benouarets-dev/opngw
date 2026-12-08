@@ -119,3 +119,16 @@ workerd isolates):
 - Lab: step `mail` of `scripts/e2e-devhost.sh` on opngw-dev, as in §4.
 - Needs (user): the Internet-facing checks of ADR-0111 (Gmail/Outlook into port 25) and ADR-0123
   (delivery to Gmail/Outlook from a PTR-matched egress address).
+
+## Addendum 2026-12-08: mail is always on (0.2.1)
+
+User decision: from 0.2.1 every installation has mail, new ones and updated ones. `install.sh`
+sets the mail hostname to `mail.<base domain>` unless `--mail-hostname` names another or `.env`
+keeps one, writes `[email]` and `[smtp]` on every run and keeps the hostname in `.env`; an
+installation from before 0.2.1 gets both on its next update. There is no switch to turn mail off.
+The SMTP listener binds `0.0.0.0:25`; when another program of the host holds port 25 (a local
+MTA), it binds `127.0.0.1:2525` with a warning, so the update never fails on the port: mail is on,
+inbound mail from the Internet waits until that program is moved or `--smtp-bind` is given.
+Operators add an A record for the mail hostname and open port 25; sending without a relay needs
+the egress addresses of ADR-0123. Verified by `scripts/install-settings-test.sh` (fresh install,
+`--mail-hostname`, an update without mail, an update keeping its hostname).

@@ -200,3 +200,13 @@ if agent_pins="$(agent_file containerd-pins.sh)" && [[ -n "$agent_pins" ]] &&
 else
   echo "skip: no opngw-agent git checkout with origin/main next to this one; pins not compared"
 fi
+# Mail (ADR-0157 addendum, 0.2.1): always on; the mail hostname defaults to mail.<domain>, is kept
+# in .env and is given to installations from before 0.2.1 on their update.
+mail() { setting MAIL_HOSTNAME "$@"; }
+setup
+expect "a fresh install has mail" mail.example.com "$(mail --domain example.com)"
+expect "--mail-hostname wins" mx1.example.com "$(mail --domain example.com --mail-hostname mx1.example.com)"
+printf 'BASE_DOMAIN=example.com\nMAIL_HOSTNAME=\n' >"$work/i/.env"
+expect "an update without mail gets mail" mail.example.com "$(mail --update)"
+printf 'BASE_DOMAIN=example.com\nMAIL_HOSTNAME=mx2.example.com\n' >"$work/i/.env"
+expect "--update keeps the mail hostname" mx2.example.com "$(mail --update)"

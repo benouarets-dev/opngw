@@ -1242,6 +1242,9 @@ domain onboarding and verification).
 - [x] Activity log and metrics of routed mail (received, forwarded, dropped, rejected, handled by an
   application) in the console, without storing message bodies (ADR-0111: `…/routing/activity`,
   `…/routing/metrics`, console Email → Activity)
+- [x] Mail always on (user decision 2026-12-08; target: v0.2.1): `install.sh` turns mail on for
+  new installations and updates, mail hostname `mail.<domain>` by default, port 25 or the
+  loopback when another MTA holds it (ADR-0157 addendum)
 - [x] **Outcome:** an application receives and processes mail for its domain without its own MTA,
   and people get mail at the domain forwarded to their own inboxes (ADR-0157 §4 on opngw-dev:
   SMTP with STARTTLS into the gateway's listener reaches an isolate's `email()` handler, which

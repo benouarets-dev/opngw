@@ -252,7 +252,8 @@ PLATFORM_BIND="${PLATFORM_BIND:-127.0.0.1:3001}"
 SYNC_BIND="${SYNC_BIND:-0.0.0.0:8444}"
 EDGE_LISTENER_BIND="${EDGE_LISTENER_BIND:-0.0.0.0:8445}"
 # Mail (ADR-0157): inbound on the gateway for routing domains, sending through a relay or the
-# own MTA. Off unless --mail-hostname or --email-relay is given.
+# own MTA. Always on since 0.2.1, for new installations and updates (ADR-0157 addendum): the mail
+# hostname defaults to mail.<base domain>.
 MAIL_HOSTNAME="${MAIL_HOSTNAME:-}"
 EMAIL_RELAY="${EMAIL_RELAY:-}"
 EMAIL_RELAY_TLS="${EMAIL_RELAY_TLS:-starttls}"
@@ -390,10 +391,10 @@ Options:
   --platform-bind <ip:port>       Host bind for platform console (default: 127.0.0.1:3001)
   --sync-bind <ip:port>           Host bind for Sync API (default: 0.0.0.0:8444)
   --edge-listener-bind <ip:port>  Host bind for gateway edge listener (default: 0.0.0.0:8445)
-  --mail-hostname <fqdn>          Receive mail for the tenants' routing domains on this host
-                                  (ADR-0157): the gateway's SMTP listener on port 25 with this
-                                  name, the MX target of every routing domain. Needs port 25
-                                  open from the Internet and an A record for the name
+  --mail-hostname <fqdn>          Name of this host for mail (ADR-0157; default mail.<domain>;
+                                  mail is always on): the gateway's SMTP listener on port 25
+                                  with this name, the MX target of every routing domain. Needs
+                                  port 25 open from the Internet and an A record for the name
   --email-relay <host:port>       Send application mail through this SMTP relay instead of
                                   delivering it directly (direct delivery needs egress IPs
                                   with reverse DNS and outbound port 25; ADR-0123)
@@ -402,8 +403,8 @@ Options:
   --email-spf <mechanisms>        SPF mechanisms of the sending servers for the return-path
                                   records, e.g. "include:spf.relay.example" (default:
                                   a:<mail hostname>)
-  --smtp-bind <ip:port>           Host bind of the SMTP listener (default: 0.0.0.0:25 with
-                                  --mail-hostname, else 127.0.0.1:2525)
+  --smtp-bind <ip:port>           Host bind of the SMTP listener (default: 0.0.0.0:25, or
+                                  127.0.0.1:2525 when another program holds port 25)
   --build                         Build the images from source instead of pulling the published
                                   ones (slower; needs several GB of memory)
   --no-build                      Pull the published images (default)
@@ -617,8 +618,11 @@ if [[ -n "$ORG_MAX_PER_USER" && ! "$ORG_MAX_PER_USER" =~ ^[1-9][0-9]{0,5}$ ]]; t
   echo "Error: --org-max-per-user must be a positive number (or empty for no limit)." >&2
   exit 1
 fi
+# The mail hostname of this installation: the one given or kept, else mail.<base domain>.
+mail_hostname() { printf '%s' "${MAIL_HOSTNAME:-${BASE_DOMAIN:+mail.${BASE_DOMAIN}}}"; }
 # Test hook (scripts/install-settings-test.sh): print the resolved settings and stop.
 if [[ "${OPNGW_INSTALL_PRINT_SETTINGS:-0}" == 1 ]]; then
+  echo "MAIL_HOSTNAME=$(mail_hostname)"
   echo "MFA_REQUIRED_FOR_ADMINS=${MFA_REQUIRED_FOR_ADMINS}"
   echo "SANDBOX=${SANDBOX}"
   echo "SANDBOX_POLICY=${SANDBOX_POLICY}"
@@ -1012,10 +1016,21 @@ ACME_CA_BUNDLE_LINE=""
 # Mail (ADR-0157): [email] in control.toml and [smtp] in gateway.toml.
 EMAIL_SECTION=""
 SMTP_SECTION=""
+MAIL_HOSTNAME="$(mail_hostname)"
+MAIL_HOSTNAME="${MAIL_HOSTNAME,,}"
 if [[ -n "$MAIL_HOSTNAME" ]]; then
   [[ "$MAIL_HOSTNAME" =~ ^[a-z0-9]([a-z0-9.-]*[a-z0-9])?\.[a-z0-9-]+$ ]] \
     || { echo "--mail-hostname must be a lower-case host name such as mx1.example.com" >&2; exit 1; }
-  [[ -z "$SMTP_BIND" || "$SMTP_BIND" == "127.0.0.1:2525" ]] && SMTP_BIND="0.0.0.0:25"
+  if [[ -z "$SMTP_BIND" || "$SMTP_BIND" == "127.0.0.1:2525" ]]; then
+    # Port 25 held by another mail server of the host (not opngw's own gateway): mail stays on,
+    # inbound mail only on the loopback until that server is moved.
+    if command -v ss >/dev/null 2>&1 && ss -ltnpH 'sport = :25' 2>/dev/null | grep -v docker-proxy | grep -q .; then
+      echo "Warning: port 25 is in use by another program; inbound mail for ${MAIL_HOSTNAME} listens on 127.0.0.1:2525 only." >&2
+      SMTP_BIND="127.0.0.1:2525"
+    else
+      SMTP_BIND="0.0.0.0:25"
+    fi
+  fi
   SMTP_SECTION="
 # Inbound mail for the tenants' routing domains (ADR-0111, ADR-0157): ESMTP with STARTTLS, SPF,
 # DKIM and DMARC checks and limits; the control plane routes every message. Docker publishes
