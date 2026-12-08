@@ -344,6 +344,19 @@ What the containerd engine does where B2 and B2a left a choice, as merged in the
   running gVisor container through the task's bundle root and its volumes' sources, since the
   task's process is the sandbox; gVisor revalidates its root (`cache=remote_revalidating`), so a
   renewed component identity in `/etc/opngw-identity` is read anew (an e2e case).
+- **Seccomp**: the containerd engine puts Docker's default profile into every container's
+  spec: `seccomp/default.json` of `github.com/moby/profiles` at `seccomp/v0.2.3`, the release
+  Docker Engine 29.7 builds in, vendored unchanged into the agent with its SHA-256 checked by a
+  test. The agent chooses its rules as Docker's `setupSeccomp` does: the host architecture's
+  entry of `archMap`, and each rule by its `includes` and `excludes` against the host
+  architecture, the container's bounding capabilities and the running kernel. So a container
+  without `CAP_SYS_ADMIN` cannot `mount`, `unshare` or `setns`, and `clone3` fails with
+  `ENOSYS`. `exec`'d processes get the same filter. A bump of the profile follows Docker's. The
+  engine refuses `seccomp=unconfined` and any other profile, as it refuses `Privileged`. Under
+  gVisor the filter is in the spec as under Docker; runsc does not load it into the sandbox
+  without `--oci-seccomp`, and gVisor filters its own host calls. An e2e case shows
+  `Seccomp: 2` with one filter for the task and its execs, and `unshare -U` refused; it
+  succeeds in the same container under Docker with `seccomp=unconfined`.
 - **`--volume-quota`** stays optional, containerd only: a loop-mounted file per volume (sparse,
   `nodev,nosuid,noexec`, loop devices from `/dev/loop-control`, `e2fsck -p` before mounting,
   unmounted and deleted with the volume, grown only while its containers are stopped), or XFS
