@@ -296,9 +296,36 @@ What the containerd engine does where B2 and B2a left a choice, as merged in the
   either.
 - **Under gVisor** the limits bind the sandbox: gVisor's kernel runs in the container's cgroup
   `/opngw/<id>`, so `memory.max`, `cpu.max` and `pids.max` apply to it and a memory kill shows
-  in the cgroup's `memory.events` (the exit reason `memory`). Its own threads count against
-  `pids.max` (Go's threads and systrap's stub threads, per CPU): the probe runs with 256
-  instead of 32 (32 failed on a host with 20 CPUs).
+  in the cgroup's `memory.events` (the exit reason `memory`).
+- **Processes under gVisor.** gVisor's own threads (Go's and systrap's stub threads, by the
+  host's CPUs) count against the cgroup's `pids.max`, and each process of the workload is two
+  host tasks (a stub process and its thread), up to three while many contend for the CPUs; its
+  threads are gVisor's and cost almost nothing.
+  Measured with 20261130.0: about 20 + CPUs / 2 idle; 81 under load on 20 CPUs; 50 processes
+  139 instead of 51; 1000 threads 40 instead of 1001; a fork bomb held at 64 processes took up
+  to 160, 217, 260, 262 and 260 host tasks on 2, 4, 8, 16 and 20 CPUs (30 runs). Reaching
+  the cgroup's limit ends the whole sandbox (its kernel cannot clone), not one fork. So a
+  workload under gVisor with a process limit `L` (the same for both engines, from
+  `sandbox::apply`):
+  - gets the cgroup limit `3 × L + min(64 + 8 × CPUs, 1024)` (`sandbox::gvisor_pids_limit`);
+  - keeps `L` inside the sandbox as `RLIMIT_NPROC` (Docker's `Ulimits` `nproc`, OCI `rlimits`):
+    a fork beyond it fails there as under runc, the sandbox runs on (e2e cases: 60 of 64
+    start, 61 of 192, a fork bomb stays below the cgroup's limit on 2 to 20 CPUs).
+
+  gVisor's kernel holds `RLIMIT_NPROC` for uid 0 too (Linux exempts it), as long as the
+  process has neither `CAP_SYS_RESOURCE` nor `CAP_SYS_ADMIN`; no container of the runner gets
+  either, nor runs privileged (`engine::assert_parity` checks every builder's configuration
+  for both engines). An e2e case runs the fork bomb as root with an application's capabilities.
+
+  Known differences from runc: inside the sandbox the cgroup's `pids.max` reads `max`, and the
+  limit counts per user (`RLIMIT_NPROC`), so a workload that runs processes as several users
+  can pass `L` up to the cgroup's limit, which then ends the sandbox. Only that workload ends:
+  the containerd engine records the exit reason `pids_limit` (from the cgroup's
+  `pids.events`, like `memory` from `memory.events`; `inspect` shows `PidsLimited`) and
+  restarts it by its policy with Docker's back-off (an e2e case: 7 restarts in 20 s, reason
+  `pids_limit`). Under the Docker Engine (stage A) the Engine restarts it and gives no reason. The manifest's meaning
+  (the workload's processes) does not change. The probe runs with 32 like any workload, raised
+  by the same rule (with 32 as the cgroup's limit it failed on a host with 20 CPUs).
   The probe and the e2e cases set no swap (`MemorySwap` = `Memory`), as the runner's builders
   do: with swap a sandbox at its limit pages out instead of being killed. Archives reach a
   running gVisor container through the task's bundle root and its volumes' sources, since the
