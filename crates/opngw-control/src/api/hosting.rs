@@ -2477,6 +2477,9 @@ pub async fn delete_source(
 /// The application with the `opngw.yaml` of its connected repository: a deployment follows the
 /// branch, so a changed manifest is stored (audited) before it is deployed. Applications without a
 /// source keep the stored manifest; an unreadable or invalid manifest refuses the deployment.
+/// Repositories outside GitHub keep it as well: only GitHub's contents API is read, while their
+/// components are still built from the branch (ADR-0058: create from the manifest, then connect
+/// the repository).
 async fn synced(
     state: &AppStateRef,
     deployer: &Deployer<'_>,
@@ -2485,6 +2488,9 @@ async fn synced(
     let Some(source) = state.hosting.app_source(app.id).await? else {
         return Ok(app);
     };
+    if crate::github::Repository::parse(&source.repository).is_none() {
+        return Ok(app);
+    }
     // A personal installation counts only while its person works in the tenant (ADR-0084).
     if let Some(id) = source.installation_id
         && !state

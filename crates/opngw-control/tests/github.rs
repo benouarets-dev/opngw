@@ -649,6 +649,59 @@ async fn the_app_is_created_under_a_github_organization() {
     assert_eq!(app["html_url"], "https://github.com/apps/opngw-test");
 }
 
+/// A repository outside GitHub (ADR-0058: create from the manifest, then connect the repository)
+/// deploys with the stored manifest and builds from the branch; only GitHub repositories are read
+/// again through the contents API.
+#[tokio::test]
+async fn sources_outside_github_deploy_the_stored_manifest() {
+    let (pem, public_key) = rsa_key();
+    let github = fake_github(pem, public_key, Arc::new(Mutex::new(MANIFEST.into()))).await;
+    let h = harness(&github).await;
+    let tenant = format!("/api/v1/tenants/{}", h.tenant);
+    let (status, app) = call(
+        &h.tenant_app,
+        "POST",
+        &format!("{tenant}/applications"),
+        Some(&h.owner),
+        Some(json!({ "manifest": MANIFEST })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{app}");
+    let app = app["id"].as_str().unwrap().to_owned();
+    let (status, body) = call(
+        &h.tenant_app,
+        "PUT",
+        &format!("{tenant}/applications/{app}/source"),
+        Some(&h.owner),
+        Some(
+            json!({ "repository": "https://git.example.com/acme/shop", "branch": "main",
+                     "path": "apps/shop" }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, _) = call(
+        &h.app,
+        "POST",
+        "/api/v1/nodes",
+        Some(&h.admin),
+        Some(json!({ "name": "runner-1", "role": "runner" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let (status, deployment) = call(
+        &h.tenant_app,
+        "POST",
+        &format!("{tenant}/applications/{app}/deployments"),
+        Some(&h.owner),
+        Some(json!({ "environment": "production" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{deployment}");
+    assert_eq!(deployment["status"], "building", "{deployment}");
+    assert_eq!(deployments(&h, &app).await, 1);
+}
+
 #[tokio::test]
 async fn organizations_and_persons_connect_installations() {
     let (pem, public_key) = rsa_key();
