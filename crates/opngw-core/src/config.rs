@@ -1495,6 +1495,33 @@ pub fn is_host_port(target: &str) -> bool {
 mod tests {
     use super::*;
 
+    /// `restarting` goes over the wire only when set: gateways older than the field (which
+    /// refuse unknown fields) keep accepting every configuration without a restarting pool
+    /// (opngw ADR-0086 addendum 2026-12-08).
+    #[test]
+    fn restarting_is_serialized_only_when_set() {
+        let mut pool = PoolConfig {
+            name: "web".into(),
+            targets: vec!["10.0.0.1:80".into()],
+            health_check: None,
+            tls: false,
+            tls_name: None,
+            circuit_breaker: None,
+            slow_start_ms: None,
+            protocol: UpstreamProtocol::Http1,
+            wake: false,
+            restarting: false,
+        };
+        let normal = serde_json::to_value(&pool).unwrap();
+        assert!(normal.get("restarting").is_none(), "{normal}");
+        let back: PoolConfig = serde_json::from_value(normal).unwrap();
+        assert!(!back.restarting);
+        pool.targets.clear();
+        pool.restarting = true;
+        let restarting = serde_json::to_value(&pool).unwrap();
+        assert_eq!(restarting["restarting"], true);
+    }
+
     #[test]
     fn deprecated_versions_retire_at_their_sunset() {
         let version = |status, sunset_at| RouteVersion {
