@@ -39,7 +39,7 @@
 | [M28 – Browser Run](#m28--browser-run) | 🟢 done (4/4) |
 | [M29 – Global network (v0.2.2)](#m29--global-network-v022) | ⚪ not started (0/8) |
 | [M30 – More platform products](#m30--more-platform-products) | 🟡 in progress (2/3) |
-| [M31 – Database platform (Supabase-style)](#m31--database-platform-supabase-style) | 🟡 in progress (12/13) |
+| [M31 – Database platform (Supabase-style)](#m31--database-platform-supabase-style) | 🟡 in progress (12/13; every item done, realtime changes in v0.2.1) |
 | [M32 – Vulnerability scanning & SBOM monitoring (v0.2.1)](#m32--vulnerability-scanning--sbom-monitoring-v021) | ⚪ not started (0/9) |
 | [M33 – Consoles, design system & developer sites](#m33--consoles-design-system--developer-sites) | 🟡 in progress (8/11) |
 | [M34 – Organization security policies (v0.2.1)](#m34--organization-security-policies-v021) | ⚪ not started (0/7) |
@@ -1384,8 +1384,10 @@ pg_graphql are not adopted.
   over the runner as `<database>_changes` (`wal_level=logical` for every instance); the pump in
   the hosting loop under a lease, retention 1 h–7 d; `GET …/environments/{env}/changes[/{db}/events]`
   (ADR-0128)
-  - [ ] Change events pushed to browsers over WebSockets with RLS checks per subscriber (needs
-    the claims of ADR-0129 and Realtime's connections, M27)
+  - [x] Change events pushed to browsers over WebSockets with RLS checks per subscriber (v0.2.1):
+    `changes.realtime` per stream, Supabase-compatible `/realtime/v1/websocket`, every row read
+    again under the subscriber's claims, DELETE defaults by RLS, warnings for tables without row
+    security, runner capability `query-claims`; SDK in six languages, CLI, console (ADR-0170)
 - [x] Database webhooks into workflows or Queues: `changes.webhooks` with table and event
   filters into a `kind: queue` resource (one JSON message per event, idempotent message ids) or a
   `kind: workflow` component (one instance per event, id from the cursor); own cursor per
