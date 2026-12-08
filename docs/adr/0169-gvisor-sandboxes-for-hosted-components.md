@@ -241,6 +241,53 @@ during the rollout, so a half-ready containerd runner is never chosen for them.
     The agent refuses to start with another engine than the one recorded in its state directory,
     and the documentation describes the drain-and-re-enroll path.
 
+### B2b. Notes from the implementation (2026-12-08)
+
+What the containerd engine does where B2 and B2a left a choice, as merged in the agent:
+
+- **No CNI `firewall` plugin.** Its accept rules in `FORWARD` would come before
+  `opngw-firewall`'s. Isolation stays with `opngw-firewall`, which hangs its rules on `FORWARD`
+  for containerd runners (`OPNGW_FIREWALL_HOOK=FORWARD`; `DOCKER-USER` stays the default). The
+  `bridge` plugin's `ipMasq` only adds NAT rules; an e2e case checks that no `ACCEPT` rule comes
+  before the firewall.
+- **Networks** come in three kinds, as the runner uses Docker's: environment networks (pool,
+  masquerade, default route), isolated networks (bridge port isolation) and internal networks
+  (their own pool `10.235.0.0/16`, no masquerade, no routes; the host's gateway address is up
+  before the first container joins). A container's `resolv.conf` and `hosts` are generated; the
+  agent's resolver joins a network at a fixed address.
+- **Cgroups**: every container's cgroup is `/opngw/<id>`.
+- **Logs** go through the agent itself as containerd's log driver (`opngw-agent log-driver`, a
+  `binary://` URI): JSON lines with time, stream and text, rotated at 10 MiB × 3.
+- **Restart policies** are carried out by the agent, which containerd does not do: a task per
+  started container restarts it by its policy with the Docker Engine's back-off (100 ms, doubled
+  up to one minute, reset after a run of 10 s). A new agent takes over the started containers.
+- **Volumes** are directories below the engine's root. An empty volume gets the content, owner and
+  mode of the image's directory at its mount target (Docker's copy-up).
+- **Disk** (requirement 3): every pass checks the free space of the state directory and the
+  engine's data (under 5 %, or under 1 GiB, is a runner error). Every five minutes the runner
+  measures its file systems and the space of each volume and sends them in `RunnerReport.disk`;
+  the control plane keeps the last measurement (`runner_disks`, migration 0215) and shows it on
+  the node list. This replaces the "no new table" expectation under "Migrations and control
+  plane".
+- **Users and groups** (a deliberate difference from Docker): a numeric user without an entry
+  in the image's `/etc/passwd` and without a group runs with its uid as its group, never with
+  group 0 as Docker gives it (the root group owns files a hardened container must not reach).
+  Named users resolve from the image's `/etc/passwd` and `/etc/group` with their supplementary
+  groups, at create and for `exec`. Every container the runner builds sets an explicit numeric
+  `uid:gid` without group 0, or leaves the user to its image for a stated reason (the tenant's
+  application and job images, PostgreSQL's entrypoint, the browser image); a test of every
+  builder (`engine::assert_group`) enforces this.
+- **Archives and `exec`** reach a container's files through `/proc/<pid>/root` of its task, or
+  its snapshot mounted when it has none, and open every path with `openat2(RESOLVE_IN_ROOT |
+  RESOLVE_NO_MAGICLINKS)`, so a link the container made resolves inside the container and never
+  on the host.
+- **`--volume-quota`** stays optional, containerd only: a loop-mounted file per volume (sparse,
+  `nodev,nosuid,noexec`, loop devices from `/dev/loop-control`, `e2fsck -p` before mounting,
+  unmounted and deleted with the volume, grown only while its containers are stopped), or XFS
+  project quotas where the volumes directory is on XFS with `prjquota`.
+- **The e2e** pulls nothing from the internet: its test image comes from the local Docker cache
+  by digest and seeds an open and a login registry in the test container.
+
 ### B3. Builds
 
 Builds stay on BuildKit (ADR-0058), whatever the engine. BuildKit reaches the registry and runs as
