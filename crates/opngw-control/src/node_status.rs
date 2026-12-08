@@ -91,7 +91,28 @@ pub struct NodeView {
     /// The version the node should run: the configuration snapshot for gateways and edges, the
     /// assignment for runners, the state version for database and storage nodes.
     pub target_version: i64,
+    /// Runners: the tenants' isolate hosts that stopped while serving and were started again in
+    /// the last 24 hours, newest first, at most 20, while the runner still reports them (a new
+    /// generation of the host drops it; ADR-0086 addendum 2026-12-08). Absent for other roles.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub isolate_restarts: Option<Vec<IsolateRestartView>>,
 }
+
+/// The latest restart of a tenant's isolate host on a runner.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct IsolateRestartView {
+    pub tenant: Uuid,
+    /// RFC 3339 time of the latest restart.
+    pub at: String,
+    /// `memory` (killed for its memory limit), `crashed` or `stalled` (stopped answering).
+    pub reason: String,
+    /// Restarts of the host's current generation.
+    pub count: u32,
+}
+
+/// How far back and how many isolate host restarts the node list shows per runner.
+pub const ISOLATE_RESTARTS_SINCE: time::Duration = time::Duration::hours(24);
+pub const ISOLATE_RESTARTS_LIMIT: usize = 20;
 
 impl NodeView {
     /// `node` with its status against `targets` at `now`.
@@ -104,7 +125,29 @@ impl NodeView {
             status,
             status_reason,
             target_version: i64::try_from(target).unwrap_or(i64::MAX),
+            isolate_restarts: None,
         }
+    }
+
+    /// A runner's entries of `restarts` (every runner's), at most [`ISOLATE_RESTARTS_LIMIT`].
+    #[must_use]
+    pub fn with_restarts(mut self, restarts: &[crate::store::IsolateRestart]) -> Self {
+        if self.node.role == NodeRole::Runner {
+            self.isolate_restarts = Some(
+                restarts
+                    .iter()
+                    .filter(|r| r.node_id == self.node.id)
+                    .take(ISOLATE_RESTARTS_LIMIT)
+                    .map(|r| IsolateRestartView {
+                        tenant: r.tenant_id,
+                        at: crate::clock::format(r.restart.at),
+                        reason: r.restart.reason.clone(),
+                        count: r.restart.count,
+                    })
+                    .collect(),
+            );
+        }
+        self
     }
 }
 
@@ -386,5 +429,26 @@ mod tests {
         let json = serde_json::to_value(&view).unwrap();
         assert_eq!(json["status"], "behind");
         assert_eq!(json["role"], "runner");
+        assert!(json.get("isolate_restarts").is_none());
+        // A runner lists its own tenants' isolate host restarts, other roles none.
+        let tenant = Uuid::from_u128(7);
+        let restart = |node_id| crate::store::IsolateRestart {
+            node_id,
+            tenant_id: tenant,
+            restart: crate::store::Restart {
+                at: now(),
+                reason: "memory".into(),
+                count: 2,
+            },
+        };
+        let restarts = [restart(view.node.id), restart(Uuid::from_u128(99))];
+        let json = serde_json::to_value(view.with_restarts(&restarts)).unwrap();
+        assert_eq!(json["isolate_restarts"].as_array().unwrap().len(), 1);
+        assert_eq!(json["isolate_restarts"][0]["tenant"], tenant.to_string());
+        assert_eq!(json["isolate_restarts"][0]["reason"], "memory");
+        assert_eq!(json["isolate_restarts"][0]["count"], 2);
+        let gateway =
+            NodeView::new(node(NodeRole::Gateway), &targets, now()).with_restarts(&restarts);
+        assert!(gateway.isolate_restarts.is_none());
     }
 }

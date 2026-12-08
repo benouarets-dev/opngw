@@ -1023,11 +1023,14 @@ pub async fn rollout(
 
 // ----------------------------------------------------------------------------- nodes (platform)
 
-/// Registered nodes with their sync status by role.
+/// Registered nodes with their sync status by role; runners with the isolate hosts they started
+/// again in the last 24 hours (`isolate_restarts`).
 ///
 /// Gateways and edges are compared with the configuration snapshot of their region, runners with
 /// their assignment, database and storage nodes with the state delivered on their watch stream;
-/// `offline` after three minutes without contact.
+/// `offline` after three minutes without contact. A runner lists the isolate hosts it started
+/// again in the last 24 hours (`isolate_restarts`: tenant, at, reason `memory`, `crashed` or
+/// `stalled`, count; at most 20).
 #[utoipa::path(get, path = "/api/v1/nodes", tag = "configuration",
     responses((status = 200, body = Vec<NodeView>)))]
 pub async fn nodes(
@@ -1049,10 +1052,17 @@ pub async fn nodes(
         storage: state.storage.storage_version().await?,
     };
     let now = clock::now();
+    let restarts = state
+        .runners
+        .isolate_restarts(
+            now - crate::node_status::ISOLATE_RESTARTS_SINCE,
+            crate::node_status::ISOLATE_RESTARTS_LIMIT * nodes.len().max(1),
+        )
+        .await?;
     Ok(Json(
         nodes
             .into_iter()
-            .map(|node| NodeView::new(node, &targets, now))
+            .map(|node| NodeView::new(node, &targets, now).with_restarts(&restarts))
             .collect(),
     ))
 }

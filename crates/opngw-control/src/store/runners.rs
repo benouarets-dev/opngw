@@ -32,6 +32,14 @@ pub struct ContainerState {
     pub updated_at: OffsetDateTime,
 }
 
+/// The latest restart of a tenant's isolate host on a runner (ADR-0086 addendum 2026-12-08).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IsolateRestart {
+    pub node_id: Uuid,
+    pub tenant_id: Uuid,
+    pub restart: Restart,
+}
+
 /// An isolate host's restarts as the runner reports them (ADR-0086 addendum 2026-12-08).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Restart {
@@ -107,6 +115,14 @@ pub trait RunnerStore:
     ) -> StoreResult<()>;
     /// Reported containers of an application's workloads, by workload and replica.
     async fn application_containers(&self, application: Uuid) -> StoreResult<Vec<ContainerState>>;
+    /// The latest restart of each tenant's isolate host on each runner at or after `since`, newest
+    /// first, at most `limit` (ADR-0086 addendum 2026-12-08). Kept while the runner reports it:
+    /// a new generation of the host (a deployment) drops it.
+    async fn isolate_restarts(
+        &self,
+        since: OffsetDateTime,
+        limit: usize,
+    ) -> StoreResult<Vec<IsolateRestart>>;
     /// The reported containers of a tenant's standalone PostgreSQL databases (ADR-0081).
     async fn standalone_containers(&self, tenant: Uuid) -> StoreResult<Vec<ContainerState>>;
     /// Stores the runtime a runner reported (ADR-0169 §3); returns the previous report.
@@ -439,6 +455,45 @@ impl RunnerStore for SqliteStore {
         .fetch_all(&self.pool)
         .await?;
         rows.into_iter().map(ContainerRow::into_state).collect()
+    }
+
+    async fn isolate_restarts(
+        &self,
+        since: OffsetDateTime,
+        limit: usize,
+    ) -> StoreResult<Vec<IsolateRestart>> {
+        // Every isolate of a tenant's host carries the host's restart: one per runner and tenant.
+        let rows: Vec<(String, String, String, Option<String>, i64)> = sqlx::query_as(
+            "SELECT DISTINCT c.node_id, w.tenant_id, c.restarted_at, c.restart_reason, c.restarts \
+             FROM runner_containers c \
+             JOIN runner_workloads w ON w.id = c.workload_id AND w.node_id = c.node_id \
+             WHERE c.restarted_at IS NOT NULL AND c.restarted_at >= ? \
+             ORDER BY c.restarted_at DESC LIMIT 1000",
+        )
+        .bind(clock::format(since))
+        .fetch_all(&self.pool)
+        .await?;
+        let mut out: Vec<IsolateRestart> = Vec::new();
+        for (node, tenant, at, reason, count) in rows {
+            let (node_id, tenant_id) = (uuid(&node)?, uuid(&tenant)?);
+            if out.len() >= limit
+                || out
+                    .iter()
+                    .any(|r| r.node_id == node_id && r.tenant_id == tenant_id)
+            {
+                continue;
+            }
+            out.push(IsolateRestart {
+                node_id,
+                tenant_id,
+                restart: Restart {
+                    at: ts(&at)?,
+                    reason: reason.unwrap_or_default(),
+                    count: u32::try_from(count).unwrap_or(u32::MAX),
+                },
+            });
+        }
+        Ok(out)
     }
 
     async fn standalone_containers(&self, tenant: Uuid) -> StoreResult<Vec<ContainerState>> {
