@@ -139,18 +139,23 @@ A `ContainerEngine` trait in `opngw-agent` covers everything the runner does wit
 - networks: ensure, connect, disconnect and remove an environment network; attach the resolver;
 - volumes: ensure, list and remove.
 
-The spec the runner builds (`reconcile::container_config`, class hosts, isolate hosts, jobs) becomes
-an engine-neutral `ContainerSpec`, with the following fields:
+The spec the runner builds (`reconcile::container_config`, class hosts, isolate hosts, jobs, the
+PostgreSQL restore helper, browser sessions, the sandbox probe) is checked into an engine-neutral
+`ContainerSpec` before every create, with the following fields:
 
-- image, command and environment;
-- user, read-only root, `CapDrop ALL`, `no-new-privileges`;
-- CPU, memory and PIDs limits;
-- mounts, network and aliases, published ports;
-- labels and runtime class.
+- image, entrypoint, command, environment, working directory and labels;
+- user, read-only root, `CapDrop`/`CapAdd`, `no-new-privileges`, privileged, init;
+- CPU, memory, swap, PIDs and shared-memory limits;
+- volume and bind mounts (with a volume subpath), tmpfs mounts;
+- network, aliases and fixed addresses, DNS servers, published ports;
+- restart policy, log driver and rotation, runtime class.
 
-`DockerEngine` maps it to the Engine API exactly as today; the first merge is a pure refactor with
-the existing tests unchanged. `--engine docker|containerd` selects the engine (`OPNGW_ENGINE`,
-default `docker`), and `RuntimeInfo.engine` reports it.
+The spec rejects any setting it does not cover (`deny_unknown_fields`), so no engine drops a
+hardening setting silently. `DockerEngine` maps it to the Engine API's create body one to one: a
+parity test asserts for every container the runner builds that `ContainerSpec → Docker config`
+yields exactly the configuration the runner sent before (requirement 8). The engine reports its
+name in `RuntimeInfo.engine`. `--engine docker|containerd` (`OPNGW_ENGINE`, default `docker`)
+comes with B2, together with the engine recorded in the state directory (requirement 10).
 
 ### B2. The containerd engine: application containers first
 
