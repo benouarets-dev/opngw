@@ -215,6 +215,10 @@ services:
       # object host mounts its <tenant>/<application>/<environment> directory.
       OPNGW_OBJECTS_VOLUME: opngw_objects
       OPNGW_OBJECTS_DIR: /var/lib/opngw-objects
+      # The volume of the runner's state directory (ADR-0086 addendum 2026-12-08): isolate
+      # hosts mount their spec's prepared directory from it read-only instead of copying an
+      # archive, so a host starts again within seconds (older agents ignore it).
+      OPNGW_STATE_VOLUME: opngw_runner-data
       # Internal DNS (ADR-0118): the resolver below by its container name, and the directory the
       # runner writes its file to (agent 0.1.6 on; older agents ignore both).
       OPNGW_DNS_CONTAINER: opngw-dns

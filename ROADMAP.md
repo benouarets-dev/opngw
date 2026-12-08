@@ -26,12 +26,12 @@
 | [M15 – Infrastructure providers & internal DNS](#m15--infrastructure-providers--internal-dns) | 🟡 in progress (12/15) |
 | ~~[M16 – Kubernetes](#m16--kubernetes)~~ | struck (user decision 2026-12-05) |
 | [M17 – User directory](#m17--user-directory) | 🟢 done (20/20) |
-| [M18 – Application hosting](#m18--application-hosting) | 🟡 in progress (20/25) |
+| [M18 – Application hosting](#m18--application-hosting) | 🟡 in progress (20/26) |
 | [M19 – Data services](#m19--data-services) | 🟡 in progress (11/12) |
 | [M20 – Enterprise SSO for applications](#m20--enterprise-sso-for-applications) | 🟢 done (7/7) |
 | [M21 – Usage & billing](#m21--usage--billing) | 🟡 in progress (5/7) |
 | [M22 – Managed DNS & Email Sending](#m22--managed-dns--email-sending) | 🟡 in progress (13/14) |
-| [M23 – Bindings & runtime](#m23--bindings--runtime) | 🟡 in progress (20/21) |
+| [M23 – Bindings & runtime](#m23--bindings--runtime) | 🟡 in progress (20/22) |
 | [M24 – KV & Queues](#m24--kv--queues) | 🟢 done (4/4) |
 | [M25 – Durable Objects & Workflows](#m25--durable-objects--workflows) | 🟢 done (6/6) |
 | [M26 – Email Routing](#m26--email-routing) | 🟡 in progress (5/6) |
@@ -51,7 +51,7 @@ struck items (`~~…~~`, superseded or redundant) are left out.
 ## Scope of v0.2.0
 
 v0.2.0 ships every open item of this roadmap that is not struck through, except the items marked
-`(target: 1.0, not 0.2.0)`, milestones M32 and M34, which are the scope of v0.2.1, and milestone M29, which
+`(target: 1.0, not 0.2.0)` or `(target: v0.2.1, not 0.2.0)`, milestones M32 and M34, which are the scope of v0.2.1, and milestone M29, which
 is the scope of v0.2.2, and the AI features of M30 (AI with bring your own key), which are the
 scope of v0.2.3 (user decisions 2026-12-06). Items marked
 `(needs: …)` depend on resources outside the code (servers, accounts, a cluster) and are verified
@@ -755,6 +755,8 @@ DNS).
   the token `opngw_mgmt_…` belongs to the environment (issued, rotated at 90 days or on request
   with a redeploy, revoked with resource, environment or application), every write is audited
   under the application
+- [ ] Placement by memory budget: the sum of budgets ≤ the runner's reported capacity minus a
+  reserve, otherwise 409 no_runner_capacity and a preflight diagnosis
 - [ ] **Outcome:** a push to a connected monorepo with a UI, API and workflow deploys them as one
   application; server-side components call each other by internal name over HTTP or gRPC
 
@@ -1079,6 +1081,8 @@ through bindings, a common SDK and more load per node.
 - [x] Isolate runtime: workerd on runners for JS/TS/Wasm components, Workers-compatible `fetch`
   handler with bindings in `env` (ADR-0086; checked on a real Docker host with
   `scripts/e2e-devhost.sh`: deploy, gateway, D1/R2-like bindings, scale to zero)
+- [ ] Two isolate generations per tenant and runner (active/warm), switch over on a crash
+  (target: v0.2.1, not 0.2.0)
 - [x] Workflows and cron on demand instead of permanently running containers (ADR-0087: cron
   triggers, the durable workflow engine with retries, sleeps and events, on-demand workflow
   components, wakes of sleeping environments, service bindings between applications, SDK

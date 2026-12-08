@@ -429,3 +429,55 @@ nothing watched it meanwhile.
   previous version, and the new generation then takes over both. Then the routes stay
   unconfirmed for 40 s: the previous generation stays and answers without an error, and goes
   only after the confirmation and its drain.
+
+## Addendum 2026-12-08: restart in place, prepared directories, memory measured
+
+On TST a host with four isolates was killed for its memory under load (4 loops against one
+static site, about 65 requests/s): its limit was 384 MiB (64 MiB plus the isolates' budgets)
+while workerd ran with `--max-old-space-size=128` for every isolate. The runner then rebuilt it:
+78 s of copying its archive into a new container, during which the tenant's sites answered 502
+and 404 (about 92 s in all). A stalled host was rebuilt the same way (36 s, 31 s of it the
+copy).
+
+**Measured** (copies of that host from its images, limit 1 GiB each, the same load on one
+isolate for 300 s, 80,000 requests each, no errors): with a heap limit of 128 MiB the container
+grew from 86 MiB (idle, four isolates) to a peak of 428 MiB, fell back to about 354 MiB after a
+major collection and stayed there idle; with 32 MiB it levelled off at 219–226 MiB. The growth
+stops at the heap limit: no leak, V8 collects late, near its own limit. A busy isolate costs
+about 67 MiB + 2.15 × its old-space limit above the idle host at the peak (young generation,
+compiled code, native buffers); the Cache API (at most 32 MiB per host) and the assets do not
+explain it.
+
+- **Restart in place.** A generation that served and stopped (killed for its memory, or killed
+  after it stopped answering, which now kills instead of removing) is started again as it is
+  when its spec is the current one (the spec hashes the archive, the memory and the image
+  reference) and its image is still the one the reference names locally (by id): nothing is
+  packed or copied again. Otherwise, or when the start fails, it is replaced as before.
+- **Prepared directories.** With `OPNGW_STATE_VOLUME` (the Docker volume of the runner's state
+  directory; set in `docker-compose.yml`) the runner lays a spec's archive out once as
+  `isolate-specs/<spec>/` in its state directory, the files hard-linked from the bundles (no
+  copy), readable by workerd, built beside it and renamed into place; a host mounts it
+  read-only as `/etc/opngw-workerd` (a volume subpath) instead of receiving an archive. A host
+  created again for the same spec (after a stall it could not restart, or a lost container)
+  starts within seconds. Directories no generation, current spec or creation uses are removed.
+  Without the volume the archive is copied as before.
+- **Never silent.** An out-of-memory kill is in the runner's report (`isolate host … ran out of
+  memory (… MiB) and was started again`) and logged as `isolate_host_oom` with the group, the
+  limit and the isolates; a crash as `isolate_host_crashed`, the restart as
+  `isolate_host_restarted` with its duration.
+- **The memory limit stays the budgets** (64 MiB plus the isolates' budgets): what the control
+  plane plans is what the host may use, so a runner is never overbooked by its isolate hosts.
+  A host killed for its memory now costs a restart of seconds instead of a rebuild.
+
+**Open:**
+
+- **The heap limit from the budget.** The V8 heap flag is to be derived from the budgets so that
+  every isolate at its peak fits the limit (`heap = (budget − fixed overhead) / factor`, at least
+  16 MiB), with a minimum budget in the manifest and a preflight diagnosis instead of a silent
+  raise. With the overhead above the minimum budget would be about 113 MiB; first measured
+  again with a smaller young generation (`--max-semi-space-size`) to lower it. Its own addendum.
+- **Placement by memory.** The control plane places environments on the runner with the fewest
+  workloads; budgets do not count. Placing by the sum of budgets against the runner's capacity
+  minus a reserve (409 `no_runner_capacity` otherwise) is ROADMAP M18, for v0.2.0.
+- **Two generations** per tenant and runner (active and warm) that take over on a crash without
+  any restart: ROADMAP M23, target v0.2.1.
