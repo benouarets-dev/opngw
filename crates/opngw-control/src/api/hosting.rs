@@ -806,6 +806,7 @@ fn realtime_warnings(
                 routes: Vec::new(),
                 entries: vec![format!("database:{resource}"), format!("table:{table}")],
                 message: crate::changes::no_row_security_message(&table),
+                suggested_memory: None,
             });
         }
     }
