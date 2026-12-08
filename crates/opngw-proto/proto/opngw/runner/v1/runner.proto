@@ -383,6 +383,34 @@ message Query {
   uint32 max_rows = 7;
   // statement_timeout.
   uint32 timeout_ms = 8;
+  // Steps run in this order in the same transaction after `sql` (which may be empty), each with
+  // its own role, claims and parameters (ADR-0170 §2). Only runners that report the capability
+  // `query-claims` run them; older runners ignore the field, so the control plane sends steps
+  // only to runners that report it.
+  repeated QueryStep steps = 9;
+}
+
+// One statement of a Query, for the realtime checks of ADR-0170: `SET LOCAL ROLE <role>` (when
+// set), the claims as `request.jwt.claims` (when set, `set_config(…, true)`), then `sql` with
+// `params` bound as $1, $2, … in PostgreSQL's text format. Role and claims end with the step.
+message QueryStep {
+  // A role the query's user is a member of; quoted as an identifier by the runner.
+  string role = 1;
+  // The claims as a JSON object; empty sets none (`auth.role()` is then `anon`).
+  string claims = 2;
+  string sql = 3;
+  repeated QueryValue params = 4;
+}
+
+// The answer of one QueryStep.
+message QueryStepAnswer {
+  repeated QueryColumn columns = 1;
+  repeated QueryRow rows = 2;
+  bool truncated = 3;
+  string command = 4;
+  // The step failed: SQLSTATE and message; the later steps did not run.
+  string sqlstate = 5;
+  string message = 6;
 }
 
 message QueryColumn {
@@ -415,6 +443,8 @@ message QueryAnswer {
   string message = 8;
   uint32 position = 9;
   double duration_ms = 10;
+  // One answer per step of the query, in order, up to the failing one (ADR-0170 §2).
+  repeated QueryStepAnswer steps = 11;
 }
 
 message QueryAnswerResponse {}
@@ -605,6 +635,9 @@ message RunnerReport {
   repeated ObjectHostReport object_hosts = 4;
   // The container runtime and its verified sandboxes (ADR-0169 §3); agents before it send none.
   optional RuntimeInfo runtime = 5;
+  // Optional features of this agent, e.g. "query-claims" (Query steps, ADR-0170 §6); agents
+  // before them send none.
+  repeated string capabilities = 6;
 }
 
 // What the runner runs containers with (ADR-0169 §3).
