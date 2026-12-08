@@ -122,6 +122,13 @@ thread_local! {
 }
 
 thread_local! {
+    /// The clock of the next harness's hub of realtime changes on this test's thread (ADR-0170;
+    /// default: the system clock).
+    static REALTIME_CLOCK: std::cell::RefCell<Option<opngw_control::realtime_changes::Clock>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+thread_local! {
     /// `[domains] trusted_suffixes` of the next harness on this test's thread (ADR-0115 §5).
     static TRUSTED: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
     /// `[organizations]` of the next harness on this test's thread (ADR-0165).
@@ -274,18 +281,27 @@ async fn harness_inner(
     runner_hub
         .browsers
         .configure("http://console.test", &Signer::ephemeral());
+    // One realtime state for every surface: the realtime listener's sockets are those the
+    // management API lists and kicks.
+    let changes = REALTIME_CLOCK
+        .with(|c| c.borrow_mut().take())
+        .map_or_else(Default::default, |clock| {
+            Arc::new(opngw_control::realtime_changes::Hub::new(clock))
+        });
+    let realtime = Arc::new(opngw_control::realtime::Realtime::with_hub(
+        opngw_control::realtime::RealtimeConfig {
+            turn: opngw_control::realtime::TurnApiConfig {
+                hosts: vec!["turn.example.test".into()],
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+        changes,
+    ));
     let state = |surface: Surface| {
         Arc::new(AppState {
             analytics_engine: opngw_control::analytics_engine::AnalyticsEngineConfig::default(),
-            realtime: Arc::new(opngw_control::realtime::Realtime::new(
-                opngw_control::realtime::RealtimeConfig {
-                    turn: opngw_control::realtime::TurnApiConfig {
-                        hosts: vec!["turn.example.test".into()],
-                        ..Default::default()
-                    },
-                    ..Default::default()
-                },
-            )),
+            realtime: Arc::clone(&realtime),
             config: store.clone(),
             pki: store.clone(),
             acme: store.clone(),

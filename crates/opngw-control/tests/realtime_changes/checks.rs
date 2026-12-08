@@ -30,6 +30,8 @@ use sqlx::{Connection as _, Executor as _, Row as _};
 
 use super::*;
 
+mod socket;
+
 /// Hook run by the runner double after a check step ran and before it answers.
 type Hook = Box<dyn FnMut() + Send>;
 
