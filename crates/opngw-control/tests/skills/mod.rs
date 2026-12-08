@@ -4,8 +4,8 @@
 //! skills show are parsed by the command line tool's own repository (benouarets-dev/opngw-cli,
 //! `tests/skills.rs`), which holds the command tree.
 //!
-//! `OPNGW_UPDATE_SKILLS=1 cargo test -p opngw-control --test api skills` rewrites the generated
-//! reference. The skills are read from `OPNGW_SKILLS_DIR`, else from a checkout of `opngw-skills`
+//! `OPNGW_UPDATE_SKILLS=1 OPNGW_SKILLS_DIR=<worktree> cargo test -p opngw-control --test api skills`
+//! rewrites the generated reference, only in an opngw-skills worktree on a branch of its own. The skills are read from `OPNGW_SKILLS_DIR`, else from a checkout of `opngw-skills`
 //! next to this repository; without one the tests skip (`scripts/check.sh` requires it).
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -31,6 +31,38 @@ fn root() -> PathBuf {
         || Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../opngw-skills"),
         PathBuf::from,
     )
+}
+
+/// Update mode writes only into a skills checkout named explicitly with `OPNGW_SKILLS_DIR` that is
+/// on a branch of its own (not `main`, not detached), after resolving links. A sibling checkout
+/// or a link to the shared checkout under ~/Projects is never written to (2026-12-08: a stale
+/// reference was written through a copied link into the shared opngw-skills checkout).
+fn update_allowed(file: &Path) {
+    assert!(
+        std::env::var_os("OPNGW_SKILLS_DIR").is_some(),
+        "OPNGW_UPDATE_SKILLS writes only into a skills worktree named with OPNGW_SKILLS_DIR (an absolute path to a worktree on your own branch), never into the sibling checkout"
+    );
+    let real = std::fs::canonicalize(file.parent().unwrap())
+        .unwrap_or_else(|e| panic!("{}: {e}", file.display()));
+    let branch = std::process::Command::new("git")
+        .arg("-C")
+        .arg(&real)
+        .args(["symbolic-ref", "-q", "--short", "HEAD"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
+        .unwrap_or_default();
+    assert!(
+        !branch.is_empty() && branch != "main",
+        "OPNGW_UPDATE_SKILLS refuses to write into {} (branch {:?}): use a worktree of opngw-skills on your own branch",
+        real.display(),
+        if branch.is_empty() {
+            "detached"
+        } else {
+            branch.as_str()
+        }
+    );
 }
 
 /// Whether the skills are checked out; tests skip without them.
@@ -509,13 +541,14 @@ async fn skills_endpoint_reference_is_current() {
     let generated = endpoints(&openapi().await);
     let file = root().join("opngw-api/references/endpoints.md");
     if std::env::var_os("OPNGW_UPDATE_SKILLS").is_some() {
+        update_allowed(&file);
         std::fs::write(&file, &generated).unwrap();
     }
     let current = std::fs::read_to_string(&file).unwrap_or_default();
     if current == generated {
         return;
     }
-    let hint = "outdated: OPNGW_UPDATE_SKILLS=1 cargo test -p opngw-control --test api skills";
+    let hint = "outdated: OPNGW_UPDATE_SKILLS=1 OPNGW_SKILLS_DIR=<opngw-skills worktree on your branch> cargo test -p opngw-control --test api skills";
     // The merge gates (OPNGW_GATE_FAST=1) fail only when the code has an endpoint the skills do
     // not name (code without documentation). The skills repository merges on its own, so it may
     // name endpoints whose code is still on its way to main, or word one differently: there that
