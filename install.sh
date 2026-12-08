@@ -1247,6 +1247,7 @@ pinned_postgres() { # version → "<repository>@<digest>" of the image pulled, e
   done
 }
 kept=""
+echo "Pulling the PostgreSQL images 16, 17 and 18 (pgvector, PostGIS; this can take a few minutes)..."
 for version in 16 17 18; do
   entry="$(printf '%s' "$POSTGRES_IMAGES" | grep -o "\"${version}\" = \"[^\"]*\"" || true)"
   if [[ -n "$entry" && "$entry" != *"docker.io/library/postgres:"* ]]; then
