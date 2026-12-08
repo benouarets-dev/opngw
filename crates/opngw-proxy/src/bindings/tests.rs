@@ -44,6 +44,140 @@ impl Pki {
     }
 }
 
+impl Pki {
+    /// A leaf with DNS names, as PEM certificate and key.
+    fn named(&self, names: &[&str]) -> (String, String) {
+        let key = rcgen::KeyPair::generate().unwrap_or_else(|e| panic!("{e}"));
+        let params = rcgen::CertificateParams::new(
+            names.iter().map(|n| (*n).to_owned()).collect::<Vec<_>>(),
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
+        let cert = params
+            .signed_by(&key, &self.ca)
+            .unwrap_or_else(|e| panic!("{e}"));
+        (cert.pem(), key.serialize_pem())
+    }
+
+    /// A leaf with one URI SAN, as PEM certificate and key.
+    fn leaf_pem(&self, uri: &str) -> (String, String) {
+        let key = rcgen::KeyPair::generate().unwrap_or_else(|e| panic!("{e}"));
+        let mut params =
+            rcgen::CertificateParams::new(Vec::<String>::new()).unwrap_or_else(|e| panic!("{e}"));
+        params.subject_alt_names = vec![rcgen::SanType::URI(
+            uri.try_into().unwrap_or_else(|e| panic!("{e:?}")),
+        )];
+        let cert = params
+            .signed_by(&key, &self.ca)
+            .unwrap_or_else(|e| panic!("{e}"));
+        (cert.pem(), key.serialize_pem())
+    }
+}
+
+/// A component with `mtls` (ADR-0162 §3): TLS 1.3 with a certificate for `api`, client
+/// certificates of the CA required, then the echo of [`echo`].
+async fn tls_echo(pki: &Pki) -> String {
+    use rustls_pki_types::pem::PemObject;
+    let (cert, key) = pki.named(&["api"]);
+    let chain = CertificateDer::pem_slice_iter(cert.as_bytes())
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap_or_else(|e| panic!("{e}"));
+    let key = PrivateKeyDer::from_pem_slice(key.as_bytes()).unwrap_or_else(|e| panic!("{e}"));
+    let mut roots = rustls::RootCertStore::empty();
+    for cert in CertificateDer::pem_slice_iter(pki.ca_pem.as_bytes()) {
+        roots
+            .add(cert.unwrap_or_else(|e| panic!("{e}")))
+            .unwrap_or_else(|e| panic!("{e}"));
+    }
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
+        Arc::new(roots),
+        provider.clone(),
+    )
+    .build()
+    .unwrap_or_else(|e| panic!("{e}"));
+    let config = rustls::ServerConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap_or_else(|e| panic!("{e}"))
+        .with_client_cert_verifier(verifier)
+        .with_single_cert(chain, key)
+        .unwrap_or_else(|e| panic!("{e}"));
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+    let address = listener
+        .local_addr()
+        .unwrap_or_else(|e| panic!("{e}"))
+        .to_string();
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let acceptor = acceptor.clone();
+            tokio::spawn(async move {
+                let Ok(mut stream) = acceptor.accept(stream).await else {
+                    return;
+                };
+                let mut buffer = [0u8; 1024];
+                while let Ok(n) = stream.read(&mut buffer).await {
+                    if n == 0 {
+                        break;
+                    }
+                    let mut out = b"tls-echo:".to_vec();
+                    out.extend_from_slice(&buffer[..n]);
+                    if stream.write_all(&out).await.is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+    address
+}
+
+/// A service binding to a component with `mtls`: the gateway speaks TLS to it with its target
+/// client certificate and checks the component's name (ADR-0162 §3).
+#[tokio::test]
+async fn services_with_mtls_are_reached_over_tls_by_name() {
+    let pki = Pki::new();
+    let target = tls_echo(&pki).await;
+    let route = |name: &str, tls_name: Option<&str>| BindingRoute {
+        environment: ENVIRONMENT.into(),
+        name: name.into(),
+        kind: "service".into(),
+        targets: vec![target.clone()],
+        regional: Vec::new(),
+        tls_name: tls_name.map(str::to_owned),
+    };
+    let upstream = Arc::new(crate::upstream::Upstream::new(1));
+    upstream.set_trust(std::slice::from_ref(&pki.ca_pem));
+    let (cert, key) = pki.leaf_pem("spiffe://opngw/gateway/g1");
+    upstream
+        .set_identity(&cert, &key)
+        .unwrap_or_else(|e| panic!("{e}"));
+    let (address, _stop) = listener_with(
+        &pki,
+        &[
+            route("api", Some("api")),
+            route("wrong", Some("web")),
+            route("plain", None),
+        ],
+        upstream,
+    )
+    .await;
+    let own = format!("spiffe://opngw/environment/{ENVIRONMENT}");
+    assert_eq!(
+        talk(&pki, address, Some(&own), "api").await,
+        Ok(b"tls-echo:ping".to_vec())
+    );
+    // Another name than the certificate's: the gateway refuses the target.
+    assert_eq!(
+        talk(&pki, address, Some(&own), "wrong").await,
+        Ok(Vec::new())
+    );
+    // Without `tls_name` the bytes pass unchanged, and the TLS target answers with an alert.
+    let plain = talk(&pki, address, Some(&own), "plain").await;
+    assert!(plain.is_ok_and(|answer| !answer.starts_with(b"tls-echo:")));
+}
+
 /// An upstream that answers every chunk with `echo:` and the chunk.
 async fn echo() -> String {
     let listener = TcpListener::bind("127.0.0.1:0")
@@ -74,6 +208,14 @@ async fn echo() -> String {
 }
 
 async fn listener(pki: &Pki, routes: &[BindingRoute]) -> (SocketAddr, watch::Sender<bool>) {
+    listener_with(pki, routes, Arc::new(crate::upstream::Upstream::new(1))).await
+}
+
+async fn listener_with(
+    pki: &Pki,
+    routes: &[BindingRoute],
+    upstream: Arc<crate::upstream::Upstream>,
+) -> (SocketAddr, watch::Sender<bool>) {
     let (cert, key) = pki.leaf("spiffe://opngw/gateway/g1");
     let identity = Arc::new(NodeIdentity::default());
     identity.set(Arc::new(
@@ -98,7 +240,7 @@ async fn listener(pki: &Pki, routes: &[BindingRoute]) -> (SocketAddr, watch::Sen
         .unwrap_or_else(|e| panic!("{e}"));
     let address = listener.local_addr().unwrap_or_else(|e| panic!("{e}"));
     let (stop, stop_rx) = watch::channel(false);
-    tokio::spawn(run(listener, table, identity, peers, stop_rx));
+    tokio::spawn(run(listener, table, identity, peers, upstream, stop_rx));
     (address, stop)
 }
 
@@ -204,6 +346,7 @@ async fn an_environment_reaches_exactly_its_bindings() {
                 kind: "bucket".into(),
                 targets: vec![upstream.clone()],
                 regional: Vec::new(),
+                tls_name: None,
             },
             BindingRoute {
                 environment: ENVIRONMENT.into(),
@@ -211,6 +354,7 @@ async fn an_environment_reaches_exactly_its_bindings() {
                 kind: "postgres".into(),
                 targets: Vec::new(),
                 regional: Vec::new(),
+                tls_name: None,
             },
         ],
     )
@@ -270,6 +414,7 @@ fn the_gateways_region_comes_first() {
                 targets: vec!["db-us-1:9100".into()],
             },
         ],
+        tls_name: None,
     };
     let routes = Routes::default();
     routes.set(std::slice::from_ref(&route), Some(Arc::new("eu".into())));

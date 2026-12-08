@@ -919,6 +919,7 @@ fn add_public_buckets(
             targets: config.upstream.clone(),
             health_check: None,
             tls: false,
+            tls_name: None,
             circuit_breaker: None,
             slow_start_ms: None,
             protocol: opngw_core::config::UpstreamProtocol::Http1,
@@ -1080,6 +1081,7 @@ fn add_platform_routes(
             targets: route.upstream.clone(),
             health_check: None,
             tls: route.upstream_tls,
+            tls_name: None,
             circuit_breaker: None,
             slow_start_ms: None,
             protocol: opngw_core::config::UpstreamProtocol::Http1,
@@ -1406,6 +1408,7 @@ impl TenantRouting {
                     targets: p.targets.clone(),
                     health_check: p.health_check.clone(),
                     tls: p.tls,
+                    tls_name: None,
                     circuit_breaker: p.circuit_breaker,
                     slow_start_ms: p.slow_start_ms,
                     protocol: p.protocol,
@@ -1604,6 +1607,7 @@ fn add_realms(
         targets: login.targets.clone(),
         health_check: serde_json::from_value(serde_json::json!({ "path": "/healthz" })).ok(),
         tls: login.tls,
+        tls_name: None,
         circuit_breaker: None,
         slow_start_ms: None,
         protocol: opngw_core::config::UpstreamProtocol::Http1,
@@ -1790,6 +1794,7 @@ pub fn merge(
                 name: b.name.clone(),
                 kind: b.kind.clone(),
                 targets: b.targets.clone(),
+                tls_name: b.tls_name.clone(),
                 regional: b
                     .regional
                     .iter()

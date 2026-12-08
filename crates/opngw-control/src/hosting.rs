@@ -532,6 +532,8 @@ pub const COMPONENTS_VARIABLE: &str = "OPNGW_COMPONENTS";
 /// Who may call a component (ADR-0162 addendum 2026-12-08): SPIFFE ID patterns for the SDKs'
 /// `verifyCaller`, `{"version": 1, "callers": [...]}`; a pattern ending in `/` is a prefix.
 pub const CALLERS_VARIABLE: &str = "OPNGW_CALLERS";
+/// `optional` or `required` for a component with `mtls` (ADR-0162 §3).
+pub const MTLS_VARIABLE: &str = "OPNGW_MTLS";
 /// Prefix of the provisioning variables that carry the ids of applications named in `callers`.
 pub const APPLICATION_ID_VARIABLE_PREFIX: &str = "opngw-application-id:";
 
@@ -580,7 +582,7 @@ pub const COMPONENTS_VERSION: u32 = 1;
 /// `http://<host>:<port>` for HTTP, HTTP/2 and gRPC (cleartext inside the network); TCP has none.
 /// Components without any such sibling get no variable.
 fn components_description(manifest: &Manifest) -> BTreeMap<String, String> {
-    let reachable: Vec<(&str, u16, Protocol)> = manifest
+    let reachable: Vec<(&str, u16, Protocol, bool)> = manifest
         .components
         .iter()
         .filter(|c| {
@@ -589,12 +591,15 @@ fn components_description(manifest: &Manifest) -> BTreeMap<String, String> {
                 && !c.postgres
                 && !(c.kind == ComponentKind::Worker && c.replicas == 0)
         })
-        .filter_map(|c| c.port.map(|port| (c.name.as_str(), port, c.protocol)))
+        .filter_map(|c| {
+            c.port
+                .map(|port| (c.name.as_str(), port, c.protocol, c.mtls.is_some()))
+        })
         .collect();
     let mut out = BTreeMap::new();
     for component in &manifest.components {
         let mut map = serde_json::Map::new();
-        for (name, port, protocol) in &reachable {
+        for (name, port, protocol, tls) in &reachable {
             if *name == component.name {
                 continue;
             }
@@ -604,7 +609,12 @@ fn components_description(manifest: &Manifest) -> BTreeMap<String, String> {
                 "protocol": protocol,
             });
             if *protocol != Protocol::Tcp {
-                entry["url"] = format!("http://{name}:{port}").into();
+                let scheme = if *tls { "https" } else { "http" };
+                entry["url"] = format!("{scheme}://{name}:{port}").into();
+            }
+            // Served with the component's identity (ADR-0162 §3).
+            if *tls {
+                entry["tls"] = true.into();
             }
             map.insert((*name).to_owned(), entry);
         }
@@ -877,6 +887,10 @@ pub fn workloads(
             && let Some(description) = siblings.get(&component.name)
         {
             vars.insert(COMPONENTS_VARIABLE.to_owned(), description.clone());
+        }
+        // Served with TLS and the component's identity (ADR-0162 §3).
+        if let Some(mtls) = component.mtls {
+            vars.insert(MTLS_VARIABLE.to_owned(), mtls.as_str().to_owned());
         }
         // Who may call it, for the SDKs' verifyCaller (ADR-0162 addendum 2026-12-08).
         if !component.postgres {
@@ -1256,7 +1270,10 @@ fn routing(
             // The runner checks readiness (any 2xx/3xx) and only ready containers become
             // targets; a second check by the gateway would only disagree with it.
             health_check: None,
-            tls: false,
+            // A component with `mtls` serves TLS with its identity; the gateways present their
+            // target client certificate and check the component's name (ADR-0162 §3).
+            tls: component.mtls.is_some(),
+            tls_name: component.mtls.map(|_| component.name.clone()),
             circuit_breaker: None,
             slow_start_ms: None,
             protocol: match component.protocol {
@@ -3014,6 +3031,67 @@ environments:
             described("db").is_none(),
             "the database gets no description"
         );
+    }
+
+    #[test]
+    fn mtls_components_serve_tls_to_siblings_and_gateways() {
+        let d = digest('a');
+        let text = format!(
+            "version: 1\nname: shop\ncomponents:\n  api:\n    kind: api\n    image: x{d}\n    port: 8080\n    mtls: required\n    routes:\n      - host: shop.example.com\n        access: {{ public: true }}\n  web:\n    kind: api\n    image: x{d}\n    port: 3000\n"
+        );
+        let manifest = opngw_core::manifest::parse(&text).unwrap();
+        let images = images(&manifest, &BTreeMap::new()).unwrap();
+        let (tenant, app) = (Uuid::now_v7(), Uuid::now_v7());
+        let (releases, services) = workloads(
+            tenant,
+            app,
+            &manifest,
+            "production",
+            &images,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        let service = |name: &str| services.iter().find(|w| w.component == name).unwrap();
+        assert_eq!(service("api").env[MTLS_VARIABLE], "required");
+        assert!(!service("web").env.contains_key(MTLS_VARIABLE));
+        // Siblings learn to call it over TLS.
+        let siblings: serde_json::Value =
+            serde_json::from_str(&service("web").env[COMPONENTS_VARIABLE]).unwrap();
+        assert_eq!(
+            siblings["components"]["api"],
+            serde_json::json!({"host": "api", "port": 8080, "protocol": "http", "url": "https://api:8080", "tls": true})
+        );
+        let siblings: serde_json::Value =
+            serde_json::from_str(&service("api").env[COMPONENTS_VARIABLE]).unwrap();
+        assert_eq!(siblings["components"]["web"]["url"], "http://web:3000");
+        assert!(siblings["components"]["web"].get("tls").is_none());
+        // The gateways speak TLS to it and check the component's name, not the address.
+        let now = crate::clock::now();
+        let deployment = AppDeployment {
+            id: Uuid::now_v7(),
+            tenant_id: tenant,
+            application_id: app,
+            environment: "production".into(),
+            manifest: text,
+            images,
+            releases,
+            services: services.clone(),
+            node_id: Uuid::nil(),
+            status: DeploymentStatus::Succeeded,
+            message: None,
+            created_by: None,
+            created_at: now,
+            updated_at: now,
+        };
+        let containers = [ContainerState {
+            address: Some("10.0.0.5:32768".into()),
+            ..state(service("api"), 0, "running")
+        }];
+        let routing = routing(&deployment, &containers, &[], None).unwrap();
+        assert_eq!(routing.pools.len(), 1);
+        assert!(routing.pools[0].tls);
+        assert_eq!(routing.pools[0].tls_name.as_deref(), Some("api"));
     }
 
     #[test]

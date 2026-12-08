@@ -3435,3 +3435,46 @@ fn callers_name_applications_or_single_components() {
         );
     }
 }
+
+#[test]
+fn mtls_and_acme_need_a_container_with_a_port() {
+    let parsed = parse(
+        "version: 1\nname: shop\ncomponents:\n  api:\n    kind: api\n    image: api\n    port: 8080\n    mtls: required\n    acme: true\n  web:\n    kind: application\n    image: web\n    port: 3000\n    mtls: optional\n",
+    )
+    .unwrap_or_else(|e| panic!("{e:?}"));
+    assert_eq!(parsed.components[0].mtls, Some(Mtls::Required));
+    assert!(parsed.components[0].acme);
+    assert_eq!(parsed.components[1].mtls, Some(Mtls::Optional));
+    assert!(!parsed.components[1].acme);
+    for (component, expected) in [
+        (
+            "  jobs:\n    kind: worker\n    image: jobs\n    mtls: required\n",
+            "mutual TLS needs a port",
+        ),
+        (
+            "  jobs:\n    kind: worker\n    image: jobs\n    acme: true\n",
+            "ACME certificates are for a port",
+        ),
+        (
+            "  jobs:\n    kind: worker\n    image: jobs\n    port: 8080\n    replicas: 0\n    mtls: optional\n",
+            "only built and never runs",
+        ),
+        (
+            "  edge:\n    kind: isolate\n    isolate:\n      main: src/index.js\n      compatibility_date: \"2026-01-01\"\n    mtls: required\n",
+            "isolates have no TLS listener",
+        ),
+    ] {
+        let found = problems(&format!("version: 1\nname: shop\ncomponents:\n{component}"));
+        assert!(
+            found.iter().any(|p| p.contains(expected)),
+            "{component}: {found:?}"
+        );
+    }
+    let found = problems(
+        "version: 1\nname: shop\ncomponents:\n  api:\n    kind: api\n    image: api\n    port: 8080\n    mtls: sometimes\n",
+    );
+    assert!(
+        found.iter().any(|p| p.contains("unknown variant")),
+        "{found:?}"
+    );
+}

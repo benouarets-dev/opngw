@@ -56,6 +56,7 @@ impl Active {
 fn build_pool(config: &PoolConfig) -> Pool {
     Pool::new(&config.name, &config.targets)
         .with_tls(config.tls)
+        .with_tls_name(config.tls_name.clone())
         .with_breaker(config.circuit_breaker)
         .with_slow_start(config.slow_start_ms)
         .with_http2(config.protocol == UpstreamProtocol::Http2)
@@ -686,6 +687,7 @@ mod tests {
             targets: targets.iter().map(|t| (*t).to_owned()).collect(),
             health_check: None,
             tls: false,
+            tls_name: None,
             circuit_breaker: None,
             slow_start_ms: None,
             protocol: opngw_core::config::UpstreamProtocol::Http1,

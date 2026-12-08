@@ -340,6 +340,7 @@ impl Server {
                 Arc::clone(self.routing.bindings()),
                 Arc::clone(self.routing.node_identity()),
                 Arc::clone(self.routing.peers()),
+                Arc::clone(self.routing.upstream()),
                 stop_rx.clone(),
             )));
         }

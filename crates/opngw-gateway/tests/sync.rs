@@ -792,7 +792,23 @@ async fn mtls_target(chain_pem: &str, key_pem: &str, root_pem: &str) -> SocketAd
                     .and_then(|c| c.first().cloned())
                     .map_or_else(String::new, |der| {
                         let (_, cert) = x509_parser::parse_x509_certificate(&der).unwrap();
-                        cert.subject().to_string()
+                        let uris: Vec<String> = cert
+                            .subject_alternative_name()
+                            .ok()
+                            .flatten()
+                            .map_or_else(Vec::new, |san| {
+                                san.value
+                                    .general_names
+                                    .iter()
+                                    .filter_map(|name| match name {
+                                        x509_parser::extensions::GeneralName::URI(uri) => {
+                                            Some((*uri).to_owned())
+                                        }
+                                        _ => None,
+                                    })
+                                    .collect()
+                            });
+                        format!("{} uris={}", cert.subject(), uris.join(","))
                     });
                 let svc = hyper::service::service_fn(move |req: Request<hyper::body::Incoming>| {
                     let text = format!("mtls-target {} client={}", req.uri().path(), client_cn);
@@ -872,6 +888,14 @@ async fn traffic_to_targets_is_mutually_authenticated() {
     assert!(
         body.contains("CN=opngw gateway gw-mtls"),
         "gateway presented its node client certificate: {body}"
+    );
+    // Its URI name tells components with `mtls` a gateway (ADR-0162 §3).
+    assert!(
+        body.contains(&format!(
+            "uris=spiffe://opngw/gateway/{}",
+            node["node"]["id"].as_str().unwrap()
+        )),
+        "{body}"
     );
     // The client key was generated on the node and is stored there only.
     let key = std::fs::read_to_string(dir.join("state/upstream-client.key")).unwrap();

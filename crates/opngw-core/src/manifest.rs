@@ -409,6 +409,28 @@ pub enum Protocol {
     Tcp,
 }
 
+/// Mutual TLS of a component (`mtls`, ADR-0162 §3): it serves TLS with its identity and asks for
+/// (`optional`) or requires (`required`) a client certificate of a component or a gateway.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Mtls {
+    /// A client certificate is asked for but not required.
+    Optional,
+    /// A handshake without a client certificate fails.
+    Required,
+}
+
+impl Mtls {
+    /// The value of `OPNGW_MTLS`.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Optional => "optional",
+            Self::Required => "required",
+        }
+    }
+}
+
 /// A validated application manifest.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Manifest {
@@ -1626,6 +1648,8 @@ pub fn postgres_component(
         openapi: None,
         cron: Vec::new(),
         callers: None,
+        mtls: None,
+        acme: false,
         consumers: Vec::new(),
         dev: None,
         isolation: Isolation::Standard,
@@ -2032,6 +2056,13 @@ pub struct Component {
     /// `verifyCaller` admits only the component's siblings.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub callers: Option<Vec<String>>,
+    /// The component serves TLS with its identity (ADR-0162 §3); `None`: plain HTTP.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mtls: Option<Mtls>,
+    /// The component gets an ACME key bound to its environment for the internal ACME server
+    /// (ADR-0162 §3): `OPNGW_ACME_DIRECTORY`, `OPNGW_ACME_EAB_KID` and `OPNGW_ACME_EAB_HMAC`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub acme: bool,
     /// Queues of the manifest the component consumes (`triggers.queues`, ADR-0090).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub consumers: Vec<QueueConsumer>,
@@ -2818,6 +2849,8 @@ struct RawComponent {
     openapi: Option<Spanned<RawOpenApi>>,
     triggers: Option<Spanned<RawTriggers>>,
     callers: Option<Spanned<Vec<Spanned<String>>>>,
+    mtls: Option<Spanned<Mtls>>,
+    acme: Option<Spanned<bool>>,
     dev: Option<Spanned<RawDev>>,
     isolation: Option<Spanned<String>>,
 }
@@ -5312,6 +5345,38 @@ impl Check {
             }
             names
         });
+        // Identities exist for containers only (ADR-0162 §2); TLS needs a port to serve on.
+        let identity = |what: &str| -> Option<&'static str> {
+            if isolate {
+                Some("isolates have no TLS listener of their own; the runner serves them")
+            } else if workflow {
+                Some("workflows run per invocation and serve no port")
+            } else if port.is_none() {
+                Some(if what == "mtls" {
+                    "mutual TLS needs a port to serve on"
+                } else {
+                    "ACME certificates are for a port the component serves"
+                })
+            } else if replicas == 0 {
+                Some("a worker with no replicas is only built and never runs")
+            } else {
+                None
+            }
+        };
+        let mtls = raw.mtls.and_then(|mtls| match identity("mtls") {
+            Some(why) => {
+                self.at(&mtls.referenced, format!("{path}.mtls"), why);
+                None
+            }
+            None => Some(mtls.value),
+        });
+        let acme = raw.acme.is_some_and(|acme| match identity("acme") {
+            Some(why) if acme.value => {
+                self.at(&acme.referenced, format!("{path}.acme"), why);
+                false
+            }
+            _ => acme.value,
+        });
         let isolation = match raw.isolation {
             None => Isolation::Standard,
             Some(choice) => match choice.value.as_str() {
@@ -5363,6 +5428,8 @@ impl Check {
             openapi,
             cron,
             callers,
+            mtls,
+            acme,
             consumers,
             email,
             dev,

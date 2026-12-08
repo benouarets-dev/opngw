@@ -60,6 +60,9 @@ pub struct BindingRoute {
     /// SQLite: the database nodes holding a copy, per region, the primary's first (ADR-0125
     /// addendum); gateways of a region try those before `targets`.
     pub regional: Vec<(String, Vec<String>)>,
+    /// A service binding to a component with `mtls`: its name, which the gateway checks in the
+    /// target's certificate (ADR-0162 §3).
+    pub tls_name: Option<String>,
 }
 
 /// An environment that binds a standalone PostgreSQL database.
@@ -219,7 +222,8 @@ impl BindingStore for SqliteStore {
 
 /// Bindings of environments that run on a runner, with their targets: the stored address, or
 /// for PostgreSQL the published address of the instance's running container.
-/// application, environment, name, kind, stored address, published address, target
+/// application, environment, name, kind, stored address, published address, target, the
+/// service target's workload spec
 type RouteRow = (
     String,
     String,
@@ -228,6 +232,7 @@ type RouteRow = (
     Option<String>,
     Option<String>,
     String,
+    Option<String>,
 );
 /// tenant, application, environment, name, kind, target, address, workload
 type RunnerRow = (
@@ -244,7 +249,7 @@ type RunnerRow = (
 pub(super) async fn routes(conn: &mut DbConn) -> StoreResult<Vec<BindingRoute>> {
     let rows: Vec<RouteRow> = sqlx::query_as(
         "SELECT b.application_id, b.environment, b.name, b.kind, b.address, \
-             COALESCE(c.address, s.address), b.target FROM environment_bindings b \
+             COALESCE(c.address, s.address), b.target, t.spec FROM environment_bindings b \
              LEFT JOIN postgres_instances i ON b.kind = 'postgres' AND i.id = b.target \
              LEFT JOIN runner_containers c ON c.workload_id = i.workload_id \
              AND c.node_id = i.node_id AND c.replica = 0 AND c.address IS NOT NULL \
@@ -252,6 +257,7 @@ pub(super) async fn routes(conn: &mut DbConn) -> StoreResult<Vec<BindingRoute>> 
              LEFT JOIN runner_containers s ON b.kind IN ('service', 'durable_object') \
              AND s.workload_id = b.workload \
              AND s.address IS NOT NULL AND s.state IN ('running', 'healthy') \
+             LEFT JOIN runner_workloads t ON b.kind = 'service' AND t.id = b.workload \
              WHERE EXISTS (SELECT 1 FROM runner_workloads w \
              WHERE w.application_id = b.application_id AND w.environment = b.environment) \
              ORDER BY b.application_id, b.environment, b.name",
@@ -284,8 +290,9 @@ pub(super) async fn routes(conn: &mut DbConn) -> StoreResult<Vec<BindingRoute>> 
     };
     // A service has a row per ready instance of its target: one route with every target.
     let mut out: Vec<BindingRoute> = Vec::new();
-    for (application, environment, name, kind, address, published, target) in rows {
+    for (application, environment, name, kind, address, published, target, spec) in rows {
         let application = uuid(&application)?;
+        let tls_name = service_tls_name(spec.as_deref());
         let binding_target = target;
         let target = address.or(published);
         match out.last_mut() {
@@ -305,15 +312,43 @@ pub(super) async fn routes(conn: &mut DbConn) -> StoreResult<Vec<BindingRoute>> 
                 name,
                 kind,
                 targets: target.into_iter().collect(),
+                tls_name,
             }),
         }
     }
     Ok(out)
 }
 
+/// The name a service target's certificate carries when it serves TLS with its identity
+/// (`mtls`, so `OPNGW_MTLS` in its workload; ADR-0162 §3): its component name.
+fn service_tls_name(spec: Option<&str>) -> Option<String> {
+    spec.and_then(|spec| serde_json::from_str::<opngw_core::workload::Workload>(spec).ok())
+        .filter(|w| w.env.contains_key(crate::hosting::MTLS_VARIABLE))
+        .map(|w| w.component)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn services_with_mtls_are_named_for_the_gateways() {
+        let workload = |env: &str| {
+            format!(
+                r#"{{"id":"w","tenant":"t","application":"a","environment":"production","component":"pay","image":"x","replicas":1,"network":"n","env":{{{env}}}}}"#
+            )
+        };
+        assert!(
+            serde_json::from_str::<opngw_core::workload::Workload>(&workload("")).is_ok(),
+            "the test workload parses"
+        );
+        assert_eq!(
+            service_tls_name(Some(&workload(r#""OPNGW_MTLS":"required""#))).as_deref(),
+            Some("pay")
+        );
+        assert_eq!(service_tls_name(Some(&workload(""))), None);
+        assert_eq!(service_tls_name(None), None);
+    }
 
     /// Each `kind: "…"` of an environment binding in provisioning, and the kinds of the KV and
     /// queue bindings it builds from tuples.

@@ -454,7 +454,7 @@ impl Gateway {
     /// `timeout`.
     async fn send(
         &self,
-        (tls, http2): (bool, bool),
+        (tls, http2, tls_name): (bool, bool, Option<&str>),
         request: Request<Body>,
         timeout: Duration,
     ) -> Result<
@@ -466,11 +466,12 @@ impl Gateway {
     > {
         let future = if tls {
             // No trust anchors (PKI not set up / no upstream_tls): never fall back to plain HTTP.
-            let client = self
-                .routing
-                .upstream()
-                .client(http2)
-                .ok_or(Reject::BadGateway)?;
+            let upstream = self.routing.upstream();
+            let client = match tls_name {
+                Some(name) => upstream.client_named(http2, name),
+                None => upstream.client(http2),
+            }
+            .ok_or(Reject::BadGateway)?;
             client.request(request)
         } else if http2 {
             self.client_h2.request(request)
@@ -2525,7 +2526,9 @@ impl Gateway {
                 .map_or(remaining, |ms| Duration::from_millis(ms).min(remaining));
             // WebSocket handshakes use HTTP/1.1 even with HTTP/2 pools.
             let http2 = pool.http2() && request.version() == Version::HTTP_2;
-            let (ok, retry, result) = match self.send((pool.tls(), http2), request, timeout).await?
+            let (ok, retry, result) = match self
+                .send((pool.tls(), http2, pool.tls_name()), request, timeout)
+                .await?
             {
                 Ok(Ok(response)) => {
                     let status = response.status().as_u16();

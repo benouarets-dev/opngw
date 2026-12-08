@@ -267,6 +267,7 @@ pub(super) fn pool_from_input(id: Uuid, tenant: Uuid, input: PoolInput) -> ApiRe
         targets: targets.clone(),
         health_check: input.health_check.clone(),
         tls: input.tls,
+        tls_name: None,
         circuit_breaker: input.circuit_breaker,
         slow_start_ms: input.slow_start_ms,
         protocol: input.protocol,

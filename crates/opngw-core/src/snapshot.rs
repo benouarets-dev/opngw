@@ -121,6 +121,11 @@ pub struct BindingRoute {
     /// addendum). A gateway tries those of its own region before `targets`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub regional: Vec<RegionalTargets>,
+    /// A service binding to a component with `mtls` (ADR-0162 §3): the gateway speaks TLS to the
+    /// target with its target client certificate and checks this name in the target's
+    /// certificate.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls_name: Option<String>,
 }
 
 /// Targets of a binding in one region (ADR-0125 addendum).
@@ -258,6 +263,7 @@ mod tests {
                 targets: vec!["10.0.0.1:80".into()],
                 health_check: None,
                 tls: false,
+                tls_name: None,
                 circuit_breaker: None,
                 slow_start_ms: None,
                 protocol: crate::config::UpstreamProtocol::Http1,

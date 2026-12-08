@@ -403,8 +403,13 @@ fn san_type(value: &str, profile: Profile) -> Result<SanType, PkiError> {
         let allowed = match profile {
             Profile::Node => true,
             // An application environment's identity towards the gateways' bindings listener
-            // (ADR-0083): a client certificate of the infrastructure CA.
-            Profile::Client => value.starts_with("spiffe://opngw/environment/"),
+            // (ADR-0083): a client certificate of the infrastructure CA; a gateway's (or edge's)
+            // target client certificate, which components with `mtls` recognise (ADR-0162 §3).
+            Profile::Client => {
+                value.starts_with("spiffe://opngw/environment/")
+                    || value.starts_with("spiffe://opngw/gateway/")
+                    || value.starts_with("spiffe://opngw/edge/")
+            }
             Profile::Server => false,
         };
         if !allowed {
@@ -669,6 +674,15 @@ mod tests {
                     &Revocation::default(),
                 )
                 .is_err()
+        );
+        // Gateways' target client certificates name the node (ADR-0162 §3).
+        assert!(
+            tenant
+                .issue(
+                    &generate(Profile::Client, "g", &["spiffe://opngw/gateway/1"]),
+                    &Revocation::default(),
+                )
+                .is_ok()
         );
         let node = tenant
             .issue(

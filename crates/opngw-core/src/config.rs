@@ -606,6 +606,11 @@ pub struct PoolConfig {
     /// certificates must chain to the opngw root (or `upstream_tls.ca` in static mode).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub tls: bool,
+    /// With `tls`: the name the targets' certificates must carry, in place of the target address
+    /// (a hosted component's name, whose containers are reached by published address; ADR-0162
+    /// §3). Also sent as SNI.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls_name: Option<String>,
     /// Passive circuit breaker per target (ADR-0029); without it failed requests do not take
     /// targets out of rotation.
     #[serde(default, skip_serializing_if = "Option::is_none")]

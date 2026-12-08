@@ -19,6 +19,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Semaphore, watch};
 
 use crate::nodeid::{NodeIdentity, Peers};
+use crate::upstream::Upstream;
 
 /// Time for the client to finish the handshake.
 const HANDSHAKE: Duration = Duration::from_secs(10);
@@ -87,6 +88,7 @@ async fn serve(
     stream: TcpStream,
     routes: Arc<Routes>,
     tls: Arc<ServerConfig>,
+    upstream: Arc<Upstream>,
 ) -> Result<(), String> {
     let acceptor = tokio_rustls::TlsAcceptor::from(tls);
     let mut client = tokio::time::timeout(HANDSHAKE, acceptor.accept(stream))
@@ -111,9 +113,30 @@ async fn serve(
     let route = routes
         .get(&environment, &name)
         .ok_or_else(|| format!("{environment} has no binding {name}"))?;
-    let mut upstream = connect(&routes.targets(&route)).await?;
-    let _ = upstream.set_nodelay(true);
-    let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+    let mut target = connect(&routes.targets(&route)).await?;
+    let _ = target.set_nodelay(true);
+    match &route.tls_name {
+        // A component with `mtls` (ADR-0162 §3): TLS with the gateway's target client
+        // certificate, the component's name checked in its certificate.
+        Some(name) => {
+            let config = upstream
+                .tls_config()
+                .ok_or("no TLS configuration for targets")?;
+            let server_name =
+                rustls_pki_types::ServerName::try_from(name.clone()).map_err(|e| e.to_string())?;
+            let mut target = tokio::time::timeout(
+                HANDSHAKE,
+                tokio_rustls::TlsConnector::from(config).connect(server_name, target),
+            )
+            .await
+            .map_err(|_| "target handshake timed out".to_owned())?
+            .map_err(|e| format!("target handshake: {e}"))?;
+            let _ = tokio::io::copy_bidirectional(&mut client, &mut target).await;
+        }
+        None => {
+            let _ = tokio::io::copy_bidirectional(&mut client, &mut target).await;
+        }
+    }
     Ok(())
 }
 
@@ -123,6 +146,7 @@ pub async fn run(
     routes: Arc<Routes>,
     identity: Arc<NodeIdentity>,
     peers: Arc<Peers>,
+    upstream: Arc<Upstream>,
     mut stop: watch::Receiver<bool>,
 ) {
     let tls = crate::nodeid::bindings_listener_config(identity, peers);
@@ -146,10 +170,11 @@ pub async fn run(
             continue;
         };
         let _ = stream.set_nodelay(true);
-        let (routes, tls) = (Arc::clone(&routes), Arc::clone(&tls));
+        let (routes, tls, upstream) =
+            (Arc::clone(&routes), Arc::clone(&tls), Arc::clone(&upstream));
         tokio::spawn(async move {
             let _permit = permit;
-            if let Err(error) = serve(stream, routes, tls).await {
+            if let Err(error) = serve(stream, routes, tls, upstream).await {
                 tracing::debug!(%peer, error, "binding connection refused");
             }
         });

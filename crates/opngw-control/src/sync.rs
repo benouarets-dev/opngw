@@ -1097,7 +1097,14 @@ impl Sync for SyncService {
                     node.role.as_str()
                 )));
             }
-            "" => ("tenant", Profile::Client, Vec::new(), NODE_CLIENT_DAYS),
+            // The URI name tells components with `mtls` a gateway from the tenant CA's other
+            // client certificates (ADR-0162 §3); the console never issues `spiffe://` names.
+            "" => (
+                "tenant",
+                Profile::Client,
+                vec![format!("spiffe://opngw/{}/{}", node.role.as_str(), node.id)],
+                NODE_CLIENT_DAYS,
+            ),
             "node" => (
                 "infra",
                 Profile::Node,
@@ -1667,6 +1674,7 @@ mod tests {
                 targets: vec!["10.0.0.1:80".into()],
                 health_check: None,
                 tls: false,
+                tls_name: None,
                 circuit_breaker: None,
                 slow_start_ms: None,
                 protocol: opngw_core::config::UpstreamProtocol::Http1,

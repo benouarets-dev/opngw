@@ -175,6 +175,7 @@ pub struct Pool {
     targets: Vec<Arc<Target>>,
     next: AtomicUsize,
     tls: bool,
+    tls_name: Option<String>,
     breaker: Option<CircuitBreakerConfig>,
     slow_start_ms: Option<u64>,
     http2: bool,
@@ -202,6 +203,7 @@ impl Pool {
             targets,
             next: AtomicUsize::new(0),
             tls: false,
+            tls_name: None,
             breaker: None,
             slow_start_ms: None,
             http2: false,
@@ -258,6 +260,19 @@ impl Pool {
     pub const fn with_tls(mut self, tls: bool) -> Self {
         self.tls = tls;
         self
+    }
+
+    /// The name the targets' certificates must carry instead of their address (ADR-0162 §3).
+    #[must_use]
+    pub fn with_tls_name(mut self, name: Option<String>) -> Self {
+        self.tls_name = name;
+        self
+    }
+
+    /// The name the targets' certificates must carry, if not their address.
+    #[must_use]
+    pub fn tls_name(&self) -> Option<&str> {
+        self.tls_name.as_deref()
     }
 
     /// Speaks HTTP/2 with the targets (gRPC, ADR-0031).
@@ -410,7 +425,11 @@ impl HealthCheck {
         let request = Request::get(uri).header(http::header::USER_AGENT, "opngw-health-check");
         let response = if self.pool.tls {
             // Same TLS client and client certificate as real traffic.
-            let Some(client) = self.upstream.client(self.pool.http2) else {
+            let client = match &self.pool.tls_name {
+                Some(name) => self.upstream.client_named(self.pool.http2, name),
+                None => self.upstream.client(self.pool.http2),
+            };
+            let Some(client) = client else {
                 return false;
             };
             let Ok(request) = request.body(
