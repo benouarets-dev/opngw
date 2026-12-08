@@ -196,6 +196,33 @@ Until a kind of workload is supported, the containerd runner reports it as an er
 support for: `RuntimeInfo.sandboxes` gains feature words (`postgres`, `isolates`, `browser`)
 during the rollout, so a half-ready containerd runner is never chosen for them.
 
+### B2a. Operating requirements of the containerd engine
+
+1. **Least privilege.** The agent runs as user 65532. Only the steps that need root run in a
+   small privileged helper, `opngw-agent-netns`, which takes narrow, validated requests from the
+   agent over a local socket: create or delete a container's network namespace and CNI
+   attachment, and prepare volume directories. The systemd units are hardened:
+   - a minimal `CapabilityBoundingSet` (the helper: `CAP_NET_ADMIN`, `CAP_SYS_ADMIN`; the agent:
+     none);
+   - `ProtectSystem=strict` with explicit `ReadWritePaths`;
+   - `ProtectHome`, `PrivateTmp`, `NoNewPrivileges`.
+
+   If containerd's socket permissions rule out a non-root agent, the ADR records the deviation
+   before stage B ends.
+2. **Parity tests.** One test spec runs against both engines and compares capabilities, the
+   seccomp profile, the read-only root, `no-new-privileges`, CPU, memory and PIDs limits, and the
+   egress firewall (ADR-0072).
+3. **Logs and disk.** Container logs rotate at a size limit (default 10 MiB × 3 per container).
+   The agent watches the free space of its state directory and reports low space as a runner
+   error. An optional per-volume quota (`--volume-quota`, XFS project quotas or a loop-mounted
+   file) caps volume directories.
+4. **Images and credentials.** Images are pulled and run by digest. Registry credentials go only
+   to the transfer service's credential callback, never into a spec, an argument or a log line.
+5. **No silent engine fallback.** If containerd is unreachable, the runner reports itself
+   unhealthy with the error, and the control plane records `runner.engine_unavailable`. The agent
+   never switches to Docker.
+6. The privileged e2e runs only in the dev-host gate.
+
 ### B3. Builds
 
 Builds stay on BuildKit (ADR-0058), whatever the engine. BuildKit reaches the registry and runs as
