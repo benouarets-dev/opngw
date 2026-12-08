@@ -91,6 +91,7 @@ impl SchemaWarning {
             routes: Vec::new(),
             entries: self.entries.clone(),
             message: self.message(),
+            suggested_memory: None,
         }
     }
 }

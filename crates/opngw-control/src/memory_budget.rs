@@ -332,6 +332,7 @@ impl Fit {
             routes: Vec::new(),
             entries: Vec::new(),
             message,
+            suggested_memory: None,
         })
     }
 }

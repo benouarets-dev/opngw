@@ -613,7 +613,7 @@ deployment, and records restarts as the audit event `application.container.resta
 the tenant: at most one per workload and reason in 10 minutes, whose `count` is the number of
 restarts of all its containers since the previous one (a crash loop restarts many times a minute). A deployment whose isolate restarted for
 `heap` carries the warning `isolate_heap_oom` (reason `heap_exhausted`), which names the next
-class to set (`resources.memory: 256Mi` for 128 MiB), unlike `memory`, where the whole host
+class to set (`resources.memory: 256Mi` for 128 MiB; also as `suggested_memory`, absent at the largest budget), unlike `memory`, where the whole host
 outgrew its limit.
 
 **Open:**

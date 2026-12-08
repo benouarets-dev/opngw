@@ -1501,8 +1501,8 @@ pub struct DeploymentWarning {
     /// below 128 MiB and it runs with 128 MiB (`entries`: `component:<name>`; ADR-0086 addendum
     /// 2026-12-08).
     /// `isolate_heap_oom` (reason `heap_exhausted`): an isolate reached its V8 heap limit and its
-    /// host was started again; `message` names the memory to set (`entries`:
-    /// `component:<name>`).
+    /// host was started again; `message` and `suggested_memory` name the memory to set
+    /// (`entries`: `component:<name>`).
     /// `directory_schema`: the deployment could not apply the roles, groups or profile fields in
     /// `entries` its manifest defines (ADR-0076 addendum "directory schema").
     pub code: &'static str,
@@ -1524,6 +1524,10 @@ pub struct DeploymentWarning {
     pub entries: Vec<String>,
     /// What to do, for people.
     pub message: String,
+    /// `isolate_heap_oom`: the `resources.memory` to set, as in the manifest (`256Mi`); absent
+    /// when the isolate already has the largest budget.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub suggested_memory: Option<String>,
 }
 
 /// A user directory or token issuer of a tenant, as the gateways know it.
@@ -1620,6 +1624,7 @@ pub fn withheld_routes(
                     .collect(),
                 entries: Vec::new(),
                 message,
+                suggested_memory: None,
             }
         })
         .collect()
@@ -1660,6 +1665,7 @@ pub fn raised_isolate_budgets(manifest: &Manifest, environment: &str) -> Vec<Dep
                     min >> 20,
                     min >> 20
                 ),
+                suggested_memory: None,
             })
         })
         .collect()
@@ -1685,11 +1691,11 @@ pub fn heap_exhausted(d: &AppDeployment, containers: &[ContainerState]) -> Vec<D
             let class = opngw_core::manifest::isolate_heap_class(budget);
             let heap = opngw_core::manifest::isolate_heap_mib(class);
             let next = class.saturating_mul(2);
-            let advice = if next <= max {
-                format!("set resources.memory: {}Mi", next >> 20)
-            } else {
-                "it already has the largest budget; reduce what it keeps in memory".to_owned()
-            };
+            let suggested = (next <= max).then(|| format!("{}Mi", next >> 20));
+            let advice = suggested.as_ref().map_or_else(
+                || "it already has the largest budget; reduce what it keeps in memory".to_owned(),
+                |memory| format!("set resources.memory: {memory}"),
+            );
             DeploymentWarning {
                 code: "isolate_heap_oom",
                 reason: "heap_exhausted",
@@ -1703,6 +1709,7 @@ pub fn heap_exhausted(d: &AppDeployment, containers: &[ContainerState]) -> Vec<D
                     w.component,
                     budget >> 20
                 ),
+                suggested_memory: suggested,
             }
         })
         .collect()
@@ -3091,10 +3098,14 @@ environments:
         let none = [restarted(web, "memory"), restarted(api, "heap")];
         assert_eq!(heap_exhausted(&deployment, &none), []);
         let heap = [restarted(web, "heap")];
-        for (memory, advice) in [
-            (None, "set resources.memory: 256Mi"),
-            (Some(256 << 20), "set resources.memory: 512Mi"),
-            (Some(512 << 20), "it already has the largest budget"),
+        for (memory, advice, suggested) in [
+            (None, "set resources.memory: 256Mi", Some("256Mi")),
+            (
+                Some(256 << 20),
+                "set resources.memory: 512Mi",
+                Some("512Mi"),
+            ),
+            (Some(512 << 20), "it already has the largest budget", None),
         ] {
             for w in &mut deployment.services {
                 if w.component == "web" {
@@ -3117,6 +3128,13 @@ environments:
                 )
             );
             assert!(list[0].message.contains(advice), "{}", list[0].message);
+            assert_eq!(list[0].suggested_memory.as_deref(), suggested);
+            // Absent, not null, at the largest budget.
+            let json = serde_json::to_value(&list[0]).unwrap();
+            assert_eq!(
+                json.get("suggested_memory").and_then(|v| v.as_str()),
+                suggested
+            );
         }
     }
 
