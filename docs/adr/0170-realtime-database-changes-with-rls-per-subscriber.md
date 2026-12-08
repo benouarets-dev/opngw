@@ -1,6 +1,6 @@
 # ADR-0170: Realtime database changes with row-level security per subscriber
 
-- **Status:** proposed
+- **Status:** accepted
 - **Date:** 2026-12-08
 - **Context:**
   - M31 sub-item "Change events pushed to browsers over WebSockets with RLS checks per subscriber
@@ -101,11 +101,12 @@ never delivering a row a subscriber may not read.
 - **What is sent:** `record` as read (only columns the application role may select,
   `has_column_privilege`, from the pass's schema); on tables with RLS enabled `old_record`
   is cut to the primary key (old values could predate visibility), as Supabase does.
-- **DELETE:** the row is gone, nothing can be checked. Default `deletes: keys`: the event with
+- **DELETE:** the row is gone, nothing can be checked. With `deletes: keys` the event with
   `old_record` = primary key only goes to every subscriber of the table and event, as on Supabase
-  (UIs need deletes to stay correct; the key alone reveals that an id existed). `deletes: none`
-  suppresses deletes for tables whose keys are sensitive (e-mail addresses as keys, guessable
-  counters).
+  (UIs need deletes to stay correct, but the key reveals to everyone that an id existed: an e-mail
+  address as key, a guessable counter). The default therefore follows the table: `none` on tables
+  with RLS enabled (whose rows are private, so their keys are too), `keys` on tables without RLS
+  (every subscriber sees their rows anyway). `deletes` in the manifest overrides it per table.
 - **Tables without RLS** are checked the same way (the grant decides); the deployment warns
   "every subscriber sees every row of <table>".
 - **SQLite has no RLS.** A table is realtime only with an explicit rule in the manifest, evaluated
@@ -175,7 +176,7 @@ db:
     tables: [todos, messages]
     realtime:               # or realtime: true
       tables: [todos]       # default: every captured table
-      deletes: keys         # keys | none
+      deletes: { todos: keys }  # keys | none; default none with RLS, keys without
       anon: false
       rules:                # SQLite only, required per table
         todos: { owner: user_id }
@@ -186,8 +187,19 @@ db:
   environment, resource, holder, lease_until, cursor, status, error, updated_at) and
   `realtime_change_keys` (tenant, application, environment, public_key, token_version,
   created_at, rotated_at). Subscriptions live only in memory.
-- Start script change (`<database>_realtime`): each instance restarts once at its next
-  deployment. Runner change (`Query` steps with `role`, `claims`, `params`): runner release.
+- **Opt-in only.** The role `<database>_realtime` and the slot `opngw_realtime` are created only
+  for a database whose environment enables `changes.realtime`; nothing changes for the others.
+  Enabling it needs a short restart of the instance (the start script adds the role, the slot
+  needs `wal_level=logical`, already set by ADR-0128): it happens at the environment's next
+  deployment, or at once through `POST …/environments/{env}/realtime/changes/apply` and the
+  console's button, both marked "short restart". An existing database is never restarted
+  silently. Previews and database branches (ADR-0120) behave the same: their own instance, their
+  own opt-in from the manifest they are deployed with.
+- **Runner feature.** `Query` steps with `role`, `claims` and `params` come with a runner
+  capability `query-claims` (dev tag of opngw-agent in v0.2.0, no final release). An environment
+  whose runner lacks it cannot enable realtime changes: `409 runner_outdated` and a preflight
+  diagnosis naming the runner and the version it needs. Events are never delivered unchecked
+  instead.
 
 ### 7. Surface
 
@@ -212,14 +224,19 @@ db:
 
 - **Leaks:** two subscribers with different `sub` on a table with `owner_id = auth.uid()`; each
   gets only own rows, filters cannot widen it. Row secret at event time, made visible by a later
-  update: the first event is never delivered. Column privileges strip columns. `old_record` cut
-  on RLS tables. DELETE with `keys` and `none`.
+  update: the subscriber only ever receives the row as visible at check time, never the logged
+  payload. A row written in a subtransaction (savepoint, PL/pgSQL `EXCEPTION` block) is
+  delivered. Column privileges strip columns. `old_record` cut
+  on RLS tables. DELETE defaults (`none` with RLS, `keys` without) and overrides.
 - **Claims changes:** policy on a membership table, membership removed mid-stream: next event not
-  delivered. `access_token` with new claims: checks in flight with old claims are discarded.
+  delivered. Role change and token expiry in the middle of a stream: no further row after the
+  change, for events already read but not yet sent included. `access_token` with new claims: checks in flight with old claims are discarded.
   Another `sub` closes channels. Expiry: no event after `exp` (clock-controlled), 30 s grace,
   close. Revoked directory session, disabled user, revoked changes tokens.
 - **Limits:** each row of §3 at its boundary; slow consumer closed; check timeouts and budget lead
   to `checks_behind` and never to unchecked delivery; event size marker.
+- **Rollout:** no role or slot without opt-in; opt-in restarts once, at deployment or explicit
+  apply; a runner without `query-claims` gives `409 runner_outdated`, never unchecked delivery.
 - **Ordering/resume:** cursor order, resume within retention, `cursor_expired`, slot reset.
 - **SQLite:** rules `all`/`owner`/`scope`, missing rule refused, `anon`.
 - **Compatibility:** `@supabase/realtime-js` (vsn 1.0.0 and 2.0.0) against the listener; SDK
@@ -235,7 +252,8 @@ db:
 - Coalescing means a subscriber may skip intermediate versions of a fast-changing row, and is not
   told when a row leaves its view (as on Supabase).
 - One more slot per realtime PostgreSQL database holds WAL while the tail is behind (capped by
-  `max_slot_wal_keep_size`); one more role; one instance restart; a runner release.
+  `max_slot_wal_keep_size`); one more role; one short instance restart when an environment opts
+  in; runners with the `query-claims` capability.
 - Latency ≈ 0.5–1 s plus check time, above Supabase's, below ADR-0128's 2–5 s passes.
 - Alternatives considered:
   - **WALRUS-style RLS in the database** (`realtime.apply_rls` with a subscription table in the
