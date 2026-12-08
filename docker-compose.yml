@@ -231,6 +231,9 @@ services:
       # ignore both).
       OPNGW_SANDBOX: ${SANDBOX:-off}
       OPNGW_SANDBOX_VERSION: ${OPNGW_SANDBOX_VERSION:-}
+    # Registry logins of single builds for external registries (ADR-0167): in memory only.
+    tmpfs:
+      - /run/opngw-agent:uid=65532,gid=65532,mode=0700
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
       - shared:/shared:ro

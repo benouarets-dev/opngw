@@ -151,6 +151,9 @@ pub struct BuildSpec {
     pub args: BTreeMap<String, String>,
     /// Name the image is pushed under (build registry).
     pub image: String,
+    /// The tenant's external registry `image` goes to (ADR-0167); `None`: the build registry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub registry: Option<Uuid>,
 }
 
 /// The preview of one open pull request (ADR-0100).
@@ -249,7 +252,7 @@ pub struct AppDeployment {
 /// DNS binding ([`super::DnsBindingStore`], ADR-0168 §3).
 #[async_trait]
 pub trait HostingStore:
-    super::ApiVersionStore + super::DnsBindingStore + Send + Sync + std::fmt::Debug
+    super::ApiVersionStore + super::DnsBindingStore + super::ContainerRegistryStore + Send + Sync + std::fmt::Debug
 {
     /// Secrets of an application, by environment and name.
     async fn app_secrets(&self, application: Uuid) -> StoreResult<Vec<AppSecret>>;
@@ -319,6 +322,11 @@ pub trait HostingStore:
     /// Hands out the queued builds of a runner (they become `running`). With `restart`, builds
     /// the runner had taken before are queued again first (it lost them when it restarted).
     async fn claim_builds(&self, node: Uuid, restart: bool) -> StoreResult<Vec<AppBuild>>;
+    /// Queued and running builds per node (the load of builder nodes, ADR-0167).
+    async fn build_load(&self) -> StoreResult<Vec<(Uuid, i64)>>;
+    /// Moves a queued or running build of `from` to `to`, queued again (its builder went away,
+    /// ADR-0167); false if it is no longer there.
+    async fn reassign_build(&self, id: Uuid, from: Uuid, to: Uuid) -> StoreResult<bool>;
     /// A build of this runner that is running (it may send output; ADR-0102).
     async fn running_build(&self, node: Uuid, id: Uuid) -> StoreResult<Option<AppBuild>>;
     /// Records the result of a running build of this runner; false if there is none.
@@ -875,6 +883,33 @@ impl HostingStore for SqliteStore {
         .await?;
         tx.commit().await?;
         rows.into_iter().map(BuildRow::into_build).collect()
+    }
+
+    async fn build_load(&self) -> StoreResult<Vec<(Uuid, i64)>> {
+        let rows: Vec<(String, i64)> = sqlx::query_as(
+            "SELECT node_id, COUNT(*) FROM application_builds \
+             WHERE status IN ('queued', 'running') GROUP BY node_id",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|(node, count)| Some((node.parse().ok()?, count)))
+            .collect())
+    }
+
+    async fn reassign_build(&self, id: Uuid, from: Uuid, to: Uuid) -> StoreResult<bool> {
+        let result = sqlx::query(
+            "UPDATE application_builds SET node_id = ?, status = 'queued', updated_at = ? \
+             WHERE id = ? AND node_id = ? AND status IN ('queued', 'running')",
+        )
+        .bind(to.to_string())
+        .bind(clock::format(clock::now()))
+        .bind(id.to_string())
+        .bind(from.to_string())
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected() > 0)
     }
 
     async fn running_build(&self, node: Uuid, id: Uuid) -> StoreResult<Option<AppBuild>> {

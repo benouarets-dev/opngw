@@ -213,6 +213,10 @@ pub const TABLES: &[TableSpec] = &[
         ..t("storage_buckets", TENANT)
     },
     TableSpec {
+        sealed: &[("sealed_password", "container-registry:{id}")],
+        ..t("container_registries", TENANT)
+    },
+    TableSpec {
         sealed: &[("sealed_secret", "storage-key:{id}")],
         ..t("storage_keys", TENANT)
     },

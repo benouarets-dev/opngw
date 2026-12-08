@@ -443,6 +443,38 @@ pub fn seal_source_token(
     )
 }
 
+/// Seals the password of a tenant's external container registry (ADR-0167).
+///
+/// # Errors
+///
+/// The vault failed.
+pub fn seal_registry_password(
+    vault: &opngw_pki::vault::Vault,
+    registry: Uuid,
+    password: &str,
+) -> Result<Vec<u8>, opngw_pki::PkiError> {
+    vault.seal(
+        &format!("container-registry:{registry}"),
+        password.as_bytes(),
+    )
+}
+
+/// Opens a password sealed by [`seal_registry_password`]; only for one build job or one pull.
+///
+/// # Errors
+///
+/// The vault cannot open it.
+pub fn open_registry_password(
+    vault: &opngw_pki::vault::Vault,
+    registry: Uuid,
+    sealed: &[u8],
+) -> Result<String, String> {
+    let bytes = vault
+        .open(&format!("container-registry:{registry}"), sealed)
+        .map_err(|e| e.to_string())?;
+    String::from_utf8(bytes).map_err(|_| "the password is not text".to_owned())
+}
+
 /// Opens a token sealed by [`seal_source_token`]; only for a build or a manifest fetch.
 ///
 /// # Errors
@@ -767,6 +799,7 @@ pub fn build_spec(
         dockerfile_text,
         args: build.args.clone(),
         image,
+        registry: None,
     })
 }
 
@@ -2317,6 +2350,8 @@ async fn step(state: &Arc<AppState>, d: &AppDeployment) -> Result<(), String> {
                 }
             } else if elapsed > BUILD_TIMEOUT {
                 fail(state, d, "the builds did not finish within an hour").await?;
+            } else {
+                crate::builders::reassign(state, d.node_id, &builds).await?;
             }
         }
         DeploymentStatus::Pending => {
@@ -2396,16 +2431,19 @@ pub fn pulled_image(
     pull_registry: &str,
     digest: &str,
 ) -> String {
-    let path = pushed
-        .strip_prefix(build_registry)
-        .and_then(|rest| rest.strip_prefix('/'))
-        .unwrap_or(pushed);
     // Drop the tag of the last path segment; the digest pins the image.
-    let path = match path.rsplit_once('/') {
+    let untagged = |path: &str| match path.rsplit_once('/') {
         Some((head, last)) => format!("{head}/{}", last.split(':').next().unwrap_or(last)),
         None => path.split(':').next().unwrap_or(path).to_owned(),
     };
-    format!("{pull_registry}/{path}@{digest}")
+    match pushed
+        .strip_prefix(build_registry)
+        .and_then(|rest| rest.strip_prefix('/'))
+    {
+        Some(path) => format!("{pull_registry}/{}@{digest}", untagged(path)),
+        // An external registry (ADR-0167): runners pull from where the build pushed.
+        None => format!("{}@{digest}", untagged(pushed)),
+    }
 }
 
 /// The manifest of a cf CLI project (`cloudflare.config.ts`, ADR-0122 addendum 2026-12-05):

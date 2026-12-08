@@ -32,6 +32,7 @@ mod apps;
 mod cli;
 mod deletions;
 mod deployment_filters;
+mod container_registries;
 mod editor;
 mod memory_placement;
 mod org_create;

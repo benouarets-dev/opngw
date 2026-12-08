@@ -421,6 +421,19 @@ Options:
                                   When components run under gVisor: when the manifest asks
                                   (available, default), always (required), or when it asks and
                                   on the default runtime while no runner has it (preferred); kept
+  --role builder                  Set up this host as a builder node only (ADR-0167): rootless
+                                  BuildKit and `opngw-agent build`, nothing else; needs --join,
+                                  --join-ca and a setup key of the role builder
+  --join <url>                    Sync API of the control plane (https://host:8444), --role builder
+  --join-ca <file>                The control plane's sync-ca.pem, --role builder
+  --setup-key-file <file>         File with the builder setup key (or OPNGW_SETUP_KEY in the
+                                  environment; never on the command line), --role builder
+  --node-name <name>              Name the builder suggests when it enrolls, --role builder
+  --registry-auth <file>          The builder's login for the installation's registry
+                                  ({"host:port": {"username": "…", "password": "…"}}), --role builder
+  --registry-ca <file>            CA BuildKit trusts for the installation's registry, --role builder
+  --agent-image <image>           The agent image of the builder (default:
+                                  ghcr.io/benouarets-dev/opngw/agent:<release>), --role builder
   --buildkit <rootless|privileged>
                                   How BuildKit runs (default: rootless). privileged only where
                                   rootless BuildKit cannot work (e.g. an LXC container); kept
@@ -542,10 +555,137 @@ while [[ $# -gt 0 ]]; do
     --repo-url) OPNGW_REPO_URL="$2"; shift 2 ;;
     --auto-updates) AUTO_UPDATES="$2"; shift 2 ;;
     --auto-update-interval) AUTO_UPDATE_INTERVAL="$2"; shift 2 ;;
+    --role) NODE_ROLE="$2"; shift 2 ;;
+    --join) JOIN_ENDPOINT="$2"; shift 2 ;;
+    --join-ca) JOIN_CA="$2"; shift 2 ;;
+    --setup-key-file) SETUP_KEY_FILE="$2"; shift 2 ;;
+    --node-name) NODE_NAME="$2"; shift 2 ;;
+    --registry-auth) BUILDER_REGISTRY_AUTH="$2"; shift 2 ;;
+    --registry-ca) BUILDER_REGISTRY_CA="$2"; shift 2 ;;
+    --agent-image) AGENT_IMAGE="$2"; shift 2 ;;
     -h|--help) usage; exit 0 ;;
     *) echo "Unknown option: $1" >&2; usage >&2; exit 1 ;;
   esac
 done
+
+# A builder node (ADR-0167): rootless BuildKit and `opngw-agent build` with a builder setup key,
+# and nothing of the control plane. It runs its own compose project (deploy/compose/builder.yml).
+install_builder() {
+  if [[ ! "${JOIN_ENDPOINT:-}" =~ ^https://[A-Za-z0-9.-]+(:[0-9]+)?/?$ ]]; then
+    echo "Error: --role builder needs --join https://<control host>:8444." >&2
+    exit 1
+  fi
+  if [[ -z "${JOIN_CA:-}" || ! -f "$JOIN_CA" ]]; then
+    echo "Error: --role builder needs --join-ca <the control plane's sync-ca.pem>." >&2
+    exit 1
+  fi
+  if [[ -n "${SETUP_KEY_FILE:-}" && ! -f "$SETUP_KEY_FILE" ]]; then
+    echo "Error: --setup-key-file $SETUP_KEY_FILE does not exist." >&2
+    exit 1
+  fi
+  local dir="$ROOT_DIR/.opngw/builder"
+  if [[ -z "${SETUP_KEY_FILE:-}" && -z "${OPNGW_SETUP_KEY:-}" && ! -f "$dir/setup-key" ]]; then
+    echo "Error: --role builder needs a setup key of the role builder: --setup-key-file or" >&2
+    echo "       OPNGW_SETUP_KEY (platform console -> Nodes -> Setup keys)." >&2
+    exit 1
+  fi
+  if [[ -n "${NODE_NAME:-}" && ! "$NODE_NAME" =~ ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$ ]]; then
+    echo "Error: --node-name must be lowercase letters, digits and -." >&2
+    exit 1
+  fi
+  for file in "${BUILDER_REGISTRY_AUTH:-}" "${BUILDER_REGISTRY_CA:-}"; do
+    if [[ -n "$file" && ! -f "$file" ]]; then
+      echo "Error: $file does not exist." >&2
+      exit 1
+    fi
+  done
+  local image="${AGENT_IMAGE:-ghcr.io/benouarets-dev/opngw/agent:${INSTALL_VERSION:-latest}}"
+  if [[ "${OPNGW_INSTALL_PRINT_SETTINGS:-0}" == 1 ]]; then
+    # The setup key itself is never printed.
+    echo "NODE_ROLE=builder"
+    echo "JOIN_ENDPOINT=$JOIN_ENDPOINT"
+    echo "NODE_NAME=${NODE_NAME:-}"
+    echo "AGENT_IMAGE=$image"
+    echo "SETUP_KEY=$([[ -n "${SETUP_KEY_FILE:-}${OPNGW_SETUP_KEY:-}" ]] && echo given || echo kept)"
+    exit 0
+  fi
+  command -v docker >/dev/null || { echo "Error: the builder needs Docker." >&2; exit 1; }
+  command -v openssl >/dev/null || { echo "Error: the builder needs openssl." >&2; exit 1; }
+  umask 077
+  mkdir -p "$dir/pki" "$dir/buildkit" "$dir/agent"
+  # mTLS between the agent and BuildKit on this host only.
+  local pki="$dir/pki"
+  if [[ ! -f "$pki/ca.crt" ]]; then
+    openssl req -x509 -new -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 3650 \
+      -keyout "$pki/ca.key" -out "$pki/ca.crt" -subj "/CN=opngw builder" 2>/dev/null
+  fi
+  local name san usage
+  for name in buildkit runner; do
+    [[ -f "$pki/$name.crt" ]] && continue
+    if [[ $name == buildkit ]]; then san="DNS:buildkit"; usage=serverAuth; else san="DNS:runner"; usage=clientAuth; fi
+    openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes \
+      -keyout "$pki/$name.key" -out "$pki/$name.csr" -subj "/CN=$name" 2>/dev/null
+    openssl x509 -req -in "$pki/$name.csr" -CA "$pki/ca.crt" -CAkey "$pki/ca.key" \
+      -CAcreateserial -days 3650 -out "$pki/$name.crt" \
+      -extfile <(printf 'subjectAltName=%s\nextendedKeyUsage=%s\n' "$san" "$usage") 2>/dev/null
+    rm -f "$pki/$name.csr"
+  done
+  cp "$pki/ca.crt" "$pki/buildkit.crt" "$pki/buildkit.key" "$dir/buildkit/"
+  {
+    echo '[grpc]'
+    echo '  [grpc.tls]'
+    echo '    cert = "/etc/buildkit/certs/buildkit.crt"'
+    echo '    key = "/etc/buildkit/certs/buildkit.key"'
+    echo '    ca = "/etc/buildkit/certs/ca.crt"'
+  } >"$dir/buildkit/buildkitd.toml"
+  if [[ -n "${BUILDER_REGISTRY_CA:-}" ]]; then
+    cp "$BUILDER_REGISTRY_CA" "$dir/buildkit/registry-ca.crt"
+    local host
+    host="$(jq -r 'keys[0] // empty' "${BUILDER_REGISTRY_AUTH:-/dev/null}" 2>/dev/null || true)"
+    if [[ -n "$host" ]]; then
+      printf '\n[registry."%s"]\n  ca = ["/etc/buildkit/certs/registry-ca.crt"]\n' "$host" \
+        >>"$dir/buildkit/buildkitd.toml"
+    fi
+  fi
+  cp "$pki/ca.crt" "$pki/runner.crt" "$pki/runner.key" "$dir/agent/"
+  cp "$JOIN_CA" "$dir/agent/sync-ca.pem"
+  if [[ -n "${BUILDER_REGISTRY_AUTH:-}" ]]; then
+    cp "$BUILDER_REGISTRY_AUTH" "$dir/agent/registry-auth.json"
+  elif [[ ! -f "$dir/agent/registry-auth.json" ]]; then
+    echo '{}' >"$dir/agent/registry-auth.json"
+  fi
+  if [[ -n "${SETUP_KEY_FILE:-}" ]]; then
+    tr -d '[:space:]' <"$SETUP_KEY_FILE" >"$dir/setup-key"
+  elif [[ -n "${OPNGW_SETUP_KEY:-}" ]]; then
+    printf '%s' "$OPNGW_SETUP_KEY" >"$dir/setup-key"
+  fi
+  cp "$dir/setup-key" "$dir/agent/setup-key"
+  {
+    echo "OPNGW_ENDPOINT=${JOIN_ENDPOINT%/}"
+    echo "OPNGW_NODE_NAME=${NODE_NAME:-builder-$(hostname -s | tr '[:upper:]_' '[:lower:]-')}"
+    echo "OPNGW_AGENT_IMAGE=$image"
+    echo "BUILDKIT_APPARMOR=${BUILDKIT_APPARMOR:-unconfined}"
+  } >"$dir/compose.env"
+  # The agent runs as uid 65532, rootless BuildKit as uid 1000.
+  if [[ $EUID -eq 0 ]]; then
+    chown -R 65532:65532 "$dir/agent"
+    chown -R 1000:1000 "$dir/buildkit"
+  else
+    sudo chown -R 65532:65532 "$dir/agent"
+    sudo chown -R 1000:1000 "$dir/buildkit"
+  fi
+  (cd "$ROOT_DIR" && docker compose -p opngw-builder --env-file "$dir/compose.env" \
+    -f deploy/compose/builder.yml up -d)
+  echo "Builder node started. Approve it in the platform console (Nodes) if its setup key"
+  echo "requires approval; builds move to it as soon as it is online."
+}
+
+NODE_ROLE="${NODE_ROLE:-}"
+case "$NODE_ROLE" in
+  "") ;;
+  builder) install_builder; exit 0 ;;
+  *) echo "Error: --role must be builder (the full installation needs no --role)." >&2; exit 1 ;;
+esac
 
 if [[ -n "$CONTROL_DATABASE_URL" && ! "$CONTROL_DATABASE_URL" =~ ^postgres(ql)?:// ]]; then
   echo "Error: --database-url must be a postgres:// URL (SQLite is the default without it)." >&2

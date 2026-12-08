@@ -1083,6 +1083,12 @@ impl Sync for SyncService {
         request: Request<CertifyRequest>,
     ) -> Result<Response<CertifyResponse>, Status> {
         let (node, _) = self.authenticate(&request).await?;
+        // Builder nodes hold no certificate: their only channel is the build stream (ADR-0167).
+        if node.role == opngw_core::NodeRole::Builder {
+            return Err(Status::permission_denied(
+                "builder nodes receive build jobs only",
+            ));
+        }
         let pki = self
             .pki
             .as_ref()

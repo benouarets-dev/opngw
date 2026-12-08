@@ -2328,6 +2328,20 @@ pub enum Source {
     Image(String),
 }
 
+/// A repository path in a container registry: lowercase segments of letters, digits, `.`, `_`
+/// and `-`, separated by `/`.
+#[must_use]
+pub fn valid_repository(path: &str) -> bool {
+    (1..=255).contains(&path.len())
+        && path.split('/').all(|segment| {
+            !segment.is_empty()
+                && segment.bytes().all(|b| {
+                    b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-')
+                })
+                && !segment.starts_with(['.', '_', '-'])
+        })
+}
+
 /// Build from the repository.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Build {
@@ -2339,6 +2353,13 @@ pub struct Build {
     pub command: Option<String>,
     /// Build arguments.
     pub args: BTreeMap<String, String>,
+    /// Name of the tenant's external container registry the image is pushed to (ADR-0167);
+    /// `None`: the installation's registry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub registry: Option<String>,
+    /// Repository in that registry, e.g. `acme/shop-web` (with `registry` only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repository: Option<String>,
 }
 
 /// Limits per instance or run.
@@ -3138,6 +3159,8 @@ struct RawBuild {
     command: Option<Spanned<String>>,
     #[serde(default)]
     args: BTreeMap<String, Spanned<String>>,
+    registry: Option<Spanned<String>>,
+    repository: Option<Spanned<String>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -6272,6 +6295,8 @@ impl Check {
                     dockerfile: None,
                     command: None,
                     args: BTreeMap::new(),
+                    registry: None,
+                    repository: None,
                 })
             }
         }
@@ -6314,12 +6339,62 @@ impl Check {
             command.value
         });
         let args = self.variables(raw.args, &format!("{path}.args"));
+        let (registry, repository) = self.build_registry(&at, raw.registry, raw.repository, &path);
         Source::Build(Build {
             context,
             dockerfile,
             command,
             args,
+            registry,
+            repository,
         })
+    }
+
+    /// `build.registry` names an external registry of the tenant and needs `build.repository`
+    /// (ADR-0167).
+    fn build_registry(
+        &mut self,
+        at: &Location,
+        registry: Option<Spanned<String>>,
+        repository: Option<Spanned<String>>,
+        path: &str,
+    ) -> (Option<String>, Option<String>) {
+        let registry = registry.map(|registry| {
+            let valid = (1..=63).contains(&registry.value.len())
+                && registry
+                    .value
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
+            if !valid {
+                self.at(
+                    &registry.referenced,
+                    format!("{path}.registry"),
+                    "the name of a container registry of the tenant",
+                );
+            }
+            registry.value
+        });
+        let repository = repository.map(|repository| {
+            if registry.is_none() {
+                self.at(
+                    &repository.referenced,
+                    format!("{path}.repository"),
+                    "repository needs registry",
+                );
+            }
+            if !valid_repository(&repository.value) {
+                self.at(
+                    &repository.referenced,
+                    format!("{path}.repository"),
+                    "a repository path such as acme/shop-web, lowercase, without tag or digest",
+                );
+            }
+            repository.value
+        });
+        if registry.is_some() && repository.is_none() {
+            self.at(at, path, "registry needs repository");
+        }
+        (registry, repository)
     }
 
     fn release(&mut self, raw: RawRelease, path: &str) -> Release {

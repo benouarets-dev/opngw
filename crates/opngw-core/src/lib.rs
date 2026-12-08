@@ -43,6 +43,8 @@ pub enum NodeRole {
     Database,
     /// Runs the WebRTC SFU (M27, ADR-0155).
     Media,
+    /// Builds images only and receives nothing but build jobs (M18, ADR-0167).
+    Builder,
 }
 
 impl NodeRole {
@@ -56,6 +58,7 @@ impl NodeRole {
             Self::Storage => "storage",
             Self::Database => "database",
             Self::Media => "media",
+            Self::Builder => "builder",
         }
     }
 
@@ -76,6 +79,7 @@ impl NodeRole {
             "storage" => Some(Self::Storage),
             "database" => Some(Self::Database),
             "media" => Some(Self::Media),
+            "builder" => Some(Self::Builder),
             _ => None,
         }
     }

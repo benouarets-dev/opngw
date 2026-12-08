@@ -1,0 +1,61 @@
+# A builder node (ADR-0167), set up by `install.sh --role builder`: rootless BuildKit and
+# `opngw-agent build`, which takes build jobs from the control plane and nothing else. Run as its
+# own compose project (`opngw-builder`) with .opngw/builder/compose.env.
+name: opngw-builder
+
+networks:
+  build:
+    name: opngw-builder
+
+services:
+  builder:
+    image: ${OPNGW_AGENT_IMAGE:?run ./install.sh --role builder}
+    command: [build]
+    read_only: true
+    restart: unless-stopped
+    depends_on: [buildkit]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    networks: [build]
+    environment:
+      OPNGW_ENDPOINT: ${OPNGW_ENDPOINT:?run ./install.sh --role builder}
+      OPNGW_CA: /etc/opngw/sync-ca.pem
+      OPNGW_SETUP_KEY_FILE: /etc/opngw/setup-key
+      OPNGW_NODE_NAME: ${OPNGW_NODE_NAME:-builder}
+      OPNGW_STATE_DIR: /var/lib/opngw-builder
+      OPNGW_REGISTRY_AUTH: /etc/opngw/registry-auth.json
+      OPNGW_BUILDKIT_ADDR: tcp://buildkit:1234
+      OPNGW_BUILDKIT_CERTS: /etc/opngw
+      # The registry login of each single build lives here, in memory only, and is removed
+      # after the build; a restart empties it.
+      OPNGW_BUILD_SECRETS_DIR: /run/opngw-builder
+    tmpfs:
+      - /run/opngw-builder:uid=65532,gid=65532,mode=0700
+      - /tmp:uid=65532,gid=65532,mode=0700
+    volumes:
+      - builder-data:/var/lib/opngw-builder
+      - ../../.opngw/builder/agent:/etc/opngw:ro
+
+  buildkit:
+    image: moby/buildkit:v0.20.0-rootless
+    restart: unless-stopped
+    networks: [build]
+    # As in docker-compose.yml: rootless BuildKit in its own user namespace, each build step in its
+    # own PID namespace.
+    security_opt:
+      - seccomp=unconfined
+      - apparmor=${BUILDKIT_APPARMOR:-unconfined}
+      - systempaths=unconfined
+    command:
+      - --addr=tcp://0.0.0.0:1234
+      - --tlscacert=/etc/buildkit/certs/ca.crt
+      - --tlscert=/etc/buildkit/certs/buildkit.crt
+      - --tlskey=/etc/buildkit/certs/buildkit.key
+      - --config=/etc/buildkit/certs/buildkitd.toml
+    volumes:
+      - buildkit-data:/home/user/.local/share/buildkit
+      - ../../.opngw/builder/buildkit:/etc/buildkit/certs:ro
+
+volumes:
+  builder-data:
+  buildkit-data:

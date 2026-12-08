@@ -1914,6 +1914,74 @@ impl Store for SqliteStore {
 mod tests {
     use super::*;
 
+    /// Migration 0226 rebuilds nodes for the role `builder` without losing what references a
+    /// node: with foreign keys enforced, dropping nodes would cascade into runner runtimes,
+    /// storage placements and replication states.
+    #[tokio::test]
+    async fn the_builder_rebuild_of_nodes_keeps_what_references_them() {
+        use sqlx::sqlite::SqlitePoolOptions;
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        sqlx::query("PRAGMA foreign_keys = ON")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let migrations = SqliteStore::migrations();
+        for migration in migrations.iter().filter(|m| m.version < 226) {
+            sqlx::raw_sql(migration.sql.clone())
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+        for sql in [
+            "INSERT INTO nodes (id, name, role, token_hash, created_at) \
+             VALUES ('n1', 'runner-1', 'runner', x'01', '2026-12-08T00:00:00Z')",
+            "INSERT INTO runner_runtimes (node_id, engine, updated_at) \
+             VALUES ('n1', 'docker', '2026-12-08T00:00:00Z')",
+            "INSERT INTO setup_keys (id, name, role, secret_hash, expires_at, max_uses, \
+             created_at) VALUES ('k1', 'runners', 'runner', x'02', '2027-01-01T00:00:00Z', 1, \
+             '2026-12-08T00:00:00Z')",
+        ] {
+            sqlx::raw_sql(sql).execute(&pool).await.unwrap();
+        }
+        for migration in migrations.iter().filter(|m| m.version >= 226) {
+            sqlx::raw_sql(migration.sql.clone())
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+        let kept: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM runner_runtimes")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(kept, 1, "the runner's runtime survives the rebuild");
+        let keys: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM setup_keys")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(keys, 1);
+        sqlx::raw_sql(
+            "INSERT INTO nodes (id, name, role, token_hash, created_at) \
+             VALUES ('b1', 'build-1', 'builder', x'03', '2026-12-08T00:00:00Z')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let broken: Vec<(String,)> = sqlx::query_as("PRAGMA foreign_key_check")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+        assert!(broken.is_empty(), "{broken:?}");
+        let enforced: i64 = sqlx::query_scalar("PRAGMA foreign_keys")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(enforced, 1, "foreign keys are on again");
+    }
+
     /// ADR-0086 addendum 2026-12-07: what the gateways route to comes from the version every
     /// live gateway activated; a gateway that rejected its version makes it unknown.
     #[tokio::test]
