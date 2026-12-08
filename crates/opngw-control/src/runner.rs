@@ -627,6 +627,8 @@ pub struct RunnerService {
     routed_targets: Arc<std::sync::Mutex<Option<(i64, Targets)>>>,
     /// Who hears of a runner low on disk space: the platform admins by mail; `None`: no mail.
     alerts: Option<(Arc<dyn crate::store::Store>, crate::mail::Mailer)>,
+    /// `[hosting] repository_ca_file`: CAs builds of repositories outside GitHub trust.
+    repository_ca_file: Option<std::path::PathBuf>,
 }
 
 /// What the internal DNS zone of a runner is built from besides the store (ADR-0118).
@@ -926,7 +928,16 @@ impl RunnerService {
             identities: None,
             routed_targets: Arc::default(),
             alerts: None,
+            repository_ca_file: None,
         }
+    }
+
+    /// Builds of repositories outside GitHub trust the CAs in this file besides the web PKI
+    /// (`[hosting] repository_ca_file`); read for every build, so a renewed CA needs no restart.
+    #[must_use]
+    pub fn with_repository_ca(mut self, file: Option<std::path::PathBuf>) -> Self {
+        self.repository_ca_file = file;
+        self
     }
 
     /// Hands runners their part of the internal DNS zone (ADR-0118) when it is enabled.
@@ -1683,6 +1694,25 @@ fn restart(at: Option<i64>, reason: &str, count: u32, exit_code: Option<i64>) ->
     })
 }
 
+/// The CAs a build of `repository` trusts besides the web PKI: those of `file`, for repositories
+/// outside GitHub only; empty otherwise or when the file cannot be read (logged, and the build
+/// then fails on the certificate).
+async fn git_ca(repository: &str, file: Option<&std::path::Path>) -> String {
+    let Some(file) = file else {
+        return String::new();
+    };
+    if crate::github::Repository::parse(repository).is_some() {
+        return String::new();
+    }
+    match tokio::fs::read_to_string(file).await {
+        Ok(pem) => pem,
+        Err(err) => {
+            tracing::error!(path = %file.display(), error = %err, "cannot read repository_ca_file");
+            String::new()
+        }
+    }
+}
+
 impl RunnerService {
     /// The job for a build, with the source token opened for this build only.
     async fn job(&self, build: crate::store::AppBuild) -> BuildJob {
@@ -1711,8 +1741,10 @@ impl RunnerService {
                 }
             }
         }
+        let git_ca = git_ca(&build.spec.repository, self.repository_ca_file.as_deref()).await;
         BuildJob {
             id: build.id.to_string(),
+            git_ca,
             repository: build.spec.repository,
             reference: build.spec.reference,
             context: build.spec.context,
@@ -3010,5 +3042,37 @@ mod tests {
         assert_eq!(isolate_host(String::new()), None);
         assert_eq!(isolate_host("a/b".into()), None);
         assert_eq!(isolate_host("x".repeat(129)), None);
+    }
+
+    #[tokio::test]
+    async fn builds_outside_github_get_the_repository_ca() {
+        let dir = std::env::temp_dir().join(format!("opngw-git-ca-{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("ca.pem");
+        std::fs::write(
+            &file,
+            "-----BEGIN CERTIFICATE-----\nAA==\n-----END CERTIFICATE-----\n",
+        )
+        .unwrap();
+        let own = "https://git.example.internal/acme/shop.git";
+        assert!(
+            super::git_ca(own, Some(&file))
+                .await
+                .contains("BEGIN CERTIFICATE")
+        );
+        // GitHub needs no extra CA; without the setting nothing is sent.
+        assert!(
+            super::git_ca("https://github.com/acme/shop.git", Some(&file))
+                .await
+                .is_empty()
+        );
+        assert!(super::git_ca(own, None).await.is_empty());
+        // A missing file sends nothing (the build then fails on the certificate).
+        assert!(
+            super::git_ca(own, Some(&dir.join("missing.pem")))
+                .await
+                .is_empty()
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

@@ -782,6 +782,12 @@ fn sync_service(state: &Arc<AppState>) -> SyncService {
         .with_postgres_jobs(Arc::clone(&state.databases))
         .with_identities(Arc::clone(&state.pki), state.vault.clone())
         .with_alerts(Arc::clone(&state.store), state.mail.clone())
+        .with_repository_ca(
+            state
+                .hosting_config
+                .as_ref()
+                .and_then(|h| h.repository_ca_file.clone()),
+        )
         .with_internal_dns(
             state
                 .hosting_config

@@ -592,6 +592,12 @@ message BuildJob {
   // A generated Dockerfile (framework presets, ADR-0101); `dockerfile` is empty then. Runners
   // from agent 0.1.6 on build with it.
   string dockerfile_text = 9;
+  // CA certificates (PEM) to trust for the repository's host besides the public web PKI: an
+  // installation's own Git server (control's [hosting] repository_ca_file), for repositories
+  // outside GitHub only. Set: the runner fetches the context itself at the commit, trusting
+  // these for that fetch only, and hands BuildKit the files without .git. 10 and 11 are taken
+  // by builder nodes.
+  string git_ca = 12;
 }
 
 message BuildReport {

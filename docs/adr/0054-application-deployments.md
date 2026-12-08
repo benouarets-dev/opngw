@@ -92,6 +92,14 @@ OpenAPI documents or configuration than the images it restored.
   `[hosting] allow_private_repositories = true` allows private ones (labs, an internal GitLab).
   TLS trusts the web PKI plus, for repository access only, the CA certificates in
   `[hosting] repository_ca_file` (an installation's own CA), read at every resolution.
+  Builds of such a repository need the CA too, and `BuildKit` has no per-build CA for Git
+  contexts (trusting it in the daemon would trust it for every build): the control plane sends
+  the CA with the build job (`BuildJob.git_ca`, repositories outside GitHub only), and the runner
+  then fetches the pinned commit itself with a pinned `git` in its image (the commit by id;
+  servers that refuse unadvertised commits get the branches, then their history), the CA and the
+  token in `git`'s environment for that call only, within a size and time limit, and hands
+  `BuildKit` the files without `.git` as a local context. Its working directory is removed
+  afterwards in every case.
 - **Stored per deployment:** `commit_sha` (`application_deployments.commit_sha`, migration 0222;
   `null` without a connected repository and for earlier deployments) next to the manifest as
   deployed and the OpenAPI documents (`application_openapi`), which were already stored. The
