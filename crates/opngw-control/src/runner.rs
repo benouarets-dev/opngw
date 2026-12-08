@@ -464,6 +464,7 @@ fn runner_runtime(node: Uuid, r: opngw_proto::runner::RuntimeInfo) -> crate::sto
         node_id: node,
         engine: short(r.engine, 32).unwrap_or_else(|| "docker".into()),
         sandboxes,
+        workloads: crate::runner_workloads::known(r.workloads),
         runsc_version: short(r.runsc_version, 64),
         probed_at,
         verified_at: verified.then(|| probed_at.unwrap_or(now)),

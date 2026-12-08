@@ -60,6 +60,7 @@ pub mod regional;
 pub mod registry;
 pub mod retention;
 pub mod runner;
+pub mod runner_workloads;
 pub mod runtime_compat;
 pub mod sandbox;
 pub mod scale;

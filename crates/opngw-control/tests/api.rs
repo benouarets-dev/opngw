@@ -42,6 +42,7 @@ mod realms;
 mod realtime_changes;
 mod registry;
 mod reserved;
+mod runner_workloads;
 mod runtime_compat;
 mod skills;
 mod updates;

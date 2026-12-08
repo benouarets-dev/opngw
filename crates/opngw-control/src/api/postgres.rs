@@ -919,11 +919,25 @@ fn invalid(message: impl Into<String>) -> ApiError {
     ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, "invalid", message)
 }
 
-/// An approved runner with the fewest workloads.
+/// An approved runner that runs PostgreSQL (`RuntimeInfo.workloads`) with the fewest workloads;
+/// `409 no_runner_capacity` (`missing_feature: postgres`) when approved runners exist and none
+/// does.
 async fn least_loaded_runner(state: &AppStateRef) -> ApiResult<Uuid> {
     let mut best: Option<(usize, Uuid)> = None;
+    let needed = std::collections::BTreeSet::from([crate::runner_workloads::POSTGRES]);
+    let runtimes = crate::runner_workloads::runtimes(state.runners.as_ref()).await?;
+    let mut lacking = Vec::new();
     for node in state.config.nodes().await? {
         if node.role != opngw_core::NodeRole::Runner || !node.approved {
+            continue;
+        }
+        let missing = crate::runner_workloads::missing(runtimes.get(&node.id), &needed);
+        if !missing.is_empty() {
+            lacking.push(crate::runner_workloads::Lacking {
+                runner: node.id,
+                runner_name: node.name.clone(),
+                missing: missing.into_iter().map(str::to_owned).collect(),
+            });
             continue;
         }
         let load = state.runners.assignment(node.id).await?.1.len();
@@ -932,6 +946,9 @@ async fn least_loaded_runner(state: &AppStateRef) -> ApiResult<Uuid> {
         }
     }
     best.map(|(_, id)| id).ok_or_else(|| {
+        if !lacking.is_empty() {
+            return crate::runner_workloads::refusal(&lacking);
+        }
         ApiError::new(
             StatusCode::CONFLICT,
             "no_runner",

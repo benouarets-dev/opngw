@@ -278,7 +278,7 @@ pub async fn restore_objects(
             }
         }
         None if held => None,
-        None => Some(least_loaded_runner(&state, &Need::ISOLATE_HOST).await?),
+        None => Some(least_loaded_runner(&state, &Need::isolate_host()).await?),
     };
     let backup =
         restore_backup(&state, (id, &environment), input.backup.as_deref(), target).await?;
@@ -705,6 +705,7 @@ async fn memory_warning(
             workloads,
             deployment: Some(d.id),
         }),
+        workloads: std::collections::BTreeSet::new(),
     };
     let Some(fit) = memory_fit(state, &node, &need).await? else {
         return Ok(None);
@@ -1155,7 +1156,10 @@ async fn runner(
     (tenant, app): (Uuid, Uuid),
     environment: &str,
     (isolates, objects, sandboxed): (bool, bool, bool),
-    workloads: Vec<opngw_core::workload::Workload>,
+    (workloads, kinds): (
+        Vec<opngw_core::workload::Workload>,
+        std::collections::BTreeSet<&'static str>,
+    ),
 ) -> ApiResult<Uuid> {
     let need = Need {
         isolates,
@@ -1170,6 +1174,7 @@ async fn runner(
             workloads,
             deployment: None,
         }),
+        workloads: kinds,
     };
     if !objects {
         return choose_runner(state, app, environment, &need).await;
@@ -1193,6 +1198,7 @@ async fn runner(
                 "the runner that holds the environment's Durable Objects",
             )),
             Some(n) => {
+                check_workloads(state, &n, &need).await?;
                 check_memory(state, &n, &need).await?;
                 Ok(node)
             }
@@ -1224,6 +1230,8 @@ struct Need {
     sandboxed: Option<std::collections::BTreeSet<Uuid>>,
     /// The environment's workloads, for placement by memory budget (M18); none: not checked.
     memory: Option<MemoryNeed>,
+    /// The kinds of workload the runner must run (`RuntimeInfo.workloads`); empty: not checked.
+    workloads: std::collections::BTreeSet<&'static str>,
 }
 
 /// What an environment's deployment asks of a runner's memory.
@@ -1238,14 +1246,48 @@ struct MemoryNeed {
 
 impl Need {
     /// A runner that hosts isolates and Durable Objects, sandboxed or not.
-    const ISOLATE_HOST: Self = Self {
-        isolates: true,
-        sandboxed: None,
-        memory: None,
-    };
+    fn isolate_host() -> Self {
+        Self {
+            isolates: true,
+            sandboxed: None,
+            memory: None,
+            workloads: [crate::runner_workloads::ISOLATES].into(),
+        }
+    }
 
     fn sandbox_ok(&self, node: Uuid) -> bool {
         self.sandboxed.as_ref().is_none_or(|v| v.contains(&node))
+    }
+
+    /// What `node` lacks of the kinds of workload needed; none when it runs them all.
+    fn lacking(
+        &self,
+        node: &crate::gateway::Node,
+        runtimes: &BTreeMap<Uuid, crate::store::RunnerRuntime>,
+    ) -> Option<crate::runner_workloads::Lacking> {
+        let missing = crate::runner_workloads::missing(runtimes.get(&node.id), &self.workloads);
+        (!missing.is_empty()).then(|| crate::runner_workloads::Lacking {
+            runner: node.id,
+            runner_name: node.name.clone(),
+            missing: missing.into_iter().map(str::to_owned).collect(),
+        })
+    }
+}
+
+/// Refuses `node` with `409 no_runner_capacity` (`missing_feature: <kind>`) when it does not run
+/// every kind of workload `need` asks for.
+async fn check_workloads(
+    state: &super::AppState,
+    node: &crate::gateway::Node,
+    need: &Need,
+) -> ApiResult<()> {
+    if need.workloads.is_empty() {
+        return Ok(());
+    }
+    let runtimes = crate::runner_workloads::runtimes(state.runners.as_ref()).await?;
+    match need.lacking(node, &runtimes) {
+        Some(lacking) => Err(crate::runner_workloads::refusal(&[lacking])),
+        None => Ok(()),
     }
 }
 
@@ -1300,6 +1342,7 @@ async fn choose_runner(
             .into_iter()
             .find(|n| n.id == live.node_id)
         {
+            check_workloads(state, &node, need).await?;
             check_memory(state, &node, need).await?;
         }
         return Ok(live.node_id);
@@ -1491,6 +1534,7 @@ pub(super) async fn check_replicas(
             workloads,
             deployment: None,
         }),
+        workloads: std::collections::BTreeSet::new(),
     };
     check_memory(state, &node, &need).await
 }
@@ -1515,8 +1559,19 @@ async fn least_loaded_runner(state: &AppStateRef, need: &Need) -> ApiResult<Uuid
     // needs no more than it takes.
     let mut stays: Option<Uuid> = None;
     let (mut without_isolate_host, mut without_sandbox) = (false, false);
+    // Runners left out for a kind of workload they do not run (`RuntimeInfo.workloads`).
+    let mut lacking = Vec::new();
+    let runtimes = if need.workloads.is_empty() {
+        BTreeMap::new()
+    } else {
+        crate::runner_workloads::runtimes(state.runners.as_ref()).await?
+    };
     for node in state.config.nodes().await? {
         if node.role != NodeRole::Runner || !node.approved {
+            continue;
+        }
+        if let Some(l) = need.lacking(&node, &runtimes) {
+            lacking.push(l);
             continue;
         }
         if need.isolates && !hosts_isolates(node.software_version.as_deref()) {
@@ -1565,6 +1620,9 @@ async fn least_loaded_runner(state: &AppStateRef, need: &Need) -> ApiResult<Uuid
         return Err(fit.refusal());
     }
     best.map(|(_, id)| id).ok_or_else(|| {
+        if !lacking.is_empty() {
+            return crate::runner_workloads::refusal(&lacking);
+        }
         if without_sandbox {
             return no_sandboxed_runner("no approved runner");
         }
@@ -2159,7 +2217,10 @@ pub(super) async fn start_pinned(
         (app.tenant_id, app.id),
         &input.environment,
         (isolates, objects, sandboxed),
-        demand,
+        (
+            demand,
+            crate::runner_workloads::needed(&manifest, !unbuilt.is_empty()),
+        ),
     )
     .await?;
     // Realtime changes are checked per subscriber by the runner (ADR-0170 §6): never delivered

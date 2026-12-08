@@ -183,6 +183,7 @@ async fn a_sandboxed_component_waits_for_a_verified_runner() {
         node_id: node,
         engine: "docker".into(),
         sandboxes: vec!["runc".into()],
+        workloads: Vec::new(),
         runsc_version: Some("release-20261130.0".into()),
         probed_at: Some(clock::now()),
         verified_at: None,

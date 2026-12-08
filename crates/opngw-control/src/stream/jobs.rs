@@ -55,12 +55,17 @@ impl ContainerHub {
 
     /// The next runner, in turn.
     #[must_use]
-    pub fn pick(&self) -> Option<(Uuid, mpsc::Sender<ContainerJob>)> {
+    /// Of the connected runners that `runs` lets run container jobs, the next in turn.
+    pub fn pick(&self, runs: impl Fn(Uuid) -> bool) -> Option<(Uuid, mpsc::Sender<ContainerJob>)> {
         let runners = self.runners.lock().ok()?;
-        if runners.is_empty() {
+        let mut list: Vec<_> = runners
+            .iter()
+            .filter(|(n, _)| runs(**n))
+            .map(|(n, (_, s))| (*n, s.clone()))
+            .collect();
+        if list.is_empty() {
             return None;
         }
-        let mut list: Vec<_> = runners.iter().map(|(n, (_, s))| (*n, s.clone())).collect();
         list.sort_by_key(|(n, _)| *n);
         let i = self.next.fetch_add(1, Ordering::Relaxed) % list.len();
         Some(list.swap_remove(i))
@@ -281,8 +286,15 @@ pub async fn dispatch(state: &Arc<AppState>) {
     queued.sort_by_key(|j| j.kind != "media");
     let base = config.job_base(&state.tenant_origin);
     let ca = job_ca(&config).await;
+    // Only runners whose engine runs container jobs (`RuntimeInfo.workloads`).
+    let runtimes = crate::runner_workloads::runtimes(state.runners.as_ref())
+        .await
+        .unwrap_or_default();
+    let needed = std::collections::BTreeSet::from([crate::runner_workloads::CONTAINER_JOBS]);
+    let runs =
+        |node: Uuid| crate::runner_workloads::missing(runtimes.get(&node), &needed).is_empty();
     for job in queued.into_iter().take(free) {
-        let Some((node, sender)) = hub.pick() else {
+        let Some((node, sender)) = hub.pick(runs) else {
             return;
         };
         let token = super::new_uid() + &super::new_uid();

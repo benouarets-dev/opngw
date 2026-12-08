@@ -73,6 +73,9 @@ pub struct RunnerRuntime {
     pub engine: String,
     /// OCI runtimes whose probe passed: `runc`, `runsc`.
     pub sandboxes: Vec<String>,
+    /// The kinds of workload its engine runs (`crate::runner_workloads`); empty: everything (an
+    /// agent from before the list).
+    pub workloads: Vec<String>,
     pub runsc_version: Option<String>,
     pub probed_at: Option<OffsetDateTime>,
     /// The last probe that verified gVisor; `None` while none has.
@@ -282,6 +285,7 @@ struct RuntimeRow {
     node_id: String,
     engine: String,
     sandboxes: String,
+    workloads: String,
     runsc_version: Option<String>,
     probed_at: Option<String>,
     verified_at: Option<String>,
@@ -297,6 +301,8 @@ impl RuntimeRow {
             engine: self.engine,
             sandboxes: serde_json::from_str(&self.sandboxes)
                 .map_err(|e| StoreError::Corrupt(format!("runner sandboxes: {e}")))?,
+            workloads: serde_json::from_str(&self.workloads)
+                .map_err(|e| StoreError::Corrupt(format!("runner workloads: {e}")))?,
             runsc_version: self.runsc_version,
             probed_at: opt(self.probed_at)?,
             verified_at: opt(self.verified_at)?,
@@ -413,7 +419,7 @@ impl RunnerStore for SqliteStore {
     async fn report_runtime(&self, runtime: &RunnerRuntime) -> StoreResult<Option<RunnerRuntime>> {
         let mut tx = self.pool.begin_write().await?;
         let previous: Option<RuntimeRow> = sqlx::query_as(
-            "SELECT node_id, engine, sandboxes, runsc_version, probed_at, verified_at, \
+            "SELECT node_id, engine, sandboxes, workloads, runsc_version, probed_at, verified_at, \
              probe_error, updated_at FROM runner_runtimes WHERE node_id = ?",
         )
         .bind(runtime.node_id.to_string())
@@ -421,16 +427,17 @@ impl RunnerStore for SqliteStore {
         .await?;
         let format = |t: Option<OffsetDateTime>| t.map(clock::format);
         sqlx::query(
-            "INSERT INTO runner_runtimes (node_id, engine, sandboxes, runsc_version, probed_at, \
-             verified_at, probe_error, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?) \
+            "INSERT INTO runner_runtimes (node_id, engine, sandboxes, workloads, runsc_version, \
+             probed_at, verified_at, probe_error, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) \
              ON CONFLICT (node_id) DO UPDATE SET engine = excluded.engine, \
-             sandboxes = excluded.sandboxes, runsc_version = excluded.runsc_version, \
+             sandboxes = excluded.sandboxes, workloads = excluded.workloads, runsc_version = excluded.runsc_version, \
              probed_at = excluded.probed_at, verified_at = excluded.verified_at, \
              probe_error = excluded.probe_error, updated_at = excluded.updated_at",
         )
         .bind(runtime.node_id.to_string())
         .bind(&runtime.engine)
         .bind(serde_json::to_string(&runtime.sandboxes).unwrap_or_else(|_| "[]".into()))
+        .bind(serde_json::to_string(&runtime.workloads).unwrap_or_else(|_| "[]".into()))
         .bind(runtime.runsc_version.as_deref())
         .bind(format(runtime.probed_at))
         .bind(format(runtime.verified_at))
@@ -461,7 +468,7 @@ impl RunnerStore for SqliteStore {
 
     async fn runner_runtimes(&self) -> StoreResult<Vec<RunnerRuntime>> {
         let rows: Vec<RuntimeRow> = sqlx::query_as(
-            "SELECT node_id, engine, sandboxes, runsc_version, probed_at, verified_at, \
+            "SELECT node_id, engine, sandboxes, workloads, runsc_version, probed_at, verified_at, \
              probe_error, updated_at FROM runner_runtimes ORDER BY node_id",
         )
         .fetch_all(&self.pool)
