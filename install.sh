@@ -787,6 +787,23 @@ if ! docker compose version >/dev/null 2>&1; then
   exit 1
 fi
 
+# Progress of the long steps: "==> [mm:ss] <step>" with the time since the installer started.
+INSTALL_STARTED=$SECONDS
+step() {
+  local t=$((SECONDS - INSTALL_STARTED))
+  printf '==> [%02d:%02d] %s\n' $((t / 60)) $((t % 60)) "$*"
+}
+# Pulls an image. On a terminal Docker's own progress bars go to standard error (standard output
+# may be captured by the caller) and pull errors are left out (the callers fall back or warn);
+# elsewhere quietly.
+pull_image() {
+  if [[ -t 2 ]]; then
+    docker pull "$1" 1>&2 2>/dev/null
+  else
+    docker pull -q "$1" >/dev/null 2>&1
+  fi
+}
+
 prompt_value() {
   local var_name="$1"
   local prompt_text="$2"
@@ -1239,7 +1256,7 @@ POSTGRES_IMAGES="$(sed -n 's/^postgres_images = { \(.*\) }$/\1/p' "${CONFIG_DIR}
 pinned_postgres() { # version → "<repository>@<digest>" of the image pulled, empty when none
   local version=$1 ref
   for ref in "${OPNGW_REGISTRY}/postgres:${version}-${OPNGW_TAG}" "docker.io/library/postgres:${version}-alpine"; do
-    if docker pull -q "$ref" >/dev/null 2>&1; then
+    if pull_image "$ref"; then
       digest="$(docker image inspect --format '{{index .RepoDigests 0}}' "$ref")"
       echo "${ref}@${digest#*@}"
       return
@@ -1247,7 +1264,7 @@ pinned_postgres() { # version → "<repository>@<digest>" of the image pulled, e
   done
 }
 kept=""
-echo "Pulling the PostgreSQL images 16, 17 and 18 (pgvector, PostGIS; this can take a few minutes)..."
+step "PostgreSQL images 16, 17 and 18 (pgvector, PostGIS; a few minutes on the first run)"
 for version in 16 17 18; do
   entry="$(printf '%s' "$POSTGRES_IMAGES" | grep -o "\"${version}\" = \"[^\"]*\"" || true)"
   if [[ -n "$entry" && "$entry" != *"docker.io/library/postgres:"* ]]; then
@@ -1705,7 +1722,7 @@ if [[ "$BUILD_IMAGES" == "true" ]]; then
     docker compose build "${services[@]}"
   fi
 else
-  echo "Pulling opngw ${OPNGW_TAG} from ${OPNGW_REGISTRY}..."
+  step "Pulling opngw ${OPNGW_TAG} from ${OPNGW_REGISTRY}"
   if ! docker compose pull; then
     echo "Error: the images of opngw ${OPNGW_TAG} could not be pulled from ${OPNGW_REGISTRY}." >&2
     echo "       Build them from source instead: add --build." >&2
@@ -1729,7 +1746,7 @@ if [[ -z "$OPNGW_WORKERD_IMAGE" ]]; then
         "https://github.com/benouarets-dev/opngw-agent.git#${AGENT_REF}" >/dev/null; then
       OPNGW_WORKERD_IMAGE="$WORKERD_REF"
     fi
-  elif docker pull -q "$WORKERD_REF" >/dev/null 2>&1; then
+  elif step "workerd image for the isolate hosts" && pull_image "$WORKERD_REF"; then
     OPNGW_WORKERD_IMAGE="$(docker image inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' \
       "$WORKERD_REF" | grep -m 1 "^${OPNGW_REGISTRY}/workerd@" || true)"
   fi
@@ -1765,7 +1782,7 @@ if docker volume inspect opngw_dns >/dev/null 2>&1 \
     || echo "Warning: the dns volume could not be handed over; containers get no internal DNS." >&2
 fi
 
-echo "Starting opngw stack..."
+step "Starting the opngw stack"
 if [[ -n "$OPNGW_UPDATER" ]]; then
   # The updater recreates itself last, after reporting the outcome (deploy/updater/updater.sh).
   mapfile -t services < <(docker compose config --services | grep -vx updater)
@@ -1775,7 +1792,7 @@ else
 fi
 bash "$ROOT_DIR/deploy/updater/buildkit-reload.sh" "$ROOT_DIR" || true
 
-echo "Waiting for gateway readiness..."
+step "Waiting for the gateway to be ready"
 READY="false"
 for _ in $(seq 1 60); do
   if curl -fsS "http://127.0.0.1:9090/readyz" >/dev/null 2>&1; then
