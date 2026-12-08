@@ -7211,8 +7211,9 @@ fn parse_cpu(value: &str) -> Option<u32> {
     (10..=64_000).contains(&millis).then_some(millis)
 }
 
-/// A size with a binary unit: `Ki`, `Mi`, `Gi` or `Ti`.
-fn parse_size(value: &str) -> Option<u64> {
+/// A size with a binary unit: `Ki`, `Mi`, `Gi` or `Ti` (as `resources.memory` takes it).
+#[must_use]
+pub fn parse_size(value: &str) -> Option<u64> {
     let digits = value.trim_end_matches(|c: char| c.is_ascii_alphabetic());
     let shift = match &value[digits.len()..] {
         "Ki" => 10,

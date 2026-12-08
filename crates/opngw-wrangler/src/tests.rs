@@ -902,3 +902,77 @@ fn container_images_from_a_dockerfile_become_build_only_components() {
         ]
     );
 }
+
+#[test]
+fn the_opngw_section_sets_the_isolate_memory() {
+    let config = |section: &str| {
+        format!(
+            r#"{{ "name": "site", "main": "src/index.js", "compatibility_date": "2026-11-01"{section} }}"#
+        )
+    };
+    let t = translate(&files(&[(
+        "wrangler.jsonc",
+        &config(r#", "opngw": { "memory": "256Mi" }"#),
+    )]));
+    let m = manifest(&t);
+    assert_eq!(m.components[0].resources.memory_bytes, Some(256 << 20));
+    assert!(
+        t.mapping.iter().any(|m| m.wrangler == "opngw.memory"),
+        "{:?}",
+        t.mapping
+    );
+    assert!(!codes(&t, Level::Warning).contains(&"unknown_key"));
+
+    // Without the section the isolate keeps the default budget.
+    let m = manifest(&translate(&files(&[("wrangler.jsonc", &config(""))])));
+    assert_eq!(m.components[0].resources.memory_bytes, None);
+
+    // The manifest's checks: a size, 16Mi–512Mi.
+    for bad in [r#""1Gi""#, r#""8Mi""#, r#""lots""#, "256"] {
+        let t = translate(&files(&[(
+            "wrangler.jsonc",
+            &config(&format!(r#", "opngw": {{ "memory": {bad} }}"#)),
+        )]));
+        assert!(!t.ok, "{bad}");
+        assert!(
+            t.diagnostics
+                .iter()
+                .any(|d| d.path == "opngw.memory" && d.code == "invalid_config"),
+            "{bad}: {:?}",
+            t.diagnostics
+        );
+    }
+    let t = translate(&files(&[(
+        "wrangler.jsonc",
+        &config(r#", "opngw": "256Mi""#),
+    )]));
+    assert!(!t.ok);
+
+    // TOML has the same section; an environment cannot change the budget.
+    let toml = "name = \"site\"\nmain = \"src/index.js\"\ncompatibility_date = \"2026-11-01\"\n\n[opngw]\nmemory = \"512Mi\"\n\n[env.staging.opngw]\nmemory = \"64Mi\"\n";
+    let t = translate(&files(&[("wrangler.toml", toml)]));
+    let m = manifest(&t);
+    assert_eq!(m.components[0].resources.memory_bytes, Some(512 << 20));
+    assert!(
+        t.diagnostics
+            .iter()
+            .any(|d| d.path == "env.staging.opngw" && d.code == "env_key_ignored"),
+        "{:?}",
+        t.diagnostics
+    );
+
+    // Other keys of the section are warned about, not fatal.
+    let t = translate(&files(&[(
+        "wrangler.jsonc",
+        &config(r#", "opngw": { "memory": "128Mi", "cpu": "1" }"#),
+    )]));
+    let m = manifest(&t);
+    assert_eq!(m.components[0].resources.memory_bytes, Some(128 << 20));
+    assert!(
+        t.diagnostics
+            .iter()
+            .any(|d| d.path == "opngw.cpu" && d.code == "unknown_key"),
+        "{:?}",
+        t.diagnostics
+    );
+}

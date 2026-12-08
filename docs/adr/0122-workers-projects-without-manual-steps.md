@@ -539,3 +539,26 @@ Wrangler key becomes, and a monorepo with several Wrangler files is imported in 
   is a sibling's name is shown as that sibling's path; one that is not is shown as an
   application that must exist in the tenant. `--write` writes each directory's `opngw.yaml`,
   refusing (for all directories, before writing any) when one exists without `--force`.
+
+## Addendum 2026-12-08: an isolate's memory from `wrangler.jsonc`
+
+A Workers project has no `opngw.yaml` (§3), so until now its isolate always ran with the default
+budget (128Mi, ADR-0086 addendum 2026-12-08): a project that needs more (a Next.js worker under
+load) had to give up the import for a full manifest. Cloudflare's own `limits` is not the place
+for it: its keys are Cloudflare's schema and may gain a `memory` of their own with other
+semantics.
+
+- **opngw's own section.** A top-level object `"opngw": { "memory": "256Mi" }` (also
+  `[opngw] memory = "256Mi"` in TOML) becomes `components.worker.resources.memory`, and the same
+  for every workflow component (they run the same isolate). The mapping lists
+  `opngw.memory → components.worker.resources.memory`.
+- **Checked as the manifest checks it.** The value is a size with a binary unit
+  (`opngw_core::manifest::parse_size`) within `ISOLATE_MEMORY` (16Mi–512Mi); anything else, or a
+  section that is not an object, is error `invalid_config` on `opngw.memory` / `opngw`. A value
+  below 128Mi is accepted and raised to 128Mi at deployment with the warning
+  `isolate_memory_raised`, as in a manifest. Other keys of the section are warning `unknown_key`
+  on `opngw.<key>` and ignored.
+- **Top level only.** In an `env.<name>` section the key is `env_key_ignored`, as every key other
+  than variables and bindings: an environment cannot change the isolate's budget.
+- **Wrangler** (4.166) warns `Unexpected fields found in top-level field: "opngw"` and ignores the
+  section: the same file still deploys to Cloudflare, where the section has no effect.

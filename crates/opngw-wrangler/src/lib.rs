@@ -210,8 +210,9 @@ const UNSUPPORTED: [(&str, &str); 3] = [
     ("unsafe", "unsafe bindings are Cloudflare internals"),
 ];
 
-/// Every other top-level key Wrangler knows (handled below).
-const HANDLED: [&str; 40] = [
+/// Every other top-level key Wrangler knows (handled below), and opngw's own section.
+const HANDLED: [&str; 41] = [
+    "opngw",
     "containers",
     "pipelines",
     "dispatch_namespaces",
@@ -253,6 +254,44 @@ const HANDLED: [&str; 40] = [
     "wasm_modules",
     "text_blobs",
 ];
+
+/// opngw's own section of a Wrangler configuration (ADR-0122 addendum 2026-12-08):
+/// `"opngw": { "memory": "256Mi" }` becomes the isolate's `resources.memory`, checked as the
+/// manifest checks it (a size, 16Mi–512Mi). Wrangler warns about the unknown top-level field and
+/// ignores it, so the configuration still deploys to Cloudflare. Other keys of the section are
+/// warned about and ignored.
+fn opngw_section(config: &Map<String, Value>, out: &mut Out) -> Option<String> {
+    let section = config.get("opngw")?;
+    let Some(section) = section.as_object() else {
+        out.error(
+            "opngw",
+            "invalid_config",
+            "opngw's section is an object: { \"memory\": \"256Mi\" }",
+        );
+        return None;
+    };
+    for key in section.keys().filter(|k| k.as_str() != "memory") {
+        out.warn(
+            format!("opngw.{key}"),
+            "unknown_key",
+            "not a key of opngw's section (memory); ignored",
+        );
+    }
+    let memory = section.get("memory")?;
+    let bytes = memory
+        .as_str()
+        .and_then(opngw_core::manifest::parse_size)
+        .filter(|b| opngw_core::manifest::ISOLATE_MEMORY.contains(b));
+    if bytes.is_none() {
+        out.error(
+            "opngw.memory",
+            "invalid_config",
+            "the isolate's memory as \"128Mi\" or \"256Mi\" (16Mi–512Mi; below 128Mi it is raised to 128Mi)",
+        );
+        return None;
+    }
+    memory.as_str().map(str::to_owned)
+}
 
 /// Whether a value says nothing: null, an empty list, object or text.
 fn is_empty(value: &Value) -> bool {
@@ -1224,6 +1263,16 @@ fn translate_config(
             .note("bundled by Wrangler in the build"),
         );
     }
+    let memory = opngw_section(config, out);
+    if memory.is_some() {
+        map.push(
+            Mapping::to(
+                "opngw.memory",
+                format!("components.{COMPONENT}.resources.memory"),
+            )
+            .note("the isolate's memory budget; Wrangler warns about the section and ignores it"),
+        );
+    }
     if config.contains_key("assets") {
         map.push(
             Mapping::to(
@@ -1898,6 +1947,9 @@ fn translate_config(
         "build": build.clone(),
         "isolate": isolate.clone(),
     });
+    if let Some(memory) = &memory {
+        worker["resources"] = serde_json::json!({ "memory": memory });
+    }
     if !worker_env.is_empty() {
         worker["env"] = serde_json::to_value(&worker_env).unwrap_or_default();
     }
@@ -1936,6 +1988,9 @@ fn translate_config(
         });
         if !secret_refs.is_empty() {
             wf["secrets"] = serde_json::to_value(&secret_refs).unwrap_or_default();
+        }
+        if let Some(memory) = &memory {
+            wf["resources"] = serde_json::json!({ "memory": memory });
         }
         components.insert(component.clone(), wf);
     }
