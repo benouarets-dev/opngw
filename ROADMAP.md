@@ -114,8 +114,11 @@ once those are available.
       and an admin can cancel; on the date the ADR-0164 cascade runs; audit entries for schedule,
       cancel and delete; API and CLI alongside the platform console
       — done (ADR-0164 addendum): API and both consoles; the CLI commands follow with:
-  - [ ] CLI login with platform scope (`opngw org create`, `opngw platform tenant delete <id>
-        [--at <date>|--now]` etc. on the platform surface)
+  - [x] CLI login with platform scope (`opngw org create`, `opngw platform tenant delete <id>
+        [--at <date>|--now]` etc. on the platform surface) — done (ADR-0089 addendum):
+        `opngw login --platform` approved at the platform console's `/device` with the opngw
+        app, `opngw_pt_` logins (1 h idle, 8 h at most) listed and revoked in the platform
+        console, `opngw platform tenant delete` and `opngw platform deletions`
 - [x] Local sign-in with passkeys (WebAuthn, user verification = MFA), sessions, invitations (ADR-0009)
 - [x] Recovery codes for lost passkeys (instead of TOTP, see ADR-0009)
 - [x] Console: sidebar, tenant switcher, light/dark mode (server-first: Server Components + Server Actions)
