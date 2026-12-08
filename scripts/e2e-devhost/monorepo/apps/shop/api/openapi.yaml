@@ -1,0 +1,27 @@
+# The shop's api as the gateways and the developer portal know it (ADR-0082). Step monorepo
+# changes info.version together with the version constant in main.go.
+openapi: 3.1.0
+info:
+  title: shop api
+  version: v1
+paths:
+  /version:
+    get:
+      operationId: version
+      responses:
+        "200":
+          description: The api's version.
+  /orders:
+    post:
+      operationId: createOrder
+      responses:
+        "201":
+          description: The order, pending.
+  /orders/{id}:
+    get:
+      operationId: getOrder
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses:
+        "200":
+          description: The order.

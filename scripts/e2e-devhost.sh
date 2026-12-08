@@ -83,7 +83,10 @@
 #     public host; a caller token of billing is refused by the shop's api; web never answers an
 #     internal name; a second push changing api only deploys the whole application while
 #     requests through web keep succeeding; whether a deployment tells rebuilt from reused
-#     components (a NOTE when it does not). The runner's image has buildctl and the installation
+#     components (a NOTE when it does not); a rollback to the first shop deployment (redeploy)
+#     makes api answer as in the first commit again, with the deployment's commit_sha and the
+#     api's OpenAPI document of that commit (a NOTE while deployments do not pin their commit).
+#     The runner's image has buildctl and the installation
 #     runs BuildKit for this step;
 #   - backups of Durable Objects and restores (ADR-0092, step restore, after the cold starts: it
 #     replaces the runner): counters written and backed up on request, one more write after the
@@ -1065,6 +1068,8 @@ grep -q '^github_api = ' \$toml \
   || sed -i 's|^\[hosting\]\$|&\ngithub_api = "http://ghstub:8080"\ngithub_web = "http://ghstub:8080"|' \$toml
 grep -q '^github_api = "http://ghstub:8080"\$' \$toml
 docker compose up -d ghstub buildkit control runner >/dev/null 2>&1
+# control.toml is a mounted file: compose does not recreate control for it.
+docker compose restart control >/dev/null 2>&1
 SH
   for _ in $(seq 1 60); do
     remote "curl -fsS http://127.0.0.1:9090/readyz" >/dev/null 2>&1 && break
@@ -1107,10 +1112,15 @@ step_monorepo() {
 
   say "monorepo 6-7: a change to api only, pushed while requests go through web"
   remote "cd '$dir/.e2e/monorepo/work' && sed -i 's/^const version = \"v1\"/const version = \"v2\"/' apps/shop/api/main.go \
-    && grep -q 'const version = \"v2\"' apps/shop/api/main.go"
+    && sed -i 's/^  version: v1\$/  version: v2/' apps/shop/api/openapi.yaml \
+    && grep -q 'const version = \"v2\"' apps/shop/api/main.go && grep -q '^  version: v2' apps/shop/api/openapi.yaml"
   sha=$(monorepo_commit "$ip" "api v2")
   E2E_PUSH_SHA=$sha driver monorepo-switch second | tail -n 1 | tee "$results/monorepo-switch.json"
   jq -e .ok "$results/monorepo-switch.json" >/dev/null || failed=1
+
+  say "monorepo 8: rollback to the first shop deployment (redeploy) while requests go through web"
+  driver monorepo-rollback | tail -n 1 | tee "$results/monorepo-rollback.json"
+  jq -e .ok "$results/monorepo-rollback.json" >/dev/null || failed=1
 
   out=$(remote "curl -fsS http://$ip:8080/_e2e/requests" || echo '{}')
   echo "$out" | tee "$results/monorepo-ghstub.json" >&2
@@ -1131,6 +1141,11 @@ monorepo_summary() {
     + " — \(.requests) requests, \(.failed | length) failed, versions \(.versions), web routed min \(.web_routed_min), shop deployments \(.push.apps.shop.new_deployments)",
     if .rebuilt_vs_reused_in_api then "check 7: the deployment says per component whether it was rebuilt: \(.builds)"
     else "NOTE check 7: the deployment API lists a build per component (\(.builds | keys | join(", "))) but has no rebuilt/reused field; every push builds every component (same digest as before: \([.builds | to_entries[] | select(.value.same_digest) | .key] | join(", ")))" end' "$r/monorepo-switch.json" >&2
+  jq -r '"check 8 (rollback to the first shop deployment): " + (if .ok then "ok" else "FAILED" end)
+    + " — \(.status), api versions \(.versions), \(.requests) requests, \(.failed | length) failed, \(.seconds)s",
+    if .commit_ok == null then "NOTE check 8: pending commit pinning — the deployment has no commit_sha; OpenAPI after the rollback: \(.openapi_version) (first commit: v1)"
+    else "check 8 commit pinning: commit_sha " + (if .commit_ok then "= first commit" else "\(.commit.redeployed) != \(.commit.expected)" end)
+      + ", OpenAPI " + (if .openapi_ok then "v1 (first commit)" else "\(.openapi_version) (expected v1)" end) end' "$r/monorepo-rollback.json" >&2
 }
 
 step_reset() {

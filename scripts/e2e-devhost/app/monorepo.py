@@ -16,6 +16,10 @@ connected through the GitHub App push path (ADR-0058, ADR-0059) to a stand-in fo
   driver.py monorepo-switch <label>  the push of a change to api only while requests go through web
                                    the whole time: one new deployment of the whole application, no
                                    failed request, web always routed; which components were built
+  driver.py monorepo-rollback      the first shop deployment deployed again (redeploy): api answers
+                                   as in the first commit again, web keeps serving; the OpenAPI
+                                   document and the deployment's commit_sha are those of the first
+                                   commit (a NOTE while deployments do not pin their commit yet)
 
 The webhook secret is read from /state/github-webhook-secret and never printed.
 """
@@ -156,6 +160,7 @@ def push_and_wait(state, label, limit=1800):
                         d.log(f"build {app}/{b.get('component')}: {b.get('error')}\n{(b.get('log') or '')[-3000:]}")
         result["apps"][app] = entry
     state.setdefault("monorepo_deployments", {})[label] = {a: e.get("deployment") for a, e in result["apps"].items()}
+    state.setdefault("monorepo_shas", {})[label] = sha
     d.save_state(state)
     result["ok"] = forged == 401 and all(
         e["new_deployments"] == 1 and e.get("status") == "succeeded"
@@ -322,6 +327,70 @@ def switch(label):
     return result
 
 
+def rollback():
+    """Check 8: the first shop deployment deployed again after the second push."""
+    state = d.load_state()
+    first = state["monorepo_deployments"]["first"]["shop"]
+    first_sha = state["monorepo_shas"]["first"]
+    web = Web()
+    stop = threading.Event()
+    samples = []
+
+    def load():
+        while not stop.is_set():
+            try:
+                status, body = web.request("GET", "/api/version", timeout=30)
+            except Exception as err:  # noqa: BLE001 - a broken connection is a failed request
+                status, body = 0, str(err)
+            samples.append((status, body.get("api") if isinstance(body, dict) else str(body)[:120]))
+            time.sleep(0.2)
+
+    thread = threading.Thread(target=load, daemon=True)
+    thread.start()
+    time.sleep(3)
+    started = time.time()
+    view = d.tenant_api(state, "POST", tenant_path(state, "shop", f"/deployments/{first}/redeploy?api-version=1"),
+                        body={})
+    done = d.wait_deployment(state, state["monorepo"]["shop"], view["id"], limit=900)
+    # The old api answers ten times in a row (at most two minutes).
+    deadline = time.time() + 120
+    while time.time() < deadline:
+        tail = samples[-10:]
+        if len(tail) == 10 and all(x[1] == "v1" for x in tail):
+            break
+        time.sleep(1)
+    stop.set()
+    thread.join(timeout=40)
+    versions = []
+    for x in samples:
+        if not versions or versions[-1][0] != x[1]:
+            versions.append([x[1], 0])
+        versions[-1][1] += 1
+    failed = [x for x in samples if x[0] != 200]
+    redeployed = deployment(state, "shop", view["id"])
+    # Commit pinning: the deployment's commit and the OpenAPI document of that commit.
+    commit = {"field": "commit_sha" in redeployed, "redeployed": redeployed.get("commit_sha"),
+              "first": deployment(state, "shop", first).get("commit_sha"), "expected": first_sha}
+    try:
+        document = d.tenant_api(state, "GET", tenant_path(state, "shop", "/environments/production/openapi/api"))
+        openapi = (document.get("info") or {}).get("version")
+    except SystemExit as err:
+        openapi = f"error: {str(err)[:200]}"
+    result = {"deployment": view["id"], "status": done["status"], "message": done.get("message"),
+              "seconds": round(time.time() - started), "requests": len(samples), "failed": failed[:20],
+              "versions": versions, "leaks": [raw[:200].decode(errors="replace") for raw in web.seen
+                                              if b".internal" in raw],
+              "commit": commit, "openapi_version": openapi}
+    result["api_ok"] = (done["status"] == "succeeded" and bool(versions) and versions[-1][0] == "v1"
+                        and not failed and not result["leaks"])
+    result["commit_ok"] = commit["redeployed"] == first_sha if commit["field"] else None
+    result["openapi_ok"] = openapi == "v1"
+    # Until deployments pin their commit (no commit_sha), the document is that of the branch head.
+    result["ok"] = result["api_ok"] and (result["commit_ok"] is None
+                                         or (result["commit_ok"] and result["openapi_ok"]))
+    return result
+
+
 def run(step, args):
     if step == "monorepo-setup":
         return setup()
@@ -331,4 +400,6 @@ def run(step, args):
         return check()
     if step == "monorepo-switch":
         return switch(args[0] if args else "second")
+    if step == "monorepo-rollback":
+        return rollback()
     raise SystemExit(f"unknown step {step}")

@@ -20,6 +20,7 @@ components:
     build: { context: ., dockerfile: api/Dockerfile }
     port: 8080
     mtls: optional
+    openapi: api/openapi.yaml
     callers: [shop/web, shop/fulfil]
     health: { path: /healthz, interval: 5s, timeout: 2s }
   fulfil:

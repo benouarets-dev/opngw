@@ -22,7 +22,11 @@
 #   5. web's answers never contain an internal name;
 #   6. a second push that changes only api → one new deployment of `shop`, requests through web
 #      during the switch all succeed, web stays routed;
-#   7. NOTE: whether the deployment says per component that it was rebuilt or reused.
+#   7. NOTE: whether the deployment says per component that it was rebuilt or reused;
+#   8. a rollback to the first shop deployment (`POST …/deployments/{first}/redeploy`): api
+#      answers v1 again, requests through web keep succeeding; the deployment's commit_sha and
+#      the api's OpenAPI document are those of the first commit (NOTE while deployments do not
+#      pin their commit).
 #
 # Settings (environment):
 #   TST_SSH         ssh destination of the TST host (default opngw-tst)
@@ -263,6 +267,7 @@ tid=$(tenant)
 lab_up
 stage
 sha=$(commit_push "shop and billing")
+first_sha=$sha
 ensure_apps
 failed=0
 
@@ -308,7 +313,8 @@ page=$(web GET /)
 if grep -q '\.internal' <<<"$page$created$fulfilled$foreign"; then echo "check 5: FAILED" >&2; failed=1; else echo "check 5: ok" >&2; fi
 
 say "6: a change to api only, deployed while requests go through web"
-remote "cd '$lab/work' && sed -i 's/^const version = \"v1\"/const version = \"v2\"/' apps/shop/api/main.go"
+remote "cd '$lab/work' && sed -i 's/^const version = \"v1\"/const version = \"v2\"/' apps/shop/api/main.go \
+  && sed -i 's/^  version: v1\$/  version: v2/' apps/shop/api/openapi.yaml"
 sha=$(commit_push "api v2")
 : >"$results/switch.txt"
 ( while [[ ! -f "$results/switch.stop" ]]; do
@@ -335,5 +341,38 @@ if jq -e '[.shop.builds[] | has("reused") or has("cached") or has("rebuilt")] | 
 else
   echo "NOTE check 7: the deployment lists a build per component ($(jq -r '[.shop.builds[].component] | join(", ")' <<<"$push2")) and has no rebuilt/reused field; every deployment builds every component" >&2
 fi
+say "8: rollback to the first shop deployment while requests go through web"
+first=$(jq -r .shop.deployment <<<"$push1")
+: >"$results/rollback.txt"
+( while [[ ! -f "$results/rollback.stop" ]]; do
+    r=$(web GET /api/version); echo "$(date +%s.%N) $(tail -n 1 <<<"$r") $(head -n 1 <<<"$r" | jq -r .api 2>/dev/null)" >>"$results/rollback.txt"
+    sleep 0.2
+  done ) &
+loop=$!
+sleep 3
+back=$(mgmt POST "/tenants/$tid/applications/${ids[shop]}/deployments/$first/redeploy?api-version=1" '{}' | jq -r .id)
+view=$(wait_deployment "${ids[shop]}" "$back")
+for _ in $(seq 1 120); do
+  tail -n 10 "$results/rollback.txt" | awk '$3 != "v1" {bad=1} END {exit bad}' && [[ $(wc -l <"$results/rollback.txt") -gt 10 ]] && break
+  sleep 1
+done
+touch "$results/rollback.stop"; wait "$loop" || true; rm -f "$results/rollback.stop"
+total=$(wc -l <"$results/rollback.txt")
+bad=$(awk '$2 != 200' "$results/rollback.txt" | wc -l)
+echo "requests $total, failed $bad, versions $(awk '{print $3}' "$results/rollback.txt" | uniq -c | tr -s ' \n' ' ')" >&2
+openapi=$(mgmt GET "/tenants/$tid/applications/${ids[shop]}/environments/production/openapi/api" | jq -r '.info.version' || echo error)
+[[ $(jq -r .status <<<"$view") == succeeded && $bad == 0 && $total -gt 10 ]] \
+  && [[ $(tail -n 1 "$results/rollback.txt" | awk '{print $3}') == v1 ]] \
+  && echo "check 8: ok (api v1 again)" >&2 || { echo "check 8: FAILED" >&2; failed=1; }
+if jq -e 'has("commit_sha")' <<<"$view" >/dev/null; then
+  if [[ $(jq -r .commit_sha <<<"$view") == "$first_sha" && $openapi == v1 ]]; then
+    echo "check 8 commit pinning: ok (commit_sha = first commit, OpenAPI v1)" >&2
+  else
+    echo "check 8 commit pinning: FAILED (commit_sha $(jq -r .commit_sha <<<"$view"), expected $first_sha; OpenAPI $openapi)" >&2; failed=1
+  fi
+else
+  echo "NOTE check 8: pending commit pinning — the deployment has no commit_sha; OpenAPI after the rollback: $openapi (first commit: v1)" >&2
+fi
+
 say "results in $results"
 exit "$failed"
