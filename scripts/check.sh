@@ -81,6 +81,12 @@ if [ -d "$mig/postgres" ]; then
   [ -z "$unpaired" ] || { echo "migrations without their SQLite/PostgreSQL twin (ADR-0150 §5): $unpaired" >&2; exit 1; }
 fi
 
+step "Migrations: SQLite table rebuilds keep foreign keys"
+# A table dropped while foreign keys are enforced cascades into what references it (0205 of the
+# builder nodes would have emptied runner_runtimes and storage_placements).
+python3 scripts/sqlite-rebuilds.py
+bash scripts/sqlite-rebuilds-test.sh
+
 step "Workers runtime catalog matches the shipped workerd (ADR-0166 §2)"
 python3 scripts/workers-runtime.py --check
 
