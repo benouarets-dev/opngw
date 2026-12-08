@@ -322,6 +322,12 @@ async fn delete_data(
                 .await?;
         }
     }
+    // A bucket's Iceberg catalog goes first, with the storage key its clients received.
+    if let Some(db) = state.storage.pipelines() {
+        for catalog in db.catalogs(tenant).await? {
+            super::iceberg::remove_catalog(state, actor, org, &catalog).await?;
+        }
+    }
     loop {
         let (buckets, _) = state.storage.storage_buckets(tenant, "", 0, BATCH).await?;
         if buckets.is_empty() {

@@ -338,10 +338,11 @@ pub async fn create_bucket(
     Ok((StatusCode::CREATED, Json(bucket_view(bucket))))
 }
 
-/// Removes a bucket; storage nodes delete its objects.
+/// Removes a bucket; storage nodes delete its objects. A bucket that is an Iceberg warehouse
+/// keeps its catalog's tables in it, so it is refused until the catalog is disabled.
 #[utoipa::path(delete, path = "/api/v1/tenants/{tenant}/storage/buckets/{name}", tag = "storage",
     params(("tenant" = Uuid, Path), ("name" = String, Path)),
-    responses((status = 204)))]
+    responses((status = 204), (status = 409, description = "bucket_has_catalog")))]
 pub async fn delete_bucket(
     State(state): State<AppStateRef>,
     authed: Authed,
@@ -349,6 +350,18 @@ pub async fn delete_bucket(
 ) -> ApiResult<StatusCode> {
     let (org, scope) = tenant_scope(&state, &authed, tenant).await?;
     authed.require(Permission::ConfigWrite, scope)?;
+    if let Some(db) = state.storage.pipelines()
+        && db.catalog(tenant, &name).await?.is_some()
+    {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "bucket_has_catalog",
+            format!(
+                "the bucket {name} is an Iceberg warehouse; disable its catalog first \
+                 (POST /api/v1/tenants/{tenant}/r2-catalog/{name}/disable)"
+            ),
+        ));
+    }
     // A public bucket's hosts leave the gateways' configuration with it (ADR-0127).
     let public = match state.storage.bucket_public(tenant, &name).await? {
         Some(bucket) => {

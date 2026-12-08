@@ -546,3 +546,61 @@ async fn catalogs_keep_tables_and_sinks_append_to_them() {
         Vec::<String>::new()
     );
 }
+
+/// A bucket that is an Iceberg warehouse cannot be deleted while its catalog is enabled: the
+/// delete answers 409 `bucket_has_catalog` naming the disable call, changes nothing, and goes
+/// through once the catalog is disabled.
+#[tokio::test]
+async fn buckets_with_a_catalog_are_not_deleted() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let h = harness_full(true, None, Some(endpoint)).await;
+    storage_node(h.store.clone(), listener).await;
+    let t = h.tenant;
+    let bucket = format!("/api/v1/tenants/{t}/storage/buckets/lake");
+    let (status, _) = call(
+        &h.app,
+        "POST",
+        &format!("/api/v1/tenants/{t}/storage/buckets"),
+        Some(&h.admin),
+        Some(json!({ "name": "lake" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let (status, enabled) = call(
+        &h.app,
+        "POST",
+        &format!("/api/v1/tenants/{t}/r2-catalog/lake/enable"),
+        Some(&h.admin),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{enabled}");
+
+    let (status, refused) = call(&h.app, "DELETE", &bucket, Some(&h.admin), None).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+    assert_eq!(refused["error"], "bucket_has_catalog", "{refused}");
+    let message = refused["message"].as_str().unwrap();
+    assert!(message.contains("/r2-catalog/lake/disable"), "{message}");
+    let (status, _) = call(
+        &h.app,
+        "GET",
+        &format!("/api/v1/tenants/{t}/r2-catalog/lake"),
+        Some(&h.admin),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "the catalog stays");
+
+    let (status, _) = call(
+        &h.app,
+        "POST",
+        &format!("/api/v1/tenants/{t}/r2-catalog/lake/disable"),
+        Some(&h.admin),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, body) = call(&h.app, "DELETE", &bucket, Some(&h.admin), None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+}

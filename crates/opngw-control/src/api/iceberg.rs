@@ -866,26 +866,43 @@ pub async fn disable(
         .catalog(tenant, &bucket)
         .await?
         .ok_or_else(|| StreamError::not_found("catalog"))?;
+    remove_catalog(&state, Some(authed.actor.user.id), org, &c).await?;
+    Ok(ok(Value::Null))
+}
+
+/// Forgets a bucket's catalog and removes the storage key its Iceberg clients received; the
+/// bucket and its files stay. Disabling a catalog and deleting an organization both end here.
+///
+/// # Errors
+///
+/// The catalog cannot be removed from the store.
+pub(crate) async fn remove_catalog(
+    state: &super::AppState,
+    actor: Option<Uuid>,
+    org: Uuid,
+    c: &Catalog,
+) -> Result<(), StoreError> {
     let audit = |action, subject: String| {
-        AuditEntry::new(Some(authed.actor.user.id), action, subject)
+        AuditEntry::new(actor, action, subject)
             .org(org)
-            .tenant(tenant)
+            .tenant(c.tenant)
     };
+    let db = state.storage.pipelines().ok_or(StoreError::NotFound)?;
     db.delete_catalog(
         &c.id,
-        audit("pipelines.catalog.disable", format!("bucket:{bucket}")),
+        audit("pipelines.catalog.disable", format!("bucket:{}", c.bucket)),
     )
     .await?;
     let _ = state
         .storage
         .delete_storage_key(
-            tenant,
+            c.tenant,
             &c.key_id,
             audit("storage.key.delete", format!("storage-key:{}", c.key_id)),
         )
         .await;
     state.storage_hub.notify();
-    Ok(ok(Value::Null))
+    Ok(())
 }
 
 // --------------------------------------------------------------------------------- R2 SQL
