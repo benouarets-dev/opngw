@@ -683,6 +683,78 @@ pub struct ChangeStream {
     /// Webhooks that deliver the stream's events (ADR-0128 §6).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub webhooks: Vec<DatabaseWebhook>,
+    /// Changes pushed to browsers over `WebSocket` connections (ADR-0170 §6); none: off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub realtime: Option<RealtimeChanges>,
+}
+
+/// `changes.realtime` of a database resource (ADR-0170 §6): which captured tables browsers may
+/// subscribe to, and how their rows are checked per subscriber.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RealtimeChanges {
+    /// Tables as the stream names them; empty: every captured table.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tables: Vec<String>,
+    /// Explicit DELETE delivery per table; a table not listed follows the default (`none` on
+    /// tables with row-level security, `keys` without, ADR-0170 §2), resolved where the table's
+    /// RLS is known.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub deletes: BTreeMap<String, RealtimeDeletes>,
+    /// Whether subscribers without a token (claims `{}`, `auth.role()` = `anon`) are accepted.
+    #[serde(default)]
+    pub anon: bool,
+    /// Who may read a SQLite table's rows (SQLite has no row-level security): one rule per
+    /// realtime table, required. PostgreSQL resources have none (their policies decide).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub rules: BTreeMap<String, RealtimeRule>,
+}
+
+/// What subscribers get of a deleted row (ADR-0170 §2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RealtimeDeletes {
+    /// The event with `old_record` = the primary key, to every subscriber of the table.
+    Keys,
+    /// No delete events.
+    None,
+}
+
+impl RealtimeDeletes {
+    /// `keys` or `none`.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Keys => "keys",
+            Self::None => "none",
+        }
+    }
+}
+
+/// Who may read a SQLite table's rows over realtime (ADR-0170 §2), evaluated by the control plane
+/// on the row as read.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RealtimeRule {
+    /// Every accepted token (`anon` only when the stream allows it).
+    All,
+    /// The column's text equals the claim `sub`.
+    Owner(String),
+    /// The scope is among the claim `scopes`.
+    Scope(String),
+}
+
+impl ChangeStream {
+    /// The tables browsers may subscribe to (ADR-0170 §6): none without `realtime`; empty with
+    /// `realtime` and neither list set means every captured table.
+    #[must_use]
+    pub fn realtime_tables(&self) -> Option<&[String]> {
+        let realtime = self.realtime.as_ref()?;
+        Some(if realtime.tables.is_empty() {
+            &self.tables
+        } else {
+            &realtime.tables
+        })
+    }
 }
 
 /// A database webhook (ADR-0128 §6): the events of some tables and types, delivered to a queue
@@ -730,6 +802,7 @@ impl Default for ChangeStream {
             tables: Vec::new(),
             retention_seconds: CHANGES_RETENTION,
             webhooks: Vec::new(),
+            realtime: None,
         }
     }
 }
@@ -1480,6 +1553,49 @@ pub fn postgres_changes_role(application: &str) -> String {
     format!("{}_changes", postgres_names(application).0)
 }
 
+/// The role the runner checks realtime events as (ADR-0170 §2): `LOGIN` over the container's
+/// loopback only, `NOINHERIT`, `NOBYPASSRLS`, member of the application role, so it reads
+/// nothing before `SET LOCAL ROLE`. Only instances whose stream enables `changes.realtime`
+/// have it.
+#[must_use]
+pub fn postgres_realtime_role(application: &str) -> String {
+    format!("{}_realtime", postgres_names(application).0)
+}
+
+/// The logical replication slot the realtime tail reads (ADR-0170 §5), next to the change
+/// stream's own; it exists only while realtime is on (the control plane creates and drops it).
+pub const POSTGRES_REALTIME_SLOT: &str = "opngw_realtime";
+
+/// The start script's part for realtime changes (ADR-0170 §6), appended to
+/// [`postgres_start_sql`] only for instances that opted in: the role
+/// [`postgres_realtime_role`], `CONNECT` on the database and membership in the application role
+/// (and in roles `anon` and `authenticated` where the application created them), so the runner
+/// can `SET LOCAL ROLE` to them. `wal_level=logical`, which its slot needs, is already set
+/// (ADR-0128).
+#[must_use]
+pub fn postgres_realtime_sql(application: &str) -> String {
+    let (database, _, app) = postgres_names(application);
+    let role = postgres_realtime_role(application);
+    format!(
+        "DO $$ BEGIN\n\
+           IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = '{role}') THEN\n\
+             CREATE ROLE {role} LOGIN NOINHERIT NOBYPASSRLS;\n\
+           END IF;\n\
+         END $$;\n\
+         ALTER ROLE {role} LOGIN NOINHERIT NOBYPASSRLS NOSUPERUSER NOREPLICATION;\n\
+         GRANT CONNECT ON DATABASE {database} TO {role};\n\
+         GRANT {app} TO {role};\n\
+         DO $$ BEGIN\n\
+           IF EXISTS (SELECT FROM pg_roles WHERE rolname = 'anon') THEN\n\
+             GRANT anon TO {role};\n\
+           END IF;\n\
+           IF EXISTS (SELECT FROM pg_roles WHERE rolname = 'authenticated') THEN\n\
+             GRANT authenticated TO {role};\n\
+           END IF;\n\
+         END $$;\n"
+    )
+}
+
 /// The helpers in schema `auth` that row-level security policies call (ADR-0129 §1): name and
 /// definition. They read the transaction's `request.jwt.claims`.
 pub const POSTGRES_AUTH_FUNCTIONS: [(&str, &str); 4] = [
@@ -1505,9 +1621,10 @@ pub const POSTGRES_AUTH_FUNCTIONS: [(&str, &str); 4] = [
 /// the extensions: the change stream's role with `CONNECT` on the database (ADR-0128 §4), and
 /// schema `auth` with the claims helpers (ADR-0129 §1) for the owner and application roles. A
 /// helper another role owns (an application's own schema `auth`) is left alone, and nothing in
-/// it fails the script.
+/// it fails the script. With `realtime` (ADR-0170 §6) it ends with [`postgres_realtime_sql`];
+/// without, it is the script of instances that never opted in, byte for byte.
 #[must_use]
-pub fn postgres_start_sql(application: &str) -> String {
+pub fn postgres_start_sql(application: &str, realtime: bool) -> String {
     let (database, owner, app) = postgres_names(application);
     let changes_role = postgres_changes_role(application);
     let functions: Vec<String> = POSTGRES_AUTH_FUNCTIONS
@@ -1545,8 +1662,13 @@ pub fn postgres_start_sql(application: &str) -> String {
                RAISE NOTICE 'auth.%: %', f.name, SQLERRM;\n\
              END;\n\
            END LOOP;\n\
-         END $opngw$;\n",
-        functions.join(",\n")
+         END $opngw$;\n{}",
+        functions.join(",\n"),
+        if realtime {
+            postgres_realtime_sql(application)
+        } else {
+            String::new()
+        }
     )
 }
 
@@ -1554,19 +1676,21 @@ pub fn postgres_start_sql(application: &str) -> String {
 /// (pinned by the control plane at deployment), data in a volume, and an init script that creates
 /// the owner and application roles on the first start. Standalone databases (ADR-0081) use it with
 /// their own name as `application`. `extensions` (from [`POSTGRES_EXTENSIONS`], ADR-0126 §2) are
-/// created and updated by the superuser at every start.
+/// created and updated by the superuser at every start. `realtime` (ADR-0170 §6) adds the
+/// realtime role to the start script; the changed command restarts the instance at the
+/// environment's next deployment, never before.
 #[must_use]
 pub fn postgres_component(
     application: &str,
     name: &str,
     version: &str,
     (grants, owner_role): (Grants, Owner),
-    extensions: &[String],
+    (extensions, realtime): (&[String], bool),
 ) -> Component {
     let (database, owner, app) = postgres_names(application);
     let setup = postgres_setup(&database, application, grants);
     let extensions = postgres_extension_script(&database, extensions);
-    let start_sql = postgres_start_sql(application);
+    let start_sql = postgres_start_sql(application, realtime);
     // Also for a database created before: retried until the owner role exists (the init script
     // creates it on the first start) and the server answers on its socket.
     let bypass = if owner_role == Owner::BypassRls {
@@ -2748,7 +2872,7 @@ struct RawResource {
 #[serde(untagged)]
 enum RawChanges {
     On(bool),
-    Settings(RawChangeSettings),
+    Settings(Box<RawChangeSettings>),
 }
 
 #[derive(Debug, Deserialize)]
@@ -2757,6 +2881,39 @@ struct RawChangeSettings {
     tables: Option<Vec<Spanned<String>>>,
     retention: Option<Spanned<String>>,
     webhooks: Option<Vec<Spanned<RawWebhook>>>,
+    realtime: Option<Spanned<RawRealtime>>,
+}
+
+/// `changes.realtime: true` or `{ tables, deletes, anon, rules }` (ADR-0170 §6).
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum RawRealtime {
+    On(bool),
+    Settings(RawRealtimeSettings),
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawRealtimeSettings {
+    tables: Option<Vec<Spanned<String>>>,
+    deletes: Option<BTreeMap<String, Spanned<String>>>,
+    anon: Option<bool>,
+    rules: Option<BTreeMap<String, Spanned<RawRealtimeRule>>>,
+}
+
+/// A SQLite table's rule: `all`, `{ owner: <column> }` or `{ scope: <scope> }`.
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum RawRealtimeRule {
+    Word(String),
+    Settings(RawRealtimeRuleSettings),
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawRealtimeRuleSettings {
+    owner: Option<String>,
+    scope: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -3138,7 +3295,10 @@ impl Check {
                 name,
                 spec.version.as_deref().unwrap_or(POSTGRES_DEFAULT),
                 (spec.grants, spec.owner),
-                &instance_extensions(&resources, name),
+                (
+                    &instance_extensions(&resources, name),
+                    spec.changes.as_ref().is_some_and(|c| c.realtime.is_some()),
+                ),
             ));
         }
         let provided = (provided_variables(&resources), provided_secrets(&resources));
@@ -3567,7 +3727,7 @@ impl Check {
         let settings = match raw.value {
             RawChanges::On(false) => return None,
             RawChanges::On(true) => return Some(ChangeStream::default()),
-            RawChanges::Settings(settings) => settings,
+            RawChanges::Settings(settings) => *settings,
         };
         let retention_seconds = self.duration(
             settings.retention.as_ref(),
@@ -3613,10 +3773,171 @@ impl Check {
             &tables,
             (&raw.referenced, settings.webhooks.unwrap_or_default()),
         );
+        let realtime = settings
+            .realtime
+            .and_then(|r| self.realtime_changes(&path, kind, &tables, r));
         Some(ChangeStream {
             tables,
             retention_seconds,
             webhooks,
+            realtime,
+        })
+    }
+
+    /// SQLite has no row-level security (ADR-0170 §2): its realtime tables are named and each has
+    /// a rule. False when no table is named (realtime is then off).
+    fn sqlite_realtime_rules(
+        &mut self,
+        path: &str,
+        at: &Location,
+        tables: &[String],
+        rules: &BTreeMap<String, RealtimeRule>,
+    ) -> bool {
+        if tables.is_empty() {
+            self.at(
+                at,
+                path,
+                "SQLite has no row-level security: name the realtime tables (realtime.tables \
+                 or changes.tables) and give each a rule",
+            );
+            return false;
+        }
+        for t in tables.iter().filter(|t| !rules.contains_key(*t)) {
+            self.at(
+                at,
+                format!("{path}.rules"),
+                format!(
+                    "{t} needs a rule (all, {{ owner: <column> }} or {{ scope: <scope> }}): \
+                     SQLite has no row-level security"
+                ),
+            );
+        }
+        true
+    }
+
+    /// A table named under `realtime.deletes` or `realtime.rules`, as the stream names it; it
+    /// must be a realtime table.
+    fn realtime_key(
+        &mut self,
+        kind: ResourceKind,
+        (key, at): (&str, &Location),
+        table: &str,
+        realtime_table: &dyn Fn(&str) -> bool,
+    ) -> Option<String> {
+        let Some(t) = change_table(kind, table) else {
+            self.at(at, key.to_owned(), "not a table name");
+            return None;
+        };
+        if !realtime_table(&t) {
+            self.at(at, key.to_owned(), format!("{t} is not a realtime table"));
+            return None;
+        }
+        Some(t)
+    }
+
+    /// `changes.realtime` (ADR-0170 §6): its tables are captured tables; SQLite needs a rule per
+    /// realtime table (it has no row-level security), PostgreSQL takes none (its policies
+    /// decide). `deletes` keeps only explicit overrides; the default follows the table's RLS.
+    fn realtime_changes(
+        &mut self,
+        path: &str,
+        kind: ResourceKind,
+        captured: &[String],
+        raw: Spanned<RawRealtime>,
+    ) -> Option<RealtimeChanges> {
+        let path = format!("{path}.realtime");
+        let at = raw.referenced;
+        let settings = match raw.value {
+            RawRealtime::On(false) => return None,
+            RawRealtime::On(true) => RawRealtimeSettings {
+                tables: None,
+                deletes: None,
+                anon: None,
+                rules: None,
+            },
+            RawRealtime::Settings(settings) => settings,
+        };
+        let mut tables: Vec<String> = Vec::new();
+        for (i, table) in settings.tables.unwrap_or_default().into_iter().enumerate() {
+            match change_table(kind, &table.value) {
+                Some(t) if !captured.is_empty() && !captured.contains(&t) => self.at(
+                    &table.referenced,
+                    format!("{path}.tables[{i}]"),
+                    format!("{t} is not in changes.tables"),
+                ),
+                Some(t) if !tables.contains(&t) => tables.push(t),
+                Some(_) => self.at(
+                    &table.referenced,
+                    format!("{path}.tables[{i}]"),
+                    "the table is listed twice",
+                ),
+                None => self.at(
+                    &table.referenced,
+                    format!("{path}.tables[{i}]"),
+                    "not a table name",
+                ),
+            }
+        }
+        let effective: &[String] = if tables.is_empty() { captured } else { &tables };
+        // A table named under `deletes` or `rules` must be a realtime table.
+        let realtime_table = |t: &str| effective.is_empty() || effective.iter().any(|e| e == t);
+        let mut deletes = BTreeMap::new();
+        for (table, mode) in settings.deletes.unwrap_or_default() {
+            let key = format!("{path}.deletes.{table}");
+            let Some(t) =
+                self.realtime_key(kind, (&key, &mode.referenced), &table, &realtime_table)
+            else {
+                continue;
+            };
+            match mode.value.as_str() {
+                "keys" => deletes.insert(t, RealtimeDeletes::Keys),
+                "none" => deletes.insert(t, RealtimeDeletes::None),
+                _ => {
+                    self.at(&mode.referenced, key, "keys or none");
+                    continue;
+                }
+            };
+        }
+        let mut rules = BTreeMap::new();
+        let raw_rules = settings.rules.unwrap_or_default();
+        if kind == ResourceKind::Postgres && !raw_rules.is_empty() {
+            self.at(
+                &at,
+                format!("{path}.rules"),
+                "PostgreSQL tables are checked by their row-level security policies; rules are \
+                 for SQLite only",
+            );
+        } else {
+            for (table, rule) in raw_rules {
+                let key = format!("{path}.rules.{table}");
+                let Some(t) =
+                    self.realtime_key(kind, (&key, &rule.referenced), &table, &realtime_table)
+                else {
+                    continue;
+                };
+                let parsed = realtime_rule(rule.value);
+                match parsed {
+                    Some(r) => {
+                        rules.insert(t, r);
+                    }
+                    None => self.at(
+                        &rule.referenced,
+                        key,
+                        "all, { owner: <column> } or { scope: <scope> }",
+                    ),
+                }
+            }
+        }
+        if kind == ResourceKind::Sqlite
+            && !self.sqlite_realtime_rules(&path, &at, effective, &rules)
+        {
+            return None;
+        }
+        Some(RealtimeChanges {
+            tables,
+            deletes,
+            anon: settings.anon.unwrap_or(false),
+            rules,
         })
     }
 
@@ -6876,6 +7197,30 @@ pub fn change_table(kind: ResourceKind, table: &str) -> Option<String> {
             .then(|| format!("{schema}.{name}"))
     } else {
         plain(table, 128).then(|| table.to_owned())
+    }
+}
+
+/// A SQLite realtime rule (ADR-0170 §2): `all`, `{ owner: <column> }` or `{ scope: <scope> }`,
+/// names of 1–128 characters without whitespace or quotes.
+fn realtime_rule(raw: RawRealtimeRule) -> Option<RealtimeRule> {
+    let plain = |v: &str| {
+        !v.is_empty()
+            && v.len() <= 128
+            && !v
+                .chars()
+                .any(|c| c.is_control() || c.is_whitespace() || c == '"' || c == '`')
+    };
+    match raw {
+        RawRealtimeRule::Word(w) if w == "all" => Some(RealtimeRule::All),
+        RawRealtimeRule::Settings(RawRealtimeRuleSettings {
+            owner: Some(column),
+            scope: None,
+        }) if plain(&column) => Some(RealtimeRule::Owner(column)),
+        RawRealtimeRule::Settings(RawRealtimeRuleSettings {
+            owner: None,
+            scope: Some(scope),
+        }) if plain(&scope) => Some(RealtimeRule::Scope(scope)),
+        _ => None,
     }
 }
 

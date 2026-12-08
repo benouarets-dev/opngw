@@ -38,6 +38,7 @@ mod pipelines;
 mod platform_login;
 mod postgres;
 mod realms;
+mod realtime_changes;
 mod registry;
 mod reserved;
 mod runtime_compat;

@@ -2526,6 +2526,7 @@ fn change_streams() {
             tables: vec!["public.orders".into(), "billing.invoices".into()],
             retention_seconds: 7200,
             webhooks: Vec::new(),
+            realtime: None,
         })
     );
     assert_eq!(
@@ -2598,6 +2599,194 @@ fn change_streams() {
     );
     assert_eq!(change_table(ResourceKind::Postgres, ".x"), None);
 }
+
+/// ADR-0170 §6: `changes.realtime` on PostgreSQL (policies decide) and SQLite (a rule per table).
+#[test]
+fn realtime_changes() {
+    let with = |resources: &str| {
+        format!(
+            "version: 1\nname: shop\ncomponents:\n  api:\n    kind: api\n    image: api\n    port: 8080\nresources:\n{resources}"
+        )
+    };
+    let manifest = parse(&with(
+        "  db:\n    kind: postgres\n    changes:\n      tables: [todos, messages]\n      realtime:\n        tables: [todos]\n        deletes: { todos: keys }\n        anon: true\n  local:\n    kind: sqlite\n    changes:\n      tables: [notes, posts]\n      realtime:\n        rules:\n          notes: { owner: user_id }\n          posts: all\n  other:\n    kind: postgres\n    changes:\n      realtime: true\n",
+    ))
+    .unwrap_or_else(|e| panic!("{e:?}"));
+    let db = manifest.resources["db"].changes.as_ref().unwrap();
+    assert_eq!(
+        db.realtime,
+        Some(RealtimeChanges {
+            tables: vec!["public.todos".into()],
+            deletes: BTreeMap::from([("public.todos".into(), RealtimeDeletes::Keys)]),
+            anon: true,
+            rules: BTreeMap::new(),
+        })
+    );
+    assert_eq!(db.realtime_tables(), Some(&["public.todos".to_owned()][..]));
+    let local = manifest.resources["local"].changes.as_ref().unwrap();
+    let rules = &local.realtime.as_ref().unwrap().rules;
+    assert_eq!(rules["notes"], RealtimeRule::Owner("user_id".into()));
+    assert_eq!(rules["posts"], RealtimeRule::All);
+    // Default: every captured table; `true` takes the defaults.
+    assert_eq!(
+        local.realtime_tables(),
+        Some(&["notes".to_owned(), "posts".to_owned()][..])
+    );
+    let other = manifest.resources["other"].changes.as_ref().unwrap();
+    assert_eq!(other.realtime, Some(RealtimeChanges::default()));
+    assert_eq!(other.realtime_tables(), Some(&[][..]));
+    assert_eq!(ChangeStream::default().realtime_tables(), None);
+    // `realtime: false` is off.
+    let off = parse(&with(
+        "  db:\n    kind: postgres\n    changes: { realtime: false }\n",
+    ))
+    .unwrap_or_else(|e| panic!("{e:?}"));
+    assert_eq!(off.resources["db"].changes.as_ref().unwrap().realtime, None);
+}
+
+/// ADR-0170 §6: what `changes.realtime` refuses.
+#[test]
+fn realtime_changes_are_validated() {
+    let with = |resources: &str| {
+        format!(
+            "version: 1\nname: shop\ncomponents:\n  api:\n    kind: api\n    image: api\n    port: 8080\nresources:\n{resources}"
+        )
+    };
+    for (resources, expected) in [
+        (
+            "  db:\n    kind: postgres\n    changes:\n      tables: [todos]\n      realtime: { tables: [users] }\n",
+            "public.users is not in changes.tables",
+        ),
+        (
+            "  db:\n    kind: postgres\n    changes:\n      realtime: { tables: [todos, todos] }\n",
+            "listed twice",
+        ),
+        (
+            "  db:\n    kind: postgres\n    changes:\n      realtime: { rules: { todos: all } }\n",
+            "rules are for SQLite only",
+        ),
+        (
+            "  db:\n    kind: postgres\n    changes:\n      realtime: { tables: [todos], deletes: { users: keys } }\n",
+            "public.users is not a realtime table",
+        ),
+        (
+            "  db:\n    kind: postgres\n    changes:\n      realtime: { deletes: { todos: all } }\n",
+            "keys or none",
+        ),
+        (
+            "  db:\n    kind: postgres\n    changes:\n      realtime: { since: 1 }\n",
+            "",
+        ),
+        (
+            "  db:\n    kind: sqlite\n    changes:\n      realtime: true\n",
+            "SQLite has no row-level security: name the realtime tables",
+        ),
+        (
+            "  db:\n    kind: sqlite\n    changes:\n      tables: [notes, posts]\n      realtime:\n        rules: { notes: all }\n",
+            "posts needs a rule",
+        ),
+        (
+            "  db:\n    kind: sqlite\n    changes:\n      realtime:\n        tables: [notes]\n        rules: { notes: { owner: user_id, scope: x } }\n",
+            "all, { owner: <column> } or { scope: <scope> }",
+        ),
+        (
+            "  db:\n    kind: sqlite\n    changes:\n      realtime:\n        tables: [notes]\n        rules: { notes: everyone }\n",
+            "all, { owner: <column> } or { scope: <scope> }",
+        ),
+        (
+            "  db:\n    kind: sqlite\n    changes:\n      realtime:\n        tables: [notes]\n        rules: { notes: all, posts: all }\n",
+            "posts is not a realtime table",
+        ),
+    ] {
+        let found = problems(&with(resources));
+        assert!(
+            found.iter().any(|p| p.contains(expected)),
+            "{resources}: {found:?}"
+        );
+    }
+    let scoped = parse(&with(
+        "  db:\n    kind: sqlite\n    changes:\n      realtime:\n        tables: [notes]\n        rules: { notes: { scope: \"notes:read\" } }\n",
+    ))
+    .unwrap_or_else(|e| panic!("{e:?}"));
+    assert_eq!(
+        scoped.resources["db"]
+            .changes
+            .as_ref()
+            .unwrap()
+            .realtime
+            .as_ref()
+            .unwrap()
+            .rules["notes"],
+        RealtimeRule::Scope("notes:read".into())
+    );
+}
+
+/// ADR-0170 §6: only an instance that opted into realtime changes gets the realtime role; every
+/// other instance keeps today's start script byte for byte, so nothing restarts.
+#[test]
+fn realtime_start_script_is_opt_in() {
+    let manifest = |changes: &str| {
+        parse(&format!(
+            "version: 1\nname: shop-app\ncomponents:\n  api:\n    kind: api\n    image: api\n    port: 8080\nresources:\n  db:\n    kind: postgres\n    version: \"17\"\n{changes}"
+        ))
+        .unwrap_or_else(|e| panic!("{e:?}"))
+    };
+    let script = |m: &Manifest| {
+        m.components
+            .iter()
+            .find(|c| c.name == "db")
+            .unwrap()
+            .command[2]
+            .clone()
+    };
+    let digest = |text: &str| {
+        ring::digest::digest(&ring::digest::SHA256, text.as_bytes())
+            .as_ref()
+            .iter()
+            .fold(String::new(), |mut hex, byte| {
+                use std::fmt::Write;
+                let _ = write!(hex, "{byte:02x}");
+                hex
+            })
+    };
+    let plain = script(&manifest(""));
+    let streamed = script(&manifest("    changes: true\n"));
+    let realtime = script(&manifest("    changes:\n      realtime: true\n"));
+    // The script before ADR-0170, unchanged for instances without realtime.
+    assert_eq!(digest(&plain), PLAIN_START_SCRIPT);
+    assert_eq!(plain, streamed);
+    assert!(!plain.contains("_realtime"));
+    assert_eq!(
+        postgres_start_sql("shop-app", false)
+            .matches("_realtime")
+            .count(),
+        0
+    );
+    // Realtime on is a different workload shape: the instance restarts at the next deployment.
+    assert_ne!(plain, realtime);
+    assert_eq!(
+        postgres_start_sql("shop-app", true),
+        format!(
+            "{}{}",
+            postgres_start_sql("shop-app", false),
+            postgres_realtime_sql("shop-app")
+        )
+    );
+    assert_eq!(postgres_realtime_role("shop-app"), "shop_app_realtime");
+    for line in [
+        "CREATE ROLE shop_app_realtime LOGIN NOINHERIT NOBYPASSRLS;",
+        "GRANT CONNECT ON DATABASE shop_app TO shop_app_realtime;",
+        "GRANT shop_app_app TO shop_app_realtime;",
+        "GRANT anon TO shop_app_realtime;",
+        "GRANT authenticated TO shop_app_realtime;",
+    ] {
+        assert!(realtime.contains(line), "{line}");
+    }
+}
+
+/// SHA-256 of the PostgreSQL component's script for `shop-app` without realtime, as before
+/// ADR-0170.
+const PLAIN_START_SCRIPT: &str = "cc734082eba53770a69c276138f999de79ef0c7725dc368679047511fd306b0a";
 
 #[test]
 fn database_webhooks() {

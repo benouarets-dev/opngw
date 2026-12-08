@@ -523,6 +523,27 @@ fn runner_disk(node: Uuid, d: opngw_proto::runner::DiskReport) -> crate::store::
     }
 }
 
+/// Most capabilities a runner report keeps.
+const MAX_CAPABILITIES: usize = 32;
+
+/// The capabilities a runner reported (ADR-0170 §6), bounded: short names of lower-case letters,
+/// digits and `-`, sorted, without duplicates; anything else is dropped.
+fn runner_capabilities(reported: Vec<String>) -> Vec<String> {
+    let mut found: Vec<String> = reported
+        .into_iter()
+        .filter(|c| {
+            !c.is_empty()
+                && c.len() <= 64
+                && c.chars()
+                    .all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '-')
+        })
+        .collect();
+    found.sort();
+    found.dedup();
+    found.truncate(MAX_CAPABILITIES);
+    found
+}
+
 /// gRPC service for runner nodes.
 #[derive(Debug, Clone)]
 pub struct RunnerService {
@@ -2403,6 +2424,14 @@ impl Runner for RunnerService {
                     Status::internal("internal error")
                 })?;
         }
+        let capabilities = runner_capabilities(report.capabilities);
+        self.runners
+            .report_capabilities(node.id, &capabilities)
+            .await
+            .map_err(|err| {
+                tracing::error!(error = %err, "cannot store the runner's capabilities");
+                Status::internal("internal error")
+            })?;
         // Ready containers reach the gateways without waiting for the next pass (ADR-0085).
         self.hub.kick();
         let reported: Vec<&str> = containers
@@ -2682,6 +2711,25 @@ fn pool_targets(value: &serde_json::Value, out: &mut std::collections::BTreeSet<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Reported capabilities (ADR-0170 §6) are kept sorted, unique and bounded.
+    #[test]
+    fn reported_capabilities_are_bounded() {
+        let found = runner_capabilities(vec![
+            "query-claims".into(),
+            "Query-Claims".into(),
+            String::new(),
+            "x".repeat(65),
+            "isolates".into(),
+            "query-claims".into(),
+        ]);
+        assert_eq!(
+            found,
+            vec!["isolates".to_owned(), "query-claims".to_owned()]
+        );
+        let many: Vec<String> = (0..40).map(|i| format!("f{i:02}")).collect();
+        assert_eq!(runner_capabilities(many).len(), MAX_CAPABILITIES);
+    }
 
     /// Pool targets are found at any depth of a configuration snapshot.
     #[test]

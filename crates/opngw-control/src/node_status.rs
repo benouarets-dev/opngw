@@ -101,6 +101,9 @@ pub struct NodeView {
     /// for other roles and before a runner's first measurement.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub disk: Option<DiskView>,
+    /// Optional features a runner reported, e.g. `query-claims` (ADR-0170 §6); empty for other
+    /// roles and for agents before them.
+    pub capabilities: Vec<String>,
 }
 
 /// A runner's disk.
@@ -161,6 +164,7 @@ impl NodeView {
             target_version: i64::try_from(target).unwrap_or(i64::MAX),
             isolate_restarts: None,
             disk: None,
+            capabilities: Vec::new(),
         }
     }
 

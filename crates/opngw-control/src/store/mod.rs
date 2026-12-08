@@ -101,7 +101,9 @@ pub use change_webhooks::{
     WEBHOOK_HISTORY as CHANGE_WEBHOOK_HISTORY, WebhookDelivery as ChangeWebhookDelivery,
     WebhookState, WebhookStore,
 };
-pub use changes::{ChangeStore, ChangeStreamState, StreamKey as ChangeStreamKey};
+pub use changes::{
+    ChangeStore, ChangeStreamState, RealtimeTailState, StreamKey as ChangeStreamKey,
+};
 pub use databases::{
     AppDatabase, DatabaseNode, DatabaseState, DatabaseStore, DatabaseToken, HostedDatabase,
 };

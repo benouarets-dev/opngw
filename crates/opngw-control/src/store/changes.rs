@@ -31,8 +31,26 @@ pub struct ChangeStreamState {
     pub updated_at: OffsetDateTime,
 }
 
+/// Where the realtime tail of a stream stands (ADR-0170 §5).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RealtimeTailState {
+    pub resource: String,
+    /// `starting`, `active`, `reset` or `error`.
+    pub status: String,
+    pub error: Option<String>,
+    /// The last cursor fanned out.
+    pub cursor: Option<String>,
+    pub updated_at: OffsetDateTime,
+}
+
 #[async_trait]
 pub trait ChangeStore: Send + Sync + std::fmt::Debug {
+    /// The realtime tails of an environment (ADR-0170 §5), by resource.
+    async fn realtime_tails(
+        &self,
+        application: Uuid,
+        environment: &str,
+    ) -> StoreResult<Vec<RealtimeTailState>>;
     /// Takes or renews the lease of a stream for `owner` until `until` (the row is created
     /// `starting` when missing); false while another control plane holds it.
     async fn claim_change_stream(
@@ -83,6 +101,32 @@ fn optional_ts(value: Option<&str>) -> StoreResult<Option<OffsetDateTime>> {
 
 #[async_trait]
 impl ChangeStore for SqliteStore {
+    async fn realtime_tails(
+        &self,
+        application: Uuid,
+        environment: &str,
+    ) -> StoreResult<Vec<RealtimeTailState>> {
+        let rows: Vec<(String, String, Option<String>, Option<String>, String)> = sqlx::query_as(
+            "SELECT resource, status, error, cursor, updated_at FROM database_realtime_tails \
+             WHERE application_id = ? AND environment = ? ORDER BY resource",
+        )
+        .bind(application.to_string())
+        .bind(environment)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.into_iter()
+            .map(|(resource, status, error, cursor, updated)| {
+                Ok(RealtimeTailState {
+                    resource,
+                    status,
+                    error,
+                    cursor,
+                    updated_at: ts(&updated)?,
+                })
+            })
+            .collect()
+    }
+
     async fn claim_change_stream(
         &self,
         (application, environment, resource): StreamKey<'_>,

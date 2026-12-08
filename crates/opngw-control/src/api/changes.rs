@@ -1,13 +1,16 @@
 //! Database change streams of an application environment (ADR-0128 §7): their state and the
 //! events still in the source. The pump in the hosting loop reads the streams
-//! ([`crate::changes`]); this API only looks.
+//! ([`crate::changes`]); this API only looks, except for applying realtime changes (ADR-0170
+//! §6), which restarts the environment's database instances briefly.
 
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use base64::Engine as _;
-use opngw_core::manifest::{Manifest, WebhookTarget};
+use std::collections::BTreeMap;
+
+use opngw_core::manifest::{ChangeStream, Manifest, WebhookTarget};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use utoipa::{IntoParams, ToSchema};
@@ -15,7 +18,7 @@ use uuid::Uuid;
 
 use super::config::{audit, tenant_scope};
 use super::{ApiError, ApiResult, AppStateRef, Authed};
-use crate::changes::ReadError;
+use crate::changes::{Engine, ReadError};
 use crate::domain::Permission;
 
 pub(super) fn routes() -> Router<AppStateRef> {
@@ -30,6 +33,10 @@ pub(super) fn routes() -> Router<AppStateRef> {
         .route(
             &format!("{base}/changes/{{resource}}/webhooks/{{webhook}}/retry"),
             post(retry),
+        )
+        .route(
+            &format!("{base}/realtime/changes/apply"),
+            post(apply_realtime),
         )
 }
 
@@ -59,6 +66,44 @@ pub struct ChangeStreamView {
     pub oldest_pending_at: Option<String>,
     pub updated_at: Option<String>,
     pub webhooks: Vec<DatabaseWebhookView>,
+    /// Changes pushed to browsers (ADR-0170); null while the stream does not enable them.
+    pub realtime: Option<RealtimeChangesView>,
+}
+
+/// A stream's realtime changes (ADR-0170 §7).
+#[derive(Debug, Serialize, ToSchema)]
+pub struct RealtimeChangesView {
+    /// Tables browsers may subscribe to; empty: every captured table (the instance does not run,
+    /// so they are not known).
+    pub tables: Vec<String>,
+    /// DELETE delivery per table, `keys` or `none`, defaults resolved (ADR-0170 §2).
+    pub deletes: BTreeMap<String, String>,
+    /// Whether subscribers without a token are accepted.
+    pub anon: bool,
+    /// SQLite rules per table: `"all"`, `{"owner": column}` or `{"scope": scope}`.
+    #[schema(value_type = Object)]
+    pub rules: Value,
+    /// `starting`, `active`, `reset` or `error`: the realtime tail of the stream.
+    pub status: String,
+    pub error: Option<String>,
+    /// The last cursor fanned out.
+    pub head: Option<String>,
+    /// Open WebSocket connections and their `postgres_changes` bindings on this stream.
+    pub connections: u64,
+    pub subscriptions: u64,
+}
+
+/// What applying realtime changes started.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct RealtimeApplied {
+    /// The resources whose instances restart with realtime on; empty when every one runs with
+    /// it already.
+    pub resources: Vec<String>,
+    /// The deployment that restarts them; null when nothing restarts.
+    pub deployment: Option<Uuid>,
+    /// `short` (the instances restart for a few seconds) or `none`.
+    pub restart: String,
+    pub message: String,
 }
 
 /// A database webhook and where it stands.
@@ -171,8 +216,23 @@ pub async fn streams(
 ) -> ApiResult<Json<ChangeStreamList>> {
     let manifest = live_manifest(&state, &authed, (tenant, id, &env)).await?;
     let stored = state.runners.change_streams(id, &env).await?;
+    let tails = state.runners.realtime_tails(id, &env).await?;
     let mut streams = Vec::new();
     for (resource, spec, engine) in crate::changes::streams_of(&manifest) {
+        let realtime = if spec.realtime.is_some() {
+            Some(
+                realtime_view(
+                    &state,
+                    (id, &manifest),
+                    (&env, &resource),
+                    (&spec, engine),
+                    &tails,
+                )
+                .await,
+            )
+        } else {
+            None
+        };
         let positions = state.runners.webhook_states((id, &env, &resource)).await?;
         let webhooks = spec
             .webhooks
@@ -214,10 +274,248 @@ pub async fn streams(
                 .map(crate::clock::format),
             updated_at: s.map(|s| crate::clock::format(s.updated_at)),
             webhooks,
+            realtime,
             resource,
         });
     }
     Ok(Json(ChangeStreamList { streams }))
+}
+
+/// The realtime part of a stream's view. The defaults of DELETE delivery follow the tables' RLS,
+/// asked of a PostgreSQL instance when it runs; a failure leaves them at the private default.
+async fn realtime_view(
+    state: &AppStateRef,
+    (application, manifest): (Uuid, &Manifest),
+    (environment, resource): (&str, &str),
+    (spec, engine): (&ChangeStream, Engine),
+    tails: &[crate::store::RealtimeTailState],
+) -> RealtimeChangesView {
+    let realtime = spec.realtime.clone().unwrap_or_default();
+    let security = if engine == Engine::Postgres {
+        match crate::changes::postgres::target(
+            state,
+            application,
+            manifest,
+            (environment, resource),
+        )
+        .await
+        {
+            Ok(Some(target)) => crate::changes::postgres::row_security(state, &target)
+                .await
+                .inspect_err(|e| tracing::debug!(error = %e, resource, "cannot read row security"))
+                .ok(),
+            _ => None,
+        }
+    } else {
+        None
+    };
+    let deletes: BTreeMap<String, String> =
+        crate::changes::realtime_deletes(spec, engine, security.as_deref())
+            .into_iter()
+            .map(|(t, m)| (t, m.to_owned()))
+            .collect();
+    let listed = spec.realtime_tables().unwrap_or_default();
+    let tables = if listed.is_empty() {
+        deletes.keys().cloned().collect()
+    } else {
+        listed.to_vec()
+    };
+    let tail = tails.iter().find(|t| t.resource == resource);
+    RealtimeChangesView {
+        tables,
+        deletes,
+        anon: realtime.anon,
+        rules: serde_json::to_value(&realtime.rules).unwrap_or_default(),
+        status: tail.map_or_else(|| "starting".to_owned(), |t| t.status.clone()),
+        error: tail.and_then(|t| t.error.clone()),
+        head: tail.and_then(|t| t.cursor.clone()),
+        connections: 0,
+        subscriptions: 0,
+    }
+}
+
+/// `409 runner_outdated` when `manifest` enables realtime changes and `node`, the runner of its
+/// environment, does not report the capability `query-claims` (ADR-0170 §6): its events are
+/// checked per subscriber by the runner and never delivered unchecked.
+///
+/// # Errors
+///
+/// The runner lacks the capability, or a store failure.
+pub(super) async fn realtime_preflight(
+    state: &AppStateRef,
+    manifest: &Manifest,
+    node: Uuid,
+) -> ApiResult<()> {
+    let resources = crate::changes::realtime_resources(manifest);
+    if resources.is_empty() || crate::changes::runner_checks_claims(state, node).await? {
+        return Ok(());
+    }
+    let runner = state
+        .config
+        .nodes()
+        .await?
+        .into_iter()
+        .find(|n| n.id == node);
+    let (name, version) = runner.map_or_else(
+        || (node.to_string(), None),
+        |n| (n.name, n.software_version),
+    );
+    Err(ApiError::new(
+        StatusCode::CONFLICT,
+        "runner_outdated",
+        format!(
+            "realtime changes of {} need the runner capability {} (opngw-agent {} or newer), and \
+             the runner {name} (agent {}) does not report it; update the agent on the runner, or \
+             turn changes.realtime off",
+            resources
+                .iter()
+                .map(|r| format!("resources.{r}"))
+                .collect::<Vec<_>>()
+                .join(", "),
+            crate::changes::QUERY_CLAIMS,
+            crate::changes::QUERY_CLAIMS_AGENT,
+            version.as_deref().unwrap_or("of unknown version"),
+        ),
+    ))
+}
+
+/// The resources of the live deployment that enable realtime but whose instance does not run
+/// the deployment's shape of it (the realtime role is in its start script): no container of the
+/// workload with its fingerprint reported. `409 realtime_not_enabled` when none enables it.
+async fn pending_realtime(
+    state: &AppStateRef,
+    live: &crate::store::AppDeployment,
+    manifest: &Manifest,
+) -> ApiResult<Vec<String>> {
+    let enabled = crate::changes::realtime_resources(manifest);
+    if enabled.is_empty() {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "realtime_not_enabled",
+            "the environment's live deployment enables changes.realtime on no database; turn it \
+             on in opngw.yaml and deploy the environment first",
+        ));
+    }
+    let containers = state
+        .runners
+        .application_containers(live.application_id)
+        .await?;
+    Ok(enabled
+        .into_iter()
+        .filter(|resource| {
+            let Some(workload) = live.services.iter().find(|w| &w.component == resource) else {
+                return true;
+            };
+            let fingerprint = workload.fingerprint();
+            !containers.iter().any(|c| {
+                c.workload_id == workload.id && c.replica == 0 && c.fingerprint == fingerprint
+            })
+        })
+        .collect())
+}
+
+/// Applies realtime changes at once (ADR-0170 §6): restarts the database instances whose stream
+/// enables `changes.realtime` in the environment's live deployment briefly with the realtime
+/// role, instead of at the next deployment. It deploys the live deployment again (its manifest
+/// and images, previews included), so changes of `opngw.yaml` that are not deployed stay so and
+/// only instances whose shape differs restart. Nothing restarts when every such instance runs
+/// with realtime already. A live deployment without realtime is `409 realtime_not_enabled`
+/// (deploy first); a runner without the capability `query-claims` refuses it (`409
+/// runner_outdated`).
+#[utoipa::path(post,
+    path = "/api/v1/tenants/{tenant}/applications/{id}/environments/{environment}/realtime/changes/apply",
+    tag = "applications",
+    params(("tenant" = Uuid, Path), ("id" = Uuid, Path), ("environment" = String, Path)),
+    responses((status = 202, body = RealtimeApplied), (status = 200, body = RealtimeApplied),
+        (status = 409, body = super::ErrorBody)))]
+pub async fn apply_realtime(
+    State(state): State<AppStateRef>,
+    authed: Authed,
+    Path((tenant, id, env)): Path<(Uuid, Uuid, String)>,
+) -> ApiResult<(StatusCode, Json<RealtimeApplied>)> {
+    let (org, scope) = tenant_scope(&state, &authed, tenant).await?;
+    authed.require(Permission::ConfigDeploy, scope)?;
+    let app = state
+        .applications
+        .application(tenant, id)
+        .await?
+        .ok_or_else(ApiError::not_found)?;
+    let live = state
+        .hosting
+        .live_app_deployment(id, &env)
+        .await?
+        .ok_or_else(ApiError::not_found)?;
+    let manifest = opngw_core::manifest::parse(&live.manifest).map_err(|_| {
+        ApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid_manifest",
+            "the deployed manifest is not valid for this opngw; deploy a valid one first",
+        )
+    })?;
+    let pending = pending_realtime(&state, &live, &manifest).await?;
+    realtime_preflight(&state, &manifest, live.node_id).await?;
+    // A preview's documents come from its pull request's commit.
+    let reference = state
+        .hosting
+        .app_previews(id)
+        .await?
+        .into_iter()
+        .find(|p| p.environment == env)
+        .map(|p| p.sha);
+    let (status, deployment, restart, message) = if pending.is_empty() {
+        (
+            StatusCode::OK,
+            None,
+            "none",
+            "every database with changes.realtime runs with it already; nothing restarts"
+                .to_owned(),
+        )
+    } else {
+        let deployment = super::hosting::redeploy_as(
+            &state,
+            (&authed, org),
+            &app,
+            (&live, reference.as_deref()),
+        )
+        .await?;
+        (
+            StatusCode::ACCEPTED,
+            Some(deployment.id),
+            "short",
+            format!(
+                "short restart: {} restart for a few seconds with realtime changes on; open \
+                 connections to them reconnect",
+                pending
+                    .iter()
+                    .map(|r| format!("resources.{r}"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+        )
+    };
+    let entry = audit(
+        &authed,
+        org,
+        tenant,
+        "application.realtime.apply",
+        format!("application:{id}"),
+    )
+    .after(serde_json::json!({
+        "environment": env,
+        "resources": pending,
+        "deployment": deployment,
+        "restart": restart,
+    }));
+    state.store.record_audit(entry).await?;
+    Ok((
+        status,
+        Json(RealtimeApplied {
+            resources: pending,
+            deployment,
+            restart: restart.to_owned(),
+            message,
+        }),
+    ))
 }
 
 /// Events still in a stream's source, oldest first, a page at a time; reading consumes nothing.

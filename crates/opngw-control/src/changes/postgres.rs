@@ -235,6 +235,35 @@ fn read_sql(after: Option<(u64, u64)>, limit: usize) -> String {
     )
 }
 
+/// Every table of the database as `schema.table` and whether row-level security is enabled on
+/// it: the default of realtime DELETE events follows it (ADR-0170 §2).
+///
+/// # Errors
+///
+/// The runner or the instance failed.
+pub async fn row_security(
+    state: &AppState,
+    target: &Target,
+) -> Result<Vec<(String, bool)>, String> {
+    let answer = run(
+        state,
+        target,
+        "SELECT n.nspname || '.' || c.relname, c.relrowsecurity::text FROM pg_class c \
+         JOIN pg_namespace n ON n.oid = c.relnamespace WHERE c.relkind IN ('r', 'p') \
+         AND n.nspname NOT IN ('pg_catalog', 'information_schema') \
+         AND n.nspname NOT LIKE 'pg\\_%' AND n.nspname NOT LIKE 'opngw\\_%' \
+         ORDER BY 1"
+            .to_owned(),
+        (false, 20_000),
+    )
+    .await?;
+    Ok(answer
+        .rows
+        .iter()
+        .filter_map(|row| Some((text(row, 0)?.to_owned(), text(row, 1)? == "true")))
+        .collect())
+}
+
 /// The primary key columns of every table of the database that has one.
 async fn primary_keys(
     state: &AppState,

@@ -1393,6 +1393,34 @@ pub(crate) async fn redeploy_environment(
     Ok(deployment.id)
 }
 
+/// Deploys an environment's live deployment again by a person, with its own manifest and images
+/// (ADR-0170 §6: realtime changes applied at once), so nothing of `opngw.yaml` that is not
+/// deployed goes out; `reference` is a preview's commit. Returns the new deployment.
+///
+/// # Errors
+///
+/// The deployment is refused.
+pub(super) async fn redeploy_as(
+    state: &AppStateRef,
+    (authed, org): (&Authed, Uuid),
+    app: &Application,
+    (live, reference): (&AppDeployment, Option<&str>),
+) -> ApiResult<AppDeployment> {
+    let input = DeployInput {
+        environment: live.environment.clone(),
+        images: live.images.clone(),
+    };
+    start_at(
+        state,
+        &Deployer::Person { authed, org },
+        app,
+        &live.manifest,
+        input,
+        reference,
+    )
+    .await
+}
+
 /// Images of the organization's own registry are pulled from the internal registry by the runners
 /// (ADR-0077); images of other organizations' registries are refused.
 async fn organization_images(
@@ -1612,6 +1640,9 @@ pub(super) async fn start_at(
         (isolates, objects, sandboxed),
     )
     .await?;
+    // Realtime changes are checked per subscriber by the runner (ADR-0170 §6): never delivered
+    // unchecked, so a runner without the feature refuses the deployment.
+    super::changes::realtime_preflight(state, &manifest, node_id).await?;
     // Class hosts of container components need a runner that runs them (ADR-0121).
     if !manifest.class_host_components().is_empty() {
         let version = state

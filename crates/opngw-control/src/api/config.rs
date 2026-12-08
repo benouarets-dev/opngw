@@ -1054,6 +1054,7 @@ pub async fn nodes(
         database: state.databases.database_version().await?,
         storage: state.storage.storage_version().await?,
     };
+    let capabilities = state.runners.runner_capabilities().await?;
     let now = clock::now();
     let restarts = state
         .runners
@@ -1067,9 +1068,14 @@ pub async fn nodes(
         nodes
             .into_iter()
             .map(|node| {
-                NodeView::new(node, &targets, now)
+                let id = node.id;
+                let mut view = NodeView::new(node, &targets, now)
                     .with_restarts(&restarts)
-                    .with_disk(&disks)
+                    .with_disk(&disks);
+                if let Some((_, c)) = capabilities.iter().find(|(n, _)| *n == id) {
+                    view.capabilities.clone_from(c);
+                }
+                view
             })
             .collect(),
     ))

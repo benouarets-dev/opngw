@@ -177,6 +177,12 @@ pub trait RunnerStore:
     async fn report_memory(&self, memory: &RunnerMemory) -> StoreResult<()>;
     /// The memory of all runners that measured it.
     async fn runner_memory(&self) -> StoreResult<Vec<RunnerMemory>>;
+    /// Stores the optional features a runner reported (ADR-0170 §6), sorted; written only when
+    /// they changed.
+    async fn report_capabilities(&self, node: Uuid, capabilities: &[String]) -> StoreResult<()>;
+    /// The reported features of every runner that reported at least once since they exist, by
+    /// node.
+    async fn runner_capabilities(&self) -> StoreResult<Vec<(Uuid, Vec<String>)>>;
 }
 
 #[derive(FromRow)]
@@ -390,6 +396,23 @@ impl RunnerStore for SqliteStore {
         Ok(())
     }
 
+    async fn report_capabilities(&self, node: Uuid, capabilities: &[String]) -> StoreResult<()> {
+        let list = serde_json::to_string(capabilities).unwrap_or_else(|_| "[]".into());
+        // Reports come often: the row changes only with the features.
+        sqlx::query(
+            "INSERT INTO runner_capabilities (node_id, capabilities, updated_at) VALUES (?, ?, ?) \
+             ON CONFLICT (node_id) DO UPDATE SET capabilities = excluded.capabilities, \
+             updated_at = excluded.updated_at \
+             WHERE runner_capabilities.capabilities <> excluded.capabilities",
+        )
+        .bind(node.to_string())
+        .bind(list)
+        .bind(clock::format(clock::now()))
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
     async fn runner_disks(&self) -> StoreResult<Vec<RunnerDisk>> {
         let rows: Vec<DiskRow> = sqlx::query_as(
             "SELECT node_id, file_systems, volumes, measured_at, updated_at FROM runner_disks \
@@ -426,6 +449,23 @@ impl RunnerStore for SqliteStore {
         .fetch_all(&self.pool)
         .await?;
         rows.into_iter().map(MemoryRow::into_memory).collect()
+    }
+
+    async fn runner_capabilities(&self) -> StoreResult<Vec<(Uuid, Vec<String>)>> {
+        let rows: Vec<(String, String)> = sqlx::query_as(
+            "SELECT node_id, capabilities FROM runner_capabilities ORDER BY node_id",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        rows.into_iter()
+            .map(|(node, list)| {
+                Ok((
+                    uuid(&node)?,
+                    serde_json::from_str(&list)
+                        .map_err(|e| StoreError::Corrupt(format!("runner capabilities: {e}")))?,
+                ))
+            })
+            .collect()
     }
 
     async fn assignment(&self, node: Uuid) -> StoreResult<(u64, Vec<Workload>)> {

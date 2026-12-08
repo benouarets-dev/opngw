@@ -193,6 +193,9 @@ pub const TABLES: &[TableSpec] = &[
     t("application_variables", APPLICATION),
     // After dns_providers and applications: deleting in reverse removes it before both.
     t("application_dns_bindings", APPLICATION),
+    // The public key browsers embed for realtime changes (ADR-0170 §1): it moves with the
+    // environment, so clients keep working after the move.
+    t("realtime_change_keys", APPLICATION),
     t("application_replicas", APPLICATION),
     TableSpec {
         // The rules act as the importing person (users are replaced on import).
@@ -428,6 +431,10 @@ pub const EXCLUDED: &[(&str, &str)] = &[
     (
         "database_change_streams",
         "runtime state of change streams, recreated from the live deployments (ADR-0128)",
+    ),
+    (
+        "database_realtime_tails",
+        "runtime state of realtime change tails, recreated from the live deployments (ADR-0170)",
     ),
     (
         "database_webhooks",

@@ -175,6 +175,90 @@ pub fn streams_of(manifest: &Manifest) -> Vec<(String, ChangeStream, Engine)> {
         .collect()
 }
 
+/// The runner capability realtime changes need (ADR-0170 §6): `Query` steps with role, claims
+/// and parameters.
+pub const QUERY_CLAIMS: &str = "query-claims";
+/// The first agent release whose runner reports [`QUERY_CLAIMS`] (its dev builds included).
+pub const QUERY_CLAIMS_AGENT: &str = "0.2.0";
+
+/// The resources of a manifest whose change stream enables realtime (ADR-0170 §6).
+#[must_use]
+pub fn realtime_resources(manifest: &Manifest) -> Vec<String> {
+    streams_of(manifest)
+        .into_iter()
+        .filter(|(_, spec, _)| spec.realtime.is_some())
+        .map(|(name, ..)| name)
+        .collect()
+}
+
+/// Whether runner `node` last reported [`QUERY_CLAIMS`].
+///
+/// # Errors
+///
+/// A store failure.
+pub async fn runner_checks_claims(
+    state: &AppState,
+    node: Uuid,
+) -> Result<bool, crate::store::StoreError> {
+    Ok(state
+        .runners
+        .runner_capabilities()
+        .await?
+        .into_iter()
+        .any(|(id, capabilities)| id == node && capabilities.iter().any(|c| c == QUERY_CLAIMS)))
+}
+
+/// The DELETE delivery of each realtime table of a stream (ADR-0170 §2): the manifest's override,
+/// else `none` on tables with row-level security and `keys` on tables without. SQLite has no RLS;
+/// a table whose rule limits rows to their owner or a scope is private like an RLS table
+/// (`none`), `all` is not (`keys`). On PostgreSQL `security` lists the tables with their RLS
+/// flag as the instance reports them; a table it does not know (the instance does not run) is
+/// treated as private. With every captured table realtime, the tables are those `security`
+/// names.
+#[must_use]
+pub fn realtime_deletes(
+    spec: &ChangeStream,
+    engine: Engine,
+    security: Option<&[(String, bool)]>,
+) -> std::collections::BTreeMap<String, &'static str> {
+    use opngw_core::manifest::{RealtimeDeletes, RealtimeRule};
+    let Some(realtime) = &spec.realtime else {
+        return std::collections::BTreeMap::new();
+    };
+    let listed = spec.realtime_tables().unwrap_or_default();
+    let tables: Vec<String> = if listed.is_empty() {
+        security
+            .unwrap_or_default()
+            .iter()
+            .map(|(t, _)| t.clone())
+            .filter(|t| spec.captures(t))
+            .collect()
+    } else {
+        listed.to_vec()
+    };
+    tables
+        .into_iter()
+        .map(|table| {
+            let default = match engine {
+                Engine::Sqlite => match realtime.rules.get(&table) {
+                    Some(RealtimeRule::All) => RealtimeDeletes::Keys,
+                    _ => RealtimeDeletes::None,
+                },
+                Engine::Postgres => match security
+                    .unwrap_or_default()
+                    .iter()
+                    .find(|(t, _)| *t == table)
+                {
+                    Some((_, false)) => RealtimeDeletes::Keys,
+                    _ => RealtimeDeletes::None,
+                },
+            };
+            let mode = realtime.deletes.get(&table).copied().unwrap_or(default);
+            (table, mode.as_str())
+        })
+        .collect()
+}
+
 /// Where a stream is read.
 #[derive(Debug, Clone)]
 pub enum Source {
@@ -892,6 +976,55 @@ pub async fn read_events(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// ADR-0170 §2: DELETE delivery follows the table's RLS (SQLite: its rule) unless the
+    /// manifest overrides it; an unknown table is private.
+    #[test]
+    fn realtime_deletes_follow_row_security() {
+        use opngw_core::manifest::{RealtimeChanges, RealtimeDeletes, RealtimeRule};
+        let stream = |realtime: RealtimeChanges| ChangeStream {
+            realtime: Some(realtime),
+            ..ChangeStream::default()
+        };
+        let pg = stream(RealtimeChanges {
+            deletes: [("public.c".to_owned(), RealtimeDeletes::None)].into(),
+            ..RealtimeChanges::default()
+        });
+        let security = [
+            ("public.a".to_owned(), true),
+            ("public.b".to_owned(), false),
+            ("public.c".to_owned(), false),
+        ];
+        let deletes = realtime_deletes(&pg, Engine::Postgres, Some(&security));
+        assert_eq!(
+            deletes.into_iter().collect::<Vec<_>>(),
+            vec![
+                ("public.a".to_owned(), "none"),
+                ("public.b".to_owned(), "keys"),
+                ("public.c".to_owned(), "none"),
+            ]
+        );
+        let listed = stream(RealtimeChanges {
+            tables: vec!["public.b".into()],
+            ..RealtimeChanges::default()
+        });
+        assert_eq!(
+            realtime_deletes(&listed, Engine::Postgres, None)["public.b"],
+            "none"
+        );
+        let sqlite = stream(RealtimeChanges {
+            tables: vec!["notes".into(), "posts".into()],
+            rules: [
+                ("notes".to_owned(), RealtimeRule::Owner("user_id".into())),
+                ("posts".to_owned(), RealtimeRule::All),
+            ]
+            .into(),
+            ..RealtimeChanges::default()
+        });
+        let deletes = realtime_deletes(&sqlite, Engine::Sqlite, None);
+        assert_eq!((deletes["notes"], deletes["posts"]), ("none", "keys"));
+        assert!(realtime_deletes(&ChangeStream::default(), Engine::Sqlite, None).is_empty());
+    }
 
     #[test]
     fn events_have_supabase_names_and_a_size_limit() {
