@@ -287,6 +287,10 @@ pub const TABLES: &[TableSpec] = &[
 /// table has to be placed in [`TABLES`] or here).
 pub const EXCLUDED: &[(&str, &str)] = &[
     (
+        "deletion_schedules",
+        "a platform admin's plan to delete the tenant here (ADR-0164 addendum); it does not move",
+    ),
+    (
         "directory_schema_warnings",
         "what the last deployment could not apply; the target's first deployment tells again",
     ),
